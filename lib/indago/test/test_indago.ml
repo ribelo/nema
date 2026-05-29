@@ -672,6 +672,26 @@ let test_config_embedding_provider () =
         (string_contains_substring
            "embedding.provider must be \"openrouter\"" message)
 
+let test_embedding_config_hash () =
+  let base = Embedding_config.of_config Config.default in
+  let same = Embedding_config.of_config Config.default in
+  let changed_model =
+    Embedding_config.of_config
+      { Config.default with embedding_model = "openrouter/other-model" }
+  in
+  let changed_dimensions =
+    Embedding_config.of_config
+      { Config.default with embedding_dimensions = 128 }
+  in
+  Alcotest.(check string) "stable hash" base.hash same.hash;
+  Alcotest.(check bool) "model changes hash" true
+    (not (String.equal base.hash changed_model.hash));
+  Alcotest.(check bool) "dimensions change hash" true
+    (not (String.equal base.hash changed_dimensions.hash));
+  Alcotest.(check string) "document input" "search_document"
+    base.document_input_type;
+  Alcotest.(check string) "query input" "search_query" base.query_input_type
+
 let test_vault_discovery_and_repo_root_config () =
   let root = temp_dir "discover" in
   let repo = Filename.concat root "repo" in
@@ -842,10 +862,12 @@ let () =
             test_config_rejects_bad_toml;
 	          Alcotest.test_case "rejects unknown and wrong type config" `Quick
 	            test_config_rejects_unknown_and_wrong_type;
-	          Alcotest.test_case "embedding provider config" `Quick
-	            test_config_embedding_provider;
-	          Alcotest.test_case "discovery and repo-root config" `Quick
-	            test_vault_discovery_and_repo_root_config;
+          Alcotest.test_case "embedding provider config" `Quick
+            test_config_embedding_provider;
+          Alcotest.test_case "embedding config hash" `Quick
+            test_embedding_config_hash;
+          Alcotest.test_case "discovery and repo-root config" `Quick
+            test_vault_discovery_and_repo_root_config;
           Alcotest.test_case "walker scope" `Quick test_vault_walker_scope;
         ] );
       ( "note",

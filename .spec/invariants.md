@@ -107,7 +107,7 @@ inv-g0ae — The `Section` table has columns: `id STRING PRIMARY KEY`,
 `note_id STRING`, `level INT8`, `heading STRING`, `heading_id STRING`,
 `byte_start INT64`, `byte_end INT64`, `content_hash STRING`,
 `embedding FLOAT[<EMBEDDING_DIM>]`, `embedding_model_id STRING`,
-`text STRING`.
+`embedding_config_hash STRING`, `text STRING`.
 
 inv-g0af — `Section.embedding` has a fixed dimensionality set at schema
 creation. If `embedding.dimensions` is later changed, Indago refuses to open
@@ -137,11 +137,11 @@ inv-g0ak — Universal frontmatter keys (`id`, `title`, `created`, `aliases`)
 are extracted at index time into their typed `Note` columns. The full
 original frontmatter remains in `Note.frontmatter` unchanged.
 
-inv-g0al — A `Meta` node table holds a single row with `schema_version INT64`
-and `embedding_dimensions INT64`. On connection open, Indago compares stored
-values to its compiled and configured values. Any mismatch fails loudly and
-instructs the operator to delete `.indago/` and re-init. Indago does not
-migrate.
+inv-g0al — A `Meta` node table holds a single row with `schema_version INT64`,
+the indexed embedding config fields, and `embedding_config_hash STRING`. On
+connection open, Indago compares stored schema and embedding dimensions to its
+compiled and configured values. Any mismatch fails loudly and instructs the
+operator to run `indago rebuild`. Indago does not migrate in place.
 
 inv-g0am — Every note has at least one Section row. A note's pre-heading
 body and headingless notes occupy a synthetic Section with `level = 0`,
@@ -192,12 +192,17 @@ vault in `<vault>/.indago/config.toml`; both fall through to
 
 inv-c4pc — The configured `embedding.dimensions` is baked into the
 `Section.embedding` column type at vault initialization (`inv-g0af`).
-If `embedding.dimensions` changes after init, Indago refuses to open the
-database and instructs the operator to delete `.indago/` and re-init. Indago
-does not migrate.
+If `embedding.dimensions` changes after init, Indago refuses normal database
+operation and instructs the operator to run `indago rebuild`. Indago does not
+migrate in place.
 
 inv-c5qd — v1 supports a single embedding backend: `openrouter`. Provider
 selection exists in the config schema but accepts only `"openrouter"`.
+
+inv-c5qe — The live effective vault config is the desired embedding config.
+The indexed embedding config stored in `Meta` records which config produced
+the current vectors. Different vaults may use different live and indexed
+embedding configs.
 
 inv-c6re — The OpenRouter API key is read exclusively from the
 `OPENROUTER_API_KEY` environment variable. Indago never reads it from a
@@ -209,9 +214,9 @@ inv-c7sf — At indexing time, sections are embedded with
 `input_type: search_query`. This asymmetric retrieval pattern is the
 default.
 
-inv-c8tg — The `--input-type` CLI flag (values: `document`, `query`,
-`none`) overrides the default `input_type` for that invocation only and
-does not change config or persisted state.
+inv-c8tg — Search commands do not expose an input-type override. Document and
+query embedding input policy is part of the embedding config and vector
+meaning.
 
 inv-c9uh — The per-section embedding payload is
 `<note title>\n<heading breadcrumb>\n\n<section body>`, where breadcrumb is
@@ -223,6 +228,10 @@ inv-cavi — Sections whose payload exceeds Indago's configured embedding payloa
 byte limit are truncated at a byte boundary; truncation emits a structured
 stderr warning naming the section ID and the truncated byte count.
 
+inv-cbvh — `embedding_config_hash` is the canonical compatibility key for
+vectors. It includes provider, model, dimensions, document/query input policy,
+and payload format version.
+
 ## Indexing
 
 inv-i1vd — Indexing has two phases: structural (synchronous, cheap) and
@@ -230,17 +239,21 @@ embedding (queued, expensive).
 inv-i2we — The structural phase populates `Note`, `Tag`, `Section`, `Block`,
 all edges, and FTS columns; it does not call any embedding provider.
 inv-i3xf — The embedding phase computes a vector for every `Section` whose
-`(content_hash, model_id)` pair is not already present in the cache.
-inv-i4yg — `(content_hash, model_id)` is the embedding cache key; changing the
-configured model invalidates vectors transparently without manual reset.
+`(content_hash, embedding_config_hash)` pair is not already present in the
+cache.
+inv-i4yg — `(content_hash, embedding_config_hash)` is the embedding cache key;
+changing the configured model or other vector-meaning config invalidates
+vectors transparently and makes vector/hybrid search unhealthy until rebuild.
 inv-i5zh — Embedding work is resumable: an interrupted run leaves the queue
 in a state where the next run completes the remaining sections.
 inv-i6ai — A file is fresh when its mtime is older than the indexed mtime and
 its content_hash matches the indexed `Note` value; otherwise the file is
 re-parsed and its sections are re-queued for embedding as needed.
 
-inv-i7bj — At vault initialization, an FTS BM25 index is created on
-`Section.text` and an HNSW vector index is created on `Section.embedding`.
+inv-i7bj — Derived LadybugDB indexes are created after their source rows are
+current: the structural phase creates/rebuilds the FTS BM25 index on
+`Section.text`, and the embedding phase creates/rebuilds the HNSW vector index
+on `Section.embedding`.
 
 inv-i8ck — FTS and vector indexes are kept in sync with their underlying
 columns; query operators never see a stale index. Whether this happens via
@@ -263,6 +276,11 @@ inv-icgp — Per-file parse errors are logged to stderr as structured records
 and indexing continues for remaining files. The whole batch never aborts on
 a single bad file.
 
+inv-irdb — `indago rebuild` is the normal operator-facing recovery path for
+schema, embedding dimension, model, or embedding config changes. It recreates
+Indago-owned derived database/index state from markdown files and never edits
+user notes.
+
 ## Search pipeline
 
 inv-s1bj — `indago search QUERY` returns BM25-ranked `Section` hits,
@@ -277,12 +295,39 @@ orphans, neighborhood); it does not call any embedding provider.
 inv-s5fn — Search results are deterministic given identical vault state,
 identical configuration, and deterministic ordered results from LadybugDB for
 the underlying BM25/vector operators.
+inv-s6gh — `indago vsearch` and `indago query` fail with a rebuild instruction
+when the live embedding config hash differs from the indexed hash in `Meta`.
+`indago search` and `indago graph` remain available when only vector
+compatibility is unhealthy.
+
+## Health
+
+inv-h1dc — `indago doctor` is read-only. It never creates, deletes, indexes,
+embeds, rebuilds, or mutates vault state.
+inv-h2dc — `indago doctor` reports vault discovery, config layering, database
+presence, schema compatibility, embedding config compatibility, embedding
+coverage, FTS/vector index presence, and `OPENROUTER_API_KEY` presence.
+inv-h3dc — `indago doctor --json` emits machine-readable check records with
+stable check IDs, status, severity, message, and remediation.
+inv-h4dc — `indago doctor` exits 0 when diagnosis completed by default, even
+if checks are unhealthy. `--strict` exits nonzero when critical checks are
+unhealthy.
 
 ## Note creation
 
 inv-n1go — New note filenames follow the Zettelkasten pattern
 `YYYYMMDDHHMM-<slug>.md`, where the timestamp is the creation moment in local
-time and `<slug>` is a kebab-cased title.
+time and `<slug>` is a kebab-cased title. When the natural name already
+exists, `indago note new` appends the smallest positive integer `n ≥ 2` as
+`YYYYMMDDHHMM-<slug>-<n>.md` until the path is free. Generated filenames
+(stems) are therefore unique within the vault by construction.
+
+inv-n7tu — Note CLI verbs that operate on an existing note (`note show`,
+`note update`) accept a `<ref>` argument that resolves in priority order:
+(1) an existing filesystem path (absolute or relative to cwd); (2) a
+filename stem matched against `.md` files under the active vault root.
+Stem resolution is unambiguous by `inv-n1go`. A `<ref>` that resolves to
+zero or more than one file is a usage error.
 inv-n2hp — Every new note carries frontmatter `id` (the timestamp), `created`
 (ISO 8601), and `aliases: [<original title>]`.
 inv-n3iq — Every new note begins with an H1 line matching the original title.
@@ -292,6 +337,28 @@ inv-n5ks — Template substitution is restricted to `{{title}}`, `{{date:FMT}}`,
 `{{time:FMT}}`, and `{{uuid}}`; no control flow or expressions are interpreted.
 inv-n6lt — `indago note new` prints the new note's absolute path to stdout and
 exits 0; `--edit` additionally opens `$EDITOR` on the file.
+
+inv-n8vw — `indago note new` accepts two mutually exclusive input modes per
+invocation: a flag mode (positional `TITLE` plus repeatable
+`--frontmatter KEY=VALUE`) and a JSON mode (`--json <JSON>` or `--json -`
+for stdin). The JSON object has shape `{title, frontmatter, body}` where
+`title` is required, `frontmatter` is optional and merged with
+auto-generated id/created/aliases, and `body` is optional and replaces the
+default H1+template body when present.
+
+inv-n9wx — `indago note update <ref>` accepts two mutually exclusive input
+modes per invocation: flag mode (repeatable `--frontmatter KEY=VALUE`) and
+JSON mode (`--json <JSON>` or `--json -`). The update JSON shape is
+`{frontmatter, body}` (no `title` — retitling would change filename and is
+out of scope for v1). `frontmatter` merges into existing fields key by key;
+`body` when present replaces the post-frontmatter content entirely. At
+least one of `--frontmatter` or `--json` is required.
+
+inv-naxy — `indago note show <ref>` emits one record per note. JSON output
+(piped or `--json`) is `{path, frontmatter, body}` where `body` is the raw
+markdown bytes after the frontmatter close marker (or all bytes when no
+frontmatter is present). The shape is the read-side counterpart of
+`inv-n8vw`'s create shape minus `title` plus `path`.
 
 ## Effect placement
 

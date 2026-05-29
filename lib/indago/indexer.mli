@@ -26,6 +26,7 @@ type embedding_summary = {
 type embedding_provider = {
   model_id : string;
   dimensions : int;
+  config_hash : string;
   embed : string list -> (float list list, error) Eta.Effect.t;
 }
 

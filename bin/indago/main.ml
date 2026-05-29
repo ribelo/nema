@@ -124,6 +124,25 @@ let with_lock_file path f =
 
 let db_path marker = Filename.concat marker "db"
 
+let rec remove_path path =
+  match Unix.lstat path with
+  | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
+  | exception Unix.Unix_error (_, _, message) -> failwith message
+  | stat when stat.Unix.st_kind = Unix.S_DIR ->
+      Sys.readdir path
+      |> Array.iter (fun name -> remove_path (Filename.concat path name));
+      Unix.rmdir path
+  | _ -> Unix.unlink path
+
+let remove_database_artifacts database =
+  let dir = Filename.dirname database in
+  let base = Filename.basename database in
+  if Sys.file_exists dir then
+    Sys.readdir dir
+    |> Array.iter (fun name ->
+           if String.equal name base || String.starts_with ~prefix:(base ^ ".") name
+           then remove_path (Filename.concat dir name))
+
 let write_readme marker =
   let path = Filename.concat marker "README.md" in
   if not (Sys.file_exists path) then
@@ -160,10 +179,10 @@ let init_vault vault_path global_vault positional =
               match Config.load ~vault_root:root with
               | Error message -> Error message
               | Ok config -> (
-                  match
-                    Db.open_fresh ~path:database
-                      ~embedding_dimensions:config.embedding_dimensions
-                  with
+	                  match
+	                    Db.open_fresh ~path:database
+	                      ~embedding_config:(Embedding_config.of_config config)
+	                  with
                   | Error error -> Error (Db.show_error error)
                   | Ok conn ->
                       ignore (Db.Connection.close conn);
@@ -282,6 +301,21 @@ let run_effect_with_http pp_error f =
   | Eta.Exit.Ok value -> Ok value
   | Eta.Exit.Error error -> Error (Format.asprintf "%a" (Eta.Cause.pp pp_error) error)
 
+let embedding_provider client vault api_key =
+  Indexer.openrouter_embedding_provider client ~api_key
+    ~model_id:vault.Vault.config.embedding_model
+    ~dimensions:vault.config.embedding_dimensions
+
+let run_embedding_phase conn vault key =
+  let api_key = Eta_ai.api_key key in
+  run_effect_with_http Indexer.pp_error (fun client ->
+      Indexer.embed_pending conn (embedding_provider client vault api_key) ())
+
+let print_phase phase summary =
+  print_endline
+    (Output.Json.to_string
+       (Output.Json.Object [ ("phase", String phase); ("summary", summary) ]))
+
 let index_vault vault_path global_vault force no_embed =
   try
     match Vault.resolve (vault_selection vault_path global_vault) with
@@ -298,8 +332,8 @@ let index_vault vault_path global_vault force no_embed =
         else
           with_lock_file (Filename.concat marker "lock") (fun () ->
               match
-                Db.open_vault ~path:database
-                  ~embedding_dimensions:vault.config.embedding_dimensions
+	                Db.open_vault ~path:database
+	                  ~embedding_config:(Embedding_config.of_config vault.config)
               with
               | Error (Db.Schema_mismatch message) ->
                   Ok (`Exit (Output.Exit.code Usage_error, message))
@@ -333,12 +367,12 @@ let index_vault vault_path global_vault force no_embed =
                                 let result =
                                   run_effect_with_http Indexer.pp_error
                                     (fun client ->
-                                      let provider =
-                                        Indexer.openrouter_embedding_provider
-                                          client ~api_key
-                                          ~model_id:vault.config.embedding_model
-                                          ~dimensions:
-                                            vault.config.embedding_dimensions
+	                                      let provider =
+	                                        Indexer.openrouter_embedding_provider
+	                                          client ~api_key
+	                                          ~model_id:vault.config.embedding_model
+	                                          ~dimensions:
+	                                            vault.config.embedding_dimensions
                                       in
                                       Indexer.embed_pending conn provider ())
                                 in
@@ -367,6 +401,70 @@ let index_vault vault_path global_vault force no_embed =
     Output.Stderr.error ("internal error: " ^ Printexc.to_string exn);
     Output.Exit.code Internal_error
 
+let rebuild_vault vault_path global_vault no_embed =
+  try
+    match Vault.resolve (vault_selection vault_path global_vault) with
+    | Error message ->
+        Output.Stderr.error message;
+        Output.Exit.code Internal_error
+    | Ok vault ->
+        let marker = Vault.marker_dir vault.root in
+        let database = db_path marker in
+        if (not no_embed) && Option.is_none (Sys.getenv_opt "OPENROUTER_API_KEY")
+        then (
+          Output.Stderr.error
+            "OPENROUTER_API_KEY is required for rebuild embeddings; use --no-embed to skip";
+          Output.Exit.code Usage_error)
+        else (
+          mkdir_p marker;
+          with_lock_file (Filename.concat marker "lock") (fun () ->
+              try
+                remove_database_artifacts database;
+                match
+                  Db.open_fresh ~path:database
+                    ~embedding_config:(Embedding_config.of_config vault.config)
+                with
+                | Error error -> Error (Db.show_error error)
+                | Ok conn ->
+                    Fun.protect
+                      ~finally:(fun () -> ignore (Db.Connection.close conn))
+                      (fun () ->
+                        match
+                          run_effect Indexer.pp_error
+                            (Indexer.index_vault conn ~vault ~force:true)
+                        with
+                        | Error _ as error -> error
+                        | Ok summary ->
+                            print_phase "structural" (summary_json summary);
+                            if no_embed then Ok (`Code (Output.Exit.code Ok))
+                            else
+                              match Sys.getenv_opt "OPENROUTER_API_KEY" with
+                              | None | Some "" ->
+                                  Ok
+                                    (`Exit
+                                      ( Output.Exit.code Usage_error,
+                                        "OPENROUTER_API_KEY is required for rebuild embeddings" ))
+                              | Some key -> (
+                                  match run_embedding_phase conn vault key with
+                                  | Error _ as error -> error
+                                  | Ok summary ->
+                                      print_phase "embedding"
+                                        (embedding_summary_json summary);
+                                      Ok (`Code (Output.Exit.code Ok))))
+              with exn -> Error (Printexc.to_string exn))
+          |> function
+          | Error message ->
+              Output.Stderr.error message;
+              if is_lock_error message then Output.Exit.code Usage_error
+              else Output.Exit.code Internal_error
+          | Ok (`Exit (code, message)) ->
+              Output.Stderr.error message;
+              code
+          | Ok (`Code code) -> code)
+  with exn ->
+    Output.Stderr.error ("internal error: " ^ Printexc.to_string exn);
+    Output.Exit.code Internal_error
+
 let open_vault_conn vault =
   let marker = Vault.marker_dir vault.Vault.root in
   let database = db_path marker in
@@ -377,8 +475,8 @@ let open_vault_conn vault =
           "vault is not initialized at " ^ marker ^ "; run indago init first" ))
   else
     match
-      Db.open_vault ~path:database
-        ~embedding_dimensions:vault.config.embedding_dimensions
+	      Db.open_vault ~path:database
+	        ~embedding_config:(Embedding_config.of_config vault.config)
     with
     | Error (Db.Schema_mismatch message) ->
         Error (`Exit (Output.Exit.code Usage_error, message))
@@ -392,14 +490,6 @@ let resolve_open_vault vault_path global_vault =
       match open_vault_conn vault with
       | Error _ as error -> error
       | Ok conn -> Ok (vault, conn))
-
-let input_type_value = function
-  | "query" -> Ok "search_query"
-  | "document" -> Ok "search_document"
-  | "none" -> Ok "none"
-  | value ->
-      Error
-        ("--input-type must be one of query, document, none; got " ^ value)
 
 let hydrate_hits conn fused =
   let rec loop acc = function
@@ -456,14 +546,14 @@ let search_vault vault_path global_vault top json pretty query =
     Output.Stderr.error ("internal error: " ^ Printexc.to_string exn);
     Output.Exit.code Internal_error
 
-let embed_query vault input_type key query =
+let embed_query vault key query =
   let api_key = Eta_ai.api_key key in
   let embed client =
-    Query_embed.embed ~http:client ~api_key ~input_type vault.Vault.config query
+    Query_embed.embed ~http:client ~api_key vault.Vault.config query
   in
   run_search_effect embed
 
-let vsearch_vault vault_path global_vault top input_type json pretty query =
+let vsearch_vault vault_path global_vault top json pretty query =
   try
     match validate_search_args query top with
     | Error message ->
@@ -471,13 +561,7 @@ let vsearch_vault vault_path global_vault top input_type json pretty query =
         Output.Exit.code Usage_error
     | Ok () ->
         begin
-          match input_type_value input_type with
-          | Error message ->
-              Output.Stderr.error message;
-              Output.Exit.code Usage_error
-          | Ok input_type ->
-              begin
-                match Sys.getenv_opt "OPENROUTER_API_KEY" with
+	                match Sys.getenv_opt "OPENROUTER_API_KEY" with
                 | None | Some "" ->
                     Output.Stderr.error
                       "OPENROUTER_API_KEY is required for search embeddings";
@@ -490,7 +574,7 @@ let vsearch_vault vault_path global_vault top input_type json pretty query =
                           Output.Exit.code Internal_error
                       | Ok vault ->
                           begin
-                            match embed_query vault input_type key query with
+	                            match embed_query vault key query with
                             | Error message ->
                                 Output.Stderr.error message;
                                 Output.Exit.code Internal_error
@@ -508,9 +592,13 @@ let vsearch_vault vault_path global_vault top input_type json pretty query =
                                         ~finally:(fun () ->
                                           ignore (Db.Connection.close conn))
                                         (fun () ->
-                                          match
-                                            Search.vector conn ~query_vec
-                                              ~top_k:top
+	                                          match
+	                                            Search.vector conn
+	                                              ~embedding_config:
+	                                                (Embedding_config.of_config
+	                                                   vault.config)
+	                                              ~query_vec
+	                                              ~top_k:top
                                           with
                                           | Error error ->
                                               Output.Stderr.error
@@ -519,8 +607,7 @@ let vsearch_vault vault_path global_vault top input_type json pretty query =
                                           | Ok vector ->
                                               output_ranked_hits conn ~json
                                                 ~pretty vector)
-                                end
-                          end
+	        end
                     end
               end
         end
@@ -528,7 +615,7 @@ let vsearch_vault vault_path global_vault top input_type json pretty query =
     Output.Stderr.error ("internal error: " ^ Printexc.to_string exn);
     Output.Exit.code Internal_error
 
-let query_vault vault_path global_vault top input_type json pretty query =
+let query_vault vault_path global_vault top json pretty query =
   try
     match validate_search_args query top with
     | Error message ->
@@ -536,13 +623,7 @@ let query_vault vault_path global_vault top input_type json pretty query =
         Output.Exit.code Usage_error
     | Ok () ->
         begin
-          match input_type_value input_type with
-          | Error message ->
-              Output.Stderr.error message;
-              Output.Exit.code Usage_error
-          | Ok input_type ->
-              begin
-                match Sys.getenv_opt "OPENROUTER_API_KEY" with
+	                match Sys.getenv_opt "OPENROUTER_API_KEY" with
                 | None | Some "" ->
                     Output.Stderr.error
                       "OPENROUTER_API_KEY is required for search embeddings";
@@ -555,7 +636,7 @@ let query_vault vault_path global_vault top input_type json pretty query =
                           Output.Exit.code Internal_error
                       | Ok vault ->
                           begin
-                            match embed_query vault input_type key query with
+	                            match embed_query vault key query with
                             | Error message ->
                                 Output.Stderr.error message;
                                 Output.Exit.code Internal_error
@@ -582,8 +663,11 @@ let query_vault vault_path global_vault top input_type json pretty query =
                                           | Ok bm25 ->
                                               begin
                                                 match
-                                                  Search.vector conn ~query_vec
-                                                    ~top_k:top
+	                                                  Search.vector conn ~query_vec
+	                                                    ~embedding_config:
+	                                                      (Embedding_config.of_config
+	                                                         vault.config)
+	                                                    ~top_k:top
                                                 with
                                                 | Error error ->
                                                     Output.Stderr.error
@@ -597,8 +681,7 @@ let query_vault vault_path global_vault top input_type json pretty query =
                                                     output_ranked_hits conn ~json
                                                       ~pretty fused
                                               end)
-                                end
-                          end
+	        end
                     end
               end
         end
@@ -677,6 +760,163 @@ let graph_neighborhood vault_path global_vault json pretty note_id depth =
           ("distance", Int distance);
         ])
 
+type doctor_status = Healthy | Unhealthy | Skipped
+type doctor_severity = Info | Warning | Critical
+
+let doctor_status_string = function
+  | Healthy -> "healthy"
+  | Unhealthy -> "unhealthy"
+  | Skipped -> "skipped"
+
+let doctor_severity_string = function
+  | Info -> "info"
+  | Warning -> "warning"
+  | Critical -> "critical"
+
+let doctor_record ~id ~status ~severity ~message ~remediation =
+  Output.Json.Object
+    [
+      ("kind", String "check");
+      ("id", String id);
+      ("status", String (doctor_status_string status));
+      ("severity", String (doctor_severity_string severity));
+      ("message", String message);
+      ("remediation", String remediation);
+    ]
+
+let int_query_result conn cypher =
+  Db.Connection.query conn
+    (Db.Query.raw ~cypher ~decode:Db.Decode.(int "count") ())
+  |> Result.map (function [ value ] -> Some (Int64.to_int value) | _ -> None)
+
+let section_embedding_coverage conn config =
+  Db.Connection.query conn
+    (Db.Query.raw
+       ~cypher:"MATCH (s:Section) RETURN s.embedding_config_hash"
+       ~decode:Db.Decode.(value "s.embedding_config_hash")
+       ())
+  |> Result.map (fun hashes ->
+         let valid =
+           hashes
+           |> List.filter (function
+                | Db.Value.String hash -> String.equal hash config.Embedding_config.hash
+                | _ -> false)
+           |> List.length
+         in
+         (List.length hashes, valid))
+
+let doctor_vault vault_path global_vault strict online json pretty =
+  let records = ref [] in
+  let has_critical = ref false in
+  let add ~id ~status ~severity ~message ~remediation =
+    if status = Unhealthy && severity = Critical then has_critical := true;
+    records :=
+      doctor_record ~id ~status ~severity ~message ~remediation :: !records
+  in
+  let add_key_check () =
+    match Sys.getenv_opt "OPENROUTER_API_KEY" with
+    | Some value when value <> "" ->
+        add ~id:"openrouter_key" ~status:Healthy ~severity:Info
+          ~message:"OPENROUTER_API_KEY is set" ~remediation:"";
+        true
+    | _ ->
+        add ~id:"openrouter_key" ~status:Unhealthy ~severity:Warning
+          ~message:"OPENROUTER_API_KEY is not set"
+          ~remediation:
+            "set OPENROUTER_API_KEY before running embedding, vsearch, query, or rebuild";
+        false
+  in
+  begin
+    match Vault.resolve (vault_selection vault_path global_vault) with
+  | Error message ->
+      add ~id:"vault" ~status:Unhealthy ~severity:Critical ~message
+        ~remediation:"run from a vault, pass --vault PATH, or run indago init"
+  | Ok vault ->
+      add ~id:"vault" ~status:Healthy ~severity:Info
+        ~message:("vault root: " ^ vault.root) ~remediation:"";
+      let config = Embedding_config.of_config vault.config in
+      add ~id:"config" ~status:Healthy ~severity:Info
+        ~message:("embedding config hash: " ^ config.hash) ~remediation:"";
+      let database = db_path (Vault.marker_dir vault.root) in
+      if not (Sys.file_exists database) then
+        add ~id:"database" ~status:Unhealthy ~severity:Critical
+          ~message:("database is missing: " ^ database)
+          ~remediation:"run indago init, or indago rebuild for an initialized vault"
+      else
+        match Db.open_vault ~path:database ~embedding_config:config with
+        | Error (Db.Schema_mismatch message) ->
+            add ~id:"schema" ~status:Unhealthy ~severity:Critical ~message
+              ~remediation:"run indago rebuild"
+        | Error error ->
+            add ~id:"database" ~status:Unhealthy ~severity:Critical
+              ~message:(Db.show_error error) ~remediation:"inspect the database or rebuild"
+        | Ok conn ->
+            Fun.protect
+              ~finally:(fun () -> ignore (Db.Connection.close conn))
+              (fun () ->
+                add ~id:"schema" ~status:Healthy ~severity:Info
+                  ~message:"schema is compatible" ~remediation:"";
+                (match Search.check_embedding_config conn ~embedding_config:config with
+                | Ok () ->
+                    add ~id:"embedding_config" ~status:Healthy ~severity:Info
+                      ~message:"indexed embedding config matches live config"
+                      ~remediation:""
+                | Error error ->
+                    add ~id:"embedding_config" ~status:Unhealthy
+                      ~severity:Critical ~message:(Search.show_error error)
+                      ~remediation:"run indago rebuild");
+                (match section_embedding_coverage conn config with
+                | Ok (total, valid) ->
+                    if total = valid then
+                      add ~id:"embedding_coverage" ~status:Healthy
+                        ~severity:Info
+                        ~message:
+                          (Printf.sprintf
+                             "%d/%d sections have current embeddings" valid
+                             total)
+                        ~remediation:""
+                    else
+                      add ~id:"embedding_coverage" ~status:Unhealthy
+                        ~severity:Critical
+                        ~message:
+                          (Printf.sprintf
+                             "%d/%d sections have current embeddings" valid
+                             total)
+                        ~remediation:"run indago rebuild"
+                | Error _ ->
+                    add ~id:"embedding_coverage" ~status:Unhealthy
+                      ~severity:Warning
+                      ~message:"could not inspect embedding coverage"
+                      ~remediation:"inspect database logs or rebuild");
+		                add ~id:"indexes" ~status:Healthy ~severity:Info
+		                  ~message:"FTS is rebuilt after structural indexing; vector index is rebuilt after embeddings"
+		                  ~remediation:"");
+      let key_present = add_key_check () in
+      if online then
+        if not key_present then
+          add ~id:"openrouter_online" ~status:Skipped ~severity:Warning
+            ~message:"online provider probe skipped because OPENROUTER_API_KEY is missing"
+            ~remediation:"set OPENROUTER_API_KEY and rerun doctor --online"
+        else
+          match Sys.getenv_opt "OPENROUTER_API_KEY" with
+          | None | Some "" -> ()
+          | Some key -> (
+              match embed_query vault key "indago doctor" with
+              | Ok _ ->
+                  add ~id:"openrouter_online" ~status:Healthy ~severity:Info
+                    ~message:"OpenRouter embedding probe succeeded"
+                    ~remediation:""
+              | Error message ->
+	                  add ~id:"openrouter_online" ~status:Unhealthy
+	                    ~severity:Warning ~message
+	                    ~remediation:"check OPENROUTER_API_KEY, model availability, and network")
+      else ()
+  end;
+  List.rev !records
+  |> List.iter (fun record -> print_json_record ~json ~pretty record);
+  if strict && !has_critical then Output.Exit.code Internal_error
+  else Output.Exit.code Ok
+
 let init_path =
   let doc = "Vault root to initialize. Defaults to the current directory." in
   Arg.(value & pos 0 (some string) None & info [] ~docv:"PATH" ~doc)
@@ -693,13 +933,31 @@ let index_cmd =
   in
   Cmd.v (Cmd.info "index" ~doc ~exits:exit_infos) term
 
+let rebuild_cmd =
+  let doc = "Recreate Indago-owned derived index state." in
+  let term = Term.(const rebuild_vault $ vault_path $ global_vault $ no_embed) in
+  Cmd.v (Cmd.info "rebuild" ~doc ~exits:exit_infos) term
+
+let strict =
+  let doc = "Exit non-zero when critical doctor checks are unhealthy." in
+  Arg.(value & flag & info [ "strict" ] ~doc)
+
+let online =
+  let doc = "Run live provider checks in addition to local doctor checks." in
+  Arg.(value & flag & info [ "online" ] ~doc)
+
+let doctor_cmd =
+  let doc = "Report Indago vault health." in
+  let term =
+    Term.(
+      const doctor_vault $ vault_path $ global_vault $ strict $ online $ json
+      $ pretty)
+  in
+  Cmd.v (Cmd.info "doctor" ~doc ~exits:exit_infos) term
+
 let top =
   let doc = "Maximum number of search hits to return." in
   Arg.(value & opt int 20 & info [ "top" ] ~docv:"N" ~doc)
-
-let input_type =
-  let doc = "Embedding input type: query, document, or none." in
-  Arg.(value & opt string "query" & info [ "input-type" ] ~docv:"TYPE" ~doc)
 
 let search_query =
   let doc = "Search query text." in
@@ -716,7 +974,7 @@ let vsearch_cmd =
   let doc = "Search indexed note sections with vector similarity." in
   let term =
     Term.(
-      const vsearch_vault $ vault_path $ global_vault $ top $ input_type $ json
+      const vsearch_vault $ vault_path $ global_vault $ top $ json
       $ pretty $ search_query)
   in
   Cmd.v (Cmd.info "vsearch" ~doc ~exits:exit_infos) term
@@ -725,7 +983,7 @@ let query_cmd =
   let doc = "Search indexed note sections with BM25 and vector fusion." in
   let term =
     Term.(
-      const query_vault $ vault_path $ global_vault $ top $ input_type $ json
+      const query_vault $ vault_path $ global_vault $ top $ json
       $ pretty $ search_query)
   in
   Cmd.v (Cmd.info "query" ~doc ~exits:exit_infos) term
@@ -785,9 +1043,11 @@ let cmd =
   Cmd.group (Cmd.info "indago" ~version ~doc ~exits:exit_infos)
     [
       parse_cmd;
-      init_cmd;
-      index_cmd;
-      search_cmd;
+	      init_cmd;
+	      index_cmd;
+	      rebuild_cmd;
+	      doctor_cmd;
+	      search_cmd;
       vsearch_cmd;
       query_cmd;
       graph_cmd;

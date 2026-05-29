@@ -40,6 +40,13 @@ let temp_path name =
   Filename.concat root
     (Printf.sprintf "%s-%d-%f.db" name (Unix.getpid ()) (Unix.gettimeofday ()))
 
+let config_with_dimensions dimensions =
+  Embedding_config.of_config { Config.default with embedding_dimensions = dimensions }
+
+let config_with_model model =
+  Embedding_config.of_config
+    { Config.default with embedding_model = model; embedding_dimensions = 4 }
+
 let close_conn conn = ignore (Db.Connection.close conn)
 
 let mkdir_p path =
@@ -189,33 +196,38 @@ let test_pool_smoke () =
 let test_open_fresh_and_reopen () =
   if require_ladybug_available () then
     let path = temp_path "fresh" in
-    let conn = Db.open_fresh ~path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    let config = config_with_dimensions 4 in
+    let conn = Db.open_fresh ~path ~embedding_config:config |> ladybug_ok "open fresh" in
     close_conn conn;
-    let conn = Db.open_vault ~path ~embedding_dimensions:4 |> ladybug_ok "open vault" in
+    let conn = Db.open_vault ~path ~embedding_config:config |> ladybug_ok "open vault" in
     let rows =
       Db.Connection.query conn
         (Db.Query.raw
            ~cypher:
-             "MATCH (m:Meta) RETURN m.schema_version, m.embedding_dimensions"
+             "MATCH (m:Meta) RETURN m.schema_version, m.embedding_dimensions, m.embedding_config_hash"
            ~decode:
              Db.Decode.(
-               tuple2 (int "m.schema_version") (int "m.embedding_dimensions"))
+               tuple3 (int "m.schema_version") (int "m.embedding_dimensions")
+                 (string "m.embedding_config_hash"))
            ())
       |> eta_ok "read meta"
     in
     close_conn conn;
-    Alcotest.(check (list (pair int64 int64)))
-      "meta" [ (Int64.of_int Schema.schema_version, 4L) ] rows
+    Alcotest.(check (list (triple int64 int64 string)))
+      "meta" [ (Int64.of_int Schema.schema_version, 4L, config.hash) ] rows
 
 let test_open_vault_rejects_dimension_mismatch () =
   if require_ladybug_available () then
     let path = temp_path "dimension-mismatch" in
-    let conn = Db.open_fresh ~path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    let conn =
+      Db.open_fresh ~path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
     close_conn conn;
-    match Db.open_vault ~path ~embedding_dimensions:8 with
+    match Db.open_vault ~path ~embedding_config:(config_with_dimensions 8) with
     | Error (Db.Schema_mismatch message) ->
-        Alcotest.(check bool) "message mentions delete" true
-          (string_contains_substring "delete .indago/ and re-init" message);
+        Alcotest.(check bool) "message mentions rebuild" true
+          (string_contains_substring "indago rebuild" message);
         Alcotest.(check bool) "message mentions dimensions" true
           (string_contains_substring "embedding_dimensions" message)
     | Error error -> Alcotest.failf "unexpected error: %a" Db.pp_error error
@@ -226,13 +238,16 @@ let test_open_vault_rejects_dimension_mismatch () =
 let test_open_vault_rejects_schema_version_mismatch () =
   if require_ladybug_available () then
     let path = temp_path "schema-mismatch" in
-    let conn = Db.open_fresh ~path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    let conn =
+      Db.open_fresh ~path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
     Db.Connection.exec conn "MATCH (m:Meta) DELETE m" |> eta_ok "delete meta";
     Db.Connection.exec conn
-      "CREATE (:Meta {schema_version: 999, embedding_dimensions: 4})"
+      "CREATE (:Meta {schema_version: 999, embedding_provider: 'openrouter', embedding_model: 'stub', embedding_dimensions: 4, embedding_document_input_type: 'search_document', embedding_query_input_type: 'search_query', embedding_payload_version: 1, embedding_config_hash: 'hash'})"
     |> eta_ok "insert mismatched meta";
     close_conn conn;
-    match Db.open_vault ~path ~embedding_dimensions:4 with
+    match Db.open_vault ~path ~embedding_config:(config_with_dimensions 4) with
     | Error (Db.Schema_mismatch message) ->
         Alcotest.(check bool) "message mentions schema_version" true
           (string_contains_substring "schema_version" message)
@@ -244,10 +259,13 @@ let test_open_vault_rejects_schema_version_mismatch () =
 let test_open_vault_rejects_missing_meta () =
   if require_ladybug_available () then
     let path = temp_path "missing-meta" in
-    let conn = Db.open_fresh ~path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    let conn =
+      Db.open_fresh ~path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
     Db.Connection.exec conn "MATCH (m:Meta) DELETE m" |> eta_ok "delete meta";
     close_conn conn;
-    match Db.open_vault ~path ~embedding_dimensions:4 with
+    match Db.open_vault ~path ~embedding_config:(config_with_dimensions 4) with
     | Error (Db.Schema_mismatch message) ->
         Alcotest.(check bool) "message mentions missing Meta" true
           (string_contains_substring "missing Meta row" message)
@@ -293,7 +311,7 @@ let test_index_file_structural_smoke () =
 	    let note_path = Filename.concat vault "note.md" in
 	    write_file note_path
 	      "---\ntitle: Indexed Note\n---\n# Heading\nParagraph #tag [[Target]] [[note#Heading]] [[note#^block]] ![[Embed]] ^block\n";
-	    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+	    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
 	    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
 	    Alcotest.(check int64) "note count" 3L
 	      (int_query conn "MATCH (n:Note) RETURN count(n) AS count");
@@ -360,7 +378,7 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	    write_file (Filename.concat vault "Case.md") "# Case Note\nBody\n";
 	    write_file source_path
 	      "# Source\nSee [[target]] [[target#Heading]] [[target#^tb]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[../etc/passwd]] [[/tmp/outside]]\n";
-	    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+	    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
 	    List.iter
 	      (fun path -> run_index_effect (Indexer.index_file conn ~vault_root:vault ~path))
 	      [
@@ -420,7 +438,7 @@ let test_note_metadata_and_alias_resolution () =
     write_file target_path
       "---\nid: meta-id\ntitle: Metadata Note\ncreated: 2026-05-29T10:11:12\naliases: [Alias One, Alias Two]\n---\n# Metadata Note\nfield:: value\n";
     write_file source_path "# Source\n[[Alias One]] [[Metadata Note]]\n";
-    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
     run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:target_path);
     Alcotest.(check int64) "alias persisted" 1L
       (int_query conn
@@ -453,7 +471,7 @@ let test_h1_title_resolution () =
     let source_path = Filename.concat vault "source.md" in
     write_file target_path "# H1 Target\nBody\n";
     write_file source_path "# Source\n[[H1 Target]]\n";
-    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
     run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:target_path);
     run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:source_path);
     Alcotest.(check string) "title from h1" "H1 Target"
@@ -478,7 +496,7 @@ let test_index_vault_freshness_and_parse_error () =
     let good_source = "---\nid: frontmatter-id\n---\n# Good\nBody\n" in
     write_file good good_source;
     write_file bad "---\nbad line\n---\n";
-    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
     let vault = ({ root = vault_root; config = Config.default } : Vault.t) in
     let first = run_index_effect (Indexer.index_vault conn ~vault ~force:false) in
     Alcotest.(check int) "first scanned" 2 first.files_scanned;
@@ -504,7 +522,7 @@ let test_embed_pending_stub_provider () =
     let db_path = Filename.concat vault "db" in
     let note_path = Filename.concat vault "note.md" in
     write_file note_path "# Heading\nBody\n";
-	    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+	    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
 	    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
 	    let calls = ref 0 in
 	    let seen_payloads = ref [] in
@@ -512,6 +530,7 @@ let test_embed_pending_stub_provider () =
 	      {
 	        model_id = "stub-model";
 	        dimensions = 4;
+	        config_hash = (config_with_dimensions 4).hash;
 	        embed =
 	          (fun payloads ->
 	            incr calls;
@@ -530,9 +549,12 @@ let test_embed_pending_stub_provider () =
 	      (List.exists
          (string_contains_substring "Heading\nHeading\n\n# Heading\nBody")
 	         !seen_payloads);
-	    Alcotest.(check string) "model stored" "stub-model"
-	      (string_query conn
-		         "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_model_id AS value");
+		    Alcotest.(check string) "model stored" "stub-model"
+		      (string_query conn
+			         "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_model_id AS value");
+		    Alcotest.(check string) "config hash stored" (config_with_dimensions 4).hash
+		      (string_query conn
+			         "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_config_hash AS value");
 		    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
 			    Alcotest.(check int) "sections skipped" 1 summary.sections_skipped;
 		    Alcotest.(check int) "provider not recalled" 1 !calls;
@@ -575,13 +597,17 @@ let index_search_fixture conn vault =
       let path = Filename.concat vault name in
       write_file path contents;
       run_index_effect (Indexer.index_file conn ~vault_root:vault ~path))
-    files
+    files;
+  (match Db.Connection.exec conn Schema.fts_index.create_call with
+  | Ok () -> ()
+  | Error error -> Alcotest.failf "create fts failed: %a" Eta_ladybug.pp_error error)
 
 let embed_search_fixture conn =
   let provider : Indexer.embedding_provider =
     {
       model_id = "stub-model";
       dimensions = 4;
+      config_hash = (config_with_dimensions 4).hash;
       embed =
         (fun payloads ->
           Eta.Effect.pure
@@ -605,8 +631,8 @@ let test_graph_query_helpers () =
     in
     mkdir_p vault;
     let db_path = Filename.concat vault "db" in
-    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
-    index_search_fixture conn vault;
+    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
+    ignore (index_search_fixture conn vault);
     let links =
       Graph_query.links conn ~note_id:"a"
       |> Result.fold ~ok:Fun.id ~error:(fun error ->
@@ -657,7 +683,8 @@ let test_graph_query_helpers () =
            String.equal section_id "a#0" || String.equal section_id "a#1")
          bm25);
     let vector =
-      Search.vector conn ~query_vec:[| 1.0; 0.0; 0.0; 0.0 |] ~top_k:2
+      Search.vector conn ~embedding_config:(config_with_dimensions 4)
+        ~query_vec:[| 1.0; 0.0; 0.0; 0.0 |] ~top_k:2
       |> Result.fold ~ok:Fun.id ~error:(fun error ->
              Alcotest.failf "vector failed: %a" Search.pp_error error)
     in
@@ -666,10 +693,22 @@ let test_graph_query_helpers () =
     | (_, first) :: (_, second) :: _ ->
         Alcotest.(check bool) "vector distance order" true (first <= second)
     | _ -> Alcotest.fail "expected at least two vector results");
-    (match Search.vector conn ~query_vec:[| 1.0; 0.0 |] ~top_k:2 with
+    (match
+       Search.vector conn ~embedding_config:(config_with_dimensions 4)
+         ~query_vec:[| 1.0; 0.0 |] ~top_k:2
+     with
     | Error (Search.Invalid_value _) -> ()
     | Error error -> Alcotest.failf "unexpected vector error: %a" Search.pp_error error
     | Ok _ -> Alcotest.fail "dimension mismatch unexpectedly succeeded");
+    (match
+       Search.vector conn ~embedding_config:(config_with_model "other-model")
+         ~query_vec:[| 1.0; 0.0; 0.0; 0.0 |] ~top_k:2
+     with
+    | Error (Search.Schema_error message) ->
+        Alcotest.(check bool) "stale config message" true
+          (string_contains_substring "indago rebuild" message)
+    | Error error -> Alcotest.failf "unexpected stale config error: %a" Search.pp_error error
+    | Ok _ -> Alcotest.fail "stale embedding config unexpectedly searched");
     close_conn conn
 
 let test_schema_ddl_shape () =
@@ -687,7 +726,7 @@ let test_schema_ddl_shape () =
         (List.exists
            (fun (table : Schema.node_table) -> String.equal table.name name)
            (Schema.node_tables ~embedding_dimensions:4)))
-    [ "Note"; "Section"; "Block"; "Tag"; "Meta" ];
+	    [ "Note"; "Section"; "Block"; "Tag"; "Meta" ];
   List.iter
     (fun name ->
       Alcotest.(check bool) (name ^ " rel") true
@@ -706,10 +745,10 @@ let test_schema_ddl_shape () =
     ];
   Alcotest.(check bool) "embedding dimension" true
     (string_contains_substring "embedding FLOAT[4]" joined);
-  Alcotest.(check bool) "fts index" true
-    (string_contains_substring "CREATE_FTS_INDEX" joined);
-  Alcotest.(check bool) "vector index" true
-    (string_contains_substring "CREATE_VECTOR_INDEX" joined)
+  Alcotest.(check bool) "fts index is structural artifact" true
+    (string_contains_substring "CREATE_FTS_INDEX" Schema.fts_index.create_call);
+  Alcotest.(check bool) "vector index is embedding-phase artifact" true
+    (string_contains_substring "CREATE_VECTOR_INDEX" Schema.vector_index.create_call)
 
 let () =
   Alcotest.run "indago-db"

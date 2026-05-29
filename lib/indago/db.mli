@@ -28,5 +28,8 @@ type error =
 val pp_error : Format.formatter -> error -> unit
 val show_error : error -> string
 val ensure_extensions : Connection.t -> Extension.official list -> (unit, error) result
-val open_fresh : path:string -> embedding_dimensions:int -> (Connection.t, error) result
-val open_vault : path:string -> embedding_dimensions:int -> (Connection.t, error) result
+val open_fresh :
+  path:string -> embedding_config:Embedding_config.t -> (Connection.t, error) result
+
+val open_vault :
+  path:string -> embedding_config:Embedding_config.t -> (Connection.t, error) result

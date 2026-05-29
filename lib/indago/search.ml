@@ -54,16 +54,19 @@ let vector_literal vector =
   in
   loop [] 0
 
-let embedding_dimensions conn =
+let embedding_meta conn =
   let query =
     Db.Query.raw
-      ~cypher:"MATCH (m:Meta) RETURN m.embedding_dimensions"
-      ~decode:Db.Decode.(int "m.embedding_dimensions")
+      ~cypher:"MATCH (m:Meta) RETURN m.embedding_dimensions, m.embedding_config_hash"
+      ~decode:
+        Db.Decode.(
+          tuple2 (int "m.embedding_dimensions")
+            (string "m.embedding_config_hash"))
       ()
   in
-  match Db.Connection.query conn query |> db "read Meta embedding_dimensions" with
+  match Db.Connection.query conn query |> db "read Meta embedding config" with
   | Error _ as error -> error
-  | Ok [ value ] -> Ok (Int64.to_int value)
+  | Ok [ (dimensions, config_hash) ] -> Ok (Int64.to_int dimensions, config_hash)
   | Ok [] -> Error (Schema_error "missing Meta row; delete .indago/ and re-init")
   | Ok _ -> Error (Schema_error "multiple Meta rows; delete .indago/ and re-init")
 
@@ -97,26 +100,61 @@ let bm25 conn ~query ~top_k =
           (Db.Query.raw ~cypher ~params
              ~decode:Db.Decode.(tuple2 (string "s.id") (float "score"))
              ())
-        |> db "query Section text"
+	        |> db "query Section text"
 
-let vector conn ~query_vec ~top_k =
+let check_embedding_config conn ~(embedding_config : Embedding_config.t) =
+  match embedding_meta conn with
+  | Error _ as error -> error
+  | Ok (_, stored_config_hash) ->
+      if not (String.equal stored_config_hash embedding_config.hash) then
+        Error
+          (Schema_error
+             "embedding config changed since this vault was indexed; run indago rebuild")
+      else
+        let query =
+          Db.Query.raw
+            ~cypher:"MATCH (s:Section) RETURN s.embedding_config_hash"
+            ~decode:Db.Decode.(value "s.embedding_config_hash")
+            ()
+        in
+        match
+          Db.Connection.query conn query |> db "read Section embedding coverage"
+        with
+        | Error _ as error -> error
+        | Ok hashes
+          when List.for_all
+                 (function
+                   | Db.Value.String hash ->
+                       String.equal hash embedding_config.hash
+                   | _ -> false)
+                 hashes ->
+            Ok ()
+        | Ok _ ->
+            Error
+              (Schema_error
+                 "section embeddings are missing or stale; run indago rebuild")
+
+let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
   if top_k <= 0 then Ok []
   else
-    match embedding_dimensions conn with
+    match embedding_meta conn with
     | Error _ as error -> error
-    | Ok dimensions ->
+    | Ok (dimensions, stored_config_hash) ->
         if Array.length query_vec <> dimensions then
           Error
             (Invalid_value
                (Printf.sprintf
                   "query vector dimension mismatch: got %d, expected %d"
                   (Array.length query_vec) dimensions))
-        else (
+        else
+          match check_embedding_config conn ~embedding_config with
+          | Error _ as error -> error
+          | Ok () -> (
           match vector_literal query_vec with
           | Error _ as error -> error
           | Ok literal ->
               let cypher =
-                "CALL QUERY_VECTOR_INDEX('Section', 'hnsw_section_embedding', "
+	                "CALL QUERY_VECTOR_INDEX('Section', 'hnsw_section_embedding', "
                 ^ literal
                 ^ ", $top_k) RETURN node.id, distance"
               in
@@ -126,10 +164,10 @@ let vector conn ~query_vec ~top_k =
                    ~decode:
                      Db.Decode.(tuple2 (string "node.id") (float "distance"))
                    ())
-              |> db "query Section vector index"
-              |> Result.map
-                   (List.sort (fun (_, left) (_, right) ->
-                        Float.compare left right)))
+	              |> db "query Section vector index"
+	              |> Result.map
+	                   (List.sort (fun (_, left) (_, right) ->
+	                        Float.compare left right)))
 
 let rrf ~bm25 ~vector ~top_k ?(k = 60) () =
   if top_k <= 0 then []

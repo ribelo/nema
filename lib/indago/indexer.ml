@@ -31,6 +31,7 @@ type embedding_summary = {
 type embedding_provider = {
   model_id : string;
   dimensions : int;
+  config_hash : string;
   embed : string list -> (float list list, error) Eta.Effect.t;
 }
 
@@ -386,8 +387,7 @@ let create_section conn ~note_id section =
     match existing_section_hash conn section.section_id with
     | Error _ as error -> error
     | Ok (Some previous) when String.equal previous content_hash -> Ok ""
-    | Ok _ ->
-        Ok ", s.embedding_model_id = ''"
+    | Ok _ -> Ok ", s.embedding_model_id = '', s.embedding_config_hash = ''"
   in
   match embedding_reset with
   | Error _ as error -> error
@@ -888,7 +888,8 @@ let fresh conn ~vault_root path =
 
 let index_vault_sync conn ~(vault : Vault.t) ~force =
   let files = Vault.walk_files vault in
-  List.fold_left
+  let summary =
+    List.fold_left
     (fun result path ->
       let summary =
         match result with
@@ -914,6 +915,17 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
               Ok { summary with files_failed = summary.files_failed + 1 }))
     (Ok { files_scanned = 0; files_indexed = 0; files_skipped = 0; files_failed = 0 })
     files
+  in
+  match summary with
+  | Error _ as error -> error
+  | Ok summary when summary.files_indexed = 0 -> Ok summary
+  | Ok summary -> (
+      ignore
+        (exec "drop Section FTS index" conn
+           "CALL DROP_FTS_INDEX('Section', 'fts_section_text')");
+      match exec "create Section FTS index" conn Schema.fts_index.create_call with
+      | Ok () -> Ok summary
+      | Error _ as error -> error)
 
 let index_vault conn ~vault ~force =
   Eta.Effect.sync (fun () -> index_vault_sync conn ~vault ~force)
@@ -929,6 +941,7 @@ type section = {
   heading : string;
   byte_start : int;
   embedding_model_id : Db.Value.t;
+  embedding_config_hash : Db.Value.t;
 }
 
 let embedding_payload ~title ~breadcrumb ~text =
@@ -979,12 +992,15 @@ let sections conn =
   let query =
     Db.Query.raw
       ~cypher:
-        "MATCH (s:Section)<-[:HasSection]-(n:Note) RETURN s.id, s.note_id, s.text, s.embedding_model_id, s.level + 0 AS level, s.heading, s.byte_start, n.title"
+        "MATCH (s:Section)<-[:HasSection]-(n:Note) RETURN s.id, s.note_id, s.text, s.embedding_model_id, s.embedding_config_hash, s.level + 0 AS level, s.heading, s.byte_start, n.title"
       ~decode:
         Db.Decode.(
           tuple3
             (tuple3 (string "s.id") (string "s.note_id") (string "s.text"))
-            (tuple3 (value "s.embedding_model_id") (int "level") (string "s.heading"))
+            (tuple3
+               (tuple2 (value "s.embedding_model_id")
+                  (value "s.embedding_config_hash"))
+               (int "level") (string "s.heading"))
             (tuple2 (int "s.byte_start") (string "n.title")))
       ()
   in
@@ -993,7 +1009,7 @@ let sections conn =
        (fun rows ->
          rows
          |> List.map
-              (fun ((section_id, note_id, section_text), (embedding_model_id, level, heading), (byte_start, note_title)) ->
+              (fun ((section_id, note_id, section_text), ((embedding_model_id, embedding_config_hash), level, heading), (byte_start, note_title)) ->
                 {
                   section_id;
                   note_id;
@@ -1004,12 +1020,15 @@ let sections conn =
                   heading;
                   byte_start = Int64.to_int byte_start;
                   embedding_model_id;
+                  embedding_config_hash;
                 })
          |> attach_embedding_payloads)
 
 let needs_embedding provider section =
-  match section.embedding_model_id with
-  | Db.Value.String model_id -> not (String.equal model_id provider.model_id)
+  match (section.embedding_model_id, section.embedding_config_hash) with
+  | Db.Value.String model_id, Db.Value.String config_hash ->
+      (not (String.equal model_id provider.model_id))
+      || not (String.equal config_hash provider.config_hash)
   | _ -> true
 
 let truncate_payload section_id text =
@@ -1067,15 +1086,16 @@ let update_embedding conn provider section vector =
     match vector_literal vector with
     | Error _ as error -> error
     | Ok embedding ->
-    exec "update Section embedding"
-      ~params:
-        [
-          Db.Param.string "id" section.section_id;
-          Db.Param.string "model_id" provider.model_id;
-        ]
-      conn
-      ("MATCH (s:Section {id: $id}) SET s.embedding = " ^ embedding
-     ^ ", s.embedding_model_id = $model_id")
+	    exec "update Section embedding"
+	      ~params:
+	        [
+	          Db.Param.string "id" section.section_id;
+	          Db.Param.string "model_id" provider.model_id;
+	          Db.Param.string "config_hash" provider.config_hash;
+	        ]
+	      conn
+	      ("MATCH (s:Section {id: $id}) SET s.embedding = " ^ embedding
+	     ^ ", s.embedding_model_id = $model_id, s.embedding_config_hash = $config_hash")
 
 let apply_embeddings conn provider sections vectors =
   let rec loop summary sections vectors =
@@ -1094,9 +1114,12 @@ let apply_embeddings conn provider sections vectors =
             loop { summary with sections_failed = summary.sections_failed + 1 }
               sections vectors)
     | _ -> Error (Embedding_error "embedding provider returned wrong vector count")
-  in
-  loop
-    {
+		           in
+		           ignore
+		             (exec "drop Section vector index" conn
+		                "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')");
+		           loop
+		             {
       sections_scanned = 0;
       sections_embedded = 0;
       sections_skipped = 0;
@@ -1109,8 +1132,7 @@ let drop_vector_index conn =
     "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')"
 
 let create_vector_index conn =
-  exec "create Section vector index" conn
-    "CALL CREATE_VECTOR_INDEX('Section', 'hnsw_section_embedding', 'embedding')"
+  exec "create Section vector index" conn Schema.vector_index.create_call
 
 let merge_embedding_summary left right =
   {
@@ -1169,18 +1191,15 @@ let embed_pending conn provider ?(batch_size = 16) () =
 	                        loop (merge_embedding_summary summary batch_summary)
 	                          rest)
 	           in
-	           result_sync (fun () -> drop_vector_index conn)
-	           |> bind (fun () ->
-	                  loop
-	                    {
-	                      sections_scanned = 0;
-	                      sections_embedded = 0;
-	                      sections_skipped = 0;
-	                      sections_failed = 0;
-	                    }
-	                    fetched
-	                  |> finally
-	                       (result_sync (fun () -> create_vector_index conn)))
+	           loop
+	             {
+	               sections_scanned = 0;
+	               sections_embedded = 0;
+	               sections_skipped = 0;
+	               sections_failed = 0;
+	             }
+	             fetched
+	           |> finally (result_sync (fun () -> create_vector_index conn))
 	         in
 	         let rec run summary batches =
 	           match take embedding_concurrency [] batches with
@@ -1228,9 +1247,20 @@ let vectors_of_response (response : Eta_ai.embedding_response) =
     vectors (Ok [])
 
 let openrouter_embedding_provider client ~api_key ~model_id ~dimensions =
+  let config_hash =
+    Embedding_config.(
+      (of_config
+         {
+           Config.default with
+           embedding_model = model_id;
+           embedding_dimensions = dimensions;
+         })
+        .hash)
+  in
   {
     model_id;
     dimensions;
+    config_hash;
     embed =
       (fun payloads ->
         let request =

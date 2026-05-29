@@ -10,6 +10,7 @@ module Emitter = Emitter
 module Output = Output
 module Json_view = Json_view
 module Config = Config
+module Embedding_config = Embedding_config
 module Vault = Vault
 module Note = Note
 module Db = Db

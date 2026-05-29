@@ -26,7 +26,7 @@ let vector_of_response (response : Eta_ai.embedding_response) =
   | [] -> Error (Embedding_error "embedding provider returned no vectors")
   | _ -> Error (Embedding_error "embedding provider returned multiple vectors")
 
-let embed ~http ~api_key ?routing ?(input_type = "search_query") config query =
+let embed ~http ~api_key ?routing config query =
   let request =
     {
       Eta_ai.embedding_model = config.Config.embedding_model;
@@ -36,9 +36,9 @@ let embed ~http ~api_key ?routing ?(input_type = "search_query") config query =
       user = None;
     }
   in
-  let input_type = if String.equal input_type "none" then None else Some input_type in
+  let input_type = (Embedding_config.of_config config).query_input_type in
   Eta_ai_openrouter.Embeddings.run_with_routing http ~api_key ?routing
-    ?input_type request
+    ~input_type request
   |> Eta.Effect.map_error (fun error ->
          Embedding_error (ai_error_to_string error))
   |> Eta.Effect.timeout_as (Eta.Duration.seconds 3)

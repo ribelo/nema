@@ -16,7 +16,7 @@ type index_def = {
   create_call : string;
 }
 
-let schema_version = 1
+let schema_version = 3
 
 let node_tables ~embedding_dimensions =
   [
@@ -55,6 +55,7 @@ let node_tables ~embedding_dimensions =
           ("content_hash", "STRING");
           ("embedding", Printf.sprintf "FLOAT[%d]" embedding_dimensions);
           ("embedding_model_id", "STRING");
+          ("embedding_config_hash", "STRING");
           ("text", "STRING");
         ];
     };
@@ -80,7 +81,16 @@ let node_tables ~embedding_dimensions =
       name = "Meta";
       primary_key = Some "schema_version";
       columns =
-        [ ("schema_version", "INT64"); ("embedding_dimensions", "INT64") ];
+        [
+          ("schema_version", "INT64");
+          ("embedding_provider", "STRING");
+          ("embedding_model", "STRING");
+          ("embedding_dimensions", "INT64");
+          ("embedding_document_input_type", "STRING");
+          ("embedding_query_input_type", "STRING");
+          ("embedding_payload_version", "INT64");
+          ("embedding_config_hash", "STRING");
+        ];
     };
   ]
 
@@ -139,19 +149,20 @@ let rel_ddl table =
   ^ (match properties with [] -> "" | properties -> ", " ^ String.concat ", " properties)
   ^ ")"
 
-let indexes ~embedding_dimensions:_ =
-  [
-    {
-      name = "fts_section_text";
-      create_call =
-        "CALL CREATE_FTS_INDEX('Section', 'fts_section_text', ['text'])";
-    };
-    {
-      name = "hnsw_section_embedding";
-      create_call =
-        "CALL CREATE_VECTOR_INDEX('Section', 'hnsw_section_embedding', 'embedding')";
-    };
-  ]
+let fts_index =
+  {
+    name = "fts_section_text";
+    create_call = "CALL CREATE_FTS_INDEX('Section', 'fts_section_text', ['text'])";
+  }
+
+let vector_index =
+  {
+    name = "hnsw_section_embedding";
+    create_call =
+      "CALL CREATE_VECTOR_INDEX('Section', 'hnsw_section_embedding', 'embedding')";
+  }
+
+let indexes ~embedding_dimensions:_ = []
 
 let ddl ~embedding_dimensions =
   List.map node_ddl (node_tables ~embedding_dimensions)

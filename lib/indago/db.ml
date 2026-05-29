@@ -86,46 +86,57 @@ let ensure_schema_extensions conn =
 let schema_mismatch path message =
   Schema_mismatch
     (Printf.sprintf
-       "schema mismatch at %s: %s; delete .indago/ and re-init" path message)
+       "schema mismatch at %s: %s; run indago rebuild to recreate derived state"
+       path message)
 
 let exec_bootstrap conn statement =
   match Connection.exec conn statement with
   | Ok () -> Ok ()
   | Error cause -> Error (Bootstrap_failed { statement; cause })
 
-let insert_meta conn ~embedding_dimensions =
+let insert_meta conn ~(embedding_config : Embedding_config.t) =
   let statement =
-    "CREATE (:Meta {schema_version: $schema_version, embedding_dimensions: $embedding_dimensions})"
+    "CREATE (:Meta {schema_version: $schema_version, embedding_provider: $embedding_provider, embedding_model: $embedding_model, embedding_dimensions: $embedding_dimensions, embedding_document_input_type: $embedding_document_input_type, embedding_query_input_type: $embedding_query_input_type, embedding_payload_version: $embedding_payload_version, embedding_config_hash: $embedding_config_hash})"
   in
   match
     Connection.exec
       ~params:
         [
           Param.int "schema_version" (Int64.of_int Schema.schema_version);
-          Param.int "embedding_dimensions" (Int64.of_int embedding_dimensions);
+          Param.string "embedding_provider" embedding_config.provider;
+          Param.string "embedding_model" embedding_config.model;
+          Param.int "embedding_dimensions"
+            (Int64.of_int embedding_config.dimensions);
+          Param.string "embedding_document_input_type"
+            embedding_config.document_input_type;
+          Param.string "embedding_query_input_type"
+            embedding_config.query_input_type;
+          Param.int "embedding_payload_version"
+            (Int64.of_int embedding_config.payload_version);
+          Param.string "embedding_config_hash" embedding_config.hash;
         ]
       conn statement
   with
   | Ok () -> Ok ()
   | Error cause -> Error (Bootstrap_failed { statement; cause })
 
-let bootstrap conn ~embedding_dimensions =
+let bootstrap conn ~embedding_config =
   let rec run = function
-    | [] -> insert_meta conn ~embedding_dimensions
+    | [] -> insert_meta conn ~embedding_config
     | statement :: rest -> (
         match exec_bootstrap conn statement with
         | Ok () -> run rest
         | Error _ as error -> error)
   in
-  run (Schema.ddl ~embedding_dimensions)
+  run (Schema.ddl ~embedding_dimensions:embedding_config.dimensions)
 
-let open_fresh ~path ~embedding_dimensions =
+let open_fresh ~path ~embedding_config =
   match connect_database "open fresh vault" path with
   | Error _ as error -> error
   | Ok conn -> (
       match ensure_schema_extensions conn with
       | Error _ as error -> error
-      | Ok () -> bootstrap conn ~embedding_dimensions)
+      | Ok () -> bootstrap conn ~embedding_config)
       |> Result.map (fun () -> conn)
 
 let read_meta conn =
@@ -138,11 +149,11 @@ let read_meta conn =
   in
   Connection.query conn query
 
-let check_meta path ~embedding_dimensions rows =
+let check_meta path ~(embedding_config : Embedding_config.t) rows =
   match rows with
   | [ (schema_version, stored_dimensions) ] ->
       let expected_schema_version = Int64.of_int Schema.schema_version in
-      let expected_dimensions = Int64.of_int embedding_dimensions in
+      let expected_dimensions = Int64.of_int embedding_config.dimensions in
       if schema_version <> expected_schema_version then
         Error
           (schema_mismatch path
@@ -157,7 +168,7 @@ let check_meta path ~embedding_dimensions rows =
   | [] -> Error (schema_mismatch path "missing Meta row")
   | _ -> Error (schema_mismatch path "multiple Meta rows")
 
-let open_vault ~path ~embedding_dimensions =
+let open_vault ~path ~embedding_config =
   match connect_database "open vault" path with
   | Error _ as error -> error
   | Ok conn -> (
@@ -166,5 +177,5 @@ let open_vault ~path ~embedding_dimensions =
       | Ok () -> (
           match read_meta conn with
           | Error cause -> Error (Ladybug { operation = "read Meta row"; cause })
-          | Ok rows -> check_meta path ~embedding_dimensions rows))
+          | Ok rows -> check_meta path ~embedding_config rows))
       |> Result.map (fun () -> conn)

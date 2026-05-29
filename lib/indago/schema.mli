@@ -20,4 +20,6 @@ val schema_version : int
 val node_tables : embedding_dimensions:int -> node_table list
 val rel_tables : rel_table list
 val indexes : embedding_dimensions:int -> index_def list
+val fts_index : index_def
+val vector_index : index_def
 val ddl : embedding_dimensions:int -> string list
