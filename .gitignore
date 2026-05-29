@@ -1,0 +1,10 @@
+_build/
+_opam/
+.opam-oxcaml/
+.pi/
+result
+*.install
+.flake.lock
+scratch/*.cmi
+scratch/*.cmx
+scratch/*.o

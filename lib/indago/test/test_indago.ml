@@ -1,0 +1,859 @@
+open Indago
+
+let parse_ok source =
+  match Parser.parse source with
+  | Ok document -> document
+  | Error error -> Alcotest.failf "parse failed: %a" Parse_error.pp error
+
+let check_position label position start_offset end_offset =
+  Alcotest.(check int)
+    (label ^ " start") start_offset (Position.start_offset position);
+  Alcotest.(check int) (label ^ " end") end_offset (Position.end_offset position)
+
+let test_frontmatter_and_heading () =
+  let source =
+    "---\ntitle: Test note\naliases: [One, Two]\ndraft: false\n---\n# Heading [[Target#Part|Alias]] #tag\n"
+  in
+  let document = parse_ok source in
+  check_position "document" document.position 0 (String.length source);
+  match document.frontmatter with
+  | None -> Alcotest.fail "expected frontmatter"
+  | Some frontmatter -> (
+      Alcotest.(check int) "frontmatter fields" 3 (List.length frontmatter.fields);
+      Alcotest.(check int) "block count" 1 (List.length document.blocks);
+      match document.blocks with
+      | [ { Ast.value = Heading { level; content }; _ } ] ->
+          Alcotest.(check int) "heading level" 1 level;
+          Alcotest.(check int) "heading inline count" 4 (List.length content);
+          let has_wikilink =
+            List.exists
+              (fun (node : Ast.inline) ->
+                match node with
+                | { Ast.value = Wikilink { target; heading; alias; _ }; _ } ->
+                    target = "Target" && heading = Some "Part" && alias = Some "Alias"
+                | _ -> false)
+              content
+          in
+          Alcotest.(check bool) "wikilink" true has_wikilink
+      | _ -> Alcotest.fail "expected one heading")
+
+let test_blocks_and_obsidian_inlines () =
+  let fence = String.make 3 (Char.chr 96) in
+  let source =
+    String.concat "\n"
+      [
+        "- [x] done [[Note]]";
+        "- [ ] todo #work/project";
+        "";
+        "> [!warning] Careful";
+        "> Body with ![[Embed#^block]]";
+        "";
+        "field:: value with ==mark== and $x$ ^block-id";
+        "";
+        "[^n]: footnote body";
+        "";
+        fence ^ "mermaid";
+        "graph TD";
+        fence;
+        "";
+      ]
+  in
+  let document = parse_ok source in
+  match document.blocks with
+  | [
+   { Ast.value = List [ first; second ]; _ };
+   { value = Callout { kind; contents; _ }; _ };
+   { value = Paragraph [ { value = Dataview_field { key; value }; _ } ]; block_id = Some "block-id"; _ };
+   { value = Footnote_def { label; _ }; _ };
+   { value = Code_block { kind = Mermaid; contents = code; _ }; _ };
+  ] ->
+      Alcotest.(check (option bool)) "done checked" (Some true) first.checked;
+      Alcotest.(check (option bool)) "todo checked" (Some false) second.checked;
+      Alcotest.(check string) "callout kind" "warning" kind;
+      Alcotest.(check string) "callout contents" "Body with ![[Embed#^block]]" contents;
+      Alcotest.(check string) "dataview key" "field" key;
+      Alcotest.(check bool) "dataview value parsed" true (List.length value >= 3);
+      Alcotest.(check string) "footnote label" "n" label;
+      Alcotest.(check string) "mermaid contents" "graph TD\n" code
+  | _ -> Alcotest.fail "unexpected block shape"
+
+let test_obsidian_embed_and_block_ids () =
+  let document = parse_ok "Paragraph ![[Image#^asset]] ^para\n- item ^li\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Text "Paragraph "; _ };
+           { value = Embed { target = "Image"; block = Some "asset"; _ }; _ };
+         ];
+     block_id = Some "para";
+     _;
+   };
+   { value = List [ { content = [ { value = Text "item"; _ } ]; block_id = Some "li"; _ } ]; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected embed and block-bound IDs"
+
+let test_setext_and_ordered_lists () =
+  let document = parse_ok "Setext\n======\n\n1. one\n2) two\n" in
+  match document.blocks with
+  | [
+   { Ast.value = Heading { level = 1; content = [ { value = Text "Setext"; _ } ] }; _ };
+   { value = List [ { marker = "1."; _ }; { marker = "2)"; _ } ]; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected setext heading and ordered list"
+
+let test_nested_lists_and_indented_code () =
+  let document =
+    parse_ok "- parent\n  - child\n    1. grandchild\n- sibling\n\n    code\n    line\n"
+  in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       List
+         [
+           {
+             content = [ { value = Text "parent"; _ } ];
+             children =
+               [
+                 {
+                   content = [ { value = Text "child"; _ } ];
+                   children =
+                     [
+                       {
+                         marker = "1.";
+                         content = [ { value = Text "grandchild"; _ } ];
+                         children = [];
+                         _;
+                       };
+                     ];
+                   _;
+                 };
+               ];
+             _;
+           };
+           { content = [ { value = Text "sibling"; _ } ]; children = []; _ };
+         ];
+     _;
+   };
+   { value = Indented_code_block "code\nline"; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected nested list and indented code block"
+
+let test_frontmatter_errors () =
+  match Parser.parse "---\ntitle without separator\n---\n" with
+  | Ok _ -> Alcotest.fail "expected parse error"
+  | Error error ->
+      Alcotest.(check string)
+        "message" "frontmatter line must contain ':'" (Parse_error.message error)
+
+let test_frontmatter_error_position () =
+  match Parser.parse "---\nok: 1\nbad line\n---\n" with
+  | Ok _ -> Alcotest.fail "expected parse error"
+  | Error error ->
+      check_position "bad frontmatter line" (Parse_error.position error) 10 18
+
+let test_frontmatter_rejects_yaml_features () =
+  let cases =
+    [
+      ("anchor", "---\nkey: &anchor value\n---\n", "frontmatter anchors are not supported");
+      ("alias", "---\nkey: *anchor\n---\n", "frontmatter aliases are not supported");
+      ("tag", "---\nkey: !Thing value\n---\n", "frontmatter tags are not supported");
+    ]
+  in
+  List.iter
+    (fun (name, source, message) ->
+      match Parser.parse source with
+      | Ok _ -> Alcotest.failf "expected %s parse error" name
+      | Error error -> Alcotest.(check string) name message (Parse_error.message error))
+    cases
+
+let test_frontmatter_multiline_list () =
+  let document = parse_ok "---\ntags:\n  - one\n  - two\n---\nbody\n" in
+  match document.frontmatter with
+  | Some { Ast.fields = [ ("tags", Yaml_list [ Yaml_string "one"; Yaml_string "two" ]) ]; _ } ->
+      ()
+  | _ -> Alcotest.fail "expected multiline YAML list"
+
+let test_frontmatter_nested_object () =
+  let document =
+    parse_ok
+      "---\nmeta:\n  owner: ribelo\n  flags:\n    - parser\n    - vault\nflow: {a: 1, b: true}\n---\nbody\n"
+  in
+  match document.frontmatter with
+  | Some
+      {
+        Ast.fields =
+          [
+            ( "meta",
+              Yaml_object
+                [
+                  ("owner", Yaml_string "ribelo");
+                  ("flags", Yaml_list [ Yaml_string "parser"; Yaml_string "vault" ]);
+                ] );
+            ( "flow",
+              Yaml_object [ ("a", Yaml_number "1"); ("b", Yaml_bool true) ] );
+          ];
+        _;
+      } ->
+      ()
+  | _ -> Alcotest.fail "expected nested YAML object"
+
+let test_frontmatter_iso_date () =
+  let document = parse_ok "---\ndate: 2026-05-27\n---\nbody\n" in
+  match document.frontmatter with
+  | Some { Ast.fields = [ ("date", Yaml_date "2026-05-27") ]; _ } -> ()
+  | _ -> Alcotest.fail "expected ISO date frontmatter scalar"
+
+let test_commonmark_extra_inlines () =
+  let document =
+    parse_ok
+      "![alt](image.png \"Image title\") <https://example.com> <span>html</span>\nsoft\nbreak\n_under_ __strong__\\\nhard\n"
+  in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Image { destination = "image.png"; title = Some "Image title"; _ }; _ };
+           { value = Text " "; _ };
+           { value = Autolink "https://example.com"; _ };
+           { value = Text " "; _ };
+           { value = Html_inline "<span>"; _ };
+           { value = Text "html"; _ };
+           { value = Html_inline "</span>"; _ };
+           { value = Soft_break; _ };
+           { value = Text "soft"; _ };
+           { value = Soft_break; _ };
+           { value = Text "break"; _ };
+           { value = Soft_break; _ };
+           { value = Emphasis [ { value = Text "under"; _ } ]; _ };
+           { value = Text " "; _ };
+           { value = Strong [ { value = Text "strong"; _ } ]; _ };
+           { value = Hard_break; _ };
+           { value = Text "hard"; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected extra CommonMark inline constructors"
+
+let test_reference_links () =
+  let document =
+    parse_ok
+      "See [the site][site], [collapsed][], and [inline](<https://example.com/inline> \"Inline title\").\n\n[site]: https://example.com \"Site title\"\n[collapsed]: /local 'Local title'\n"
+  in
+  match document with
+  | {
+   Ast.references =
+     [
+       { label = "site"; destination = "https://example.com"; title = Some "Site title"; _ };
+       { label = "collapsed"; destination = "/local"; title = Some "Local title"; _ };
+     ];
+   blocks =
+     [
+       {
+         value =
+           Paragraph
+             [
+               { value = Text "See "; _ };
+               { value = Markdown_link { destination = "https://example.com"; title = Some "Site title"; _ }; _ };
+               { value = Text ", "; _ };
+               { value = Markdown_link { destination = "/local"; title = Some "Local title"; _ }; _ };
+               { value = Text ", and "; _ };
+               { value = Markdown_link { destination = "https://example.com/inline"; title = Some "Inline title"; _ }; _ };
+               { value = Text "."; _ };
+             ];
+         _;
+       };
+     ];
+   _;
+  } ->
+      ()
+  | _ -> Alcotest.fail "expected reference links and definitions"
+
+let test_html_block_termination () =
+  let document = parse_ok "<div>\nraw\n</div>\n# After\n<!-- note -->\nText\n" in
+  match document.blocks with
+  | [
+   { Ast.value = Html_block "<div>\nraw\n</div>"; _ };
+   { value = Heading { level = 1; content = [ { value = Text "After"; _ } ] }; _ };
+   { value = Html_block "<!-- note -->"; _ };
+   { value = Paragraph [ { value = Text "Text"; _ } ]; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected HTML block termination"
+
+let test_code_precedence_and_opaque_extensions () =
+  let fence = String.make 3 (Char.chr 96) in
+  let source =
+    String.concat "\n"
+      [
+        "`#not-a-tag [[Nope]]` #tag";
+        "";
+        fence ^ "excalidraw";
+        "# not a heading [[not-link]]";
+        fence;
+        "";
+        "$$";
+        "# not a tag";
+        "$$";
+        "";
+      ]
+  in
+  let document = parse_ok source in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Code_span "#not-a-tag [[Nope]]"; _ };
+           { value = Text " "; _ };
+           { value = Tag "tag"; _ };
+         ];
+     _;
+   };
+   { value = Code_block { kind = Excalidraw; contents = "# not a heading [[not-link]]\n"; _ }; _ };
+   { value = Math_block "# not a tag\n"; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected code precedence and opaque extension blocks"
+
+let test_fenced_code_precedes_setext () =
+  let document = parse_ok "```vault/note.md\n---\n# not a heading\n" in
+  match document.blocks with
+  | [ { Ast.value = Code_block { info = Some "vault/note.md"; contents = "---\n# not a heading\n"; _ }; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected unterminated fenced code block, not setext heading"
+
+let check_position_bounds label source_length position =
+  let start_offset = Position.start_offset position in
+  let end_offset = Position.end_offset position in
+  if start_offset < 0 || end_offset < start_offset || end_offset > source_length then
+    Alcotest.failf "%s has invalid position %d..%d for source length %d"
+      label start_offset end_offset source_length
+
+let rec check_inline_positions source_length (inline : Ast.inline) =
+  check_position_bounds "inline" source_length inline.position;
+  match inline.value with
+  | Emphasis children | Strong children | Highlight children ->
+      List.iter (check_inline_positions source_length) children
+  | Markdown_link { label; _ } ->
+      List.iter (check_inline_positions source_length) label
+  | Image { alt; _ } -> List.iter (check_inline_positions source_length) alt
+  | Dataview_field { value; _ } ->
+      List.iter (check_inline_positions source_length) value
+  | Text _ | Code_span _ | Autolink _ | Html_inline _ | Soft_break | Hard_break
+  | Wikilink _ | Embed _ | Tag _ | Block_id _ | Math_span _ | Footnote_ref _ ->
+      ()
+
+let rec check_list_item_positions source_length (item : Ast.list_item) =
+  check_position_bounds "list item" source_length item.position;
+  List.iter (check_inline_positions source_length) item.content;
+  List.iter (check_list_item_positions source_length) item.children
+
+let check_block_positions source_length (block : Ast.block) =
+  check_position_bounds "block" source_length block.position;
+  match block.value with
+  | Heading { content; _ } | Paragraph content ->
+      List.iter (check_inline_positions source_length) content
+  | Callout { title; _ } ->
+      List.iter (check_inline_positions source_length) title
+  | List items -> List.iter (check_list_item_positions source_length) items
+  | Footnote_def { content; _ } ->
+      List.iter (check_inline_positions source_length) content
+  | Thematic_break | Code_block _ | Indented_code_block _ | Math_block _
+  | Block_quote _ | Html_block _ ->
+      ()
+
+let rec fixture_files root =
+  Sys.readdir root |> Array.to_list
+  |> List.sort String.compare
+  |> List.concat_map (fun name ->
+         let path = Filename.concat root name in
+         if Sys.is_directory path then fixture_files path
+         else if Filename.check_suffix name ".md" then [ path ]
+         else [])
+
+let test_fixture_positions_are_bounded () =
+  fixture_files "fixtures"
+  |> List.iter (fun path ->
+         let source = In_channel.with_open_bin path In_channel.input_all in
+         let document = parse_ok source in
+         let source_length = String.length source in
+         check_position_bounds (path ^ " document") source_length document.position;
+         Option.iter
+           (fun (frontmatter : Ast.frontmatter) ->
+             check_position_bounds (path ^ " frontmatter") source_length
+               frontmatter.position)
+           document.frontmatter;
+         List.iter
+           (fun (reference : Ast.reference_definition) ->
+             check_position_bounds (path ^ " reference") source_length
+               reference.position)
+           document.references;
+         List.iter (check_block_positions source_length) document.blocks)
+
+let test_fixture_roundtrip () =
+  let root = "fixtures" in
+  let files = fixture_files root in
+  Alcotest.(check bool) "fixtures exist" true (files <> []);
+  List.iter
+    (fun path ->
+      let source = In_channel.with_open_bin path In_channel.input_all in
+      let first = parse_ok source in
+      let emitted = Emitter.emit first in
+      let second = parse_ok emitted in
+      if not (Ast.equal_document first second) then
+        Alcotest.failf "round-trip changed AST for %s\nEmitted:\n%s" path emitted)
+    files
+
+let read_all fd =
+  let buffer = Buffer.create 128 in
+  let bytes = Bytes.create 128 in
+  let rec loop () =
+    match Unix.read fd bytes 0 (Bytes.length bytes) with
+    | 0 -> ()
+    | count ->
+        Buffer.add_subbytes buffer bytes 0 count;
+        loop ()
+  in
+  loop ();
+  Buffer.contents buffer
+
+let capture_stderr fn =
+  let read_fd, write_fd = Unix.pipe () in
+  let stderr_copy = Unix.dup Unix.stderr in
+  let restored = ref false in
+  Fun.protect
+    ~finally:(fun () ->
+      if not !restored then Unix.dup2 stderr_copy Unix.stderr;
+      Unix.close stderr_copy)
+    (fun () ->
+      Unix.dup2 write_fd Unix.stderr;
+      Unix.close write_fd;
+      fn ();
+      flush stderr;
+      Unix.dup2 stderr_copy Unix.stderr;
+      restored := true;
+      let output = read_all read_fd in
+      Unix.close read_fd;
+      output)
+
+let string_contains_substring needle haystack =
+  let needle_length = String.length needle in
+  let haystack_length = String.length haystack in
+  let rec loop index =
+    index + needle_length <= haystack_length
+    && (String.sub haystack index needle_length = needle || loop (index + 1))
+  in
+  needle_length = 0 || loop 0
+
+let test_output_json_compact_and_pretty () =
+  let json =
+    Output.Json.Object
+      [
+        ("kind", String "paragraph");
+        ("text", String "line\nquote \"ok\"");
+        ("items", List [ Bool true; Null; Int 3 ]);
+      ]
+  in
+  Alcotest.(check string) "compact"
+    "{\"kind\":\"paragraph\",\"text\":\"line\\nquote \\\"ok\\\"\",\"items\":[true,null,3]}"
+    (Output.Json.to_string json);
+  Alcotest.(check string) "pretty"
+    "{\n  \"kind\": \"paragraph\",\n  \"text\": \"line\\nquote \\\"ok\\\"\",\n  \"items\": [\n    true,\n    null,\n    3\n  ]\n}"
+    (Output.Json.to_string ~pretty:true json)
+
+let test_output_mode_tty_and_forced_flags () =
+  Alcotest.(check bool) "pretty wins over json" true
+    (Output.Mode.resolve ~json:(Some true) ~pretty:(Some true) ()
+    = Output.Mode.Pretty);
+  Alcotest.(check bool) "pretty forces pretty" true
+    (Output.Mode.resolve ~json:None ~pretty:(Some true) () = Output.Mode.Pretty)
+
+let test_output_stderr_json () =
+  let output = capture_stderr (fun () -> Output.Stderr.error "boom") in
+  Alcotest.(check bool) "error level" true
+    (String.starts_with ~prefix:"{\"level\":\"error\"" output);
+  Alcotest.(check bool) "message" true
+    (string_contains_substring "\"message\":\"boom\"" output);
+  Alcotest.(check bool) "timestamp" true
+    (string_contains_substring "\"timestamp\":" output);
+  Alcotest.(check bool) "line" true (String.ends_with ~suffix:"}\n" output)
+
+let test_output_exit_codes () =
+  Alcotest.(check int) "ok" 0 (Output.Exit.code Ok);
+  Alcotest.(check int) "usage" 64 (Output.Exit.code Usage_error);
+  Alcotest.(check int) "internal" 70 (Output.Exit.code Internal_error)
+
+let json_field name fields =
+  match List.assoc_opt name fields with
+  | Some value -> value
+  | None -> Alcotest.failf "missing JSON field %s" name
+
+let json_kind = function
+  | Output.Json.Object fields -> (
+      match json_field "kind" fields with
+      | String kind -> kind
+      | _ -> Alcotest.fail "JSON kind must be a string")
+  | _ -> Alcotest.fail "expected JSON object"
+
+let test_json_view_document () =
+  let fence = String.make 3 (Char.chr 96) in
+  let source =
+    String.concat "\n"
+      [
+        "---";
+        "title: Test";
+        "count: 2";
+        "ratio: 1.5";
+        "date: 2026-05-27";
+        "flags: [true, false]";
+        "---";
+        "# Heading [[Target|Alias]]";
+        "";
+        fence ^ "mermaid";
+        "graph TD";
+        fence;
+        "";
+      ]
+  in
+  let document_json = Json_view.of_document (parse_ok source) in
+  let fields =
+    match document_json with
+    | Output.Json.Object fields -> fields
+    | _ -> Alcotest.fail "document JSON must be an object"
+  in
+  let yaml_fields =
+    match json_field "frontmatter" fields with
+    | Object frontmatter_fields -> (
+        match json_field "fields" frontmatter_fields with
+        | Object yaml_fields -> yaml_fields
+        | _ -> Alcotest.fail "frontmatter fields must be an object")
+    | _ -> Alcotest.fail "frontmatter must be an object"
+  in
+  Alcotest.(check string) "title" "Test"
+    (match json_field "title" yaml_fields with
+    | String value -> value
+    | _ -> Alcotest.fail "title must be a string");
+  Alcotest.(check int) "count" 2
+    (match json_field "count" yaml_fields with
+    | Int value -> value
+    | _ -> Alcotest.fail "count must be an int");
+  Alcotest.(check bool) "flags" true
+    (match json_field "flags" yaml_fields with
+    | List [ Bool true; Bool false ] -> true
+    | _ -> false);
+  match json_field "blocks" fields with
+  | List [ heading; code ] ->
+      Alcotest.(check string) "heading kind" "heading" (json_kind heading);
+      Alcotest.(check string) "code kind" "code_fence" (json_kind code);
+      (match code with
+      | Object code_fields ->
+          Alcotest.(check string) "code kind field" "mermaid"
+            (match json_field "code_kind" code_fields with
+            | String value -> value
+            | _ -> Alcotest.fail "code_kind must be a string")
+      | _ -> Alcotest.fail "code block must be an object")
+  | _ -> Alcotest.fail "expected heading and code fence blocks"
+
+let mkdir_p path =
+  let rec loop path =
+    if path = "" || Sys.file_exists path then ()
+    else (
+      loop (Filename.dirname path);
+      Unix.mkdir path 0o755)
+  in
+  loop path
+
+let write_file path contents =
+  mkdir_p (Filename.dirname path);
+  Out_channel.with_open_bin path (fun channel -> output_string channel contents)
+
+let temp_dir name =
+  let base =
+    Filename.concat (Filename.get_temp_dir_name ())
+      (Printf.sprintf "indago-%s-%d" name (Random.bits ()))
+  in
+  Unix.mkdir base 0o755;
+  base
+
+let test_config_layering () =
+  let root = temp_dir "config" in
+  let global_config = Filename.concat root "xdg/indago/config.toml" in
+  let vault = Filename.concat root "vault" in
+  Unix.mkdir vault 0o755;
+  Unix.mkdir (Filename.concat vault ".indago") 0o755;
+  write_file global_config
+    (String.concat "\n"
+       [
+         "[note]";
+         "default_folder = \"global-notes\"";
+         "[files]";
+         "max_file_size_bytes = 12";
+         "[embedding]";
+         "dimensions = 128";
+         "";
+       ]);
+  write_file
+    (Filename.concat vault ".indago/config.toml")
+    (String.concat "\n" [ "[note]"; "default_folder = \"local#notes\""; "" ]);
+  Unix.putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
+  match Config.load ~vault_root:vault with
+  | Error message -> Alcotest.fail message
+  | Ok config ->
+      Alcotest.(check string) "local note folder" "local#notes" config.note_folder;
+      Alcotest.(check int) "global file limit" 12 config.max_file_size_bytes;
+      Alcotest.(check int) "global embedding dimensions" 128
+        config.embedding_dimensions;
+      Alcotest.(check string) "default embedding model" "qwen/qwen3-embedding-4b"
+        config.embedding_model
+
+let test_config_rejects_bad_toml () =
+  let root = temp_dir "bad-config" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".indago");
+  write_file (Filename.concat vault ".indago/config.toml") "[note\ndefault_folder = \"x\"\n";
+  match Config.load ~vault_root:vault with
+  | Ok _ -> Alcotest.fail "expected malformed TOML to fail"
+  | Error message ->
+      Alcotest.(check bool) "has parser location" true
+        (string_contains_substring ".indago/config.toml:" message)
+
+let test_config_rejects_unknown_and_wrong_type () =
+  let root = temp_dir "strict-config" in
+  let unknown = Filename.concat root "unknown" in
+  let wrong = Filename.concat root "wrong" in
+  mkdir_p (Filename.concat unknown ".indago");
+  mkdir_p (Filename.concat wrong ".indago");
+  write_file (Filename.concat unknown ".indago/config.toml") "surprise = true\n";
+  write_file (Filename.concat wrong ".indago/config.toml")
+    (String.concat "\n" [ "[files]"; "max_file_size_bytes = \"large\""; "" ]);
+  (match Config.load ~vault_root:unknown with
+  | Ok _ -> Alcotest.fail "expected unknown config key to fail"
+  | Error message ->
+      Alcotest.(check bool) "unknown key" true
+        (string_contains_substring "unknown config key: surprise" message));
+  match Config.load ~vault_root:wrong with
+  | Ok _ -> Alcotest.fail "expected wrong config type to fail"
+	  | Error message ->
+	      Alcotest.(check bool) "wrong type" true
+	        (string_contains_substring
+	           "config key files.max_file_size_bytes must be an integer" message)
+
+let test_config_embedding_provider () =
+  let root = temp_dir "provider-config" in
+  let valid = Filename.concat root "valid" in
+  let invalid = Filename.concat root "invalid" in
+  mkdir_p (Filename.concat valid ".indago");
+  mkdir_p (Filename.concat invalid ".indago");
+  write_file (Filename.concat valid ".indago/config.toml")
+    "[embedding]\nprovider = \"openrouter\"\n";
+  write_file (Filename.concat invalid ".indago/config.toml")
+    "[embedding]\nprovider = \"local\"\n";
+  (match Config.load ~vault_root:valid with
+  | Error message -> Alcotest.fail message
+  | Ok config ->
+      Alcotest.(check string) "provider" "openrouter"
+        config.embedding_provider);
+  match Config.load ~vault_root:invalid with
+  | Ok _ -> Alcotest.fail "unsupported provider unexpectedly accepted"
+  | Error message ->
+      Alcotest.(check bool) "provider rejected" true
+        (string_contains_substring
+           "embedding.provider must be \"openrouter\"" message)
+
+let test_vault_discovery_and_repo_root_config () =
+  let root = temp_dir "discover" in
+  let repo = Filename.concat root "repo" in
+  let vault = Filename.concat repo "notes" in
+  let nested = Filename.concat vault "a/b" in
+  mkdir_p (Filename.concat repo ".indago");
+  mkdir_p (Filename.concat vault ".indago");
+  mkdir_p nested;
+  write_file (Filename.concat repo ".indago/config.toml") "vault_root = \"notes\"\n";
+  (match Vault.discover_root ~cwd:repo with
+  | Ok found -> Alcotest.(check string) "repo root marker" vault found
+  | Error message -> Alcotest.fail message);
+  match Vault.discover_root ~cwd:nested with
+  | Ok found -> Alcotest.(check string) "nested marker" vault found
+  | Error message -> Alcotest.fail message
+
+let test_vault_walker_scope () =
+  let root = temp_dir "walk" in
+  let vault_root = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault_root ".indago");
+  write_file (Filename.concat vault_root "a.md") "ok";
+  write_file (Filename.concat vault_root "b.markdown") "ok";
+  write_file (Filename.concat vault_root "c.txt") "skip";
+  write_file (Filename.concat vault_root ".obsidian/hidden.md") "skip";
+  write_file (Filename.concat vault_root ".hidden/hidden.md") "skip";
+  write_file (Filename.concat vault_root "node_modules/pkg/file.md") "skip";
+  write_file (Filename.concat vault_root "large.md") "12345";
+  write_file (Filename.concat vault_root "bad.md") (String.make 1 (Char.chr 0xFF));
+  write_file (Filename.concat vault_root ".indago/config.toml")
+    (String.concat "\n" [ "[files]"; "max_file_size_bytes = 3"; "" ]);
+  match Vault.resolve (Explicit vault_root) with
+  | Error message -> Alcotest.fail message
+  | Ok vault ->
+      let names = Vault.walk_files vault |> List.map Filename.basename in
+      Alcotest.(check (list string)) "scoped markdown files" [ "a.md"; "b.markdown" ] names
+
+let local_time year month day hour minute second =
+  let tm =
+    {
+      Unix.tm_sec = second;
+      tm_min = minute;
+      tm_hour = hour;
+      tm_mday = day;
+      tm_mon = month - 1;
+      tm_year = year - 1900;
+      tm_wday = 0;
+      tm_yday = 0;
+      tm_isdst = false;
+    }
+  in
+  fst (Unix.mktime tm)
+
+let test_note_slug () =
+  Alcotest.(check string) "slug" "hello-ai-agents-2026"
+    (Note.slug "Hello, AI Agents! 2026")
+
+let test_note_create_default_and_collision () =
+  let root = temp_dir "note-default" in
+  let vault_root = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault_root ".indago");
+  write_file (Filename.concat vault_root ".indago/config.toml")
+    (String.concat "\n" [ "[note]"; "default_folder = \"zettelkasten\""; "" ]);
+  match Vault.resolve (Explicit vault_root) with
+  | Error message -> Alcotest.fail message
+  | Ok vault -> (
+      let now = local_time 2026 5 27 12 34 0 in
+      match
+        Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000" ~vault
+          ~title:"My Title" ~template:None ~edit:false ()
+      with
+      | Error message -> Alcotest.fail message
+      | Ok first -> (
+          Alcotest.(check string) "first basename" "202605271234-my-title.md"
+            (Filename.basename first);
+          let contents = In_channel.with_open_bin first In_channel.input_all in
+          Alcotest.(check bool) "canonical frontmatter" true
+            (String.starts_with
+               ~prefix:
+                 "---\nid: 202605271234\ncreated: 2026-05-27T12:34:00\naliases: [\"My Title\"]\n---\n# My Title\n"
+               contents);
+          match
+            Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000"
+              ~vault ~title:"My Title" ~template:None ~edit:false ()
+          with
+          | Error message -> Alcotest.fail message
+          | Ok second ->
+              Alcotest.(check string) "collision basename"
+                "202605271234-my-title-2.md" (Filename.basename second)))
+
+let test_note_template_substitution () =
+  let root = temp_dir "note-template" in
+  let vault_root = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault_root ".indago/templates");
+  write_file (Filename.concat vault_root ".indago/templates/zettel.md")
+    "Body {{title}} {{date:%Y-%m-%d}} {{time:%H:%M}} {{uuid}}\n";
+  match Vault.resolve (Explicit vault_root) with
+  | Error message -> Alcotest.fail message
+  | Ok vault -> (
+      let now = local_time 2026 5 27 12 34 0 in
+      match
+        Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111" ~vault
+          ~title:"Templated Note" ~template:(Some "zettel") ~edit:false ()
+      with
+      | Error message -> Alcotest.fail message
+      | Ok path ->
+          let contents = In_channel.with_open_bin path In_channel.input_all in
+          Alcotest.(check bool) "template body" true
+            (string_contains_substring
+               "Body Templated Note 2026-05-27 12:34 11111111-1111-4111-8111-111111111111"
+               contents))
+
+let () =
+  Alcotest.run "indago"
+    [
+      ( "parser",
+        [
+          Alcotest.test_case "frontmatter and heading" `Quick
+            test_frontmatter_and_heading;
+          Alcotest.test_case "blocks and obsidian inlines" `Quick
+            test_blocks_and_obsidian_inlines;
+          Alcotest.test_case "obsidian embeds and block ids" `Quick
+            test_obsidian_embed_and_block_ids;
+          Alcotest.test_case "setext and ordered lists" `Quick
+            test_setext_and_ordered_lists;
+          Alcotest.test_case "nested lists and indented code" `Quick
+            test_nested_lists_and_indented_code;
+          Alcotest.test_case "frontmatter errors" `Quick test_frontmatter_errors;
+          Alcotest.test_case "frontmatter error position" `Quick
+            test_frontmatter_error_position;
+          Alcotest.test_case "frontmatter rejects YAML features" `Quick
+            test_frontmatter_rejects_yaml_features;
+          Alcotest.test_case "frontmatter multiline list" `Quick
+            test_frontmatter_multiline_list;
+          Alcotest.test_case "frontmatter nested object" `Quick
+            test_frontmatter_nested_object;
+          Alcotest.test_case "frontmatter ISO date" `Quick
+            test_frontmatter_iso_date;
+          Alcotest.test_case "commonmark extra inlines" `Quick
+            test_commonmark_extra_inlines;
+          Alcotest.test_case "reference links" `Quick test_reference_links;
+          Alcotest.test_case "html block termination" `Quick
+            test_html_block_termination;
+          Alcotest.test_case "code precedence and opaque extensions" `Quick
+            test_code_precedence_and_opaque_extensions;
+          Alcotest.test_case "fenced code precedes setext" `Quick
+            test_fenced_code_precedes_setext;
+          Alcotest.test_case "fixture roundtrip" `Quick test_fixture_roundtrip;
+          Alcotest.test_case "fixture positions are bounded" `Quick
+            test_fixture_positions_are_bounded;
+        ] );
+      ( "output",
+        [
+          Alcotest.test_case "json compact and pretty" `Quick
+            test_output_json_compact_and_pretty;
+          Alcotest.test_case "mode flags" `Quick
+            test_output_mode_tty_and_forced_flags;
+          Alcotest.test_case "stderr json" `Quick test_output_stderr_json;
+          Alcotest.test_case "exit codes" `Quick test_output_exit_codes;
+        ] );
+      ( "json view",
+        [
+          Alcotest.test_case "document shape" `Quick test_json_view_document;
+        ] );
+      ( "vault",
+        [
+          Alcotest.test_case "config layering" `Quick test_config_layering;
+          Alcotest.test_case "rejects malformed TOML" `Quick
+            test_config_rejects_bad_toml;
+	          Alcotest.test_case "rejects unknown and wrong type config" `Quick
+	            test_config_rejects_unknown_and_wrong_type;
+	          Alcotest.test_case "embedding provider config" `Quick
+	            test_config_embedding_provider;
+	          Alcotest.test_case "discovery and repo-root config" `Quick
+	            test_vault_discovery_and_repo_root_config;
+          Alcotest.test_case "walker scope" `Quick test_vault_walker_scope;
+        ] );
+      ( "note",
+        [
+          Alcotest.test_case "slug" `Quick test_note_slug;
+          Alcotest.test_case "create default and collision" `Quick
+            test_note_create_default_and_collision;
+          Alcotest.test_case "template substitution" `Quick
+            test_note_template_substitution;
+        ] );
+    ]

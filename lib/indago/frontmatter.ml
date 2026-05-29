@@ -1,0 +1,228 @@
+let position ~start_offset raw =
+  Position.unsafe_make ~start_offset ~end_offset:(start_offset + String.length raw)
+
+let error ~start_offset raw message =
+  Error (Parse_error.make ~position:(position ~start_offset raw) ~message)
+
+let error_at ~start_offset ~line_start ~line_length message =
+  let position =
+    Position.unsafe_make
+      ~start_offset:(start_offset + line_start)
+      ~end_offset:(start_offset + line_start + line_length)
+  in
+  Error (Parse_error.make ~position ~message)
+
+let trim = String.trim
+
+let is_number text =
+  let len = String.length text in
+  len > 0
+  &&
+  let rec loop i seen_digit =
+    if i = len then seen_digit
+    else
+      match text.[i] with
+      | '0' .. '9' -> loop (i + 1) true
+      | '-' | '+' when i = 0 -> loop (i + 1) seen_digit
+      | '.' when seen_digit -> loop (i + 1) seen_digit
+      | _ -> false
+  in
+  loop 0 false
+
+let is_iso_date text =
+  String.length text = 10
+  && (match (text.[4], text.[7]) with '-', '-' -> true | _ -> false)
+  &&
+  let is_digit = function '0' .. '9' -> true | _ -> false in
+  is_digit text.[0] && is_digit text.[1] && is_digit text.[2]
+  && is_digit text.[3] && is_digit text.[5] && is_digit text.[6]
+  && is_digit text.[8] && is_digit text.[9]
+
+let unquote text =
+  let len = String.length text in
+  if len >= 2 then
+    match (text.[0], text.[len - 1]) with
+    | '"', '"' | '\'', '\'' -> String.sub text 1 (len - 2)
+    | _ -> text
+  else text
+
+let split_commas text =
+  text |> String.split_on_char ',' |> List.map trim
+  |> List.filter (fun item -> item <> "")
+
+let reject_yaml_feature ~start_offset raw text =
+  let text = trim text in
+  if String.length text > 0 then
+    match text.[0] with
+    | '&' -> error ~start_offset raw "frontmatter anchors are not supported"
+    | '*' -> error ~start_offset raw "frontmatter aliases are not supported"
+    | '!' -> error ~start_offset raw "frontmatter tags are not supported"
+    | _ -> Ok ()
+  else Ok ()
+
+let split_top_level_commas text = split_commas text
+
+let rec parse_scalar text =
+  let text = trim text in
+  match String.lowercase_ascii text with
+  | "" | "null" | "~" -> Ast.Yaml_null
+  | "true" -> Yaml_bool true
+  | "false" -> Yaml_bool false
+  | _ when String.length text >= 2 && text.[0] = '[' && text.[String.length text - 1] = ']' ->
+      let inner = String.sub text 1 (String.length text - 2) in
+      Yaml_list (List.map parse_scalar (split_commas inner))
+  | _ when is_number text -> Yaml_number text
+  | _ when is_iso_date text -> Yaml_date text
+  | _ -> Yaml_string (unquote text)
+
+let parse_flow_object text =
+  let inner = String.sub text 1 (String.length text - 2) in
+  split_top_level_commas inner
+  |> List.map (fun field ->
+         match String.index_opt field ':' with
+         | None -> (trim field, Ast.Yaml_null)
+         | Some index ->
+             let key = String.sub field 0 index |> trim |> unquote in
+             let value =
+               String.sub field (index + 1) (String.length field - index - 1)
+               |> parse_scalar
+             in
+             (key, value))
+  |> fun fields -> Ast.Yaml_object fields
+
+let parse_value text =
+  let text = trim text in
+  if String.length text >= 2 && text.[0] = '{'
+     && text.[String.length text - 1] = '}'
+  then parse_flow_object text
+  else parse_scalar text
+
+type row = {
+  indent : int;
+  content : string;
+  line_start : int;
+  line_length : int;
+}
+
+let row_of_line ~line_start line =
+  let rec count index =
+    if index < String.length line && line.[index] = ' ' then count (index + 1)
+    else index
+  in
+  let indent = count 0 in
+  let content = String.sub line indent (String.length line - indent) |> trim in
+  if content = "" || String.starts_with ~prefix:"#" content then None
+  else Some { indent; content; line_start; line_length = String.length line }
+
+let error_row ~start_offset row message =
+  error_at ~start_offset ~line_start:row.line_start ~line_length:row.line_length
+    message
+
+let rows_of_raw raw =
+  let rec loop offset acc =
+    if offset >= String.length raw then List.rev acc
+    else
+      let next =
+        match String.index_from_opt raw offset '\n' with
+        | None -> String.length raw
+        | Some index -> index + 1
+      in
+      let line_end = if next > offset && raw.[next - 1] = '\n' then next - 1 else next in
+      let line = String.sub raw offset (line_end - offset) in
+      let acc =
+        match row_of_line ~line_start:offset line with
+        | None -> acc
+        | Some row -> row :: acc
+      in
+      loop next acc
+  in
+  loop 0 []
+
+let rec parse_object ~start_offset raw indent rows =
+  match rows with
+  | row :: _ when row.indent < indent -> Ok ([], rows)
+  | row :: _ when row.indent > indent ->
+      error_row ~start_offset row "frontmatter indentation is malformed"
+  | row :: rest when String.starts_with ~prefix:"-" row.content ->
+      Ok ([], rows)
+  | row :: rest -> (
+      match String.index_opt row.content ':' with
+      | None -> error_row ~start_offset row "frontmatter line must contain ':'"
+      | Some 0 -> error_row ~start_offset row "frontmatter key must not be empty"
+      | Some index ->
+          let key = String.sub row.content 0 index |> trim in
+          let value_text =
+            String.sub row.content (index + 1) (String.length row.content - index - 1)
+            |> trim
+          in
+          if key = "" then error_row ~start_offset row "frontmatter key must not be empty"
+          else
+            match reject_yaml_feature ~start_offset raw value_text with
+            | Error _ as error -> error
+            | Ok () ->
+                let parse_nested rest =
+                  match rest with
+                  | next :: _ when next.indent > indent ->
+                      if String.starts_with ~prefix:"-" next.content then
+                        parse_list ~start_offset raw next.indent rest
+                      else
+                        parse_object ~start_offset raw next.indent rest
+                        |> Result.map (fun (fields, rest) -> (Ast.Yaml_object fields, rest))
+                  | _ -> Ok (Ast.Yaml_null, rest)
+                in
+                let value_result =
+                  if value_text = "" then parse_nested rest
+                  else Ok (parse_value value_text, rest)
+                in
+                (match value_result with
+                | Error _ as error -> error
+                | Ok (value, rest) ->
+                    parse_object ~start_offset raw indent rest
+                    |> Result.map (fun (fields, rest) -> ((key, value) :: fields, rest))))
+  | [] -> Ok ([], [])
+
+and parse_list ~start_offset raw indent rows =
+  match rows with
+  | row :: _ when row.indent < indent -> Ok (Ast.Yaml_list [], rows)
+  | row :: _ when row.indent > indent ->
+      error_row ~start_offset row "frontmatter indentation is malformed"
+  | row :: rest when String.starts_with ~prefix:"-" row.content ->
+      let item_text =
+        String.sub row.content 1 (String.length row.content - 1) |> trim
+      in
+      let item_result =
+        match reject_yaml_feature ~start_offset raw item_text with
+        | Error _ as error -> error
+        | Ok () ->
+            if item_text = "" then
+              match rest with
+              | next :: _ when next.indent > indent ->
+                  if String.starts_with ~prefix:"-" next.content then
+                    parse_list ~start_offset raw next.indent rest
+                  else
+                    parse_object ~start_offset raw next.indent rest
+                    |> Result.map (fun (fields, rest) -> (Ast.Yaml_object fields, rest))
+              | _ -> Ok (Ast.Yaml_null, rest)
+            else Ok (parse_value item_text, rest)
+      in
+      (match item_result with
+      | Error _ as error -> error
+      | Ok (item, rest) -> (
+          match parse_list ~start_offset raw indent rest with
+          | Error _ as error -> error
+          | Ok (Ast.Yaml_list items, rest) -> Ok (Ast.Yaml_list (item :: items), rest)
+          | Ok _ -> assert false))
+  | _ -> Ok (Ast.Yaml_list [], rows)
+
+let parse_lines ~start_offset raw =
+  let rows = rows_of_raw raw in
+  match parse_object ~start_offset raw 0 rows with
+  | Error _ as error -> error
+  | Ok (fields, []) -> Ok fields
+  | Ok (_fields, row :: _) ->
+      error_row ~start_offset row "frontmatter indentation is malformed"
+
+let parse ~source:_ ~start_offset ~raw =
+  match parse_lines ~start_offset raw with
+  | Error _ as error -> error
+  | Ok fields -> Ok { Ast.position = position ~start_offset raw; raw; fields }

@@ -1,0 +1,31 @@
+type error =
+  | Db_error of {
+      operation : string;
+      cause : Eta_ladybug.error;
+    }
+  | Invalid_value of string
+  | Schema_error of string
+
+type hit = {
+  section_id : string;
+  note_id : string;
+  note_title : string;
+  note_path : string;
+  heading : string;
+  heading_breadcrumb : string;
+  byte_start : int;
+  byte_end : int;
+}
+
+val pp_error : Format.formatter -> error -> unit
+val show_error : error -> string
+val bm25 : Db.Connection.t -> query:string -> top_k:int -> ((string * float) list, error) result
+val vector : Db.Connection.t -> query_vec:float array -> top_k:int -> ((string * float) list, error) result
+val rrf :
+  bm25:(string * float) list ->
+  vector:(string * float) list ->
+  top_k:int ->
+  ?k:int ->
+  unit ->
+  (string * float) list
+val hydrate_hit : Db.Connection.t -> section_id:string -> (hit option, error) result

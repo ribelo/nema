@@ -1,0 +1,98 @@
+type positioned = { position : Position.t }
+
+type yaml =
+  | Yaml_null
+  | Yaml_bool of bool
+  | Yaml_number of string
+  | Yaml_date of string
+  | Yaml_string of string
+  | Yaml_list of yaml list
+  | Yaml_object of (string * yaml) list
+
+type frontmatter = {
+  position : Position.t;
+  raw : string;
+  fields : (string * yaml) list;
+}
+
+type reference_definition = {
+  position : Position.t;
+  label : string;
+  destination : string;
+  title : string option;
+}
+
+type wikilink = {
+  target : string;
+  heading : string option;
+  block : string option;
+  alias : string option;
+}
+
+type inline = {
+  position : Position.t;
+  value : inline_value;
+}
+
+and inline_value =
+  | Text of string
+  | Emphasis of inline list
+  | Strong of inline list
+  | Code_span of string
+  | Markdown_link of { label : inline list; destination : string; title : string option }
+  | Image of { alt : inline list; destination : string; title : string option }
+  | Autolink of string
+  | Html_inline of string
+  | Soft_break
+  | Hard_break
+  | Wikilink of wikilink
+  | Embed of wikilink
+  | Tag of string
+  | Block_id of string
+  | Dataview_field of { key : string; value : inline list }
+  | Math_span of string
+  | Highlight of inline list
+  | Footnote_ref of string
+
+type code_kind = Generic | Mermaid | Math | Excalidraw
+
+type list_item = {
+  position : Position.t;
+  marker : string;
+  checked : bool option;
+  block_id : string option;
+  content : inline list;
+  children : list_item list;
+}
+
+type block = {
+  position : Position.t;
+  block_id : string option;
+  value : block_value;
+}
+
+and block_value =
+  | Heading of { level : int; content : inline list }
+  | Paragraph of inline list
+  | Thematic_break
+  | Code_block of { fence : string; info : string option; contents : string; kind : code_kind }
+  | Indented_code_block of string
+  | Math_block of string
+  | Block_quote of string
+  | Html_block of string
+  | Callout of { kind : string; title : inline list; contents : string }
+  | List of list_item list
+  | Footnote_def of { label : string; content : inline list }
+
+type document = {
+  position : Position.t;
+  frontmatter : frontmatter option;
+  references : reference_definition list;
+  blocks : block list;
+}
+
+val equal_yaml : yaml -> yaml -> bool
+val equal_frontmatter : frontmatter -> frontmatter -> bool
+val equal_inline : inline -> inline -> bool
+val equal_block : block -> block -> bool
+val equal_document : document -> document -> bool

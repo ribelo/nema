@@ -1,0 +1,20 @@
+(** Indago — markdown parser and query engine for linked notes. *)
+
+module Position = Position
+module Parse_error = Parse_error
+module Ast = Ast
+module Document = Document
+module Frontmatter = Frontmatter
+module Parser = Parser
+module Emitter = Emitter
+module Output = Output
+module Json_view = Json_view
+module Config = Config
+module Vault = Vault
+module Note = Note
+module Db = Db
+module Schema = Schema
+module Indexer = Indexer
+module Query_embed = Query_embed
+module Search = Search
+module Graph_query = Graph_query

@@ -1,0 +1,5 @@
+(tests
+ (names test_indago test_db)
+ (deps
+  (source_tree fixtures))
+ (libraries indago alcotest unix eta eio_main))

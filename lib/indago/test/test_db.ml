@@ -1,0 +1,754 @@
+open Indago
+
+let ladybug_ok label = function
+  | Ok value -> value
+  | Error error -> Alcotest.failf "%s: %a" label Db.pp_error error
+
+let eta_ok label = function
+  | Ok value -> value
+  | Error error -> Alcotest.failf "%s: %a" label Eta_ladybug.pp_error error
+
+let pp_pool_error ppf = function
+  | Db.Pool.Ladybug error -> Eta_ladybug.pp_error ppf error
+  | Db.Pool.Pool_shutdown -> Format.pp_print_string ppf "pool shutdown"
+  | Db.Pool.Pool_shutdown_timeout ->
+      Format.pp_print_string ppf "pool shutdown timeout"
+  | Db.Pool.Timeout -> Format.pp_print_string ppf "timeout"
+
+let require_ladybug_available () =
+  match Eta_ladybug.available () with
+  | Ok () -> true
+  | Error (Eta_ladybug.Library_unavailable message) ->
+      Format.eprintf "LadybugDB native library unavailable: %s@." message;
+      Alcotest.skip ()
+  | Error error -> Alcotest.failf "%a" Eta_ladybug.pp_error error
+
+let with_connection f =
+  if require_ladybug_available () then
+    let db = Db.Database.open_memory () |> eta_ok "open memory database" in
+    Fun.protect
+      ~finally:(fun () -> ignore (Db.Database.close db))
+      (fun () ->
+        let conn = Db.Connection.connect db |> eta_ok "connect" in
+        Fun.protect
+          ~finally:(fun () -> ignore (Db.Connection.close conn))
+          (fun () -> f conn))
+
+let temp_path name =
+  let root = Filename.concat (Filename.get_temp_dir_name ()) "indago-test" in
+  (try Unix.mkdir root 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+  Filename.concat root
+    (Printf.sprintf "%s-%d-%f.db" name (Unix.getpid ()) (Unix.gettimeofday ()))
+
+let close_conn conn = ignore (Db.Connection.close conn)
+
+let mkdir_p path =
+  let rec loop path =
+    if path = "" || Sys.file_exists path then ()
+    else (
+      loop (Filename.dirname path);
+      Unix.mkdir path 0o755)
+  in
+  loop path
+
+let write_file path contents =
+  mkdir_p (Filename.dirname path);
+  Out_channel.with_open_bin path (fun channel -> output_string channel contents)
+
+let count_substring needle haystack =
+  let needle_length = String.length needle in
+  let haystack_length = String.length haystack in
+  let rec loop index count =
+    if index + needle_length > haystack_length then count
+    else if String.sub haystack index needle_length = needle then
+      loop (index + needle_length) (count + 1)
+    else loop (index + 1) count
+  in
+  loop 0 0
+
+let string_contains_substring needle haystack =
+  count_substring needle haystack > 0
+
+let test_ensure_extensions_is_idempotent () =
+  with_connection (fun conn ->
+      Db.ensure_extensions conn
+        [ Db.Extension.json; Db.Extension.fts; Db.Extension.vector ]
+      |> ladybug_ok "ensure extensions";
+      Db.ensure_extensions conn
+        [ Db.Extension.json; Db.Extension.fts; Db.Extension.vector ]
+      |> ladybug_ok "ensure extensions twice";
+      let loaded =
+        Db.Connection.loaded_extensions conn |> eta_ok "loaded extensions"
+        |> List.map (fun (extension : Db.Extension.loaded) ->
+               String.lowercase_ascii extension.name)
+      in
+      List.iter
+        (fun name ->
+          Alcotest.(check bool) (name ^ " loaded") true
+            (List.exists (String.equal name) loaded))
+        [ "json"; "fts"; "vector" ])
+
+let test_connection_smoke () =
+  with_connection (fun conn ->
+      Db.ensure_extensions conn [ Db.Extension.json; Db.Extension.fts; Db.Extension.vector ]
+      |> ladybug_ok "ensure extensions";
+      Db.Connection.exec conn
+        "CREATE NODE TABLE Foo(id STRING PRIMARY KEY, name STRING)"
+      |> eta_ok "create node table";
+      Db.Connection.exec conn "CREATE REL TABLE Bar(FROM Foo TO Foo)"
+      |> eta_ok "create relationship table";
+      Db.Connection.exec
+        ~params:[ Db.Param.string "id" "a"; Db.Param.string "name" "Ada" ]
+        conn "CREATE (:Foo {id: $id, name: $name})"
+      |> eta_ok "insert parameterized node";
+      let query =
+        Db.Query.(
+          match_ (Db.Pattern.node ~as_:"f" ~labels:[ "Foo" ] ())
+          |> returning [ "f.name" ] ~decode:Db.Decode.(string "f.name"))
+      in
+      Alcotest.(check (list string)) "query result" [ "Ada" ]
+        (Db.Connection.query conn query |> eta_ok "query");
+      let rollback =
+        Db.Connection.transaction conn (fun conn ->
+            match
+              Db.Connection.exec conn
+                "CREATE (:Foo {id: 'rollback', name: 'Rollback'})"
+            with
+            | Error _ as error -> error
+            | Ok () -> Error (Eta_ladybug.Invalid_value "rollback probe"))
+      in
+      (match rollback with
+      | Error (Eta_ladybug.Invalid_value "rollback probe") -> ()
+      | Error error ->
+          Alcotest.failf "unexpected rollback error: %a" Eta_ladybug.pp_error error
+      | Ok () -> Alcotest.fail "rollback transaction unexpectedly committed");
+      let rollback_query =
+        Db.Query.(
+          match_
+            (Db.Pattern.node ~as_:"f" ~labels:[ "Foo" ]
+               ~props:[ ("id", "id") ] ())
+          |> with_params [ Db.Param.string "id" "rollback" ]
+          |> returning [ "f.name" ] ~decode:Db.Decode.(string "f.name"))
+      in
+      Alcotest.(check (list string)) "rolled back" []
+        (Db.Connection.query conn rollback_query |> eta_ok "rollback query"))
+
+let test_pool_smoke () =
+  if require_ladybug_available () then
+    Eio_main.run @@ fun env ->
+    Eio.Switch.run @@ fun sw ->
+    let db = Db.Database.open_memory () |> eta_ok "open memory database" in
+    Fun.protect
+      ~finally:(fun () -> ignore (Db.Database.close db))
+      (fun () ->
+        let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+        let blocking_pool =
+          Eta.Effect.Blocking.Pool.create ~name:"indago-ladybug-test"
+            {
+              max_threads = 2;
+              max_queued = 8;
+              queue_policy = Eta.Effect.Blocking.Pool.Wait;
+              shutdown_policy = Eta.Effect.Blocking.Pool.Drain;
+            }
+        in
+        let timeout = Eta.Duration.ms 1_000 in
+        let query =
+          Db.Query.(
+            match_ (Db.Pattern.node ~as_:"f" ~labels:[ "PoolFoo" ] ())
+            |> returning [ "f.name" ] ~decode:Db.Decode.(string "f.name"))
+        in
+        let program =
+          Db.Pool.create ~blocking_pool ~max_size:1 db
+          |> Eta.Effect.bind (fun pool ->
+                 Db.Pool.transaction ~blocking_pool ~timeout pool (fun conn ->
+                     match
+                       Db.Connection.exec conn
+                         "CREATE NODE TABLE PoolFoo(id STRING PRIMARY KEY, name STRING)"
+                     with
+                     | Error _ as error -> error
+                     | Ok () ->
+                         Db.Connection.exec conn
+                           "CREATE (:PoolFoo {id: 'p', name: 'Pooled'})")
+                 |> Eta.Effect.bind (fun () ->
+                        Db.Pool.query ~blocking_pool ~timeout pool query)
+                 |> Eta.Effect.bind (fun rows ->
+                        let stats = Db.Pool.stats pool in
+                        Db.Pool.shutdown pool
+                        |> Eta.Effect.bind (fun () ->
+                               Eta.Effect.Blocking.Pool.shutdown blocking_pool
+                               |> Eta.Effect.map (fun () -> (stats.Eta.Pool.opened, rows)))))
+        in
+        match Eta.Runtime.run rt program with
+        | Eta.Exit.Ok (opened, rows) ->
+            Alcotest.(check bool) "pool opened" true (opened >= 1);
+            Alcotest.(check (list string)) "pool query" [ "Pooled" ] rows
+        | Eta.Exit.Error error ->
+            Alcotest.failf "pool smoke failed: %a"
+              (Eta.Cause.pp pp_pool_error) error)
+
+let test_open_fresh_and_reopen () =
+  if require_ladybug_available () then
+    let path = temp_path "fresh" in
+    let conn = Db.open_fresh ~path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    close_conn conn;
+    let conn = Db.open_vault ~path ~embedding_dimensions:4 |> ladybug_ok "open vault" in
+    let rows =
+      Db.Connection.query conn
+        (Db.Query.raw
+           ~cypher:
+             "MATCH (m:Meta) RETURN m.schema_version, m.embedding_dimensions"
+           ~decode:
+             Db.Decode.(
+               tuple2 (int "m.schema_version") (int "m.embedding_dimensions"))
+           ())
+      |> eta_ok "read meta"
+    in
+    close_conn conn;
+    Alcotest.(check (list (pair int64 int64)))
+      "meta" [ (Int64.of_int Schema.schema_version, 4L) ] rows
+
+let test_open_vault_rejects_dimension_mismatch () =
+  if require_ladybug_available () then
+    let path = temp_path "dimension-mismatch" in
+    let conn = Db.open_fresh ~path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    close_conn conn;
+    match Db.open_vault ~path ~embedding_dimensions:8 with
+    | Error (Db.Schema_mismatch message) ->
+        Alcotest.(check bool) "message mentions delete" true
+          (string_contains_substring "delete .indago/ and re-init" message);
+        Alcotest.(check bool) "message mentions dimensions" true
+          (string_contains_substring "embedding_dimensions" message)
+    | Error error -> Alcotest.failf "unexpected error: %a" Db.pp_error error
+    | Ok conn ->
+        close_conn conn;
+        Alcotest.fail "dimension mismatch unexpectedly opened"
+
+let test_open_vault_rejects_schema_version_mismatch () =
+  if require_ladybug_available () then
+    let path = temp_path "schema-mismatch" in
+    let conn = Db.open_fresh ~path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    Db.Connection.exec conn "MATCH (m:Meta) DELETE m" |> eta_ok "delete meta";
+    Db.Connection.exec conn
+      "CREATE (:Meta {schema_version: 999, embedding_dimensions: 4})"
+    |> eta_ok "insert mismatched meta";
+    close_conn conn;
+    match Db.open_vault ~path ~embedding_dimensions:4 with
+    | Error (Db.Schema_mismatch message) ->
+        Alcotest.(check bool) "message mentions schema_version" true
+          (string_contains_substring "schema_version" message)
+    | Error error -> Alcotest.failf "unexpected error: %a" Db.pp_error error
+    | Ok conn ->
+        close_conn conn;
+        Alcotest.fail "schema mismatch unexpectedly opened"
+
+let test_open_vault_rejects_missing_meta () =
+  if require_ladybug_available () then
+    let path = temp_path "missing-meta" in
+    let conn = Db.open_fresh ~path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    Db.Connection.exec conn "MATCH (m:Meta) DELETE m" |> eta_ok "delete meta";
+    close_conn conn;
+    match Db.open_vault ~path ~embedding_dimensions:4 with
+    | Error (Db.Schema_mismatch message) ->
+        Alcotest.(check bool) "message mentions missing Meta" true
+          (string_contains_substring "missing Meta row" message)
+    | Error error -> Alcotest.failf "unexpected error: %a" Db.pp_error error
+    | Ok conn ->
+        close_conn conn;
+        Alcotest.fail "missing Meta unexpectedly opened"
+
+let run_index_effect effect =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+  match Eta.Runtime.run rt effect with
+  | Eta.Exit.Ok value -> value
+  | Eta.Exit.Error error ->
+      Alcotest.failf "index effect failed: %a"
+        (Eta.Cause.pp Indexer.pp_error) error
+
+let int_query conn cypher =
+  Db.Connection.query conn
+    (Db.Query.raw ~cypher ~decode:Db.Decode.(int "count") ())
+  |> eta_ok cypher
+  |> function
+  | [ value ] -> value
+  | _ -> Alcotest.fail ("unexpected count: " ^ cypher)
+
+let string_query conn cypher =
+  Db.Connection.query conn
+    (Db.Query.raw ~cypher ~decode:Db.Decode.(string "value") ())
+  |> eta_ok cypher
+  |> function
+  | [ value ] -> value
+  | _ -> Alcotest.fail ("unexpected string: " ^ cypher)
+
+let test_index_file_structural_smoke () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "indago-index-%d-%f" (Unix.getpid ()) (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+	    let note_path = Filename.concat vault "note.md" in
+	    write_file note_path
+	      "---\ntitle: Indexed Note\n---\n# Heading\nParagraph #tag [[Target]] [[note#Heading]] [[note#^block]] ![[Embed]] ^block\n";
+	    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+	    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+	    Alcotest.(check int64) "note count" 3L
+	      (int_query conn "MATCH (n:Note) RETURN count(n) AS count");
+	    Alcotest.(check int64) "indexed note" 1L
+	      (int_query conn "MATCH (n:Note {id: 'note'}) RETURN count(n) AS count");
+	    Alcotest.(check int64) "section count" 2L
+	      (int_query conn "MATCH (s:Section) RETURN count(s) AS count");
+	    Alcotest.(check int64) "heading section" 1L
+	      (int_query conn
+	         "MATCH (s:Section {id: 'note#1', level: 1, heading: 'Heading', heading_id: 'heading'}) RETURN count(s) AS count");
+	    Alcotest.(check int64) "section parent edge" 1L
+	      (int_query conn
+	         "MATCH (:Section {id: 'note#1'})-[r:ParentSection]->(:Section {id: 'note#0'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "block count" 1L
+	      (int_query conn "MATCH (b:Block) RETURN count(b) AS count");
+	    Alcotest.(check int64) "has block" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'note'})-[r:HasBlock]->(:Block {id: 'note^block'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "tag count" 1L
+	      (int_query conn "MATCH (t:Tag {name: 'tag'}) RETURN count(t) AS count");
+	    Alcotest.(check int64) "section target edge" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'note'})-[r:LinksToSection]->(:Section {id: 'note#1'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "block target edge" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'note'})-[r:LinksToBlock]->(:Block {id: 'note^block'}) RETURN count(r) AS count");
+	    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+	    Alcotest.(check int64) "idempotent indexed note" 1L
+	      (int_query conn "MATCH (n:Note {id: 'note'}) RETURN count(n) AS count");
+	    Alcotest.(check int64) "idempotent has section" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'note'})-[r:HasSection]->(:Section {id: 'note#0'}) RETURN count(r) AS count");
+	    write_file note_path "Plain replacement\n";
+	    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+	    Alcotest.(check int64) "stale heading removed" 0L
+	      (int_query conn "MATCH (s:Section {id: 'note#1'}) RETURN count(s) AS count");
+	    Alcotest.(check int64) "stale block removed" 0L
+	      (int_query conn "MATCH (b:Block {id: 'note^block'}) RETURN count(b) AS count");
+	    Alcotest.(check int64) "stale tag edge removed" 0L
+	      (int_query conn
+	         "MATCH (:Note {id: 'note'})-[r:Tagged]->(:Tag {name: 'tag'}) RETURN count(r) AS count");
+	    close_conn conn
+
+let test_wikilinks_resolve_frontmatter_id_targets () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "indago-link-resolve-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+	    let db_path = Filename.concat vault "db" in
+	    let target_path = Filename.concat vault "target.md" in
+	    let source_path = Filename.concat vault "source.md" in
+	    mkdir_p (Filename.concat vault "folder");
+	    mkdir_p (Filename.concat vault "longer");
+	    write_file target_path
+	      "---\nid: target-id\ntitle: Target Title\n---\n# Heading\nTarget body ^tb\n## Heading\nDuplicate heading\n";
+	    write_file (Filename.concat vault "Alias.md") "# Filename Wins\nBody\n";
+	    write_file (Filename.concat vault "aliased.md")
+	      "---\naliases: [alias]\n---\n# Alias Note\nBody\n";
+	    write_file (Filename.concat vault "longer/note.md") "# Long Note\nBody\n";
+	    write_file (Filename.concat vault "folder/note.md") "# Folder Note\nBody\n";
+	    write_file (Filename.concat vault "Case.md") "# Case Note\nBody\n";
+	    write_file source_path
+	      "# Source\nSee [[target]] [[target#Heading]] [[target#^tb]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[../etc/passwd]] [[/tmp/outside]]\n";
+	    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+	    List.iter
+	      (fun path -> run_index_effect (Indexer.index_file conn ~vault_root:vault ~path))
+	      [
+	        target_path;
+	        Filename.concat vault "Alias.md";
+	        Filename.concat vault "aliased.md";
+	        Filename.concat vault "longer/note.md";
+	        Filename.concat vault "folder/note.md";
+	        Filename.concat vault "Case.md";
+	        source_path;
+	      ];
+    Alcotest.(check int64) "link resolved to target id" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'target-id'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "heading resolved to target id section" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksToSection]->(:Section {id: 'target-id#1'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "duplicate heading does not create extra section edges" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksToSection]->(:Section {note_id: 'target-id'}) RETURN count(r) AS count");
+    Alcotest.(check int64) "block resolved to target id block" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'source'})-[r:LinksToBlock]->(:Block {id: 'target-id^tb'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "no path-id ghost for resolved target" 0L
+	      (int_query conn
+	         "MATCH (n:Note {id: 'target', state: 'unresolved'}) RETURN count(n) AS count");
+	    Alcotest.(check int64) "filename beats alias case-insensitively" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'Alias'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "shortest alphabetical filename match" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'folder/note'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "path prefix narrows filename match" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'longer/note'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "filename match is case-insensitive" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'Case'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "relative escape ghost rejected" 0L
+	      (int_query conn
+	         "MATCH (n:Note {id: '../etc/passwd'}) RETURN count(n) AS count");
+	    Alcotest.(check int64) "absolute ghost rejected" 0L
+	      (int_query conn "MATCH (n:Note {id: '/tmp/outside'}) RETURN count(n) AS count");
+	    close_conn conn
+
+let test_note_metadata_and_alias_resolution () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "indago-metadata-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let target_path = Filename.concat vault "meta.md" in
+    let source_path = Filename.concat vault "source.md" in
+    write_file target_path
+      "---\nid: meta-id\ntitle: Metadata Note\ncreated: 2026-05-29T10:11:12\naliases: [Alias One, Alias Two]\n---\n# Metadata Note\nfield:: value\n";
+    write_file source_path "# Source\n[[Alias One]] [[Metadata Note]]\n";
+    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:target_path);
+    Alcotest.(check int64) "alias persisted" 1L
+      (int_query conn
+         "MATCH (n:Note {id: 'meta-id'}) WHERE list_contains(n.aliases, 'Alias One') RETURN count(n) AS count");
+    Alcotest.(check int64) "created persisted" 1L
+      (int_query conn
+         "MATCH (n:Note {id: 'meta-id'}) WHERE n.created IS NOT NULL RETURN count(n) AS count");
+    Alcotest.(check int64) "frontmatter persisted" 1L
+      (int_query conn
+         "MATCH (n:Note {id: 'meta-id'}) WHERE n.frontmatter IS NOT NULL RETURN count(n) AS count");
+    Alcotest.(check int64) "inline fields persisted" 1L
+      (int_query conn
+         "MATCH (n:Note {id: 'meta-id'}) WHERE n.inline_fields IS NOT NULL RETURN count(n) AS count");
+    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:source_path);
+    Alcotest.(check int64) "alias link resolved" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'meta-id'}) RETURN count(r) AS count");
+    close_conn conn
+
+let test_h1_title_resolution () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "indago-h1-resolve-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let target_path = Filename.concat vault "h1.md" in
+    let source_path = Filename.concat vault "source.md" in
+    write_file target_path "# H1 Target\nBody\n";
+    write_file source_path "# Source\n[[H1 Target]]\n";
+    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:target_path);
+    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:source_path);
+    Alcotest.(check string) "title from h1" "H1 Target"
+      (string_query conn
+         "MATCH (n:Note {id: 'h1'}) RETURN n.title AS value");
+    Alcotest.(check int64) "h1 link resolved" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'h1'}) RETURN count(r) AS count");
+    close_conn conn
+
+let test_index_vault_freshness_and_parse_error () =
+  if require_ladybug_available () then
+    let vault_root =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "indago-vault-index-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p (Filename.concat vault_root ".indago");
+    let db_path = Filename.concat (Filename.concat vault_root ".indago") "db" in
+    let good = Filename.concat vault_root "good.md" in
+    let bad = Filename.concat vault_root "bad.md" in
+    let good_source = "---\nid: frontmatter-id\n---\n# Good\nBody\n" in
+    write_file good good_source;
+    write_file bad "---\nbad line\n---\n";
+    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    let vault = ({ root = vault_root; config = Config.default } : Vault.t) in
+    let first = run_index_effect (Indexer.index_vault conn ~vault ~force:false) in
+    Alcotest.(check int) "first scanned" 2 first.files_scanned;
+    Alcotest.(check int) "first indexed" 1 first.files_indexed;
+    Alcotest.(check int) "first failed" 1 first.files_failed;
+    let second = run_index_effect (Indexer.index_vault conn ~vault ~force:false) in
+    Alcotest.(check int) "second skipped" 1 second.files_skipped;
+    Alcotest.(check int) "second failed" 1 second.files_failed;
+    let future = Unix.gettimeofday () +. 10.0 in
+    Unix.utimes good future future;
+    let third = run_index_effect (Indexer.index_vault conn ~vault ~force:false) in
+    Alcotest.(check int) "mtime reindexed" 1 third.files_indexed;
+    Alcotest.(check int) "mtime failed" 1 third.files_failed;
+    close_conn conn
+
+let test_embed_pending_stub_provider () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "indago-embed-%d-%f" (Unix.getpid ()) (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let note_path = Filename.concat vault "note.md" in
+    write_file note_path "# Heading\nBody\n";
+	    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+	    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+	    let calls = ref 0 in
+	    let seen_payloads = ref [] in
+	    let provider : Indexer.embedding_provider =
+	      {
+	        model_id = "stub-model";
+	        dimensions = 4;
+	        embed =
+	          (fun payloads ->
+	            incr calls;
+	            seen_payloads := payloads;
+	            Eta.Effect.pure
+	              (List.map
+	                 (fun _ -> [ 0.1; 0.2; 0.3; 0.4 ])
+	                 payloads));
+      }
+    in
+	    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
+		    Alcotest.(check int) "sections scanned" 1 summary.sections_scanned;
+		    Alcotest.(check int) "sections embedded" 1 summary.sections_embedded;
+	    Alcotest.(check int) "provider calls" 1 !calls;
+	    Alcotest.(check bool) "heading payload includes breadcrumb" true
+	      (List.exists
+         (string_contains_substring "Heading\nHeading\n\n# Heading\nBody")
+	         !seen_payloads);
+	    Alcotest.(check string) "model stored" "stub-model"
+	      (string_query conn
+		         "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_model_id AS value");
+		    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
+			    Alcotest.(check int) "sections skipped" 1 summary.sections_skipped;
+		    Alcotest.(check int) "provider not recalled" 1 !calls;
+		    write_file note_path "# Heading\nChanged body\n";
+		    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+		    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
+		    Alcotest.(check int) "changed section embedded" 1 summary.sections_embedded;
+		    Alcotest.(check int) "provider recalled after text change" 2 !calls;
+		    close_conn conn
+
+let test_search_rrf () =
+  let fused =
+    Search.rrf
+      ~bm25:[ ("b", 10.0); ("a", 8.0) ]
+      ~vector:[ ("a", 0.1); ("c", 0.2) ]
+      ~top_k:3 ()
+  in
+  Alcotest.(check (list string)) "rrf order" [ "a"; "b"; "c" ]
+    (List.map fst fused);
+  let tied =
+    Search.rrf ~bm25:[ ("b", 1.0); ("a", 1.0) ] ~vector:[] ~top_k:2 ()
+  in
+  Alcotest.(check (list string)) "one-list order" [ "b"; "a" ]
+    (List.map fst tied);
+  Alcotest.(check (list string)) "empty rrf" []
+    (Search.rrf ~bm25:[] ~vector:[] ~top_k:10 () |> List.map fst)
+
+let index_search_fixture conn vault =
+  let files =
+    [
+      ("b.md", "# Beta\nBanana carrot ^bb\n");
+      ("c.md", "# C\nEmbedded\n");
+      ( "a.md",
+        "# Alpha\nApple banana #fruit [[b]] [[b#Beta]] [[b#^bb]] ![[c]]\n" );
+      ("orphan.md", "# Orphan\nLonely\n");
+    ]
+  in
+  List.iter
+    (fun (name, contents) ->
+      let path = Filename.concat vault name in
+      write_file path contents;
+      run_index_effect (Indexer.index_file conn ~vault_root:vault ~path))
+    files
+
+let embed_search_fixture conn =
+  let provider : Indexer.embedding_provider =
+    {
+      model_id = "stub-model";
+      dimensions = 4;
+      embed =
+        (fun payloads ->
+          Eta.Effect.pure
+            (List.map
+               (fun payload ->
+                 if string_contains_substring "Alpha" payload then
+                   [ 1.0; 0.0; 0.0; 0.0 ]
+                 else if string_contains_substring "Beta" payload then
+                   [ 0.8; 0.2; 0.0; 0.0 ]
+                 else [ 0.0; 1.0; 0.0; 0.0 ])
+               payloads));
+    }
+  in
+  ignore (run_index_effect (Indexer.embed_pending conn provider ()))
+
+let test_graph_query_helpers () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "indago-graph-%d-%f" (Unix.getpid ()) (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let conn = Db.open_fresh ~path:db_path ~embedding_dimensions:4 |> ladybug_ok "open fresh" in
+    index_search_fixture conn vault;
+    let links =
+      Graph_query.links conn ~note_id:"a"
+      |> Result.fold ~ok:Fun.id ~error:(fun error ->
+             Alcotest.failf "links failed: %a" Graph_query.pp_error error)
+    in
+    Alcotest.(check bool) "links_to b" true
+      (List.exists (fun (id, kind) -> String.equal id "b" && String.equal kind "links_to") links);
+    Alcotest.(check bool) "embeds c" true
+      (List.exists (fun (id, kind) -> String.equal id "c" && String.equal kind "embeds") links);
+    Alcotest.(check bool) "section link b" true
+      (List.exists
+         (fun (id, kind) -> String.equal id "b" && String.equal kind "links_to_section")
+         links);
+    let backlinks =
+      Graph_query.backlinks conn ~note_id:"b"
+      |> Result.fold ~ok:Fun.id ~error:(fun error ->
+             Alcotest.failf "backlinks failed: %a" Graph_query.pp_error error)
+    in
+    Alcotest.(check bool) "backlink from a" true
+      (List.exists (fun (id, _) -> String.equal id "a") backlinks);
+    Alcotest.(check (list string)) "tagged exact" [ "a" ]
+      (Graph_query.tagged conn ~tag:"fruit"
+      |> Result.fold ~ok:Fun.id ~error:(fun error ->
+             Alcotest.failf "tagged failed: %a" Graph_query.pp_error error));
+    Alcotest.(check (list string)) "orphans" [ "orphan" ]
+      (Graph_query.orphans conn ()
+      |> Result.fold ~ok:Fun.id ~error:(fun error ->
+             Alcotest.failf "orphans failed: %a" Graph_query.pp_error error));
+    let neighborhood =
+      Graph_query.neighborhood conn ~note_id:"a" ~depth:1
+      |> Result.fold ~ok:Fun.id ~error:(fun error ->
+             Alcotest.failf "neighborhood failed: %a" Graph_query.pp_error error)
+    in
+    Alcotest.(check bool) "seed distance" true
+      (List.exists (fun (id, distance) -> String.equal id "a" && distance = 0) neighborhood);
+    Alcotest.(check bool) "neighbor b" true
+      (List.exists (fun (id, distance) -> String.equal id "b" && distance = 1) neighborhood);
+    embed_search_fixture conn;
+    let bm25 =
+      Search.bm25 conn ~query:"Apple" ~top_k:1
+      |> Result.fold ~ok:Fun.id ~error:(fun error ->
+             Alcotest.failf "bm25 failed: %a" Search.pp_error error)
+    in
+    Alcotest.(check int) "bm25 top_k" 1 (List.length bm25);
+    Alcotest.(check bool) "bm25 section id" true
+      (List.exists
+         (fun (section_id, _) ->
+           String.equal section_id "a#0" || String.equal section_id "a#1")
+         bm25);
+    let vector =
+      Search.vector conn ~query_vec:[| 1.0; 0.0; 0.0; 0.0 |] ~top_k:2
+      |> Result.fold ~ok:Fun.id ~error:(fun error ->
+             Alcotest.failf "vector failed: %a" Search.pp_error error)
+    in
+    Alcotest.(check int) "vector top_k" 2 (List.length vector);
+    (match vector with
+    | (_, first) :: (_, second) :: _ ->
+        Alcotest.(check bool) "vector distance order" true (first <= second)
+    | _ -> Alcotest.fail "expected at least two vector results");
+    (match Search.vector conn ~query_vec:[| 1.0; 0.0 |] ~top_k:2 with
+    | Error (Search.Invalid_value _) -> ()
+    | Error error -> Alcotest.failf "unexpected vector error: %a" Search.pp_error error
+    | Ok _ -> Alcotest.fail "dimension mismatch unexpectedly succeeded");
+    close_conn conn
+
+let test_schema_ddl_shape () =
+  Alcotest.(check bool) "positive schema version" true
+    (Schema.schema_version > 0);
+  let ddl = Schema.ddl ~embedding_dimensions:4 in
+  let joined = String.concat "\n" ddl in
+  Alcotest.(check int) "node table count" 5
+    (count_substring "CREATE NODE TABLE" joined);
+  Alcotest.(check int) "rel table count" 8
+    (count_substring "CREATE REL TABLE" joined);
+  List.iter
+    (fun name ->
+      Alcotest.(check bool) (name ^ " node") true
+        (List.exists
+           (fun (table : Schema.node_table) -> String.equal table.name name)
+           (Schema.node_tables ~embedding_dimensions:4)))
+    [ "Note"; "Section"; "Block"; "Tag"; "Meta" ];
+  List.iter
+    (fun name ->
+      Alcotest.(check bool) (name ^ " rel") true
+        (List.exists
+           (fun (table : Schema.rel_table) -> String.equal table.name name)
+           Schema.rel_tables))
+    [
+      "LinksTo";
+      "Embeds";
+      "LinksToSection";
+      "LinksToBlock";
+      "Tagged";
+      "HasSection";
+      "HasBlock";
+      "ParentSection";
+    ];
+  Alcotest.(check bool) "embedding dimension" true
+    (string_contains_substring "embedding FLOAT[4]" joined);
+  Alcotest.(check bool) "fts index" true
+    (string_contains_substring "CREATE_FTS_INDEX" joined);
+  Alcotest.(check bool) "vector index" true
+    (string_contains_substring "CREATE_VECTOR_INDEX" joined)
+
+let () =
+  Alcotest.run "indago-db"
+    [
+      ( "db",
+        [
+          Alcotest.test_case "ensure extensions is idempotent" `Slow
+            test_ensure_extensions_is_idempotent;
+          Alcotest.test_case "connection smoke" `Slow test_connection_smoke;
+          Alcotest.test_case "pool smoke" `Slow test_pool_smoke;
+          Alcotest.test_case "open fresh and reopen" `Slow
+            test_open_fresh_and_reopen;
+          Alcotest.test_case "reject dimension mismatch" `Slow
+            test_open_vault_rejects_dimension_mismatch;
+          Alcotest.test_case "reject schema version mismatch" `Slow
+            test_open_vault_rejects_schema_version_mismatch;
+          Alcotest.test_case "reject missing Meta" `Slow
+            test_open_vault_rejects_missing_meta;
+	          Alcotest.test_case "index file structural smoke" `Slow
+	            test_index_file_structural_smoke;
+	          Alcotest.test_case "wikilinks resolve frontmatter id targets" `Slow
+	            test_wikilinks_resolve_frontmatter_id_targets;
+	          Alcotest.test_case "note metadata and alias resolution" `Slow
+	            test_note_metadata_and_alias_resolution;
+	          Alcotest.test_case "h1 title resolution" `Slow
+	            test_h1_title_resolution;
+	          Alcotest.test_case "index vault freshness and parse error" `Slow
+	            test_index_vault_freshness_and_parse_error;
+	          Alcotest.test_case "embed pending stub provider" `Slow
+	            test_embed_pending_stub_provider;
+	          Alcotest.test_case "graph and search query helpers" `Slow
+	            test_graph_query_helpers;
+	        ] );
+      ( "search",
+        [
+          Alcotest.test_case "rrf" `Quick test_search_rrf;
+        ] );
+      ( "schema",
+        [
+          Alcotest.test_case "ddl shape" `Quick test_schema_ddl_shape;
+        ] );
+    ]

@@ -1,0 +1,23 @@
+type node_table = {
+  name : string;
+  columns : (string * string) list;
+  primary_key : string option;
+}
+
+type rel_table = {
+  name : string;
+  from_table : string;
+  to_table : string;
+  properties : (string * string) list;
+}
+
+type index_def = {
+  name : string;
+  create_call : string;
+}
+
+val schema_version : int
+val node_tables : embedding_dimensions:int -> node_table list
+val rel_tables : rel_table list
+val indexes : embedding_dimensions:int -> index_def list
+val ddl : embedding_dimensions:int -> string list

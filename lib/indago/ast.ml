@@ -1,0 +1,210 @@
+type positioned = { position : Position.t }
+
+type yaml =
+  | Yaml_null
+  | Yaml_bool of bool
+  | Yaml_number of string
+  | Yaml_date of string
+  | Yaml_string of string
+  | Yaml_list of yaml list
+  | Yaml_object of (string * yaml) list
+
+type frontmatter = {
+  position : Position.t;
+  raw : string;
+  fields : (string * yaml) list;
+}
+
+type reference_definition = {
+  position : Position.t;
+  label : string;
+  destination : string;
+  title : string option;
+}
+
+type wikilink = {
+  target : string;
+  heading : string option;
+  block : string option;
+  alias : string option;
+}
+
+type inline = {
+  position : Position.t;
+  value : inline_value;
+}
+
+and inline_value =
+  | Text of string
+  | Emphasis of inline list
+  | Strong of inline list
+  | Code_span of string
+  | Markdown_link of { label : inline list; destination : string; title : string option }
+  | Image of { alt : inline list; destination : string; title : string option }
+  | Autolink of string
+  | Html_inline of string
+  | Soft_break
+  | Hard_break
+  | Wikilink of wikilink
+  | Embed of wikilink
+  | Tag of string
+  | Block_id of string
+  | Dataview_field of { key : string; value : inline list }
+  | Math_span of string
+  | Highlight of inline list
+  | Footnote_ref of string
+
+type code_kind = Generic | Mermaid | Math | Excalidraw
+
+type list_item = {
+  position : Position.t;
+  marker : string;
+  checked : bool option;
+  block_id : string option;
+  content : inline list;
+  children : list_item list;
+}
+
+type block = {
+  position : Position.t;
+  block_id : string option;
+  value : block_value;
+}
+
+and block_value =
+  | Heading of { level : int; content : inline list }
+  | Paragraph of inline list
+  | Thematic_break
+  | Code_block of { fence : string; info : string option; contents : string; kind : code_kind }
+  | Indented_code_block of string
+  | Math_block of string
+  | Block_quote of string
+  | Html_block of string
+  | Callout of { kind : string; title : inline list; contents : string }
+  | List of list_item list
+  | Footnote_def of { label : string; content : inline list }
+
+type document = {
+  position : Position.t;
+  frontmatter : frontmatter option;
+  references : reference_definition list;
+  blocks : block list;
+}
+
+let rec equal_list equal left right =
+  match (left, right) with
+  | [], [] -> true
+  | left :: left_rest, right :: right_rest ->
+      equal left right && equal_list equal left_rest right_rest
+  | _ -> false
+
+let equal_pair equal_value (left_key, left_value) (right_key, right_value) =
+  String.equal left_key right_key && equal_value left_value right_value
+
+let rec equal_yaml left right =
+  match (left, right) with
+  | Yaml_null, Yaml_null -> true
+  | Yaml_bool left, Yaml_bool right -> Bool.equal left right
+  | Yaml_number left, Yaml_number right -> String.equal left right
+  | Yaml_date left, Yaml_date right -> String.equal left right
+  | Yaml_string left, Yaml_string right -> String.equal left right
+  | Yaml_list left, Yaml_list right -> equal_list equal_yaml left right
+  | Yaml_object left, Yaml_object right -> equal_list (equal_pair equal_yaml) left right
+  | _ -> false
+
+let equal_frontmatter left right =
+  String.equal left.raw right.raw
+  && equal_list (equal_pair equal_yaml) left.fields right.fields
+
+let equal_option equal left right =
+  match (left, right) with
+  | None, None -> true
+  | Some left, Some right -> equal left right
+  | _ -> false
+
+let equal_reference_definition left right =
+  String.equal left.label right.label
+  && String.equal left.destination right.destination
+  && equal_option String.equal left.title right.title
+
+let equal_wikilink left right =
+  String.equal left.target right.target
+  && equal_option String.equal left.heading right.heading
+  && equal_option String.equal left.block right.block
+  && equal_option String.equal left.alias right.alias
+
+let rec equal_inline (left : inline) (right : inline) =
+  equal_inline_value left.value right.value
+
+and equal_inline_value (left : inline_value) (right : inline_value) =
+  match (left, right) with
+  | Text left, Text right -> String.equal left right
+  | Emphasis left, Emphasis right -> equal_list equal_inline left right
+  | Strong left, Strong right -> equal_list equal_inline left right
+  | Code_span left, Code_span right -> String.equal left right
+  | Markdown_link left, Markdown_link right ->
+      equal_list equal_inline left.label right.label
+      && String.equal left.destination right.destination
+      && equal_option String.equal left.title right.title
+  | Image left, Image right ->
+      equal_list equal_inline left.alt right.alt
+      && String.equal left.destination right.destination
+      && equal_option String.equal left.title right.title
+  | Autolink left, Autolink right -> String.equal left right
+  | Html_inline left, Html_inline right -> String.equal left right
+  | Soft_break, Soft_break | Hard_break, Hard_break -> true
+  | Wikilink left, Wikilink right -> equal_wikilink left right
+  | Embed left, Embed right -> equal_wikilink left right
+  | Tag left, Tag right -> String.equal left right
+  | Block_id left, Block_id right -> String.equal left right
+  | Dataview_field left, Dataview_field right ->
+      String.equal left.key right.key && equal_list equal_inline left.value right.value
+  | Math_span left, Math_span right -> String.equal left right
+  | Highlight left, Highlight right -> equal_list equal_inline left right
+  | Footnote_ref left, Footnote_ref right -> String.equal left right
+  | _ -> false
+
+let equal_code_kind left right =
+  match (left, right) with
+  | Generic, Generic | Mermaid, Mermaid | Math, Math | Excalidraw, Excalidraw -> true
+  | _ -> false
+
+let rec equal_list_item left right =
+  String.equal left.marker right.marker
+  && equal_option Bool.equal left.checked right.checked
+  && equal_option String.equal left.block_id right.block_id
+  && equal_list equal_inline left.content right.content
+  && equal_list equal_list_item left.children right.children
+
+let rec equal_block (left : block) (right : block) =
+  equal_option String.equal left.block_id right.block_id
+  && equal_block_value left.value right.value
+
+and equal_block_value (left : block_value) (right : block_value) =
+  match (left, right) with
+  | Heading left, Heading right ->
+      Int.equal left.level right.level && equal_list equal_inline left.content right.content
+  | Paragraph left, Paragraph right -> equal_list equal_inline left right
+  | Thematic_break, Thematic_break -> true
+  | Code_block left, Code_block right ->
+      String.equal left.fence right.fence
+      && equal_option String.equal left.info right.info
+      && String.equal left.contents right.contents
+      && equal_code_kind left.kind right.kind
+  | Indented_code_block left, Indented_code_block right -> String.equal left right
+  | Math_block left, Math_block right -> String.equal left right
+  | Block_quote left, Block_quote right -> String.equal left right
+  | Html_block left, Html_block right -> String.equal left right
+  | Callout left, Callout right ->
+      String.equal left.kind right.kind
+      && equal_list equal_inline left.title right.title
+      && String.equal left.contents right.contents
+  | List left, List right -> equal_list equal_list_item left right
+  | Footnote_def left, Footnote_def right ->
+      String.equal left.label right.label && equal_list equal_inline left.content right.content
+  | _ -> false
+
+let equal_document left right =
+  equal_option equal_frontmatter left.frontmatter right.frontmatter
+  && equal_list equal_reference_definition left.references right.references
+  && equal_list equal_block left.blocks right.blocks
