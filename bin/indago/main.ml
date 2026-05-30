@@ -129,106 +129,71 @@ let json_input =
   Arg.(value & opt (some string) None & info [ "json" ] ~docv:"JSON" ~doc)
 
 let note_new vault_path global_vault template edit frontmatter_flags json_input title =
-  try
-    let input =
-      match json_input with
-      | Some _ when title <> None || frontmatter_flags <> [] ->
-          Error "--json cannot be combined with TITLE or --frontmatter"
-      | Some json -> (
-          match Scaffold.read_json_argument json with
-          | Error _ as error -> error
-          | Ok text -> Note.parse_new_json text)
-      | None -> (
-          match title with
-          | None -> Error "TITLE is required unless --json is used"
-          | Some title -> (
-              match Scaffold.parse_frontmatter_flags frontmatter_flags with
-              | Error _ as error -> error
-              | Ok frontmatter -> Ok (title, frontmatter, None)))
-    in
-    match input with
-    | Error message ->
-        Output.Stderr.error message;
-        Output.Exit.code Usage_error
-    | Ok (title, frontmatter, body) -> (
-        match Vault.resolve (Scaffold.vault_selection vault_path global_vault) with
-        | Error message ->
-            Output.Stderr.error message;
-            Output.Exit.code Internal_error
-        | Ok vault -> (
-            match Note.create ~vault ~title ~frontmatter ?body ~template ~edit () with
-            | Error message ->
-                Output.Stderr.error message;
-                Output.Exit.code Internal_error
-            | Ok path ->
-                print_endline path;
-                Output.Exit.code Ok))
-  with exn ->
-    Output.Stderr.error ("internal error: " ^ Printexc.to_string exn);
-    Output.Exit.code Internal_error
+  let input =
+    match json_input with
+    | Some _ when title <> None || frontmatter_flags <> [] ->
+        Error "--json cannot be combined with TITLE or --frontmatter"
+    | Some json -> (
+        match Scaffold.read_json_argument json with
+        | Error _ as error -> error
+        | Ok text -> Note.parse_new_json text)
+    | None -> (
+        match title with
+        | None -> Error "TITLE is required unless --json is used"
+        | Some title -> (
+            match Scaffold.parse_frontmatter_flags frontmatter_flags with
+            | Error _ as error -> error
+            | Ok frontmatter -> Ok (title, frontmatter, None)))
+  in
+  match input with
+  | Error message ->
+      Output.Stderr.error message;
+      Output.Exit.code Usage_error
+  | Ok (title, frontmatter, body) ->
+      Scaffold.with_vault vault_path global_vault (fun vault ->
+          match Note.create ~vault ~title ~frontmatter ?body ~template ~edit () with
+          | Error message -> Error (`Error message)
+          | Ok path ->
+              print_endline path;
+              Ok (Output.Exit.code Ok))
 
 let note_show vault_path global_vault json pretty ref =
-  try
-    match Vault.resolve (Scaffold.vault_selection vault_path global_vault) with
-    | Error message ->
-        Output.Stderr.error message;
-        Output.Exit.code Internal_error
-    | Ok vault -> (
-        match Note.show ~vault ~ref with
-        | Error message ->
-            Output.Stderr.error message;
-            Output.Exit.code Usage_error
-        | Ok record ->
-            let mode =
-              Output.Mode.resolve
-                ~json:(if json then Some true else None)
-                ~pretty:(if pretty then Some true else None)
-                ()
-            in
-            if json || mode = Output.Mode.Compact then
-              print_endline (Output.Json.to_string (Note.record_to_json record))
-            else print_endline (Note.record_to_pretty record);
-            Output.Exit.code Ok)
-  with exn ->
-    Output.Stderr.error ("internal error: " ^ Printexc.to_string exn);
-    Output.Exit.code Internal_error
+  Scaffold.with_vault vault_path global_vault (fun vault ->
+      match Note.show ~vault ~ref with
+      | Error message -> Error (`Error message)
+      | Ok record ->
+          (let mode = Output.Mode.resolve ~json:(Some json) ~pretty:(Some pretty) () in
+          if json || mode = Output.Mode.Compact then
+            print_endline (Output.Json.to_string (Note.record_to_json record))
+          else print_endline (Note.record_to_pretty record));
+          Ok (Output.Exit.code Ok))
 
 let note_update vault_path global_vault frontmatter_flags json_input ref =
-  try
-    let input =
-      match json_input with
-      | Some _ when frontmatter_flags <> [] ->
-          Error "--json cannot be combined with --frontmatter"
-      | Some json -> (
-          match Scaffold.read_json_argument json with
-          | Error _ as error -> error
-          | Ok text -> Note.parse_update_json text)
-      | None -> (
-          match Scaffold.parse_frontmatter_flags frontmatter_flags with
-          | Error _ as error -> error
-          | Ok [] -> Error "note update requires --frontmatter or --json"
-          | Ok frontmatter -> Ok (frontmatter, None))
-    in
-    match input with
-    | Error message ->
-        Output.Stderr.error message;
-        Output.Exit.code Usage_error
-    | Ok (frontmatter, body) -> (
-        match Vault.resolve (Scaffold.vault_selection vault_path global_vault) with
-        | Error message ->
-            Output.Stderr.error message;
-            Output.Exit.code Internal_error
-        | Ok vault -> (
-            match Note.update ~vault ~ref ~frontmatter ~body with
-            | Error message ->
-                Output.Stderr.error message;
-                Output.Exit.code Usage_error
-            | Ok path ->
-                print_endline path;
-                Output.Exit.code Ok))
-  with exn ->
-    Output.Stderr.error ("internal error: " ^ Printexc.to_string exn);
-    Output.Exit.code Internal_error
+  let input =
+    match json_input with
+    | Some _ when frontmatter_flags <> [] ->
+        Error "--json cannot be combined with --frontmatter"
+    | Some json -> (
+        match Scaffold.read_json_argument json with
+        | Error _ as error -> error
+        | Ok text -> Note.parse_update_json text)
+    | None -> (
+        match Scaffold.parse_frontmatter_flags frontmatter_flags with
+        | Error _ as error -> error
+        | Ok [] -> Error "note update requires --frontmatter or --json"
+        | Ok frontmatter -> Ok (frontmatter, None))
+  in
+  match input with
+  | Error message ->
+      Output.Stderr.error message;
+      Output.Exit.code Usage_error
+  | Ok (frontmatter, body) ->
+      Scaffold.with_vault vault_path global_vault (fun vault ->
+          match Note.update ~vault ~ref ~frontmatter ~body with
+          | Error message -> Error (`Error message)
+          | Ok path ->
+              print_endline path;
+              Ok (Output.Exit.code Ok))
 
 let note_new_cmd =
   let doc = "Create a new Zettelkasten note." in
@@ -268,142 +233,89 @@ let no_embed =
   let doc = "Skip the embedding phase." in
   Arg.(value & flag & info [ "no-embed" ] ~doc)
 
+let run_structural_and_embed conn vault force no_embed =
+  match Scaffold.run_effect Indexer.pp_error (Indexer.index_vault conn ~vault ~force) with
+  | Error message -> Error (`Error message)
+  | Ok summary ->
+      print_endline
+        (Output.Json.to_string
+           (Output.Json.Object
+              [ ("phase", String "structural"); ("summary", Scaffold.summary_json summary) ]));
+      if no_embed then Ok (Output.Exit.code Ok)
+      else
+        match Sys.getenv_opt "OPENROUTER_API_KEY" with
+        | None | Some "" ->
+            Output.Stderr.error
+              "OPENROUTER_API_KEY is required for embeddings; use --no-embed to skip";
+            Ok (Output.Exit.code Usage_error)
+        | Some key -> (
+            match Scaffold.run_embedding_phase conn vault key with
+            | Error message -> Error (`Error message)
+            | Ok summary ->
+                print_endline
+                  (Output.Json.to_string
+                     (Output.Json.Object
+                        [ ("phase", String "embedding");
+                          ("summary", Scaffold.embedding_summary_json summary) ]));
+                Ok (Output.Exit.code Ok))
+
 let index_vault vault_path global_vault force no_embed =
-  try
-    match Vault.resolve (Scaffold.vault_selection vault_path global_vault) with
-    | Error message ->
-        Output.Stderr.error message;
-        Output.Exit.code Internal_error
-    | Ok vault ->
-        let marker = Vault.marker_dir vault.root in
-        let database = Scaffold.db_path marker in
-        if not (Sys.file_exists database) then (
-          Output.Stderr.error
-            ("vault is not initialized at " ^ marker ^ "; run indago init first");
-          Output.Exit.code Usage_error)
-        else
-          Scaffold.with_lock_file (Filename.concat marker "lock") (fun () ->
-              match
-                Db.open_vault ~path:database
-                  ~embedding_config:(Embedding_config.of_config vault.config)
-              with
-              | Error (Db.Schema_mismatch message) -> Ok (`Exit (Output.Exit.code Usage_error, message))
-              | Error error -> Error (Db.show_error error)
-              | Ok conn ->
-                  Scaffold.with_conn_close conn (fun () ->
-                      match
-                        Scaffold.run_effect Indexer.pp_error
-                          (Indexer.index_vault conn ~vault ~force)
-                      with
-                      | Error _ as error -> error
-                      | Ok summary ->
-                          print_endline
-                            (Output.Json.to_string
-                               (Output.Json.Object
-                                  [
-                                    ("phase", String "structural");
-                                    ("summary", Scaffold.summary_json summary);
-                                  ]));
-                          if no_embed then Ok (`Code (Output.Exit.code Ok))
-                          else
-                            match Sys.getenv_opt "OPENROUTER_API_KEY" with
-                            | None | Some "" ->
-                                Output.Stderr.error
-                                  "OPENROUTER_API_KEY is required for embeddings; use --no-embed to skip";
-                                Ok (`Code (Output.Exit.code Usage_error))
-                            | Some key -> (
-                                match Scaffold.run_embedding_phase conn vault key with
-                                | Error _ as error -> error
-                                | Ok summary ->
-                                    print_endline
-                                      (Output.Json.to_string
-                                         (Output.Json.Object
-                                            [
-                                              ("phase", String "embedding");
-                                              ( "summary",
-                                                Scaffold.embedding_summary_json summary );
-                                            ]));
-                                    Ok (`Code (Output.Exit.code Ok)))))
-          |> (function
-          | Error message ->
-              Output.Stderr.error message;
-              if Scaffold.is_lock_error message then Output.Exit.code Usage_error
-              else Output.Exit.code Internal_error
-          | Ok (`Exit (code, message)) ->
-              Output.Stderr.error message;
-              code
-          | Ok (`Code code) -> code)
-  with exn ->
-    Output.Stderr.error ("internal error: " ^ Printexc.to_string exn);
-    Output.Exit.code Internal_error
+  Scaffold.with_vault vault_path global_vault (fun vault ->
+      let marker = Vault.marker_dir vault.Vault.root in
+      let database = Scaffold.db_path marker in
+      if not (Sys.file_exists database) then
+        Error
+          (`Exit
+            ( Output.Exit.code Usage_error,
+              "vault is not initialized at " ^ marker ^ "; run indago init first" ))
+      else
+        (match
+           Scaffold.with_lock_file (Filename.concat marker "lock") (fun () ->
+               match
+                 Db.open_vault ~path:database
+                   ~embedding_config:(Embedding_config.of_config vault.Vault.config)
+               with
+               | Error (Db.Schema_mismatch message) ->
+                   Ok (Error (`Exit (Output.Exit.code Usage_error, message)))
+               | Error error -> Ok (Error (`Error (Db.show_error error)))
+               | Ok conn ->
+                   Ok
+                     (Scaffold.with_conn_close conn (fun () ->
+                          run_structural_and_embed conn vault force no_embed)))
+         with
+        | Error message ->
+            if Scaffold.is_lock_error message then
+              Error (`Exit (Output.Exit.code Usage_error, message))
+            else Error (`Error message)
+        | Ok result -> result))
 
 let rebuild_vault vault_path global_vault no_embed =
-  try
-    match Vault.resolve (Scaffold.vault_selection vault_path global_vault) with
-    | Error message ->
-        Output.Stderr.error message;
-        Output.Exit.code Internal_error
-    | Ok vault ->
-        let marker = Vault.marker_dir vault.root in
+  if (not no_embed) && Option.is_none (Sys.getenv_opt "OPENROUTER_API_KEY") then (
+    Output.Stderr.error "OPENROUTER_API_KEY is required for rebuild embeddings; use --no-embed to skip";
+    Output.Exit.code Usage_error)
+  else
+    Scaffold.with_vault vault_path global_vault (fun vault ->
+        let marker = Vault.marker_dir vault.Vault.root in
         let database = Scaffold.db_path marker in
-        if (not no_embed) && Option.is_none (Sys.getenv_opt "OPENROUTER_API_KEY")
-        then (
-          Output.Stderr.error
-            "OPENROUTER_API_KEY is required for rebuild embeddings; use --no-embed to skip";
-          Output.Exit.code Usage_error)
-        else (
-          Scaffold.mkdir_p marker;
-          Scaffold.with_lock_file (Filename.concat marker "lock") (fun () ->
-              try
-                Scaffold.remove_database_artifacts database;
-                match
-                  Db.open_fresh ~path:database
-                    ~embedding_config:(Embedding_config.of_config vault.config)
-                with
-                | Error error -> Error (Db.show_error error)
-                | Ok conn ->
-                    Scaffold.with_conn_close conn (fun () ->
-                        match
-                          Scaffold.run_effect Indexer.pp_error
-                            (Indexer.index_vault conn ~vault ~force:true)
-                        with
-                        | Error _ as error -> error
-                        | Ok summary ->
-                            print_endline
-                              (Output.Json.to_string
-                                 (Output.Json.Object
-                                    [
-                                      ("phase", String "structural");
-                                      ("summary", Scaffold.summary_json summary);
-                                    ]));
-                            if no_embed then Ok (Output.Exit.code Ok)
-                            else
-                              match Sys.getenv_opt "OPENROUTER_API_KEY" with
-                              | None | Some "" ->
-                                  Ok (Output.Exit.code Usage_error)
-                              | Some key -> (
-                                  match Scaffold.run_embedding_phase conn vault key with
-                                  | Error _ as error -> error
-                                  | Ok summary ->
-                                      print_endline
-                                        (Output.Json.to_string
-                                           (Output.Json.Object
-                                              [
-                                                ("phase", String "embedding");
-                                                ( "summary",
-                                                  Scaffold.embedding_summary_json summary );
-                                              ]));
-                                      Ok (Output.Exit.code Ok)))
-              with exn -> Error (Printexc.to_string exn))
-          |> function
-          | Error message ->
-              Output.Stderr.error message;
-              if Scaffold.is_lock_error message then Output.Exit.code Usage_error
-              else Output.Exit.code Internal_error
-          | Ok code -> code)
-  with exn ->
-    Output.Stderr.error ("internal error: " ^ Printexc.to_string exn);
-    Output.Exit.code Internal_error
+        Scaffold.mkdir_p marker;
+        (match
+           Scaffold.with_lock_file (Filename.concat marker "lock") (fun () ->
+               Scaffold.remove_database_artifacts database;
+               match
+                 Db.open_fresh ~path:database
+                   ~embedding_config:(Embedding_config.of_config vault.Vault.config)
+               with
+               | Error error -> Ok (Error (`Error (Db.show_error error)))
+               | Ok conn ->
+                   Ok
+                     (Scaffold.with_conn_close conn (fun () ->
+                          run_structural_and_embed conn vault true no_embed)))
+         with
+        | Error message ->
+            if Scaffold.is_lock_error message then
+              Error (`Exit (Output.Exit.code Usage_error, message))
+            else Error (`Error message)
+        | Ok result -> result))
 
 let top =
   let doc = "Maximum number of search hits to return." in
@@ -435,92 +347,49 @@ let vsearch_vault vault_path global_vault top json pretty query =
   | Error message ->
       Output.Stderr.error message;
       Output.Exit.code Usage_error
-  | Ok () -> (
-      match Sys.getenv_opt "OPENROUTER_API_KEY" with
-      | None | Some "" ->
-          Output.Stderr.error "OPENROUTER_API_KEY is required for search embeddings";
-          Output.Exit.code Usage_error
-      | Some key -> (
-          match Vault.resolve (Scaffold.vault_selection vault_path global_vault) with
-          | Error message ->
-              Output.Stderr.error message;
-              Output.Exit.code Internal_error
-          | Ok vault -> (
-              match Scaffold.embed_query vault key query with
-              | Error message ->
-                  Output.Stderr.error message;
-                  Output.Exit.code Internal_error
-              | Ok query_vec -> (
-                  match Scaffold.open_vault_conn vault with
-                  | Error (`Exit (code, message)) ->
-                      Output.Stderr.error message;
-                      code
-                  | Error (`Error message) ->
-                      Output.Stderr.error message;
-                      Output.Exit.code Internal_error
-                  | Ok conn ->
-                      Scaffold.with_conn_close conn (fun () ->
-                          match
-                            Search.vector conn
-                              ~embedding_config:(Embedding_config.of_config vault.config)
-                              ~query_vec ~top_k:top
-                          with
-                          | Error error ->
-                              Output.Stderr.error (Search.show_error error);
-                              Output.Exit.code Internal_error
-                          | Ok vector ->
-                              Scaffold.output_ranked_hits conn
-                                ~backlinks_cap:vault.config.search_backlinks_cap
-                                ~json ~pretty vector)))))
+  | Ok () ->
+      Scaffold.with_embedded_conn vault_path global_vault query
+        (fun vault conn query_vec ->
+          match
+            Search.vector conn
+              ~embedding_config:(Embedding_config.of_config vault.Vault.config)
+              ~query_vec ~top_k:top
+          with
+          | Error error ->
+              Output.Stderr.error (Search.show_error error);
+              Ok (Output.Exit.code Internal_error)
+          | Ok vector ->
+              Ok
+                (Scaffold.output_ranked_hits conn
+                   ~backlinks_cap:vault.Vault.config.search_backlinks_cap
+                   ~json ~pretty vector))
 
 let query_vault vault_path global_vault top json pretty query =
   match Scaffold.validate_search_args query top with
   | Error message ->
       Output.Stderr.error message;
       Output.Exit.code Usage_error
-  | Ok () -> (
-      match Sys.getenv_opt "OPENROUTER_API_KEY" with
-      | None | Some "" ->
-          Output.Stderr.error "OPENROUTER_API_KEY is required for search embeddings";
-          Output.Exit.code Usage_error
-      | Some key -> (
-          match Vault.resolve (Scaffold.vault_selection vault_path global_vault) with
-          | Error message ->
-              Output.Stderr.error message;
-              Output.Exit.code Internal_error
-          | Ok vault -> (
-              match Scaffold.embed_query vault key query with
-              | Error message ->
-                  Output.Stderr.error message;
-                  Output.Exit.code Internal_error
-              | Ok query_vec -> (
-                  match Scaffold.open_vault_conn vault with
-                  | Error (`Exit (code, message)) ->
-                      Output.Stderr.error message;
-                      code
-                  | Error (`Error message) ->
-                      Output.Stderr.error message;
-                      Output.Exit.code Internal_error
-                  | Ok conn ->
-                      Scaffold.with_conn_close conn (fun () ->
-                          match Search.bm25 conn ~query ~top_k:top with
-                          | Error error ->
-                              Output.Stderr.error (Search.show_error error);
-                              Output.Exit.code Internal_error
-                          | Ok bm25 -> (
-                              match
-                                Search.vector conn
-                                  ~embedding_config:(Embedding_config.of_config vault.config)
-                                  ~query_vec ~top_k:top
-                              with
-                              | Error error ->
-                                  Output.Stderr.error (Search.show_error error);
-                                  Output.Exit.code Internal_error
-                              | Ok vector ->
-                                  let fused = Search.rrf ~bm25 ~vector ~top_k:top () in
-                                  Scaffold.output_ranked_hits conn
-                                    ~backlinks_cap:vault.config.search_backlinks_cap
-                                    ~json ~pretty fused))))))
+  | Ok () ->
+      Scaffold.with_embedded_conn vault_path global_vault query
+        (fun vault conn query_vec ->
+          let config = Embedding_config.of_config vault.Vault.config in
+          match Search.bm25 conn ~query ~top_k:top with
+          | Error error ->
+              Output.Stderr.error (Search.show_error error);
+              Ok (Output.Exit.code Internal_error)
+          | Ok bm25 -> (
+              match
+                Search.vector conn ~embedding_config:config ~query_vec ~top_k:top
+              with
+              | Error error ->
+                  Output.Stderr.error (Search.show_error error);
+                  Ok (Output.Exit.code Internal_error)
+              | Ok vector ->
+                  let fused = Search.rrf ~bm25 ~vector ~top_k:top () in
+                  Ok
+                    (Scaffold.output_ranked_hits conn
+                       ~backlinks_cap:vault.Vault.config.search_backlinks_cap
+                       ~json ~pretty fused)))
 
 let graph_result vault_path global_vault json pretty run rows_to_json =
   Scaffold.with_vault_conn vault_path global_vault (fun _ conn ->

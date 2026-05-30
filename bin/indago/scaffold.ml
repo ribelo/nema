@@ -141,6 +141,18 @@ let with_vault_conn vault_path global_vault f =
       | Error _ as error -> error
       | Ok conn -> with_conn_close conn (fun () -> f vault conn))
 
+let require_api_key () =
+  match Sys.getenv_opt "OPENROUTER_API_KEY" with
+  | None | Some "" ->
+      Error (Output.Exit.code Usage_error, "OPENROUTER_API_KEY is required for search embeddings")
+  | Some key -> Ok key
+
+let with_vault_and_key vault_path global_vault f =
+  with_vault vault_path global_vault (fun vault ->
+      match require_api_key () with
+      | Error (code, message) -> Error (`Exit (code, message))
+      | Ok key -> f vault key)
+
 let run_effect pp_error eff =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
@@ -167,6 +179,17 @@ let embed_query vault key query =
   let api_key = Eta_ai.api_key key in
   let embed client = Query_embed.embed ~http:client ~api_key vault.Vault.config query in
   run_effect_with_http Query_embed.pp_error embed
+
+let with_embedded_conn vault_path global_vault query f =
+  with_vault_and_key vault_path global_vault (fun vault key ->
+      match embed_query vault key query with
+      | Error message -> Error (`Error message)
+      | Ok query_vec -> (
+          match open_vault_conn vault with
+          | Error _ as error -> error
+          | Ok conn ->
+              with_conn_close conn (fun () ->
+                  f vault conn query_vec)))
 
 let run_embedding_phase conn vault key =
   let api_key = Eta_ai.api_key key in
