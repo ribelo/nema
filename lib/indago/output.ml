@@ -77,30 +77,69 @@ module Json = struct
 
   exception Parse_error of string
 
+  let add_utf8 buffer code =
+    if code <= 0x007F then
+      Buffer.add_char buffer (Char.chr code)
+    else if code <= 0x07FF then (
+      Buffer.add_char buffer (Char.chr (0xC0 lor (code lsr 6)));
+      Buffer.add_char buffer (Char.chr (0x80 lor (code land 0x3F))))
+    else if code <= 0xFFFF then (
+      Buffer.add_char buffer (Char.chr (0xE0 lor (code lsr 12)));
+      Buffer.add_char buffer (Char.chr (0x80 lor ((code lsr 6) land 0x3F)));
+      Buffer.add_char buffer (Char.chr (0x80 lor (code land 0x3F))))
+    else if code <= 0x10FFFF then (
+      Buffer.add_char buffer (Char.chr (0xF0 lor (code lsr 18)));
+      Buffer.add_char buffer (Char.chr (0x80 lor ((code lsr 12) land 0x3F)));
+      Buffer.add_char buffer (Char.chr (0x80 lor ((code lsr 6) land 0x3F)));
+      Buffer.add_char buffer (Char.chr (0x80 lor (code land 0x3F))))
+    else raise (Parse_error "invalid unicode code point")
+
   let unescape_string text =
     let buffer = Buffer.create (String.length text) in
     let rec loop index =
       if index >= String.length text then () else (
         match text.[index] with
         | '\\' when index + 1 < String.length text ->
-            let ch =
-              match text.[index + 1] with
-              | '"' -> '"'
-              | '\\' -> '\\'
-              | '/' -> '/'
-              | 'b' -> '\b'
-              | 'f' -> '\012'
-              | 'n' -> '\n'
-              | 'r' -> '\r'
-              | 't' -> '\t'
-              | 'u' ->
-                  if index + 6 <= String.length text then
-                    int_of_string ("0x" ^ String.sub text (index + 2) 4) |> Char.chr
-                  else raise (Parse_error "unicode escape missing digits")
-              | ch -> raise (Parse_error ("unsupported escape: \\" ^ String.make 1 ch))
-            in
-            Buffer.add_char buffer ch;
-            loop (index + 2)
+            (match text.[index + 1] with
+            | 'u' ->
+                if index + 6 > String.length text then
+                  raise (Parse_error "unicode escape missing digits")
+                else
+                  let code =
+                    int_of_string ("0x" ^ String.sub text (index + 2) 4)
+                  in
+                  if code land 0xFC00 = 0xDC00 then
+                    raise (Parse_error "unescaped surrogate")
+                  else if code land 0xFC00 = 0xD800 then
+                    if
+                      index + 12 <= String.length text
+                      && text.[index + 6] = '\\' && text.[index + 7] = 'u'
+                    then
+                      let lo =
+                        int_of_string ("0x" ^ String.sub text (index + 8) 4)
+                      in
+                      let cp = (code - 0xD800) * 0x400 + (lo - 0xDC00) + 0x10000 in
+                      add_utf8 buffer cp;
+                      loop (index + 12)
+                    else raise (Parse_error "incomplete surrogate pair")
+                  else (
+                    add_utf8 buffer code;
+                    loop (index + 2))
+            | ch ->
+                let esc =
+                  match ch with
+                  | '"' -> '"'
+                  | '\\' -> '\\'
+                  | '/' -> '/'
+                  | 'b' -> '\b'
+                  | 'f' -> '\012'
+                  | 'n' -> '\n'
+                  | 'r' -> '\r'
+                  | 't' -> '\t'
+                  | _ -> raise (Parse_error ("unsupported escape: \\" ^ String.make 1 ch))
+                in
+                Buffer.add_char buffer esc;
+                loop (index + 2))
         | ch ->
             Buffer.add_char buffer ch;
             loop (index + 1))
@@ -167,7 +206,8 @@ module Json = struct
       let start = !pos in
       if !pos < length && text.[!pos] = '-' then incr pos;
       while !pos < length && is_digit text.[!pos] do incr pos done;
-      if !pos < length && text.[!pos] = '.' then (
+      let has_fraction = !pos < length && text.[!pos] = '.' in
+      if has_fraction then (
         incr pos;
         while !pos < length && is_digit text.[!pos] do incr pos done);
       if !pos < length && (text.[!pos] = 'e' || text.[!pos] = 'E') then (
@@ -176,10 +216,11 @@ module Json = struct
         while !pos < length && is_digit text.[!pos] do incr pos done);
       let raw = String.sub text start (!pos - start) in
       match int_of_string_opt raw with
-      | Some n when String.contains raw '.' || String.contains raw 'e' || String.contains raw 'E' ->
-          Float (float_of_string raw)
-      | Some n -> Int n
-      | None -> String raw
+      | Some n when not has_fraction && not (String.contains raw 'e' || String.contains raw 'E') -> Int n
+      | _ -> (
+          match float_of_string_opt raw with
+          | Some f -> Float f
+          | None -> raise (Parse_error ("unexpected token: " ^ raw)))
     in
     let rec value () =
       skip_spaces ();
@@ -255,8 +296,14 @@ end
 
 module Stderr = struct
   let timestamp () =
-    let tm = Unix.gettimeofday () in
-    Printf.sprintf "%.3f" tm
+    let open Unix in
+    let tm = gettimeofday () in
+    let secs = floor tm in
+    let millis = int_of_float ((tm -. secs) *. 1000.) in
+    let time = gmtime secs in
+    Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
+      (time.tm_year + 1900) (time.tm_mon + 1) time.tm_mday
+      time.tm_hour time.tm_min time.tm_sec millis
 
   let emit level message =
     let record =
