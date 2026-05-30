@@ -772,46 +772,46 @@ let index_file_sync conn ~candidates ~vault_root ~path =
               collected.embeds
           in
           Db.Connection.transaction conn (fun conn ->
-              let ( let* ) = Result.bind in
-              let hash = Digest.string source |> Digest.to_hex in
               let result =
-              let* mtime_ms = file_mtime_ms path in
-              let* () = cleanup_note conn ~note_id in
-              let* () =
-                create_note conn ~id:note_id ~title ~relative
-                  ~filename:(Filename.basename path) ~hash ~mtime_ms
-                  ~aliases ~state:"indexed"
+                let ( let* ) = Result.bind in
+                let hash = Digest.string source |> Digest.to_hex in
+                let* mtime_ms = file_mtime_ms path in
+                let* () = cleanup_note conn ~note_id in
+                let* () =
+                  create_note conn ~id:note_id ~title ~relative
+                    ~filename:(Filename.basename path) ~hash ~mtime_ms
+                    ~aliases ~state:"indexed"
+                in
+                let* () = update_note_created conn ~id:note_id ~created in
+                let* () = update_note_json conn ~id:note_id ~frontmatter ~inline_fields in
+                let* () = create_sections_bulk conn ~note_id sections in
+                let* () = create_has_sections_bulk conn ~note_id sections in
+                let* () = create_parent_sections_bulk conn sections in
+                let* () = create_blocks_bulk conn ~note_id ~source collected.block_ids in
+                let* () = create_has_blocks_bulk conn ~note_id collected.block_ids in
+                let* () = create_tags_bulk conn ~note_id (uniq collected.tags) in
+                let* () = create_ghost_notes_bulk conn ghost_ids in
+                let* () = create_links_bulk conn ~note_id ~label:"LinksTo" link_targets in
+                let* () = create_links_bulk conn ~note_id ~label:"Embeds" embed_targets in
+                let* () =
+                  List.fold_left
+                    (fun r (link, target_note) ->
+                      let* () = r in
+                      let* () = create_section_link conn ~note_id ~target_note link in
+                      create_block_link conn ~note_id ~target_note link)
+                    (Ok ()) links_with_target
+                in
+                let* () =
+                  List.fold_left
+                    (fun r (link, target_note) ->
+                      let* () = r in
+                      let* () = create_section_link conn ~note_id ~target_note link in
+                      create_block_link conn ~note_id ~target_note link)
+                    (Ok ()) embeds_with_target
+                in
+                Ok ()
               in
-              let* () = update_note_created conn ~id:note_id ~created in
-              let* () = update_note_json conn ~id:note_id ~frontmatter ~inline_fields in
-              let* () = create_sections_bulk conn ~note_id sections in
-              let* () = create_has_sections_bulk conn ~note_id sections in
-              let* () = create_parent_sections_bulk conn sections in
-              let* () = create_blocks_bulk conn ~note_id ~source collected.block_ids in
-              let* () = create_has_blocks_bulk conn ~note_id collected.block_ids in
-              let* () = create_tags_bulk conn ~note_id (uniq collected.tags) in
-              let* () = create_ghost_notes_bulk conn ghost_ids in
-              let* () = create_links_bulk conn ~note_id ~label:"LinksTo" link_targets in
-              let* () = create_links_bulk conn ~note_id ~label:"Embeds" embed_targets in
-              let* () =
-                List.fold_left
-                  (fun r (link, target_note) ->
-                    let* () = r in
-                    let* () = create_section_link conn ~note_id ~target_note link in
-                    create_block_link conn ~note_id ~target_note link)
-                  (Ok ()) links_with_target
-              in
-              let* () =
-                List.fold_left
-                  (fun r (link, target_note) ->
-                    let* () = r in
-                    let* () = create_section_link conn ~note_id ~target_note link in
-                    create_block_link conn ~note_id ~target_note link)
-                  (Ok ()) embeds_with_target
-              in
-              Ok ()
-            in
-            Result.map_error to_ladybug_error result)
+              Result.map_error to_ladybug_error result)
           |> db "index file transaction")
 
 let index_file conn ~vault_root ~path =
