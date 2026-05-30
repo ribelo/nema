@@ -58,10 +58,7 @@ let split_top_level_commas text =
       | Some _, '\\' when index + 1 < len ->
           loop (index + 2) depth quote start acc
       | Some _, _ -> loop (index + 1) depth quote start acc
-      | None, ('\'' | '"') as state -> (
-          match state with
-          | None, q -> loop (index + 1) depth (Some q) start acc
-          | _ -> assert false)
+      | None, (('\'' | '"') as q) -> loop (index + 1) depth (Some q) start acc
       | None, ('(' | '[' | '{') -> loop (index + 1) (depth + 1) None start acc
       | None, (')' | ']' | '}') ->
           loop (index + 1) (max 0 (depth - 1)) None start acc
@@ -81,10 +78,7 @@ let top_level_keyword_after text start keywords =
       | Some q, ch when Char.equal q ch -> loop (index + 1) depth None
       | Some _, '\\' when index + 1 < len -> loop (index + 2) depth quote
       | Some _, _ -> loop (index + 1) depth quote
-      | None, ('\'' | '"') as state -> (
-          match state with
-          | None, q -> loop (index + 1) depth (Some q)
-          | _ -> assert false)
+      | None, (('\'' | '"') as q) -> loop (index + 1) depth (Some q)
       | None, ('(' | '[' | '{') -> loop (index + 1) (depth + 1) None
       | None, (')' | ']' | '}') -> loop (index + 1) (max 0 (depth - 1)) None
       | None, _ when depth = 0 -> (
@@ -108,6 +102,11 @@ let strip_alias item =
   | None -> item
 
 let return_columns cypher =
+  (* Fragile: parses the user's Cypher source string for RETURN and ORDER/BY/LIMIT/SKIP.
+     Does not handle WITH ... RETURN, UNION, RETURN *, CALL ... YIELD ... or other
+     Cypher shapes correctly.  The proper fix is to ask Eta_ladybug to expose the
+     result-column schema from the driver after query preparation, removing the need
+     for a client-side parser entirely. *)
   match find_keyword cypher "RETURN" with
   | None -> Error Missing_return
   | Some index ->
