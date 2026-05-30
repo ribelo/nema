@@ -742,117 +742,58 @@ let index_file_sync conn ~vault_root ~path =
 		          let inline_fields = inline_field_values collected.inline_fields in
 		          let sections = build_sections ~note_id ~source document.blocks in
 	          Db.Connection.transaction conn (fun conn ->
-	                  let hash = Digest.string source |> Digest.to_hex in
-	                  let mtime_ms = file_mtime_ms path in
-	                  let steps =
-	                    match mtime_ms with
-	                    | Error error -> [ (fun () -> Error error) ]
-	                    | Ok mtime_ms ->
-		                [
-		                  (fun () -> cleanup_note conn ~note_id);
-		                  (fun () ->
-		                    create_note conn ~id:note_id ~title ~relative
-		                      ~filename:(Filename.basename path) ~hash ~mtime_ms
-		                      ~aliases ~state:"indexed");
-		                  (fun () -> update_note_created conn ~id:note_id ~created);
-		                  (fun () ->
-		                    update_note_json conn ~id:note_id ~frontmatter
-		                      ~inline_fields);
-		                ]
-	                  in
-	                  let run_result =
-                    List.fold_left
-                      (fun result step ->
-                        match result with Error _ as error -> error | Ok () -> step ())
-	                      (Ok ()) steps
-	                  in
-	                  let run_result =
-	                    List.fold_left
-	                      (fun result section ->
-	                        match result with
-	                        | Error _ as error -> error
-	                        | Ok () -> create_section conn ~note_id section)
-	                      run_result sections
-	                  in
-	                  let run_result =
-	                    List.fold_left
-	                      (fun result section ->
-	                        match result with
-	                        | Error _ as error -> error
-	                        | Ok () -> create_has_section conn ~note_id ~section_id:section.section_id)
-	                      run_result sections
-	                  in
-	                  let run_result =
-	                    List.fold_left
-	                      (fun result section ->
-	                        match (result, section.parent_id) with
-	                        | Error _ as error, _ -> error
-	                        | Ok (), None -> Ok ()
-	                        | Ok (), Some parent_id ->
-	                            create_parent_section conn ~child_id:section.section_id
-	                              ~parent_id)
-	                      run_result sections
-	                  in
-	                  let run_result =
-	                    List.fold_left
-	                      (fun result block ->
-	                        match result with
-	                        | Error _ as error -> error
-	                        | Ok () -> create_block conn ~note_id ~source block)
-	                      run_result collected.block_ids
-	                  in
-	                  let run_result =
-	                    List.fold_left
-	                      (fun result (block_id, _) ->
-	                        match result with
-	                        | Error _ as error -> error
-	                        | Ok () ->
-	                            create_has_block conn ~note_id
-	                              ~block_id:(note_id ^ "^" ^ block_id))
-	                      run_result collected.block_ids
-	                  in
-	                  let run_result =
-	                    List.fold_left
-	                      (fun result tag ->
-                        match result with
-                        | Error _ as error -> error
-                        | Ok () -> create_tag conn ~note_id tag)
-                      run_result (uniq collected.tags)
-                  in
-                  let run_result =
-                    List.fold_left
-	                      (fun result link ->
-	                        match result with
-	                        | Error _ as error -> error
-	                        | Ok () -> (
-	                            match create_link conn ~note_id ~label:"LinksTo" link with
-	                            | Error _ as error -> error
-	                            | Ok () -> (
-	                                match create_section_link conn ~note_id link with
-	                                | Error _ as error -> error
-	                                | Ok () -> create_block_link conn ~note_id link))
-)
-	                      run_result collected.links
-	                  in
-	                  let run_result =
-                    List.fold_left
-                      (fun result link ->
-                        match result with
-                        | Error _ as error -> error
-                        | Ok () -> create_link conn ~note_id ~label:"Embeds" link)
-                      run_result collected.embeds
-                  in
-	                  match run_result with
-	                  | Ok () -> Ok ()
-	                  | Error (Db_error { operation; cause }) ->
-	                      Error
-	                        (Eta_ladybug.Invalid_value
-	                           (Format.asprintf "%s: %a" operation Eta_ladybug.pp_error
-	                              cause))
-	                  | Error error ->
-	                      Error
-	                        (Eta_ladybug.Invalid_value
-	                           (Format.asprintf "index file: %a" pp_error error)))
+              let ( let* ) = Result.bind in
+              let foreach xs f = List.fold_left (fun r x -> let* () = r in f x) (Ok ()) xs in
+              let hash = Digest.string source |> Digest.to_hex in
+              let run_result =
+                let* mtime_ms = file_mtime_ms path in
+                let* () = cleanup_note conn ~note_id in
+                let* () =
+                  create_note conn ~id:note_id ~title ~relative
+                    ~filename:(Filename.basename path) ~hash ~mtime_ms
+                    ~aliases ~state:"indexed"
+                in
+                let* () = update_note_created conn ~id:note_id ~created in
+                let* () = update_note_json conn ~id:note_id ~frontmatter ~inline_fields in
+                let* () = foreach sections (create_section conn ~note_id) in
+                let* () =
+                  foreach sections (fun s ->
+                      create_has_section conn ~note_id ~section_id:s.section_id)
+                in
+                let* () =
+                  foreach sections (fun s ->
+                      match s.parent_id with
+                      | None -> Ok ()
+                      | Some parent_id ->
+                          create_parent_section conn ~child_id:s.section_id
+                            ~parent_id)
+                in
+                let* () = foreach collected.block_ids (create_block conn ~note_id ~source) in
+                let* () =
+                  foreach collected.block_ids (fun (id, _) ->
+                      create_has_block conn ~note_id
+                        ~block_id:(note_id ^ "^" ^ id))
+                in
+                let* () = foreach (uniq collected.tags) (create_tag conn ~note_id) in
+                let* () =
+                  foreach collected.links (fun link ->
+                      let* () = create_link conn ~note_id ~label:"LinksTo" link in
+                      let* () = create_section_link conn ~note_id link in
+                      create_block_link conn ~note_id link)
+                in
+                let* () = foreach collected.embeds (create_link conn ~note_id ~label:"Embeds") in
+                Ok ()
+              in
+              Result.map_error
+                (function
+                  | Db_error { operation; cause } ->
+                      Eta_ladybug.Invalid_value
+                        (Format.asprintf "%s: %a" operation Eta_ladybug.pp_error
+                           cause)
+                  | error ->
+                      Eta_ladybug.Invalid_value
+                        (Format.asprintf "index file: %a" pp_error error))
+                run_result)
           |> db "index file transaction")
 
 let index_file conn ~vault_root ~path =
