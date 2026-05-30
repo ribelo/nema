@@ -1148,20 +1148,6 @@ let embed_pending conn provider ?(batch_size = 16) ?(concurrency = default_embed
                     run initial (batches batch_size pending))
              |> finally (result_sync (fun () -> create_vector_index conn)))
 
-let ai_error_to_string = function
-  | Eta_ai.Eta_http_error _ -> "http error"
-  | Provider_error { provider; status; code; message; _ } ->
-      Printf.sprintf "%s provider error%s%s: %s" provider
-        (match status with None -> "" | Some status -> " status " ^ string_of_int status)
-        (match code with None -> "" | Some code -> " code " ^ code)
-        message
-  | Decode_error { provider; message; _ } ->
-      Printf.sprintf "%s decode error: %s" provider message
-  | Invalid_tool { name; message } ->
-      Printf.sprintf "invalid tool %s: %s" name message
-  | Unsupported { provider; feature } ->
-      Printf.sprintf "%s does not support %s" provider feature
-
 let vectors_of_response (response : Eta_ai.embedding_response) =
   let vectors =
     response.Eta_ai.embeddings
@@ -1198,18 +1184,13 @@ let openrouter_embedding_provider client ~api_key ~model_id ~dimensions =
     embed =
       (fun payloads ->
         let request =
-          {
-            Eta_ai.embedding_model = model_id;
-            embedding_input = Embedding_texts payloads;
-            encoding_format = Some "float";
-            dimensions = Some dimensions;
-            user = None;
-          }
+          Embedding.request ~model:model_id ~dimensions
+            ~input:(Eta_ai.Embedding_texts payloads)
         in
         Eta_ai_openrouter.Embeddings.run_with_routing client ~api_key
           ~input_type:"search_document" request
         |> Eta.Effect.map_error (fun error ->
-               Embedding_error (ai_error_to_string error))
+               Embedding_error (Embedding.error_to_string error))
         |> Eta.Effect.timeout_as (Eta.Duration.seconds 120)
              ~on_timeout:
                (Embedding_error
