@@ -609,19 +609,32 @@ let create_section_link conn ~note_id ~target_note link =
             conn
             "MATCH (n:Note {id: $source}), (s:Section {id: $section_id}) MERGE (n)-[:LinksToSection]->(s)")
 
-let create_block_link conn ~note_id ~target_note link =
-  match link.Ast.block with
-  | None -> Ok ()
-  | Some block_id ->
-      exec "create LinksToBlock"
-        ~params:
-          [
-            Db.Param.string "source" note_id;
-            Db.Param.string "target_note" target_note;
-            Db.Param.string "block_id" block_id;
-          ]
-        conn
-        "MATCH (n:Note {id: $source}), (b:Block {note_id: $target_note, block_id: $block_id}) MERGE (n)-[:LinksToBlock]->(b)"
+let create_section_and_block_links conn ~note_id pairs =
+  let block_rows =
+    List.filter_map
+      (fun (link, target_note) ->
+        match link.Ast.block with
+        | None -> None
+        | Some block_id ->
+            Some
+              (Db.Value.String note_id, Db.Value.String target_note, Db.Value.String block_id))
+      pairs
+  in
+  let rows = List.map (fun (a, b, c) -> Db.Value.List [ a; b; c ]) block_rows in
+  let result =
+    match rows with
+    | [] -> Ok ()
+    | _ ->
+        exec "create LinksToBlock bulk"
+          ~params:[ Db.Param.list "rows" rows ]
+          conn
+          "UNWIND $rows AS r MATCH (n:Note {id: r[0]}), (b:Block {note_id: r[1], block_id: r[2]}) MERGE (n)-[:LinksToBlock]->(b)"
+  in
+  Result.bind result (fun () ->
+      List.fold_left
+        (fun r (link, target_note) ->
+          Result.bind r (fun () -> create_section_link conn ~note_id ~target_note link))
+        (Ok ()) pairs)
 
 let create_ghost_notes_bulk conn targets =
   let rows =
@@ -745,31 +758,24 @@ let index_file_sync conn ~candidates ~vault_root ~path =
           let collected = List.fold_left collect_block empty_collected document.blocks in
           let inline_fields = inline_field_values collected.inline_fields in
           let sections = build_sections ~note_id ~source document.blocks in
-          (* Resolve all link targets once, using hoisted candidate table *)
-          let candidate_ids =
-            List.map (fun (c : note_candidate) -> c.id) candidates in
-          let resolve link = resolve_one_link_target ~candidates link in
-          let link_targets = List.filter_map resolve collected.links in
-          let embed_targets = List.filter_map resolve collected.embeds in
-          let all_targets = link_targets @ embed_targets |> uniq in
-          (* Targets not in the Note table are ghosts we must create *)
-          let ghost_ids =
-            List.filter (fun id -> not (List.mem id candidate_ids)) all_targets in
-          let links_with_target =
-            List.filter_map
-              (fun link ->
-                match resolve link with
-                | Some target -> Some (link, target)
-                | None -> None)
-              collected.links
+          let resolve_pairs xs =
+            List.filter_map (fun link ->
+                Option.map (fun target -> (link, target))
+                  (resolve_one_link_target ~candidates link))
+              xs
           in
-          let embeds_with_target =
-            List.filter_map
-              (fun link ->
-                match resolve link with
-                | Some target -> Some (link, target)
-                | None -> None)
-              collected.embeds
+          let links_with_target = resolve_pairs collected.links in
+          let embeds_with_target = resolve_pairs collected.embeds in
+          let link_targets = List.map snd links_with_target in
+          let embed_targets = List.map snd embeds_with_target in
+          let all_targets = link_targets @ embed_targets |> uniq in
+          let candidate_table =
+            let t = Hashtbl.create (List.length candidates) in
+            List.iter (fun (c : note_candidate) -> Hashtbl.add t c.id ()) candidates;
+            t
+          in
+          let ghost_ids =
+            List.filter (fun id -> not (Hashtbl.mem candidate_table id)) all_targets
           in
           Db.Connection.transaction conn (fun conn ->
               let result =
@@ -793,22 +799,8 @@ let index_file_sync conn ~candidates ~vault_root ~path =
                 let* () = create_ghost_notes_bulk conn ghost_ids in
                 let* () = create_links_bulk conn ~note_id ~label:"LinksTo" link_targets in
                 let* () = create_links_bulk conn ~note_id ~label:"Embeds" embed_targets in
-                let* () =
-                  List.fold_left
-                    (fun r (link, target_note) ->
-                      let* () = r in
-                      let* () = create_section_link conn ~note_id ~target_note link in
-                      create_block_link conn ~note_id ~target_note link)
-                    (Ok ()) links_with_target
-                in
-                let* () =
-                  List.fold_left
-                    (fun r (link, target_note) ->
-                      let* () = r in
-                      let* () = create_section_link conn ~note_id ~target_note link in
-                      create_block_link conn ~note_id ~target_note link)
-                    (Ok ()) embeds_with_target
-                in
+                let* () = create_section_and_block_links conn ~note_id links_with_target in
+                let* () = create_section_and_block_links conn ~note_id embeds_with_target in
                 Ok ()
               in
               Result.map_error to_ladybug_error result)
