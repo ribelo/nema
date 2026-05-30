@@ -485,155 +485,120 @@ let online =
   Arg.(value & flag & info [ "online" ] ~doc)
 
 let doctor_vault vault_path global_vault strict online json pretty =
-  let key_record_and_present () =
+  let records = ref [] in
+  let has_critical = ref false in
+  let add ~id ~status ~severity ~message ~remediation =
+    if status = `Unhealthy && severity = `Critical then has_critical := true;
+    records :=
+      Scaffold.doctor_record ~id ~status ~severity ~message ~remediation
+      :: !records
+  in
+  let add_key_check () =
     match Sys.getenv_opt "OPENROUTER_API_KEY" with
     | Some value when value <> "" ->
-        (Scaffold.doctor_record ~id:"openrouter_key" ~status:`Healthy ~severity:`Info
-           ~message:"OPENROUTER_API_KEY is set" ~remediation:"", true)
+        add ~id:"openrouter_key" ~status:`Healthy ~severity:`Info
+          ~message:"OPENROUTER_API_KEY is set" ~remediation:"";
+        true
     | _ ->
-        (Scaffold.doctor_record ~id:"openrouter_key" ~status:`Unhealthy ~severity:`Warning
-           ~message:"OPENROUTER_API_KEY is not set"
-           ~remediation:
-             "set OPENROUTER_API_KEY before running embedding, vsearch, query, or rebuild",
-         false)
+        add ~id:"openrouter_key" ~status:`Unhealthy ~severity:`Warning
+          ~message:"OPENROUTER_API_KEY is not set"
+          ~remediation:
+            "set OPENROUTER_API_KEY before running embedding, vsearch, query, or rebuild";
+        false
   in
-  let rec record = Scaffold.doctor_record in
-  let (key_record, key_present), vault_records, online_records =
+  begin
     match Vault.resolve (Scaffold.vault_selection vault_path global_vault) with
     | Error message ->
-        (key_record_and_present (),
-         [ record ~id:"vault" ~status:`Unhealthy ~severity:`Critical ~message
-             ~remediation:"run from a vault, pass --vault PATH, or run indago init" ],
-         [])
+        add_key_check () |> ignore;
+        add ~id:"vault" ~status:`Unhealthy ~severity:`Critical ~message
+          ~remediation:"run from a vault, pass --vault PATH, or run indago init"
     | Ok vault ->
-        let vault_ok =
-          record ~id:"vault" ~status:`Healthy ~severity:`Info
-            ~message:("vault root: " ^ vault.root) ~remediation:"" in
+        add ~id:"vault" ~status:`Healthy ~severity:`Info
+          ~message:("vault root: " ^ vault.root) ~remediation:"";
         let config = Embedding_config.of_config vault.config in
-        let config_ok =
-          record ~id:"config" ~status:`Healthy ~severity:`Info
-            ~message:("embedding config hash: " ^ config.hash) ~remediation:"" in
+        add ~id:"config" ~status:`Healthy ~severity:`Info
+          ~message:("embedding config hash: " ^ config.hash) ~remediation:"";
         let database = Scaffold.db_path (Vault.marker_dir vault.root) in
         if not (Sys.file_exists database) then
-          (key_record_and_present (),
-           [ vault_ok; config_ok;
-             record ~id:"database" ~status:`Unhealthy ~severity:`Critical
-               ~message:("database is missing: " ^ database)
-               ~remediation:
-                 "run indago init, or indago rebuild for an initialized vault" ],
-           [])
+          let _key_present = add_key_check () in
+          add ~id:"database" ~status:`Unhealthy ~severity:`Critical
+            ~message:("database is missing: " ^ database)
+            ~remediation:
+              "run indago init, or indago rebuild for an initialized vault"
         else
           match Db.open_vault ~path:database ~embedding_config:config with
           | Error (Db.Schema_mismatch message) ->
-              (key_record_and_present (),
-               [ vault_ok; config_ok;
-                 record ~id:"schema" ~status:`Unhealthy ~severity:`Critical ~message
-                   ~remediation:"run indago rebuild" ],
-               [])
+              let _key_present = add_key_check () in
+              add ~id:"schema" ~status:`Unhealthy ~severity:`Critical ~message
+                ~remediation:"run indago rebuild"
           | Error error ->
-              (key_record_and_present (),
-               [ vault_ok; config_ok;
-                 record ~id:"database" ~status:`Unhealthy ~severity:`Critical
-                   ~message:(Db.show_error error)
-                   ~remediation:"inspect the database or rebuild" ],
-               [])
+              let _key_present = add_key_check () in
+              add ~id:"database" ~status:`Unhealthy ~severity:`Critical
+                ~message:(Db.show_error error)
+                ~remediation:"inspect the database or rebuild"
           | Ok conn ->
-              let (key_rec, kp), run_records =
-                Scaffold.with_conn_close conn (fun () ->
-                    let schema_ok =
-                      record ~id:"schema" ~status:`Healthy ~severity:`Info
-                        ~message:"schema is compatible" ~remediation:"" in
-                    let embed_config =
-                      match
-                        Search.check_embedding_config conn ~embedding_config:config
-                      with
-                      | Ok () ->
-                          record ~id:"embedding_config" ~status:`Healthy ~severity:`Info
-                            ~message:"indexed embedding config matches live config"
+              Scaffold.with_conn_close conn (fun () ->
+                  add ~id:"schema" ~status:`Healthy ~severity:`Info
+                    ~message:"schema is compatible" ~remediation:"";
+                  (match Search.check_embedding_config conn ~embedding_config:config with
+                  | Ok () ->
+                      add ~id:"embedding_config" ~status:`Healthy ~severity:`Info
+                        ~message:"indexed embedding config matches live config"
+                        ~remediation:""
+                  | Error error ->
+                      add ~id:"embedding_config" ~status:`Unhealthy
+                        ~severity:`Critical ~message:(Search.show_error error)
+                        ~remediation:"run indago rebuild");
+                  (match Scaffold.section_embedding_coverage conn config with
+                  | Ok (total, valid) ->
+                      if total = valid then
+                        add ~id:"embedding_coverage" ~status:`Healthy ~severity:`Info
+                          ~message:
+                            (Printf.sprintf
+                               "%d/%d sections have current embeddings" valid total)
+                          ~remediation:""
+                      else
+                        add ~id:"embedding_coverage" ~status:`Unhealthy
+                          ~severity:`Critical
+                          ~message:
+                            (Printf.sprintf
+                               "%d/%d sections have current embeddings" valid total)
+                          ~remediation:"run indago rebuild"
+                  | Error _ ->
+                      add ~id:"embedding_coverage" ~status:`Unhealthy
+                        ~severity:`Warning
+                        ~message:"could not inspect embedding coverage"
+                        ~remediation:"inspect database logs or rebuild");
+                  add ~id:"indexes" ~status:`Healthy ~severity:`Info
+                    ~message:
+                      "FTS is rebuilt after structural indexing; vector index is rebuilt after embeddings"
+                    ~remediation:"");
+              let key_present = add_key_check () in
+              if online then
+                if not key_present then
+                  add ~id:"openrouter_online" ~status:`Skipped ~severity:`Warning
+                    ~message:
+                      "online provider probe skipped because OPENROUTER_API_KEY is missing"
+                    ~remediation:
+                      "set OPENROUTER_API_KEY and rerun doctor --online"
+                else
+                  match Sys.getenv_opt "OPENROUTER_API_KEY" with
+                  | None | Some "" -> ()
+                  | Some key -> (
+                      match Scaffold.embed_query vault key "indago doctor" with
+                      | Ok _ ->
+                          add ~id:"openrouter_online" ~status:`Healthy ~severity:`Info
+                            ~message:"OpenRouter embedding probe succeeded"
                             ~remediation:""
-                      | Error error ->
-                          record ~id:"embedding_config" ~status:`Unhealthy
-                            ~severity:`Critical ~message:(Search.show_error error)
-                            ~remediation:"run indago rebuild"
-                    in
-                    let embed_coverage =
-                      match Scaffold.section_embedding_coverage conn config with
-                      | Ok (total, valid) ->
-                          if total = valid then
-                            record ~id:"embedding_coverage" ~status:`Healthy
-                              ~severity:`Info
-                              ~message:
-                                (Printf.sprintf
-                                   "%d/%d sections have current embeddings" valid
-                                   total)
-                              ~remediation:""
-                          else
-                            record ~id:"embedding_coverage" ~status:`Unhealthy
-                              ~severity:`Critical
-                              ~message:
-                                (Printf.sprintf
-                                   "%d/%d sections have current embeddings" valid
-                                   total)
-                              ~remediation:"run indago rebuild"
-                      | Error _ ->
-                          record ~id:"embedding_coverage" ~status:`Unhealthy
-                            ~severity:`Warning
-                            ~message:"could not inspect embedding coverage"
-                            ~remediation:"inspect database logs or rebuild"
-                    in
-                    let indexes =
-                      record ~id:"indexes" ~status:`Healthy ~severity:`Info
-                        ~message:
-                          "FTS is rebuilt after structural indexing; vector index is rebuilt after embeddings"
-                        ~remediation:"" in
-                    (key_record_and_present (),
-                     [ vault_ok; config_ok; schema_ok; embed_config;
-                       embed_coverage; indexes ]))
-              in
-              let online_records' =
-                if online then
-                  if not kp then
-                    [ record ~id:"openrouter_online" ~status:`Skipped ~severity:`Warning
-                        ~message:
-                          "online provider probe skipped because OPENROUTER_API_KEY is missing"
-                        ~remediation:
-                          "set OPENROUTER_API_KEY and rerun doctor --online" ]
-                  else
-                    match Sys.getenv_opt "OPENROUTER_API_KEY" with
-                    | None | Some "" -> []
-                    | Some key -> (
-                        match Scaffold.embed_query vault key "indago doctor" with
-                        | Ok _ ->
-                            [ record ~id:"openrouter_online" ~status:`Healthy
-                                ~severity:`Info
-                                ~message:"OpenRouter embedding probe succeeded"
-                                ~remediation:"" ]
-                        | Error message ->
-                            [ record ~id:"openrouter_online" ~status:`Unhealthy
-                                ~severity:`Warning ~message
-                                ~remediation:
-                                  "check OPENROUTER_API_KEY, model availability, and network" ])
-                else []
-              in
-              (key_rec, kp), run_records, online_records'
-  in
-  let records = key_record :: vault_records @ online_records in
-  let has_critical =
-    List.exists
-      (function
-        | Output.Json.Object fields -> (
-            match
-              (List.assoc_opt "status" fields, List.assoc_opt "severity" fields)
-            with
-            | Some (Output.Json.String "unhealthy"), Some (Output.Json.String "critical")
-              ->
-                true
-            | _ -> false)
-        | _ -> false)
-      records
-  in
-  List.iter (fun r -> Scaffold.print_json_record ~json ~pretty r) records;
-  if strict && has_critical then Output.Exit.code Internal_error
+                      | Error message ->
+                          add ~id:"openrouter_online" ~status:`Unhealthy
+                            ~severity:`Warning ~message
+                            ~remediation:
+                              "check OPENROUTER_API_KEY, model availability, and network")
+  end;
+  List.rev !records
+  |> List.iter (fun r -> Scaffold.print_json_record ~json ~pretty r);
+  if strict && !has_critical then Output.Exit.code Internal_error
   else Output.Exit.code Ok
 
 let index_cmd =
