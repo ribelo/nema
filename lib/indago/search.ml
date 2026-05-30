@@ -39,23 +39,10 @@ let db operation = function
   | Ok value -> Ok value
   | Error cause -> Error (Db_error { operation; cause })
 
-let quote_float value =
-  if Float.is_finite value then
-    let text = Printf.sprintf "%.17g" value in
-    if String.contains text '.' || String.contains text 'e' || String.contains text 'E'
-    then Ok text
-    else Ok (text ^ ".0")
-  else Error (Invalid_value "query vector contains non-finite float")
-
 let vector_literal vector =
-  let rec loop acc index =
-    if index = Array.length vector then Ok ("[" ^ String.concat ", " (List.rev acc) ^ "]")
-    else
-      match quote_float vector.(index) with
-      | Error _ as error -> error
-      | Ok item -> loop (item :: acc) (index + 1)
-  in
-  loop [] 0
+  match Db.vector_literal (Array.to_list vector) with
+  | Ok value -> Ok value
+  | Error message -> Error (Invalid_value message)
 
 let embedding_meta conn =
   let query =

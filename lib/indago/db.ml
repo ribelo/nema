@@ -207,6 +207,24 @@ let rec value_to_json = function
           ("rels", Output.Json.List (List.map (fun rel -> value_to_json (Value.Rel rel)) path.Value.rels));
         ]
 
+let quote_float value =
+  if Float.is_finite value then
+    let text = Printf.sprintf "%.17g" value in
+    if String.contains text '.' || String.contains text 'e' || String.contains text 'E'
+    then Ok text
+    else Ok (text ^ ".0")
+  else Error "vector contains non-finite float"
+
+let vector_literal values =
+  let rec loop acc = function
+    | [] -> Ok ("[" ^ String.concat ", " (List.rev acc) ^ "]")
+    | value :: rest -> (
+        match quote_float value with
+        | Ok text -> loop (text :: acc) rest
+        | Error _ as error -> error)
+  in
+  loop [] values
+
 let open_vault ~path ~embedding_config =
   match connect_database "open vault" path with
   | Error _ as error -> error

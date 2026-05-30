@@ -207,12 +207,6 @@ let inline_field_values fields =
   |> List.map (fun (key, value) -> (key, Output.Json.String value))
   |> fun fields -> Output.Json.to_string (Object fields)
 
-let cypher_string text =
-  "'" ^ String.concat "\\'" (String.split_on_char '\'' text) ^ "'"
-
-let cypher_string_list values =
-  "[" ^ String.concat ", " (List.map cypher_string values) ^ "]"
-
 let substring source start stop =
   String.sub source start (max 0 (stop - start))
 
@@ -343,12 +337,11 @@ let create_note conn ~id ~title ~relative ~filename ~hash ~mtime_ms ~aliases ~st
         Db.Param.string "filename" filename;
         Db.Param.string "content_hash" hash;
         Db.Param.int "mtime_ms" mtime_ms;
+        Db.Param.list "aliases" (List.map (fun a -> Db.Value.String a) aliases);
         Db.Param.string "state" state;
       ]
     conn
-    ("MERGE (n:Note {id: $id}) SET n.title = $title, n.relative_path = $relative_path, n.filename = $filename, n.content_hash = $content_hash, n.mtime_ms = $mtime_ms, n.aliases = "
-    ^ cypher_string_list aliases
-    ^ ", n.state = $state")
+    "MERGE (n:Note {id: $id}) SET n.title = $title, n.relative_path = $relative_path, n.filename = $filename, n.content_hash = $content_hash, n.mtime_ms = $mtime_ms, n.aliases = $aliases, n.state = $state"
 
 let update_note_created conn ~id ~created =
   match created with
@@ -383,31 +376,34 @@ let existing_section_hash conn section_id =
 
 let create_section conn ~note_id section =
   let content_hash = Digest.string section.text |> Digest.to_hex in
-  let embedding_reset =
-    match existing_section_hash conn section.section_id with
-    | Error _ as error -> error
-    | Ok (Some previous) when String.equal previous content_hash -> Ok ""
-    | Ok _ -> Ok ", s.embedding_model_id = '', s.embedding_config_hash = ''"
+  let base =
+    exec "create Section"
+      ~params:
+        [
+          Db.Param.string "id" section.section_id;
+          Db.Param.string "note_id" note_id;
+          Db.Param.int "level" (Int64.of_int section.level);
+          Db.Param.string "heading" section.heading;
+          Db.Param.string "heading_id" section.heading_id;
+          Db.Param.int "byte_start" (Int64.of_int section.byte_start);
+          Db.Param.int "byte_end" (Int64.of_int section.byte_end);
+          Db.Param.string "content_hash" content_hash;
+          Db.Param.string "text" section.text;
+        ]
+      conn
+      "MERGE (s:Section {id: $id}) SET s.note_id = $note_id, s.level = $level, s.heading = $heading, s.heading_id = $heading_id, s.byte_start = $byte_start, s.byte_end = $byte_end, s.content_hash = $content_hash, s.text = $text"
   in
-  match embedding_reset with
+  match base with
   | Error _ as error -> error
-  | Ok embedding_reset ->
-      exec "create Section"
-        ~params:
-          [
-            Db.Param.string "id" section.section_id;
-            Db.Param.string "note_id" note_id;
-            Db.Param.int "level" (Int64.of_int section.level);
-            Db.Param.string "heading" section.heading;
-            Db.Param.string "heading_id" section.heading_id;
-            Db.Param.int "byte_start" (Int64.of_int section.byte_start);
-            Db.Param.int "byte_end" (Int64.of_int section.byte_end);
-            Db.Param.string "content_hash" content_hash;
-            Db.Param.string "text" section.text;
-          ]
-        conn
-        ("MERGE (s:Section {id: $id}) SET s.note_id = $note_id, s.level = $level, s.heading = $heading, s.heading_id = $heading_id, s.byte_start = $byte_start, s.byte_end = $byte_end, s.content_hash = $content_hash, s.text = $text"
-        ^ embedding_reset)
+  | Ok () -> (
+      match existing_section_hash conn section.section_id with
+      | Error _ as error -> error
+      | Ok (Some previous) when String.equal previous content_hash -> Ok ()
+      | Ok _ ->
+          exec "reset Section embedding"
+            ~params:[ Db.Param.string "id" section.section_id ]
+            conn
+            "MATCH (s:Section {id: $id}) SET s.embedding_model_id = '', s.embedding_config_hash = ''")
 
 let create_has_section conn ~note_id ~section_id =
   exec "create HasSection"
@@ -996,26 +992,6 @@ let batches size items =
   in
   loop [] items
 
-let vector_literal vector =
-  let item value =
-    if Float.is_finite value then
-      let text = Printf.sprintf "%.17g" value in
-      if
-        String.contains text '.' || String.contains text 'e'
-        || String.contains text 'E'
-      then Ok text
-      else Ok (text ^ ".0")
-    else Error (Embedding_error "embedding vector contains non-finite float")
-  in
-  let rec loop acc = function
-    | [] -> Ok ("[" ^ String.concat ", " (List.rev acc) ^ "]")
-    | value :: rest -> (
-        match item value with
-        | Ok value -> loop (value :: acc) rest
-        | Error _ as error -> error)
-  in
-  loop [] vector
-
 let update_embedding conn provider section vector =
   if List.length vector <> provider.dimensions then
     Error
@@ -1024,19 +1000,16 @@ let update_embedding conn provider section vector =
             "embedding dimension mismatch for %s: got %d, expected %d"
             section.section_id (List.length vector) provider.dimensions))
   else
-    match vector_literal vector with
-    | Error _ as error -> error
-    | Ok embedding ->
-	    exec "update Section embedding"
-	      ~params:
-	        [
-	          Db.Param.string "id" section.section_id;
-	          Db.Param.string "model_id" provider.model_id;
-	          Db.Param.string "config_hash" provider.config_hash;
-	        ]
-	      conn
-	      ("MATCH (s:Section {id: $id}) SET s.embedding = " ^ embedding
-	     ^ ", s.embedding_model_id = $model_id, s.embedding_config_hash = $config_hash")
+    exec "update Section embedding"
+      ~params:
+        [
+          Db.Param.string "id" section.section_id;
+          Db.Param.list "embedding" (List.map (fun v -> Db.Value.Float v) vector);
+          Db.Param.string "model_id" provider.model_id;
+          Db.Param.string "config_hash" provider.config_hash;
+        ]
+      conn
+      "MATCH (s:Section {id: $id}) SET s.embedding = $embedding, s.embedding_model_id = $model_id, s.embedding_config_hash = $config_hash"
 
 let apply_embeddings conn provider sections vectors =
   let rec loop summary sections vectors =

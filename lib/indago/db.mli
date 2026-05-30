@@ -33,5 +33,8 @@ val open_fresh :
 
 val value_to_json : Value.t -> Output.Json.t
 
+val quote_float : float -> (string, string) result
+val vector_literal : float list -> (string, string) result
+
 val open_vault :
   path:string -> embedding_config:Embedding_config.t -> (Connection.t, error) result
