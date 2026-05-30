@@ -58,6 +58,11 @@ let yaml_string text =
     (function
       | '\\' -> Buffer.add_string buffer "\\\\"
       | '"' -> Buffer.add_string buffer "\\\""
+      | '\n' -> Buffer.add_string buffer "\\n"
+      | '\r' -> Buffer.add_string buffer "\\r"
+      | '\t' -> Buffer.add_string buffer "\\t"
+      | ch when Char.code ch < 0x20 ->
+          Buffer.add_string buffer (Printf.sprintf "\\u%04x" (Char.code ch))
       | ch -> Buffer.add_char buffer ch)
     text;
   Buffer.add_char buffer '"';
@@ -147,7 +152,7 @@ let rec of_json = function
   | Output.Json.Null -> Null
   | Output.Json.Bool value -> Bool value
   | Output.Json.Int value -> Number (Int.to_string value)
-  | Output.Json.Float value -> Number (Printf.sprintf "%.17g" value)
+  | Output.Json.Float value -> Number (Printf.sprintf "%.14g" value)
   | Output.Json.String value -> String value
   | Output.Json.List values -> List (List.map of_json values)
   | Output.Json.Object fields ->
@@ -192,11 +197,14 @@ let yaml_field (key, value) =
 let render_frontmatter fields =
   "---\n" ^ String.concat "\n" (List.map yaml_field fields) ^ "\n---\n"
 
-let rec merge_fields base updates =
-  let remove key fields = List.filter (fun (existing, _) -> existing <> key) fields in
-  match updates with
-  | [] -> base
-  | (key, value) :: rest -> merge_fields (remove key base @ [ (key, value) ]) rest
+let merge_fields base updates =
+  List.fold_left
+    (fun acc (key, value) ->
+      let filtered =
+        List.filter (fun (existing, _) -> existing <> key) acc
+      in
+      filtered @ [ (key, value) ])
+    base updates
 
 let parse_frontmatter_flag text =
   match String.index_opt text '=' with
