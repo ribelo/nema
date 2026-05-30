@@ -146,6 +146,11 @@ let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
               match vector_literal query_vec with
               | Error _ as error -> error
               | Ok literal ->
+                  (* DuckDB's hnsw extension requires a literal vector argument in
+                     CALL QUERY_VECTOR_INDEX; it does not support $param placeholders.
+                     This is the one remaining string-concatenated Cypher in Indago.
+                     If LadybugDB ever supports parameterized proc-call arguments,
+                     switch to Db.Param.list here. *)
                   let cypher =
                     "CALL QUERY_VECTOR_INDEX('Section', 'hnsw_section_embedding', "
                     ^ literal
