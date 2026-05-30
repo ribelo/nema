@@ -19,3 +19,4 @@ module Indexer = Indexer
 module Query_embed = Query_embed
 module Search = Search
 module Graph_query = Graph_query
+module Cypher = Cypher

@@ -156,29 +156,29 @@ let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
           match check_embedding_config conn ~embedding_config with
           | Error _ as error -> error
           | Ok () -> (
-          match vector_literal query_vec with
-          | Error _ as error -> error
-          | Ok literal ->
-              let cypher =
-	                "CALL QUERY_VECTOR_INDEX('Section', 'hnsw_section_embedding', "
-                ^ literal
-                ^ ", $top_k) RETURN node.id, distance"
-              in
-              let vector_result =
-                Db.Connection.query conn
-                  (Db.Query.raw ~cypher
-                     ~params:[ Db.Param.int "top_k" (Int64.of_int top_k) ]
-                     ~decode:
-                       Db.Decode.(tuple2 (string "node.id") (float "distance"))
-                     ())
-                |> db "query Section vector index"
-              in
-              match vector_result with
-              | Error (Db_error { cause = Eta_ladybug.Driver_error { message; _ }; _ })
-                when contains_substring message "hnsw_section_embedding" ->
-                  Error (Schema_error "query Section vector index failed; expected indexes from inv-i7bj")
+              match vector_literal query_vec with
               | Error _ as error -> error
-              | Ok rows -> Ok (List.sort (fun (_, left) (_, right) -> Float.compare left right) rows)
+              | Ok literal ->
+                  let cypher =
+                    "CALL QUERY_VECTOR_INDEX('Section', 'hnsw_section_embedding', "
+                    ^ literal
+                    ^ ", $top_k) RETURN node.id, distance"
+                  in
+                  let vector_result =
+                    Db.Connection.query conn
+                      (Db.Query.raw ~cypher
+                         ~params:[ Db.Param.int "top_k" (Int64.of_int top_k) ]
+                         ~decode:
+                           Db.Decode.(tuple2 (string "node.id") (float "distance"))
+                         ())
+                    |> db "query Section vector index"
+                  in
+                  match vector_result with
+                  | Error (Db_error { cause = Eta_ladybug.Driver_error { message; _ }; _ })
+                    when contains_substring message "hnsw_section_embedding" ->
+                      Error (Schema_error "query Section vector index failed; expected indexes from inv-i7bj")
+                  | Error _ as error -> error
+                  | Ok rows -> Ok (List.sort (fun (_, left) (_, right) -> Float.compare left right) rows))
 
 let rrf ~bm25 ~vector ~top_k ?(k = 60) () =
   if top_k <= 0 then []

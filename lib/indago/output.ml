@@ -34,7 +34,11 @@ module Json = struct
     | Bool true -> "true"
     | Bool false -> "false"
     | Int value -> Int.to_string value
-    | Float value -> Float.to_string value
+    | Float value ->
+        let text = Printf.sprintf "%.17g" value in
+        if String.contains text '.' || String.contains text 'e' || String.contains text 'E'
+        then text
+        else text ^ ".0"
     | String value -> quote value
     | List items -> "[" ^ (items |> List.map compact |> String.concat ",") ^ "]"
     | Object fields ->

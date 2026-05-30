@@ -31,5 +31,7 @@ val ensure_extensions : Connection.t -> Extension.official list -> (unit, error)
 val open_fresh :
   path:string -> embedding_config:Embedding_config.t -> (Connection.t, error) result
 
+val value_to_json : Value.t -> Output.Json.t
+
 val open_vault :
   path:string -> embedding_config:Embedding_config.t -> (Connection.t, error) result

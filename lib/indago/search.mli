@@ -15,6 +15,7 @@ type hit = {
   heading_breadcrumb : string;
   byte_start : int;
   byte_end : int;
+  backlinks : (string * string) list;
 }
 
 val pp_error : Format.formatter -> error -> unit
@@ -36,4 +37,8 @@ val rrf :
   ?k:int ->
   unit ->
   (string * float) list
-val hydrate_hit : Db.Connection.t -> section_id:string -> (hit option, error) result
+val hydrate_hit :
+  Db.Connection.t ->
+  backlinks_cap:int ->
+  section_id:string ->
+  (hit option, error) result

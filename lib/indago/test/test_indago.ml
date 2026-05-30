@@ -463,14 +463,14 @@ let test_output_json_compact_and_pretty () =
       [
         ("kind", String "paragraph");
         ("text", String "line\nquote \"ok\"");
-        ("items", List [ Bool true; Null; Int 3 ]);
+        ("items", List [ Bool true; Null; Int 3; Float 1.0 ]);
       ]
   in
   Alcotest.(check string) "compact"
-    "{\"kind\":\"paragraph\",\"text\":\"line\\nquote \\\"ok\\\"\",\"items\":[true,null,3]}"
+    "{\"kind\":\"paragraph\",\"text\":\"line\\nquote \\\"ok\\\"\",\"items\":[true,null,3,1.0]}"
     (Output.Json.to_string json);
   Alcotest.(check string) "pretty"
-    "{\n  \"kind\": \"paragraph\",\n  \"text\": \"line\\nquote \\\"ok\\\"\",\n  \"items\": [\n    true,\n    null,\n    3\n  ]\n}"
+    "{\n  \"kind\": \"paragraph\",\n  \"text\": \"line\\nquote \\\"ok\\\"\",\n  \"items\": [\n    true,\n    null,\n    3,\n    1.0\n  ]\n}"
     (Output.Json.to_string ~pretty:true json)
 
 let test_output_mode_tty_and_forced_flags () =
@@ -672,6 +672,17 @@ let test_config_embedding_provider () =
         (string_contains_substring
            "embedding.provider must be \"openrouter\"" message)
 
+let test_config_search_backlinks_cap () =
+  let root = temp_dir "config-backlinks" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".indago");
+  write_file (Filename.concat vault ".indago/config.toml")
+    (String.concat "\n" [ "[search]"; "backlinks_cap = 2"; "" ]);
+  match Config.load ~vault_root:vault with
+  | Error message -> Alcotest.fail message
+  | Ok config ->
+      Alcotest.(check int) "backlinks cap" 2 config.search_backlinks_cap
+
 let test_embedding_config_hash () =
   let base = Embedding_config.of_config Config.default in
   let same = Embedding_config.of_config Config.default in
@@ -803,6 +814,153 @@ let test_note_template_substitution () =
                "Body Templated Note 2026-05-27 12:34 11111111-1111-4111-8111-111111111111"
                contents))
 
+let note_vault name =
+  let root = temp_dir name in
+  let vault_root = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault_root ".indago");
+  write_file (Filename.concat vault_root ".indago/config.toml")
+    (String.concat "\n" [ "[note]"; "default_folder = \"zettelkasten\""; "" ]);
+  match Vault.resolve (Explicit vault_root) with
+  | Error message -> Alcotest.fail message
+  | Ok vault -> vault
+
+let read_file path = In_channel.with_open_bin path In_channel.input_all
+
+let test_note_create_frontmatter_flags () =
+  let vault = note_vault "note-fm-flags" in
+  let now = local_time 2026 5 27 12 34 0 in
+  let fields =
+    [ "type=task"; "status=open"; "priority=1"; "tags=a,b,c"; "parent=[[202401150001]]" ]
+    |> List.map (fun flag ->
+           match Note.parse_frontmatter_flag flag with
+           | Ok field -> field
+           | Error message -> Alcotest.fail message)
+  in
+  match
+    Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111" ~vault
+      ~title:"Fix Parser" ~frontmatter:fields ~template:None ~edit:false ()
+  with
+  | Error message -> Alcotest.fail message
+  | Ok path ->
+      let contents = read_file path in
+      Alcotest.(check bool) "type" true
+        (string_contains_substring "type: task" contents);
+      Alcotest.(check bool) "priority" true
+        (string_contains_substring "priority: 1" contents);
+      Alcotest.(check bool) "list" true
+        (string_contains_substring "tags: [a, b, c]" contents);
+      Alcotest.(check bool) "wikilink string" true
+        (string_contains_substring "parent: \"[[202401150001]]\"" contents)
+
+let test_note_create_json_body () =
+  let vault = note_vault "note-json-new" in
+  let now = local_time 2026 5 27 12 34 0 in
+  let title, fields, body =
+    match
+      Note.parse_new_json
+        "{\"title\":\"Fix Parser\",\"frontmatter\":{\"type\":\"task\",\"priority\":1},\"body\":\"## Description\\nBody\\n\"}"
+    with
+    | Error message -> Alcotest.fail message
+    | Ok value -> value
+  in
+  match
+    Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111" ~vault
+      ~title ~frontmatter:fields ?body ~template:None ~edit:false ()
+  with
+  | Error message -> Alcotest.fail message
+  | Ok path ->
+      let contents = read_file path in
+      Alcotest.(check bool) "body replaced" true
+        (String.ends_with ~suffix:"## Description\nBody\n" contents);
+      Alcotest.(check bool) "json frontmatter" true
+        (string_contains_substring "priority: 1" contents)
+
+let test_note_update_and_show () =
+  let vault = note_vault "note-update-show" in
+  let now = local_time 2026 5 27 12 34 0 in
+  match
+    Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111" ~vault
+      ~title:"Fix Parser" ~frontmatter:[ ("status", String "open") ]
+      ~body:"Body bytes\n" ~template:None ~edit:false ()
+  with
+  | Error message -> Alcotest.fail message
+  | Ok path -> (
+      match
+        Note.update ~vault ~ref:"202605271234-fix-parser"
+          ~frontmatter:[ ("status", String "in_progress"); ("priority", Number "1") ]
+          ~body:None
+      with
+      | Error message -> Alcotest.fail message
+      | Ok updated ->
+          Alcotest.(check string) "resolved path" path updated;
+          let contents = read_file path in
+          Alcotest.(check bool) "body preserved" true
+            (String.ends_with ~suffix:"Body bytes\n" contents);
+          match Note.show ~vault ~ref:path with
+          | Error message -> Alcotest.fail message
+          | Ok record ->
+              Alcotest.(check string) "show path" path record.path;
+              Alcotest.(check string) "show body" "Body bytes\n" record.body;
+              Alcotest.(check bool) "show status" true
+                (List.mem ("status", Note.String "in_progress") record.frontmatter))
+
+let test_note_update_json_body_and_no_frontmatter () =
+  let vault = note_vault "note-update-json" in
+  let dir = Filename.concat vault.Vault.root "zettelkasten" in
+  mkdir_p dir;
+  let path = Filename.concat dir "plain.md" in
+  write_file path "Old body\n";
+  let frontmatter, body =
+    match
+      Note.parse_update_json
+        "{\"frontmatter\":{\"status\":\"done\"},\"body\":\"New body\\n\"}"
+    with
+    | Error message -> Alcotest.fail message
+    | Ok value -> value
+  in
+  match Note.update ~vault ~ref:"plain" ~frontmatter ~body with
+  | Error message -> Alcotest.fail message
+  | Ok updated ->
+      Alcotest.(check string) "updated path" path updated;
+      Alcotest.(check string) "updated contents"
+        "---\nstatus: \"done\"\n---\nNew body\n" (read_file path)
+
+let test_note_update_preserves_unrelated_frontmatter_lines () =
+  let vault = note_vault "note-update-preserve" in
+  let dir = Filename.concat vault.Vault.root "zettelkasten" in
+  mkdir_p dir;
+  let path = Filename.concat dir "raw.md" in
+  write_file path "---\nid: raw\ncustom: [one, two]\nstatus: open\n---\nBody\n";
+  match
+    Note.update ~vault ~ref:"raw"
+      ~frontmatter:[ ("status", Note.Bare "in_progress") ]
+      ~body:None
+  with
+  | Error message -> Alcotest.fail message
+  | Ok _ ->
+      Alcotest.(check string) "preserved contents"
+        "---\nid: raw\ncustom: [one, two]\nstatus: in_progress\n---\nBody\n"
+        (read_file path)
+
+let test_note_resolve_ambiguous_and_missing_mode () =
+  let vault = note_vault "note-errors" in
+  let left = Filename.concat vault.Vault.root "a" in
+  let right = Filename.concat vault.root "b" in
+  mkdir_p left;
+  mkdir_p right;
+  write_file (Filename.concat left "same.md") "A\n";
+  write_file (Filename.concat right "same.md") "B\n";
+  (match Note.resolve_ref ~vault ~ref:"same" with
+  | Ok _ -> Alcotest.fail "expected ambiguous ref"
+  | Error message ->
+      Alcotest.(check bool) "ambiguous" true
+        (string_contains_substring "ambiguous" message));
+  match Note.parse_update_json "{}" with
+  | Ok _ -> Alcotest.fail "expected missing update input"
+  | Error message ->
+      Alcotest.(check bool) "missing input" true
+        (string_contains_substring "requires" message)
+
 let () =
   Alcotest.run "indago"
     [
@@ -866,6 +1024,8 @@ let () =
             test_config_embedding_provider;
           Alcotest.test_case "embedding config hash" `Quick
             test_embedding_config_hash;
+          Alcotest.test_case "search backlinks cap config" `Quick
+            test_config_search_backlinks_cap;
           Alcotest.test_case "discovery and repo-root config" `Quick
             test_vault_discovery_and_repo_root_config;
           Alcotest.test_case "walker scope" `Quick test_vault_walker_scope;
@@ -877,5 +1037,16 @@ let () =
             test_note_create_default_and_collision;
           Alcotest.test_case "template substitution" `Quick
             test_note_template_substitution;
+          Alcotest.test_case "create frontmatter flags" `Quick
+            test_note_create_frontmatter_flags;
+          Alcotest.test_case "create json body" `Quick
+            test_note_create_json_body;
+          Alcotest.test_case "update and show" `Quick test_note_update_and_show;
+          Alcotest.test_case "update json body and no frontmatter" `Quick
+            test_note_update_json_body_and_no_frontmatter;
+          Alcotest.test_case "update preserves unrelated frontmatter" `Quick
+            test_note_update_preserves_unrelated_frontmatter_lines;
+          Alcotest.test_case "resolve errors and missing mode" `Quick
+            test_note_resolve_ambiguous_and_missing_mode;
         ] );
     ]

@@ -168,6 +168,45 @@ let check_meta path ~(embedding_config : Embedding_config.t) rows =
   | [] -> Error (schema_mismatch path "missing Meta row")
   | _ -> Error (schema_mismatch path "multiple Meta rows")
 
+let json_int64 value =
+  let min_int64 = Int64.of_int min_int in
+  let max_int64 = Int64.of_int max_int in
+  if Int64.compare value min_int64 >= 0 && Int64.compare value max_int64 <= 0
+  then Output.Json.Int (Int64.to_int value)
+  else Output.Json.String (Int64.to_string value)
+
+let rec value_to_json = function
+  | Value.Null -> Output.Json.Null
+  | Value.Bool value -> Output.Json.Bool value
+  | Value.Int value -> json_int64 value
+  | Value.Float value -> Output.Json.Float value
+  | Value.String value -> Output.Json.String value
+  | Value.List values -> Output.Json.List (List.map value_to_json values)
+  | Value.Map fields | Value.Struct fields ->
+      Output.Json.Object (List.map (fun (key, value) -> (key, value_to_json value)) fields)
+  | Value.Node node ->
+      Output.Json.Object
+        [
+          ("id", (match node.Value.id with None -> Output.Json.Null | Some id -> json_int64 id));
+          ("labels", Output.Json.List (List.map (fun label -> Output.Json.String label) node.Value.labels));
+          ("properties", Output.Json.Object (List.map (fun (key, value) -> (key, value_to_json value)) node.Value.properties));
+        ]
+  | Value.Rel rel ->
+      Output.Json.Object
+        [
+          ("id", (match rel.Value.id with None -> Output.Json.Null | Some id -> json_int64 id));
+          ("src", (match rel.Value.src with None -> Output.Json.Null | Some id -> json_int64 id));
+          ("dst", (match rel.Value.dst with None -> Output.Json.Null | Some id -> json_int64 id));
+          ("label", (match rel.Value.label with None -> Output.Json.Null | Some label -> Output.Json.String label));
+          ("properties", Output.Json.Object (List.map (fun (key, value) -> (key, value_to_json value)) rel.Value.properties));
+        ]
+  | Value.Path path ->
+      Output.Json.Object
+        [
+          ("nodes", Output.Json.List (List.map (fun node -> value_to_json (Value.Node node)) path.Value.nodes));
+          ("rels", Output.Json.List (List.map (fun rel -> value_to_json (Value.Rel rel)) path.Value.rels));
+        ]
+
 let open_vault ~path ~embedding_config =
   match connect_database "open vault" path with
   | Error _ as error -> error

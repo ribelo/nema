@@ -5,6 +5,7 @@ type t = {
   embedding_provider : string;
   embedding_model : string;
   embedding_dimensions : int;
+  search_backlinks_cap : int;
 }
 
 type partial = {
@@ -14,6 +15,7 @@ type partial = {
   embedding_provider : string option;
   embedding_model : string option;
   embedding_dimensions : int option;
+  search_backlinks_cap : int option;
 }
 
 let default : t =
@@ -24,6 +26,7 @@ let default : t =
     embedding_provider = "openrouter";
     embedding_model = "qwen/qwen3-embedding-4b";
     embedding_dimensions = 2560;
+    search_backlinks_cap = 5;
   }
 
 let empty_partial =
@@ -34,6 +37,7 @@ let empty_partial =
     embedding_provider = None;
     embedding_model = None;
     embedding_dimensions = None;
+    search_backlinks_cap = None;
   }
 
 let home () =
@@ -115,6 +119,12 @@ let set partial path value =
       expect_int path value
       |> Result.map (fun value ->
              { partial with embedding_dimensions = Some value })
+  | "search.backlinks_cap" ->
+      (match expect_int path value with
+      | Error _ as error -> error
+      | Ok value ->
+          if value < 0 then Error "search.backlinks_cap must be non-negative"
+          else Ok { partial with search_backlinks_cap = Some value })
   | _ -> Error ("unknown config key: " ^ path)
 
 let parse ?(source = "<string>") contents =
@@ -154,6 +164,9 @@ let load_file path =
            embedding_dimensions =
              Option.value partial.embedding_dimensions
                ~default:default.embedding_dimensions;
+           search_backlinks_cap =
+             Option.value partial.search_backlinks_cap
+               ~default:default.search_backlinks_cap;
          })
 
 let first_some override base =
@@ -170,6 +183,8 @@ let merge_partial base override =
     embedding_model = first_some override.embedding_model base.embedding_model;
     embedding_dimensions =
       first_some override.embedding_dimensions base.embedding_dimensions;
+    search_backlinks_cap =
+      first_some override.search_backlinks_cap base.search_backlinks_cap;
   }
 
 let apply_partial partial : t =
@@ -185,6 +200,9 @@ let apply_partial partial : t =
     embedding_dimensions =
       Option.value partial.embedding_dimensions
         ~default:default.embedding_dimensions;
+    search_backlinks_cap =
+      Option.value partial.search_backlinks_cap
+        ~default:default.search_backlinks_cap;
   }
 
 let load ~vault_root =

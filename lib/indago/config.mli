@@ -5,6 +5,7 @@ type t = {
   embedding_provider : string;
   embedding_model : string;
   embedding_dimensions : int;
+  search_backlinks_cap : int;
 }
 
 val default : t
