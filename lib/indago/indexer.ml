@@ -1002,13 +1002,13 @@ let truncate_payload section_id text =
          (String.length text - max_bytes));
     String.sub text 0 max_bytes)
 
+let rec take n acc = function
+  | [] -> (List.rev acc, [])
+  | rest when n = 0 -> (List.rev acc, rest)
+  | item :: rest -> take (n - 1) (item :: acc) rest
+
 let batches size items =
   if size <= 0 then invalid_arg "Indexer.embed_pending: batch_size must be positive";
-  let rec take n acc = function
-    | [] -> (List.rev acc, [])
-    | rest when n = 0 -> (List.rev acc, rest)
-    | item :: rest -> take (n - 1) (item :: acc) rest
-  in
   let rec loop acc = function
     | [] -> List.rev acc
     | items ->
@@ -1075,11 +1075,6 @@ let merge_embedding_summary left right =
 
 let default_embedding_concurrency = 4
 
-let rec take_window n acc = function
-  | [] -> (List.rev acc, [])
-  | rest when n = 0 -> (List.rev acc, rest)
-  | item :: rest -> take_window (n - 1) (item :: acc) rest
-
 let rec par_map f = function
   | [] -> Eta.Effect.pure []
   | x :: rest ->
@@ -1089,7 +1084,8 @@ let rec par_map f = function
 let result_sync f =
   Eta.Effect.sync f |> Eta.Effect.bind Eta.Effect.from_result
 
-let embed_pending conn provider ?(batch_size = 16) ?(concurrency = default_embedding_concurrency) () =
+let embed_pending conn provider ?(batch_size = 16) () =
+  let concurrency = default_embedding_concurrency in
   let open Eta.Effect in
   from_result (sections conn)
   |> bind (fun all_sections ->
@@ -1126,7 +1122,7 @@ let embed_pending conn provider ?(batch_size = 16) ?(concurrency = default_embed
              fetched
          in
          let rec run summary batches =
-           match take_window concurrency [] batches with
+           match take concurrency [] batches with
            | [], [] -> pure summary
            | window, rest ->
                par_map fetch window
