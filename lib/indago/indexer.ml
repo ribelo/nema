@@ -576,20 +576,6 @@ let resolve_from_candidates candidates target =
                  String.equal (lowercase candidate.title) (lowercase target))
           |> choose_candidate)
 
-let resolve_note_target conn raw_target =
-  let target = drop_markdown_extension raw_target in
-  if unsafe_wikilink_target target then (
-    Output.Stderr.warn
-      ("wikilink target resolves outside vault and was skipped: " ^ raw_target);
-    Ok None)
-  else
-    match query_note_candidates conn with
-  | Error _ as error -> error
-  | Ok candidates -> (
-      match resolve_from_candidates candidates target with
-      | None -> Ok (Some target)
-      | Some id -> Ok (Some id))
-
 let first_section_id conn ~target_note ~heading =
   let query =
     Db.Query.raw
