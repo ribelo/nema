@@ -91,6 +91,58 @@ let rec frontmatter_value_of_yaml = function
            (fun (key, value) -> (key, frontmatter_value_of_yaml value))
            fields)
 
+let rec to_json = function
+  | Null -> Output.Json.Null
+  | Bool value -> Output.Json.Bool value
+  | Number value -> (
+      match int_of_string_opt value with
+      | Some number -> Output.Json.Int number
+      | None -> (
+          match float_of_string_opt value with
+          | Some number -> Output.Json.Float number
+          | None -> Output.Json.String value))
+  | Bare value | String value -> Output.Json.String value
+  | List values -> Output.Json.List (List.map to_json values)
+  | Object fields ->
+      Output.Json.Object
+        (List.map (fun (key, value) -> (key, to_json value)) fields)
+
+let rec to_db_value = function
+  | Null -> Db.Value.Null
+  | Bool value -> Db.Value.Bool value
+  | Number value -> (
+      match Int64.of_string_opt value with
+      | Some value -> Db.Value.Int value
+      | None -> (
+          match float_of_string_opt value with
+          | Some value -> Db.Value.Float value
+          | None -> Db.Value.String value))
+  | Bare value | String value -> Db.Value.String value
+  | List values -> Db.Value.List (List.map to_db_value values)
+  | Object fields ->
+      Db.Value.Struct
+        (List.map (fun (key, value) -> (key, to_db_value value)) fields)
+
+let record_to_json (record : show) =
+  Output.Json.Object
+    [
+      ("path", Output.Json.String record.path);
+      ( "frontmatter",
+        Output.Json.Object
+          (List.map (fun (key, value) -> (key, to_json value)) record.frontmatter) );
+      ("body", Output.Json.String record.body);
+    ]
+
+let record_to_pretty (record : show) =
+  let frontmatter =
+    record.frontmatter
+    |> List.map (fun (key, value) ->
+           key ^ ": " ^ Output.Json.to_string (to_json value))
+    |> String.concat "\n"
+  in
+  if frontmatter = "" then record.body
+  else "frontmatter:\n" ^ frontmatter ^ "\n---\n" ^ record.body
+
 let rec render_value = function
   | Null -> "null"
   | Bool true -> "true"

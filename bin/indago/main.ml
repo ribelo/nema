@@ -186,8 +186,8 @@ let note_show vault_path global_vault json pretty ref =
                 ()
             in
             if json || mode = Output.Mode.Compact then
-              print_endline (Output.Json.to_string (Scaffold.note_record_json record))
-            else print_endline (Scaffold.note_pretty record);
+              print_endline (Output.Json.to_string (Note.record_to_json record))
+            else print_endline (Note.record_to_pretty record);
             Output.Exit.code Ok)
   with exn ->
     Output.Stderr.error ("internal error: " ^ Printexc.to_string exn);

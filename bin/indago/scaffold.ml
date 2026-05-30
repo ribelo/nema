@@ -274,58 +274,8 @@ let output_ranked_hits conn ~backlinks_cap ~json ~pretty ranked =
 let row_json row =
   Output.Json.Object (List.map (fun (key, value) -> (key, Db.value_to_json value)) row)
 
-let rec note_value_json = function
-  | Note.Null -> Output.Json.Null
-  | Note.Bool value -> Output.Json.Bool value
-  | Note.Number value -> (
-      match int_of_string_opt value with
-      | Some number -> Int number
-      | None -> (
-          match float_of_string_opt value with
-          | Some number -> Float number
-          | None -> String value))
-  | Note.Bare value | Note.String value -> String value
-  | Note.List values -> List (List.map note_value_json values)
-  | Note.Object fields ->
-      Object (List.map (fun (key, value) -> (key, note_value_json value)) fields)
-
-let note_record_json (record : Note.show) =
-  Output.Json.Object
-    [
-      ("path", String record.path);
-      ( "frontmatter",
-        Object
-          (List.map (fun (key, value) -> (key, note_value_json value)) record.frontmatter) );
-      ("body", String record.body);
-    ]
-
-let note_pretty (record : Note.show) =
-  let frontmatter =
-    record.frontmatter
-    |> List.map (fun (key, value) ->
-           key ^ ": " ^ Output.Json.to_string (note_value_json value))
-    |> String.concat "\n"
-  in
-  if frontmatter = "" then record.body
-  else "frontmatter:\n" ^ frontmatter ^ "\n---\n" ^ record.body
-
-let rec note_value_db_value = function
-  | Note.Null -> Db.Value.Null
-  | Note.Bool value -> Db.Value.Bool value
-  | Note.Number value -> (
-      match Int64.of_string_opt value with
-      | Some value -> Db.Value.Int value
-      | None -> (
-          match float_of_string_opt value with
-          | Some value -> Db.Value.Float value
-          | None -> Db.Value.String value))
-  | Note.Bare value | Note.String value -> Db.Value.String value
-  | Note.List values -> Db.Value.List (List.map note_value_db_value values)
-  | Note.Object fields ->
-      Db.Value.Struct (List.map (fun (key, value) -> (key, note_value_db_value value)) fields)
-
 let cypher_param_of_field (name, value) =
-  match note_value_db_value value with
+  match Note.to_db_value value with
   | Db.Value.Null -> Db.Param.null name
   | Db.Value.Bool value -> Db.Param.bool name value
   | Db.Value.Int value -> Db.Param.int name value

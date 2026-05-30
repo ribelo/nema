@@ -41,4 +41,9 @@ val update :
   body:string option ->
   (string, string) result
 
+val to_json : frontmatter_value -> Output.Json.t
+val to_db_value : frontmatter_value -> Db.Value.t
+val record_to_json : show -> Output.Json.t
+val record_to_pretty : show -> string
+
 val show : vault:Vault.t -> ref:string -> (show, string) result
