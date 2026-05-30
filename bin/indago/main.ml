@@ -41,7 +41,7 @@ let parse_file json pretty path =
             Output.Stderr.error (Format.asprintf "%a" Parse_error.pp error);
             Output.Exit.code Usage_error
         | Ok document ->
-            document |> Json_view.of_document |> Scaffold.render_json ~json ~pretty
+            document |> Json_view.of_document |> Cli_render.render_json ~json ~pretty
             |> print_endline;
             Output.Exit.code Ok)
   with exn ->
@@ -240,7 +240,7 @@ let run_structural_and_embed conn vault force no_embed =
       print_endline
         (Output.Json.to_string
            (Output.Json.Object
-              [ ("phase", String "structural"); ("summary", Scaffold.summary_json summary) ]));
+              [ ("phase", String "structural"); ("summary", Cli_render.summary_json summary) ]));
       if no_embed then Ok (Output.Exit.code Ok)
       else
         match Sys.getenv_opt "OPENROUTER_API_KEY" with
@@ -256,7 +256,7 @@ let run_structural_and_embed conn vault force no_embed =
                   (Output.Json.to_string
                      (Output.Json.Object
                         [ ("phase", String "embedding");
-                          ("summary", Scaffold.embedding_summary_json summary) ]));
+                          ("summary", Cli_render.embedding_summary_json summary) ]));
                 Ok (Output.Exit.code Ok))
 
 let index_vault vault_path global_vault force no_embed =
@@ -399,7 +399,7 @@ let graph_result vault_path global_vault json pretty run rows_to_json =
           Ok (Output.Exit.code Internal_error)
       | Ok rows ->
           List.iter
-            (fun row -> Scaffold.print_json_record ~json ~pretty (rows_to_json row))
+            (fun row -> Cli_render.print_json_record ~json ~pretty (rows_to_json row))
             rows;
           Ok (Output.Exit.code Ok))
 
@@ -407,7 +407,7 @@ let graph_links vault_path global_vault json pretty note_id =
   graph_result vault_path global_vault json pretty
     (fun conn -> Graph_query.links conn ~note_id)
     (fun (target_note_id, edge_kind) ->
-      Scaffold.graph_record "link"
+      Cli_render.graph_record "link"
         [
           ("note_id", String note_id);
           ("target_note_id", String target_note_id);
@@ -418,7 +418,7 @@ let graph_backlinks vault_path global_vault json pretty note_id =
   graph_result vault_path global_vault json pretty
     (fun conn -> Graph_query.backlinks conn ~note_id)
     (fun (source_note_id, edge_kind) ->
-      Scaffold.graph_record "backlink"
+      Cli_render.graph_record "backlink"
         [
           ("note_id", String note_id);
           ("source_note_id", String source_note_id);
@@ -428,18 +428,18 @@ let graph_backlinks vault_path global_vault json pretty note_id =
 let graph_tagged vault_path global_vault json pretty tag =
   graph_result vault_path global_vault json pretty
     (fun conn -> Graph_query.tagged conn ~tag)
-    (fun note_id -> Scaffold.graph_record "tagged" [ ("note_id", String note_id); ("tag", String tag) ])
+    (fun note_id -> Cli_render.graph_record "tagged" [ ("note_id", String note_id); ("tag", String tag) ])
 
 let graph_orphans vault_path global_vault json pretty =
   graph_result vault_path global_vault json pretty
     (fun conn -> Graph_query.orphans conn ())
-    (fun note_id -> Scaffold.graph_record "orphan" [ ("note_id", String note_id) ])
+    (fun note_id -> Cli_render.graph_record "orphan" [ ("note_id", String note_id) ])
 
 let graph_neighborhood vault_path global_vault json pretty note_id depth =
   graph_result vault_path global_vault json pretty
     (fun conn -> Graph_query.neighborhood conn ~note_id ~depth)
     (fun (neighbor_note_id, distance) ->
-      Scaffold.graph_record "neighbor"
+      Cli_render.graph_record "neighbor"
         [
           ("note_id", String note_id);
           ("neighbor_note_id", String neighbor_note_id);
@@ -452,7 +452,7 @@ let cypher_vault vault_path global_vault json pretty params cypher =
       Output.Stderr.error (Cypher.show_error error);
       Output.Exit.code Usage_error
   | Ok (), Ok columns -> (
-      match Scaffold.parse_cypher_params params with
+      match Cli_render.parse_cypher_params params with
       | Error message ->
           Output.Stderr.error message;
           Output.Exit.code Usage_error
@@ -471,9 +471,9 @@ let cypher_vault vault_path global_vault json pretty params cypher =
                   in
                   if json || mode = Output.Mode.Compact then
                     List.iter
-                      (fun row -> print_endline (Output.Json.to_string (Scaffold.row_json row)))
+                      (fun row -> print_endline (Output.Json.to_string (Cli_render.row_json row)))
                       rows
-                  else Scaffold.print_cypher_table columns rows;
+                  else Cli_render.print_cypher_table columns rows;
                   Ok (Output.Exit.code Ok)))
 
 let strict =
@@ -490,7 +490,7 @@ let doctor_vault vault_path global_vault strict online json pretty =
   let add ~id ~status ~severity ~message ~remediation =
     if status = `Unhealthy && severity = `Critical then has_critical := true;
     records :=
-      Scaffold.doctor_record ~id ~status ~severity ~message ~remediation
+      Cli_render.doctor_record ~id ~status ~severity ~message ~remediation
       :: !records
   in
   let add_key_check () =
@@ -549,7 +549,7 @@ let doctor_vault vault_path global_vault strict online json pretty =
                       add ~id:"embedding_config" ~status:`Unhealthy
                         ~severity:`Critical ~message:(Search.show_error error)
                         ~remediation:"run indago rebuild");
-                  (match Scaffold.section_embedding_coverage conn config with
+                  (match Health.section_embedding_coverage conn config with
                   | Ok (total, valid) ->
                       if total = valid then
                         add ~id:"embedding_coverage" ~status:`Healthy ~severity:`Info
@@ -597,7 +597,7 @@ let doctor_vault vault_path global_vault strict online json pretty =
                               "check OPENROUTER_API_KEY, model availability, and network")
   end;
   List.rev !records
-  |> List.iter (fun r -> Scaffold.print_json_record ~json ~pretty r);
+  |> List.iter (fun r -> Cli_render.print_json_record ~json ~pretty r);
   if strict && !has_critical then Output.Exit.code Internal_error
   else Output.Exit.code Ok
 
