@@ -302,9 +302,12 @@ compatibility is unhealthy.
 
 inv-s7hq — `indago cypher QUERY [--param NAME=VALUE]…` runs an arbitrary
 read-only Cypher query against the active vault DB. Mutating keywords
-and procedure calls (CREATE, MERGE, DELETE, SET, REMOVE, DROP, COPY, CALL)
-are rejected at parse time with a usage error before any DB access;
-mutations exist only through markdown files on disk (`inv-fs9k`).
+(CREATE, MERGE, DELETE, SET, REMOVE, DROP, COPY) and mutating procedure
+calls (CALL followed by a procedure name starting with DROP_, CREATE_,
+ALTER_, TRUNCATE_, or DELETE_) are rejected at parse time with a usage
+error before any DB access; read-only procedures such as
+CALL QUERY_FTS_INDEX or CALL QUERY_VECTOR_INDEX are accepted.
+Mutations exist only through markdown files on disk (`inv-fs9k`).
 
 inv-s8ir — `indago cypher` does not acquire the vault lock (`inv-ibfn`) and
 is safe to run alongside `indago index`. The schema it queries is the

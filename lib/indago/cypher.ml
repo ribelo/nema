@@ -41,11 +41,61 @@ let find_keyword ?(start = 0) text keyword =
   in
   loop start
 
+let find_keyword ?(start = 0) text keyword =
+  let rec loop index =
+    if index >= String.length text then None
+    else
+      if keyword_at text index keyword then Some index
+      else loop (index + 1)
+  in
+  loop start
+
+let mutating_call_prefixes = [ "DROP_"; "CREATE_"; "ALTER_"; "TRUNCATE_"; "DELETE_" ]
+
+let find_mutating_call text =
+  let rec skip_ws index =
+    if
+      index < String.length text
+      && (text.[index] = ' ' || text.[index] = '\t' || text.[index] = '\n'
+         || text.[index] = '\r')
+    then skip_ws (index + 1)
+    else index
+  in
+  let rec read_name index =
+    if index < String.length text && is_word text.[index] then
+      read_name (index + 1)
+    else index
+  in
+  let rec loop index =
+    match find_keyword ~start:index text "CALL" with
+    | None -> None
+    | Some call_index ->
+        let after = call_index + 4 in
+        let proc_start = skip_ws after in
+        let proc_end = read_name proc_start in
+        if proc_end > proc_start then
+          let proc_name =
+            String.sub text proc_start (proc_end - proc_start)
+            |> String.uppercase_ascii
+          in
+          if
+            List.exists
+              (fun prefix -> String.starts_with ~prefix proc_name)
+              mutating_call_prefixes
+          then Some proc_name
+          else loop proc_end
+        else loop proc_end
+  in
+  loop 0
+
 let validate_read_only cypher =
-  let keywords = [ "CREATE"; "MERGE"; "DELETE"; "SET"; "REMOVE"; "DROP"; "COPY"; "CALL" ] in
+  let keywords = [ "CREATE"; "MERGE"; "DELETE"; "SET"; "REMOVE"; "DROP"; "COPY" ] in
   match List.find_opt (fun keyword -> find_keyword cypher keyword <> None) keywords with
-  | None -> Ok ()
   | Some keyword -> Error (Mutating_keyword keyword)
+  | None -> (
+      match find_mutating_call cypher with
+      | Some proc -> Error (Mutating_keyword ("CALL " ^ proc))
+      | None -> Ok ())
 
 let split_top_level_commas text =
   let len = String.length text in

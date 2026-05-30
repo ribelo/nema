@@ -728,13 +728,21 @@ let test_graph_query_helpers () =
     | Error error -> Alcotest.failf "unexpected mutation error: %a" Cypher.pp_error error
     | Ok () -> Alcotest.fail "mutating Cypher unexpectedly accepted");
     (match Cypher.validate_read_only "CALL DROP_FTS_INDEX('Section', 'fts_section_text')" with
-    | Error (Cypher.Mutating_keyword "CALL") -> ()
+    | Error (Cypher.Mutating_keyword "CALL DROP_FTS_INDEX") -> ()
     | Error error -> Alcotest.failf "unexpected mutation error: %a" Cypher.pp_error error
     | Ok () -> Alcotest.fail "CALL DROP_FTS_INDEX unexpectedly accepted");
     (match Cypher.validate_read_only "CALL CREATE_FTS_INDEX('Section', 'fts_section_text', ['text'])" with
-    | Error (Cypher.Mutating_keyword "CALL") -> ()
+    | Error (Cypher.Mutating_keyword "CALL CREATE_FTS_INDEX") -> ()
     | Error error -> Alcotest.failf "unexpected mutation error: %a" Cypher.pp_error error
     | Ok () -> Alcotest.fail "CALL CREATE_FTS_INDEX unexpectedly accepted");
+    (match
+       Cypher.validate_read_only
+         "CALL QUERY_FTS_INDEX('Section', 'fts_section_text', 'word') YIELD node, score RETURN node.id, score"
+     with
+    | Ok () -> ()
+    | Error error ->
+        Alcotest.failf "CALL QUERY_FTS_INDEX unexpectedly rejected: %a" Cypher.pp_error
+          error);
     Alcotest.(check (list string)) "cypher return columns"
       [ "id"; "title" ]
       (Cypher.return_columns
