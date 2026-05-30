@@ -181,6 +181,8 @@ let frontmatter_fields = function
         (Output.Json.Object
            (List.map (fun (key, value) -> (key, yaml_json value)) frontmatter.fields))
 
+(* Round-trips through JSON string serialization; see update_note_json comment. *)
+
 let yaml_string_list key fields =
   List.find_map
     (fun (name, value) ->
@@ -201,6 +203,7 @@ let yaml_string_list key fields =
     fields
   |> Option.value ~default:[]
 
+(* Round-trips through JSON string serialization; see update_note_json comment. *)
 let inline_field_values fields =
   fields
   |> List.rev
@@ -353,6 +356,12 @@ let update_note_created conn ~id ~created =
         "MATCH (n:Note {id: $id}) SET n.created = CAST($created, \"TIMESTAMP\")"
 
 let update_note_json conn ~id ~frontmatter ~inline_fields =
+  (* LadybugDB has no JSON Param variant, so frontmatter and inline_fields are
+     serialised to JSON strings and CAST in Cypher.  The double-serialization
+     (Output.Json.t -> string -> Param.string -> CAST AS JSON) is lossy for
+     strings that contain JSON-escape-worthy characters.  If LadybugDB adds a
+     Param.json variant or DuckDB accepts STRUCT/MAP as JSON, switch to
+     Param.struct_ / Param.map. *)
   exec "set Note JSON"
     ~params:
       [
