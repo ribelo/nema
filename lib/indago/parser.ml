@@ -621,10 +621,15 @@ and parse_callout ~references acc line rest =
       String.sub first (close + 1) (String.length first - close - 1) |> String.trim
     else ""
   in
-  let contents =
-    quoted |> List.tl |> List.map (fun line -> strip_quote line.text) |> String.concat "\n"
-  in
-  let end_offset = (List.rev quoted |> List.hd).end_offset in
+    let contents =
+      match quoted with
+      | _first :: rest ->
+          rest |> List.map (fun line -> strip_quote line.text) |> String.concat "\n"
+      | [] -> ""
+    in
+    let end_offset =
+      match List.rev quoted with last :: _ -> last.end_offset | [] -> start_offset
+    in
   let value =
     Ast.Callout
       { kind; title = parse_inlines ~references ~base:(line.start_offset + close + 3) title; contents }
@@ -634,7 +639,9 @@ and parse_callout ~references acc line rest =
 and parse_block_quote ~references acc line rest =
   let quoted, rest = collect_quoted line rest in
   let contents = quoted |> List.map (fun line -> strip_quote line.text) |> String.concat "\n" in
-  let end_offset = (List.rev quoted |> List.hd).end_offset in
+  let end_offset =
+    match List.rev quoted with last :: _ -> last.end_offset | [] -> start_offset
+  in
   parse_blocks ~references (block (pos line.start_offset end_offset) (Ast.Block_quote contents) :: acc) rest
 
 and parse_html_block ~references acc line rest =
@@ -672,7 +679,9 @@ and parse_html_block ~references acc line rest =
     |> List.map (fun line -> line_text_without_newline line.text)
     |> String.concat "\n"
   in
-  let end_offset = (List.rev html_lines |> List.hd).end_offset in
+  let end_offset =
+    match List.rev html_lines with last :: _ -> last.end_offset | [] -> line.start_offset
+  in
   parse_blocks ~references (block (pos line.start_offset end_offset) (Ast.Html_block contents) :: acc) rest
 
 and parse_footnote_or_paragraph ~references acc line rest =
@@ -700,7 +709,9 @@ and parse_indented_code ~references acc line rest =
     |> List.map (fun line -> Option.get (indented_code_line line))
     |> String.concat "\n"
   in
-  let end_offset = (List.rev code_lines |> List.hd).end_offset in
+  let end_offset =
+    match List.rev code_lines with last :: _ -> last.end_offset | [] -> line.end_offset
+  in
   parse_blocks ~references
     (block (pos line.start_offset end_offset) (Ast.Indented_code_block contents) :: acc)
     rest
@@ -791,7 +802,9 @@ and parse_paragraph ~references acc first rest =
     |> List.map (fun line -> line_text_without_newline line.text)
     |> String.concat "\n"
   in
-  let end_offset = (List.rev paragraph_lines |> List.hd).end_offset in
+  let end_offset =
+    match List.rev paragraph_lines with last :: _ -> last.end_offset | [] -> first.end_offset
+  in
   let inlines, block_id =
     parse_inlines ~references ~base:first.start_offset text |> extract_trailing_block_id
   in

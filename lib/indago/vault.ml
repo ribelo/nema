@@ -66,7 +66,7 @@ let resolve selection =
       | Ok config -> Ok { root; config })
 
 let excluded_dir name =
-  name = ".indago" || name = ".git" || name = ".obsidian" || name = "node_modules"
+  name = "node_modules"
   || (String.length name > 0 && name.[0] = '.')
 
 let markdown_file name =

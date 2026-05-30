@@ -9,6 +9,10 @@ module Json = struct
     | Object of (string * t) list
 
   let escape_string text =
+    (* Non-BMP characters (code points > U+FFFF) are passed through as raw UTF-8
+       bytes.  This is correct for the project's emit-back-what-you-read contract
+       (inv-p7go: source texts are UTF-8), but will produce technically invalid
+       JSON if the input contains surrogates or overlong sequences. *)
     let buffer = Buffer.create (String.length text + 2) in
     String.iter
       (function
@@ -251,7 +255,8 @@ end
 
 module Stderr = struct
   let timestamp () =
-    Unix.gettimeofday () |> Int.of_float |> Int.to_string
+    let tm = Unix.gettimeofday () in
+    Printf.sprintf "%.3f" tm
 
   let emit level message =
     let record =

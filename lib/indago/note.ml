@@ -299,6 +299,7 @@ let parse_update_json text =
   | Ok _ -> Error "JSON input must be an object"
 
 let uuid4 () =
+  let () = Random.self_init () in
   let hex = "0123456789abcdef" in
   let nibble () = hex.[Random.int 16] in
   let buffer = Buffer.create 36 in
