@@ -1042,7 +1042,7 @@ let update_embedding conn provider section vector =
       conn
       "MATCH (s:Section {id: $id}) SET s.embedding = $embedding, s.embedding_model_id = $model_id, s.embedding_config_hash = $config_hash"
 
-let apply_embeddings conn provider sections vectors =
+let apply_batch conn provider sections vectors =
   let rec loop summary sections vectors =
     match (sections, vectors) with
     | [], [] -> Ok summary
@@ -1059,17 +1059,9 @@ let apply_embeddings conn provider sections vectors =
             loop { summary with sections_failed = summary.sections_failed + 1 }
               sections vectors)
     | _ -> Error (Embedding_error "embedding provider returned wrong vector count")
-		           in
-		           ignore
-		             (exec "drop Section vector index" conn
-		                "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')");
-		           loop
-		             {
-      sections_scanned = 0;
-      sections_embedded = 0;
-      sections_skipped = 0;
-      sections_failed = 0;
-    }
+  in
+  loop
+    { sections_scanned = 0; sections_embedded = 0; sections_skipped = 0; sections_failed = 0 }
     sections vectors
 
 let drop_vector_index conn =
@@ -1087,77 +1079,74 @@ let merge_embedding_summary left right =
     sections_failed = left.sections_failed + right.sections_failed;
   }
 
-let embedding_concurrency = 4
+let default_embedding_concurrency = 4
 
-let rec take n acc = function
+let rec take_window n acc = function
   | [] -> (List.rev acc, [])
   | rest when n = 0 -> (List.rev acc, rest)
-  | item :: rest -> take (n - 1) (item :: acc) rest
+  | item :: rest -> take_window (n - 1) (item :: acc) rest
 
-let rec par_all = function
+let rec par_map f = function
   | [] -> Eta.Effect.pure []
-  | effect :: rest ->
-      Eta.Effect.par effect (par_all rest)
+  | x :: rest ->
+      Eta.Effect.par (f x) (par_map f rest)
       |> Eta.Effect.map (fun (value, values) -> value :: values)
 
 let result_sync f =
   Eta.Effect.sync f |> Eta.Effect.bind Eta.Effect.from_result
 
-let embed_pending conn provider ?(batch_size = 16) () =
+let embed_pending conn provider ?(batch_size = 16) ?(concurrency = default_embedding_concurrency) () =
   let open Eta.Effect in
   from_result (sections conn)
   |> bind (fun all_sections ->
          let pending, skipped =
            List.partition (needs_embedding provider) all_sections
          in
-	         let initial =
-	           {
-	             sections_scanned = List.length all_sections;
-	             sections_embedded = 0;
-	             sections_skipped = List.length skipped;
-	             sections_failed = 0;
-	           }
-	         in
-	         let fetch batch =
-	           let payloads =
-	             List.map
-	               (fun section -> truncate_payload section.section_id section.section_payload)
-	               batch
-	           in
-	           provider.embed payloads |> map (fun vectors -> (batch, vectors))
-	         in
-	         let apply fetched =
-	           let rec loop summary = function
-	             | [] -> pure summary
-	             | (batch, vectors) :: rest ->
-	                 result_sync (fun () ->
-	                     apply_embeddings conn provider batch vectors)
-	                 |> bind (fun batch_summary ->
-	                        loop (merge_embedding_summary summary batch_summary)
-	                          rest)
-	           in
-	           loop
-	             {
-	               sections_scanned = 0;
-	               sections_embedded = 0;
-	               sections_skipped = 0;
-	               sections_failed = 0;
-	             }
-	             fetched
-	           |> finally (result_sync (fun () -> create_vector_index conn))
-	         in
-	         let rec run summary batches =
-	           match take embedding_concurrency [] batches with
-	           | [], [] -> pure summary
-	           | window, rest ->
-	               par_all (List.map fetch window)
-	               |> bind apply
-	               |> bind (fun window_summary ->
-	                      run (merge_embedding_summary summary window_summary) rest)
-	         in
-	         match pending with
-	         | [] -> pure initial
-	         | _ -> run initial (batches batch_size pending))
+         let initial =
+           {
+             sections_scanned = List.length all_sections;
+             sections_embedded = 0;
+             sections_skipped = List.length skipped;
+             sections_failed = 0;
+           }
+         in
+         let fetch (batch : section list) =
+           let payloads =
+             List.map
+               (fun section -> truncate_payload section.section_id section.section_payload)
+               batch
+           in
+           provider.embed payloads |> map (fun vectors -> (batch, vectors))
+         in
+         let apply_window fetched =
+           let rec loop summary = function
+             | [] -> pure summary
+             | (batch, vectors) :: rest ->
+                 result_sync (fun () -> apply_batch conn provider batch vectors)
+                 |> bind (fun batch_summary ->
+                        loop (merge_embedding_summary summary batch_summary)
+                          rest)
+           in
+           loop
+             { sections_scanned = 0; sections_embedded = 0; sections_skipped = 0; sections_failed = 0 }
+             fetched
+         in
+         let rec run summary batches =
+           match take_window concurrency [] batches with
+           | [], [] -> pure summary
+           | window, rest ->
+               par_map fetch window
+               |> bind apply_window
+               |> bind (fun window_summary ->
+                      run (merge_embedding_summary summary window_summary) rest)
+         in
+         match pending with
+         | [] -> pure initial
+         | _ ->
+             result_sync (fun () -> drop_vector_index conn)
+             |> bind (fun () ->
+                    run initial (batches batch_size pending))
+             |> finally (result_sync (fun () -> create_vector_index conn)))
 
 let ai_error_to_string = function
   | Eta_ai.Eta_http_error _ -> "http error"
