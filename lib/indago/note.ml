@@ -143,19 +143,54 @@ let record_to_pretty (record : show) =
   if frontmatter = "" then record.body
   else "frontmatter:\n" ^ frontmatter ^ "\n---\n" ^ record.body
 
-let rec render_value = function
+let rec of_json = function
+  | Output.Json.Null -> Null
+  | Output.Json.Bool value -> Bool value
+  | Output.Json.Int value -> Number (Int.to_string value)
+  | Output.Json.Float value -> Number (Printf.sprintf "%.17g" value)
+  | Output.Json.String value -> String value
+  | Output.Json.List values -> List (List.map of_json values)
+  | Output.Json.Object fields ->
+      Object (List.map (fun (key, value) -> (key, of_json value)) fields)
+
+let rec yaml_at indent = function
   | Null -> "null"
   | Bool true -> "true"
   | Bool false -> "false"
-  | Number value -> value
-  | Bare value -> value
-  | String value -> yaml_string value
-  | List values -> "[" ^ (values |> List.map render_value |> String.concat ", ") ^ "]"
+  | Number v | Bare v -> v
+  | String v -> yaml_string v
+  | List [] -> "[]"
+  | List values ->
+      let pad = String.make indent ' ' in
+      String.concat "\n"
+        (List.map (fun v ->
+             match v with
+             | Null | Bool _ | Number _ | Bare _ | String _ ->
+                 pad ^ "- " ^ yaml_at 0 v
+             | _ ->
+                 pad ^ "-\n" ^ yaml_at (indent + 2) v)
+           values)
+  | Object [] -> "{}"
   | Object fields ->
-      let field (key, value) = yaml_string key ^ ": " ^ render_value value in
-      "{" ^ (fields |> List.map field |> String.concat ", ") ^ "}"
+      let pad = String.make indent ' ' in
+      String.concat "\n"
+        (List.map (fun (k, v) ->
+             match v with
+             | Null | Bool _ | Number _ | Bare _ | String _ ->
+                 pad ^ k ^ ": " ^ yaml_at 0 v
+             | _ ->
+                 pad ^ k ^ ":\n" ^ yaml_at (indent + 2) v)
+           fields)
 
-let render_field (key, value) = key ^ ": " ^ render_value value
+let yaml_field (key, value) =
+  match value with
+  | Null | Bool _ | Number _ | Bare _ | String _ ->
+      key ^ ": " ^ yaml_at 0 value
+  | _ ->
+      key ^ ":\n" ^ yaml_at 2 value
+
+let render_frontmatter fields =
+  "---\n" ^ String.concat "\n" (List.map yaml_field fields) ^ "\n---\n"
 
 let rec merge_fields base updates =
   let remove key fields = List.filter (fun (existing, _) -> existing <> key) fields in
@@ -199,197 +234,69 @@ let parse_frontmatter_flag text =
         in
         Ok (key, value)
 
-module Json_parser = struct
-  type token =
-    | Lbrace
-    | Rbrace
-    | Lbracket
-    | Rbracket
-    | Colon
-    | Comma
-    | T_string of string
-    | T_number of string
-    | True
-    | False
-    | T_null
-
-  exception Error of string
-
-  let is_space = function ' ' | '\n' | '\r' | '\t' -> true | _ -> false
-  let is_digit = function '0' .. '9' -> true | _ -> false
-
-  let decode_escape = function
-    | '"' -> '"'
-    | '\\' -> '\\'
-    | '/' -> '/'
-    | 'b' -> '\b'
-    | 'f' -> '\012'
-    | 'n' -> '\n'
-    | 'r' -> '\r'
-    | 't' -> '\t'
-    | ch -> raise (Error ("unsupported JSON escape: \\" ^ String.make 1 ch))
-
-  let string_at text index =
-    let buffer = Buffer.create 16 in
-    let rec loop index =
-      if index >= String.length text then raise (Error "unterminated JSON string")
-      else
-        match text.[index] with
-        | '"' -> (Buffer.contents buffer, index + 1)
-        | '\\' when index + 1 < String.length text ->
-            Buffer.add_char buffer (decode_escape text.[index + 1]);
-            loop (index + 2)
-        | '\\' -> raise (Error "unterminated JSON escape")
-        | ch ->
-            Buffer.add_char buffer ch;
-            loop (index + 1)
-    in
-    loop index
-
-  let number_at text index =
-    let rec loop index =
-      if index < String.length text then
-        match text.[index] with
-        | '0' .. '9' | '-' | '+' | '.' | 'e' | 'E' -> loop (index + 1)
-        | _ -> index
-      else index
-    in
-    let stop = loop index in
-    if stop = index then raise (Error "expected JSON number")
-    else (String.sub text index (stop - index), stop)
-
-  let literal text index literal token =
-    let len = String.length literal in
-    if index + len <= String.length text && String.sub text index len = literal
-    then (token, index + len)
-    else raise (Error ("expected " ^ literal))
-
-  let tokenize text =
-    let rec loop index acc =
-      if index >= String.length text then List.rev acc
-      else if is_space text.[index] then loop (index + 1) acc
-      else
-        match text.[index] with
-        | '{' -> loop (index + 1) (Lbrace :: acc)
-        | '}' -> loop (index + 1) (Rbrace :: acc)
-        | '[' -> loop (index + 1) (Lbracket :: acc)
-        | ']' -> loop (index + 1) (Rbracket :: acc)
-        | ':' -> loop (index + 1) (Colon :: acc)
-        | ',' -> loop (index + 1) (Comma :: acc)
-        | '"' ->
-            let value, index = string_at text (index + 1) in
-            loop index (T_string value :: acc)
-        | '-' | '0' .. '9' ->
-            let value, index = number_at text index in
-            loop index (T_number value :: acc)
-        | 't' ->
-            let token, index = literal text index "true" True in
-            loop index (token :: acc)
-        | 'f' ->
-            let token, index = literal text index "false" False in
-            loop index (token :: acc)
-        | 'n' ->
-            let token, index = literal text index "null" T_null in
-            loop index (token :: acc)
-        | ch -> raise (Error ("unexpected JSON character: " ^ String.make 1 ch))
-    in
-    loop 0 []
-
-  let rec value = function
-    | T_string value :: rest -> (String value, rest)
-    | T_number value :: rest -> (Number value, rest)
-    | True :: rest -> (Bool true, rest)
-    | False :: rest -> (Bool false, rest)
-    | T_null :: rest -> (Null, rest)
-    | Lbracket :: rest -> array [] rest
-    | Lbrace :: rest -> object_ [] rest
-    | _ -> raise (Error "expected JSON value")
-
-  and array acc = function
-    | Rbracket :: rest -> (List (List.rev acc), rest)
-    | tokens ->
-        let item, rest = value tokens in
-        (match rest with
-        | Comma :: rest -> array (item :: acc) rest
-        | Rbracket :: rest -> (List (List.rev (item :: acc)), rest)
-        | _ -> raise (Error "expected ',' or ']'"))
-
-  and object_ acc = function
-    | Rbrace :: rest -> (Object (List.rev acc), rest)
-    | T_string key :: Colon :: rest ->
-        let item, rest = value rest in
-        (match rest with
-        | Comma :: rest -> object_ ((key, item) :: acc) rest
-        | Rbrace :: rest -> (Object (List.rev ((key, item) :: acc)), rest)
-        | _ -> raise (Error "expected ',' or '}'"))
-    | _ -> raise (Error "expected JSON object field")
-
-  let parse text =
-    try
-      match value (tokenize text) with
-      | value, [] -> Ok value
-      | _ -> Error "trailing JSON input"
-    with Error message -> Error message
-end
-
-let object_field key fields = List.assoc_opt key fields
-
-let object_fields = function
-  | Object fields -> Ok fields
-  | _ -> Error "JSON input must be an object"
-
 let parse_new_json text =
-  match Json_parser.parse text with
+  match Output.Json.parse text with
   | Error _ as error -> error
-  | Ok value -> (
-      match object_fields value with
-      | Error _ as error -> error
-      | Ok fields -> (
-          match object_field "title" fields with
-          | Some (String title) ->
-              let frontmatter =
-                match object_field "frontmatter" fields with
-                | None -> Ok []
-                | Some (Object fields) -> Ok fields
-                | Some _ -> Error "frontmatter must be a JSON object"
-              in
-              let body =
-                match object_field "body" fields with
-                | None -> Ok None
-                | Some (String body) -> Ok (Some body)
-                | Some _ -> Error "body must be a string"
-              in
-              (match (frontmatter, body) with
-              | Ok frontmatter, Ok body -> Ok (title, frontmatter, body)
-              | Error _ as error, _ | _, (Error _ as error) -> error)
-          | Some _ -> Error "title must be a string"
-          | None -> Error "title is required"))
+  | Ok (Output.Json.Object fields) -> (
+      let find_string key =
+        match List.assoc_opt key fields with
+        | Some (Output.Json.String s) -> Some s
+        | Some _ -> None
+        | None -> None
+      in
+      match find_string "title" with
+      | None ->
+          if List.mem_assoc "title" fields then Error "title must be a string"
+          else Error "title is required"
+      | Some title -> (
+          let frontmatter =
+            match List.assoc_opt "frontmatter" fields with
+            | None -> Ok []
+            | Some (Output.Json.Object fs) ->
+                Ok (List.map (fun (k, v) -> (k, of_json v)) fs)
+            | Some _ -> Error "frontmatter must be a JSON object"
+          in
+          let body =
+            match List.assoc_opt "body" fields with
+            | None -> Ok None
+            | Some (Output.Json.String b) -> Ok (Some b)
+            | Some _ -> Error "body must be a string"
+          in
+          match (frontmatter, body) with
+          | Ok frontmatter, Ok body -> Ok (title, frontmatter, body)
+          | Error _ as error, _ | _, (Error _ as error) -> error))
+  | Ok _ -> Error "JSON input must be an object"
 
 let parse_update_json text =
-  match Json_parser.parse text with
+  match Output.Json.parse text with
   | Error _ as error -> error
-  | Ok value -> (
-      match object_fields value with
-      | Error _ as error -> error
-      | Ok fields ->
-          if object_field "title" fields <> None then Error "title is not accepted by note update"
-          else
-            let frontmatter =
-              match object_field "frontmatter" fields with
-              | None -> Ok []
-              | Some (Object fields) -> Ok fields
-              | Some _ -> Error "frontmatter must be a JSON object"
-            in
-            let body =
-              match object_field "body" fields with
-              | None -> Ok None
-              | Some (String body) -> Ok (Some body)
-              | Some _ -> Error "body must be a string"
-            in
-            match (frontmatter, body) with
-            | Ok [], Ok None -> Error "note update requires frontmatter or body"
-            | Ok frontmatter, Ok body -> Ok (frontmatter, body)
-            | Error _ as error, _ | _, (Error _ as error) -> error)
+  | Ok (Output.Json.Object fields) ->
+      if List.mem_assoc "title" fields then Error "title is not accepted by note update"
+      else
+        let find_string key =
+          match List.assoc_opt key fields with
+          | Some (Output.Json.String s) -> Some s
+          | Some _ -> None
+          | None -> None
+        in
+        let frontmatter =
+          match List.assoc_opt "frontmatter" fields with
+          | None -> Ok []
+          | Some (Output.Json.Object fs) ->
+              Ok (List.map (fun (k, v) -> (k, of_json v)) fs)
+          | Some _ -> Error "frontmatter must be a JSON object"
+        in
+        let body =
+          match List.assoc_opt "body" fields with
+          | None -> Ok None
+          | Some (Output.Json.String b) -> Ok (Some b)
+          | Some _ -> Error "body must be a string"
+        in
+        match (frontmatter, body) with
+        | Ok [], Ok None -> Error "note update requires frontmatter or body"
+        | Ok frontmatter, Ok body -> Ok (frontmatter, body)
+        | Error _ as error, _ | _, (Error _ as error) -> error
+  | Ok _ -> Error "JSON input must be an object"
 
 let uuid4 () =
   let hex = "0123456789abcdef" in
@@ -478,9 +385,6 @@ let available_path dir base =
     if Sys.file_exists path then loop (suffix + 1) else path
   in
   loop 1
-
-let render_frontmatter fields =
-  "---\n" ^ (fields |> List.map render_field |> String.concat "\n") ^ "\n---\n"
 
 let render ~tm ~uuid ~title ?body ?(frontmatter = []) template =
   let id = timestamp tm in
@@ -611,46 +515,6 @@ let split_frontmatter source =
       loop [] rest
   | _ -> Ok (None, source)
 
-let parse_fields raw =
-  match Frontmatter.parse ~source:raw ~start_offset:0 ~raw with
-  | Error error -> Error (Format.asprintf "%a" Parse_error.pp error)
-  | Ok frontmatter ->
-      Ok
-        (List.map
-           (fun (key, value) -> (key, frontmatter_value_of_yaml value))
-           frontmatter.fields)
-
-let top_level_key line =
-  if line = "" || line.[0] = ' ' || line.[0] = '\t' then None
-  else
-    match String.index_opt line ':' with
-    | None -> None
-    | Some 0 -> None
-    | Some index -> Some (String.sub line 0 index |> String.trim)
-
-let patch_frontmatter_raw raw updates =
-  let updates = merge_fields [] updates in
-  let update_for key = List.assoc_opt key updates in
-  let lines = String.split_on_char '\n' raw in
-  let seen = ref [] in
-  let patched =
-    lines
-    |> List.filter_map (fun line ->
-           match top_level_key line with
-           | Some key when update_for key <> None ->
-               if List.mem key !seen then None
-               else (
-                 seen := key :: !seen;
-                 Some (render_field (key, Option.get (update_for key))))
-           | _ -> Some line)
-  in
-  let appended =
-    updates
-    |> List.filter (fun (key, _) -> not (List.mem key !seen))
-    |> List.map render_field
-  in
-  String.concat "\n" (patched @ appended)
-
 let show ~vault ~ref =
   match resolve_ref ~vault ~ref with
   | Error _ as error -> error
@@ -662,9 +526,16 @@ let show ~vault ~ref =
           | Error _ as error -> error
           | Ok (None, body) -> Ok { path; frontmatter = []; body }
           | Ok (Some raw, body) -> (
-              match parse_fields raw with
-              | Error _ as error -> error
-              | Ok frontmatter -> Ok { path; frontmatter; body })))
+              match Frontmatter.parse ~source:raw ~start_offset:0 ~raw with
+              | Error error -> Error (Format.asprintf "%a" Parse_error.pp error)
+              | Ok frontmatter ->
+                  let fields =
+                    List.map
+                      (fun (key, value) ->
+                        (key, frontmatter_value_of_yaml value))
+                      frontmatter.Ast.fields
+                  in
+                  Ok { path; frontmatter = fields; body })))
 
 let update ~vault ~ref ~frontmatter ~body =
   if frontmatter = [] && body = None then Error "note update requires frontmatter or body"
@@ -678,22 +549,26 @@ let update ~vault ~ref ~frontmatter ~body =
             match split_frontmatter source with
             | Error _ as error -> error
             | Ok (raw, old_body) -> (
-                let existing =
+                let body = Option.value body ~default:old_body in
+                let frontmatter_text =
                   match raw with
-                  | None -> Ok []
-                  | Some raw -> parse_fields raw
+                  | None -> Ok (render_frontmatter frontmatter)
+                  | Some raw -> (
+                      match Frontmatter.parse ~source:raw ~start_offset:0 ~raw with
+                      | Error error -> Error (Format.asprintf "%a" Parse_error.pp error)
+                      | Ok parsed ->
+                          let existing =
+                            List.map
+                              (fun (k, v) -> (k, frontmatter_value_of_yaml v))
+                              parsed.Ast.fields
+                          in
+                          let merged = merge_fields existing frontmatter in
+                          Ok (render_frontmatter merged))
                 in
-                match existing with
+                match frontmatter_text with
                 | Error _ as error -> error
-                | Ok _ ->
-                    let body = Option.value body ~default:old_body in
-                    let frontmatter =
-                      match raw with
-                      | None -> render_frontmatter frontmatter
-                      | Some raw ->
-                          "---\n" ^ patch_frontmatter_raw raw frontmatter ^ "\n---\n"
-                    in
-                    let contents = frontmatter ^ body in
+                | Ok text ->
+                    let contents = text ^ body in
                     match write_file_atomic path contents with
                     | Error _ as error -> error
                     | Ok () -> Ok path)))

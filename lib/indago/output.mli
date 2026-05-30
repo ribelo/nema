@@ -9,6 +9,7 @@ module Json : sig
     | Object of (string * t) list
 
   val to_string : ?pretty:bool -> t -> string
+  val parse : string -> (t, string) result
 end
 
 module Tty : sig

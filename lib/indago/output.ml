@@ -70,6 +70,166 @@ module Json = struct
 
   let to_string ?(pretty = false) value =
     if pretty then pretty_at 0 value else compact value
+
+  exception Parse_error of string
+
+  let unescape_string text =
+    let buffer = Buffer.create (String.length text) in
+    let rec loop index =
+      if index >= String.length text then () else (
+        match text.[index] with
+        | '\\' when index + 1 < String.length text ->
+            let ch =
+              match text.[index + 1] with
+              | '"' -> '"'
+              | '\\' -> '\\'
+              | '/' -> '/'
+              | 'b' -> '\b'
+              | 'f' -> '\012'
+              | 'n' -> '\n'
+              | 'r' -> '\r'
+              | 't' -> '\t'
+              | 'u' ->
+                  if index + 6 <= String.length text then
+                    int_of_string ("0x" ^ String.sub text (index + 2) 4) |> Char.chr
+                  else raise (Parse_error "unicode escape missing digits")
+              | ch -> raise (Parse_error ("unsupported escape: \\" ^ String.make 1 ch))
+            in
+            Buffer.add_char buffer ch;
+            loop (index + 2)
+        | ch ->
+            Buffer.add_char buffer ch;
+            loop (index + 1))
+    in
+    loop 0;
+    Buffer.contents buffer
+
+  let parse text =
+    let is_space = function ' ' | '\n' | '\r' | '\t' -> true | _ -> false in
+    let is_digit = function '0' .. '9' -> true | _ -> false in
+    let pos = ref 0 in
+    let length = String.length text in
+    let skip_spaces () =
+      while !pos < length && is_space text.[!pos] do incr pos done
+    in
+    let char () =
+      if !pos >= length then raise (Parse_error "unexpected end of input")
+      else text.[!pos]
+    in
+    let consume expected =
+      if !pos < length && text.[!pos] = expected then incr pos
+      else raise (Parse_error ("expected '" ^ String.make 1 expected ^ "'"))
+    in
+    let literal (expected : string) =
+      let len = String.length expected in
+      if !pos + len <= length && String.sub text !pos len = expected then
+        pos := !pos + len
+      else raise (Parse_error ("expected " ^ expected))
+    in
+    let rec string () =
+      consume '"';
+      let buffer = Buffer.create 16 in
+      while !pos < length && text.[!pos] <> '"' do
+        if text.[!pos] = '\\' then (
+          incr pos;
+          if !pos >= length then raise (Parse_error "unterminated string escape");
+          let ch = text.[!pos] in
+          incr pos;
+          let escaped =
+            match ch with
+            | '"' | '\\' | '/' -> ch
+            | 'b' -> '\b'
+            | 'f' -> '\012'
+            | 'n' -> '\n'
+            | 'r' -> '\r'
+            | 't' -> '\t'
+            | 'u' ->
+                if !pos + 4 <= length then (
+                  let code = "0x" ^ String.sub text !pos 4 in
+                  pos := !pos + 4;
+                  int_of_string code |> Char.chr)
+                else raise (Parse_error "unicode escape missing digits")
+            | _ -> raise (Parse_error ("unsupported escape: \\" ^ String.make 1 ch))
+          in
+          Buffer.add_char buffer escaped)
+        else (
+          Buffer.add_char buffer text.[!pos];
+          incr pos)
+      done;
+      consume '"';
+      Buffer.contents buffer
+    in
+    let number () =
+      let start = !pos in
+      if !pos < length && text.[!pos] = '-' then incr pos;
+      while !pos < length && is_digit text.[!pos] do incr pos done;
+      if !pos < length && text.[!pos] = '.' then (
+        incr pos;
+        while !pos < length && is_digit text.[!pos] do incr pos done);
+      if !pos < length && (text.[!pos] = 'e' || text.[!pos] = 'E') then (
+        incr pos;
+        if !pos < length && (text.[!pos] = '+' || text.[!pos] = '-') then incr pos;
+        while !pos < length && is_digit text.[!pos] do incr pos done);
+      let raw = String.sub text start (!pos - start) in
+      match int_of_string_opt raw with
+      | Some n when String.contains raw '.' || String.contains raw 'e' || String.contains raw 'E' ->
+          Float (float_of_string raw)
+      | Some n -> Int n
+      | None -> String raw
+    in
+    let rec value () =
+      skip_spaces ();
+      match char () with
+      | '{' -> object_ ()
+      | '[' -> array ()
+      | '"' -> String (string ())
+      | '-' | '0' .. '9' -> number ()
+      | 't' -> literal "true"; Bool true
+      | 'f' -> literal "false"; Bool false
+      | 'n' -> literal "null"; Null
+      | ch -> raise (Parse_error ("unexpected '" ^ String.make 1 ch ^ "'"))
+    and array () =
+      consume '[';
+      skip_spaces ();
+      if !pos < length && text.[!pos] = ']' then (incr pos; List [])
+      else (
+        let items = ref [ value () ] in
+        skip_spaces ();
+        while !pos < length && text.[!pos] = ',' do
+          incr pos;
+          items := value () :: !items;
+          skip_spaces ()
+        done;
+        consume ']';
+        List (List.rev !items))
+    and object_ () =
+      consume '{';
+      skip_spaces ();
+      if !pos < length && text.[!pos] = '}' then (incr pos; Object [])
+      else (
+        let fields = ref [] in
+        let key = string () in
+        skip_spaces ();
+        consume ':';
+        fields := (key, value ()) :: !fields;
+        skip_spaces ();
+        while !pos < length && text.[!pos] = ',' do
+          incr pos;
+          let key = string () in
+          skip_spaces ();
+          consume ':';
+          fields := (key, value ()) :: !fields;
+          skip_spaces ()
+        done;
+        consume '}';
+        Object (List.rev !fields))
+    in
+    try
+      let result = value () in
+      skip_spaces ();
+      if !pos <> length then Error "trailing input"
+      else Ok result
+    with Parse_error message -> Error message
 end
 
 module Tty = struct
