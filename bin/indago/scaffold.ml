@@ -116,41 +116,27 @@ let resolve_open_vault vault_path global_vault =
 let with_conn_close conn f =
   Fun.protect ~finally:(fun () -> ignore (Db.Connection.close conn)) f
 
-let with_vault ?lock vault_path global_vault f =
+let with_vault vault_path global_vault f =
   try
     match Vault.resolve (vault_selection vault_path global_vault) with
     | Error message ->
         Output.Stderr.error message;
         Output.Exit.code Internal_error
-    | Ok vault ->
-        let run () =
-          match f vault with
-          | Error (`Exit (code, message)) ->
-              Output.Stderr.error message;
-              code
-          | Error (`Error message) ->
-              Output.Stderr.error message;
-              Output.Exit.code Internal_error
-          | Ok code -> code
-        in
-        (match lock with
-        | Some lock_path ->
-            with_lock_file lock_path (fun () -> Ok (run ()))
-            |> (function
-            | Error message when is_lock_error message ->
-                Output.Stderr.error message;
-                Output.Exit.code Usage_error
-            | Error message ->
-                Output.Stderr.error message;
-                Output.Exit.code Internal_error
-            | Ok code -> code)
-        | None -> run ())
+    | Ok vault -> (
+        match f vault with
+        | Error (`Exit (code, message)) ->
+            Output.Stderr.error message;
+            code
+        | Error (`Error message) ->
+            Output.Stderr.error message;
+            Output.Exit.code Internal_error
+        | Ok code -> code)
   with exn ->
     Output.Stderr.error ("internal error: " ^ Printexc.to_string exn);
     Output.Exit.code Internal_error
 
-let with_vault_conn ?lock vault_path global_vault f =
-  with_vault ?lock vault_path global_vault (fun vault ->
+let with_vault_conn vault_path global_vault f =
+  with_vault vault_path global_vault (fun vault ->
       match open_vault_conn vault with
       | Error _ as error -> error
       | Ok conn -> with_conn_close conn (fun () -> f vault conn))
