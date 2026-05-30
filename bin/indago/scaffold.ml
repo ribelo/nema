@@ -135,12 +135,7 @@ let with_vault ?lock vault_path global_vault f =
         in
         (match lock with
         | Some lock_path ->
-            with_lock_file lock_path (fun () ->
-                match run () with
-                | code when code = Output.Exit.code Usage_error && is_lock_error
-                                                              (string_of_int code) ->
-                    code
-                | code -> Ok code)
+            with_lock_file lock_path (fun () -> Ok (run ()))
             |> (function
             | Error message when is_lock_error message ->
                 Output.Stderr.error message;
@@ -158,7 +153,7 @@ let with_vault_conn ?lock vault_path global_vault f =
   with_vault ?lock vault_path global_vault (fun vault ->
       match open_vault_conn vault with
       | Error _ as error -> error
-      | Ok conn -> Ok (with_conn_close conn (fun () -> f vault conn)))
+      | Ok conn -> with_conn_close conn (fun () -> f vault conn))
 
 let run_effect pp_error eff =
   Eio_main.run @@ fun env ->

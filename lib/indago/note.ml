@@ -272,13 +272,7 @@ let parse_update_json text =
   | Error _ as error -> error
   | Ok (Output.Json.Object fields) ->
       if List.mem_assoc "title" fields then Error "title is not accepted by note update"
-      else
-        let find_string key =
-          match List.assoc_opt key fields with
-          | Some (Output.Json.String s) -> Some s
-          | Some _ -> None
-          | None -> None
-        in
+      else begin
         let frontmatter =
           match List.assoc_opt "frontmatter" fields with
           | None -> Ok []
@@ -296,6 +290,7 @@ let parse_update_json text =
         | Ok [], Ok None -> Error "note update requires frontmatter or body"
         | Ok frontmatter, Ok body -> Ok (frontmatter, body)
         | Error _ as error, _ | _, (Error _ as error) -> error
+      end
   | Ok _ -> Error "JSON input must be an object"
 
 let uuid4 () =

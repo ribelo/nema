@@ -288,7 +288,7 @@ let index_vault vault_path global_vault force no_embed =
                   ~embedding_config:(Embedding_config.of_config vault.config)
               with
               | Error (Db.Schema_mismatch message) -> Ok (`Exit (Output.Exit.code Usage_error, message))
-              | Error error -> Error (`Error (Db.show_error error))
+              | Error error -> Error (Db.show_error error)
               | Ok conn ->
                   Scaffold.with_conn_close conn (fun () ->
                       match

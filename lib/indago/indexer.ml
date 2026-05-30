@@ -774,6 +774,7 @@ let index_file_sync conn ~candidates ~vault_root ~path =
           Db.Connection.transaction conn (fun conn ->
               let ( let* ) = Result.bind in
               let hash = Digest.string source |> Digest.to_hex in
+              let result =
               let* mtime_ms = file_mtime_ms path in
               let* () = cleanup_note conn ~note_id in
               let* () =
@@ -809,7 +810,8 @@ let index_file_sync conn ~candidates ~vault_root ~path =
                   (Ok ()) embeds_with_target
               in
               Ok ()
-              |> Result.map_error to_ladybug_error)
+            in
+            Result.map_error to_ladybug_error result)
           |> db "index file transaction")
 
 let index_file conn ~vault_root ~path =

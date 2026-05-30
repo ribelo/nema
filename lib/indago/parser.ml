@@ -628,7 +628,7 @@ and parse_callout ~references acc line rest =
       | [] -> ""
     in
     let end_offset =
-      match List.rev quoted with last :: _ -> last.end_offset | [] -> start_offset
+      match List.rev quoted with last :: _ -> last.end_offset | [] -> line.end_offset
     in
   let value =
     Ast.Callout
@@ -640,7 +640,7 @@ and parse_block_quote ~references acc line rest =
   let quoted, rest = collect_quoted line rest in
   let contents = quoted |> List.map (fun line -> strip_quote line.text) |> String.concat "\n" in
   let end_offset =
-    match List.rev quoted with last :: _ -> last.end_offset | [] -> start_offset
+    match List.rev quoted with last :: _ -> last.end_offset | [] -> line.end_offset
   in
   parse_blocks ~references (block (pos line.start_offset end_offset) (Ast.Block_quote contents) :: acc) rest
 
