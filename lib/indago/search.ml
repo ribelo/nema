@@ -15,6 +15,7 @@ type hit = {
   heading_breadcrumb : string;
   byte_start : int;
   byte_end : int;
+  backlinks : (string * string) list;
 }
 
 let pp_error ppf = function
@@ -25,16 +26,18 @@ let pp_error ppf = function
 
 let show_error error = Format.asprintf "%a" pp_error error
 
+let contains_substring haystack needle =
+  let needle_len = String.length needle in
+  let haystack_len = String.length haystack in
+  let rec loop index =
+    index + needle_len <= haystack_len
+    && (String.sub haystack index needle_len = needle || loop (index + 1))
+  in
+  needle_len = 0 || loop 0
+
 let db operation = function
   | Ok value -> Ok value
-  | Error cause ->
-      let message = Format.asprintf "%a" Eta_ladybug.pp_error cause in
-      if
-        String.contains message 'f'
-        && (String.contains message 't' || String.contains message 'v')
-        && (String.contains message 's' || String.contains message 'h')
-      then Error (Schema_error (operation ^ " failed; expected indexes from inv-i7bj"))
-      else Error (Db_error { operation; cause })
+  | Error cause -> Error (Db_error { operation; cause })
 
 let quote_float value =
   if Float.is_finite value then
@@ -90,6 +93,9 @@ let bm25 conn ~query ~top_k =
       |> db "query Section BM25 index"
     in
     match fts with
+    | Error (Db_error { cause = Eta_ladybug.Driver_error { message; _ }; _ })
+      when contains_substring message "fts_section_text" ->
+        Error (Schema_error "query Section BM25 index failed; expected indexes from inv-i7bj")
     | Error _ as error -> error
     | Ok (_ :: _ as rows) -> Ok rows
     | Ok [] ->
@@ -158,16 +164,21 @@ let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
                 ^ literal
                 ^ ", $top_k) RETURN node.id, distance"
               in
-              Db.Connection.query conn
-                (Db.Query.raw ~cypher
-                   ~params:[ Db.Param.int "top_k" (Int64.of_int top_k) ]
-                   ~decode:
-                     Db.Decode.(tuple2 (string "node.id") (float "distance"))
-                   ())
-	              |> db "query Section vector index"
-	              |> Result.map
-	                   (List.sort (fun (_, left) (_, right) ->
-	                        Float.compare left right)))
+              let vector_result =
+                Db.Connection.query conn
+                  (Db.Query.raw ~cypher
+                     ~params:[ Db.Param.int "top_k" (Int64.of_int top_k) ]
+                     ~decode:
+                       Db.Decode.(tuple2 (string "node.id") (float "distance"))
+                     ())
+                |> db "query Section vector index"
+              in
+              match vector_result with
+              | Error (Db_error { cause = Eta_ladybug.Driver_error { message; _ }; _ })
+                when contains_substring message "hnsw_section_embedding" ->
+                  Error (Schema_error "query Section vector index failed; expected indexes from inv-i7bj")
+              | Error _ as error -> error
+              | Ok rows -> Ok (List.sort (fun (_, left) (_, right) -> Float.compare left right) rows)
 
 let rrf ~bm25 ~vector ~top_k ?(k = 60) () =
   if top_k <= 0 then []
@@ -190,7 +201,24 @@ let rrf ~bm25 ~vector ~top_k ?(k = 60) () =
            | value -> value)
     |> List.to_seq |> Seq.take top_k |> List.of_seq
 
-let hydrate_hit conn ~section_id =
+let backlinks conn ~note_id ~cap =
+  if cap <= 0 then Ok []
+  else
+    let cypher =
+      "MATCH (src:Note)-[r:LinksTo|Embeds]->(dst:Note {id: $note_id}) RETURN DISTINCT src.id, src.title ORDER BY src.title ASC, src.id ASC LIMIT $cap"
+    in
+    Db.Connection.query conn
+      (Db.Query.raw ~cypher
+         ~params:
+           [
+             Db.Param.string "note_id" note_id;
+             Db.Param.int "cap" (Int64.of_int cap);
+           ]
+         ~decode:Db.Decode.(tuple2 (string "src.id") (string "src.title"))
+         ())
+    |> db "hydrate search hit backlinks"
+
+let hydrate_hit conn ~backlinks_cap ~section_id =
   let cypher =
     "MATCH (s:Section {id: $section_id})<-[:HasSection]-(n:Note) RETURN s.id, n.id, n.title, n.relative_path, s.heading, s.byte_start, s.byte_end"
   in
@@ -209,16 +237,20 @@ let hydrate_hit conn ~section_id =
   | Error _ as error -> error
   | Ok [] -> Ok None
   | Ok [ ((section_id, note_id, note_title), (note_path, heading, byte_start), byte_end) ] ->
-      Ok
-        (Some
-           {
-             section_id;
-             note_id;
-             note_title;
-             note_path;
-             heading;
-             heading_breadcrumb = heading;
-             byte_start = Int64.to_int byte_start;
-             byte_end = Int64.to_int byte_end;
-           })
+      (match backlinks conn ~note_id ~cap:backlinks_cap with
+      | Error _ as error -> error
+      | Ok backlinks ->
+          Ok
+            (Some
+               {
+                 section_id;
+                 note_id;
+                 note_title;
+                 note_path;
+                 heading;
+                 heading_breadcrumb = heading;
+                 byte_start = Int64.to_int byte_start;
+                 byte_end = Int64.to_int byte_end;
+                 backlinks;
+               }))
   | Ok _ -> Error (Schema_error ("duplicate Section id: " ^ section_id))

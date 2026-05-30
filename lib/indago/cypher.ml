@@ -1,0 +1,142 @@
+type error =
+  | Mutating_keyword of string
+  | Missing_return
+  | Empty_return_item
+  | Db_error of {
+      operation : string;
+      cause : Eta_ladybug.error;
+    }
+
+let pp_error ppf = function
+  | Mutating_keyword keyword ->
+      Format.fprintf ppf "mutating Cypher keyword is not allowed: %s" keyword
+  | Missing_return ->
+      Format.pp_print_string ppf "cypher query must contain a RETURN clause"
+  | Empty_return_item ->
+      Format.pp_print_string ppf "cypher RETURN clause contains an empty item"
+  | Db_error { operation; cause } ->
+      Format.fprintf ppf "%s: %a" operation Eta_ladybug.pp_error cause
+
+let show_error error = Format.asprintf "%a" pp_error error
+
+let is_word = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' -> true
+  | _ -> false
+
+let keyword_at text index keyword =
+  let len = String.length keyword in
+  index + len <= String.length text
+  && String.equal
+       (String.sub text index len |> String.uppercase_ascii)
+       keyword
+  && (index = 0 || not (is_word text.[index - 1]))
+  && (index + len = String.length text || not (is_word text.[index + len]))
+
+let find_keyword ?(start = 0) text keyword =
+  let rec loop index =
+    if index >= String.length text then None
+    else
+      if keyword_at text index keyword then Some index
+      else loop (index + 1)
+  in
+  loop start
+
+let validate_read_only cypher =
+  let keywords = [ "CREATE"; "MERGE"; "DELETE"; "SET"; "REMOVE"; "DROP"; "COPY"; "CALL" ] in
+  match List.find_opt (fun keyword -> find_keyword cypher keyword <> None) keywords with
+  | None -> Ok ()
+  | Some keyword -> Error (Mutating_keyword keyword)
+
+let split_top_level_commas text =
+  let len = String.length text in
+  let rec loop index depth quote start acc =
+    if index >= len then
+      String.sub text start (len - start) :: acc |> List.rev
+    else
+      match (quote, text.[index]) with
+      | Some q, ch when Char.equal q ch -> loop (index + 1) depth None start acc
+      | Some _, '\\' when index + 1 < len ->
+          loop (index + 2) depth quote start acc
+      | Some _, _ -> loop (index + 1) depth quote start acc
+      | None, ('\'' | '"') as state -> (
+          match state with
+          | None, q -> loop (index + 1) depth (Some q) start acc
+          | _ -> assert false)
+      | None, ('(' | '[' | '{') -> loop (index + 1) (depth + 1) None start acc
+      | None, (')' | ']' | '}') ->
+          loop (index + 1) (max 0 (depth - 1)) None start acc
+      | None, ',' when depth = 0 ->
+          let item = String.sub text start (index - start) in
+          loop (index + 1) depth None (index + 1) (item :: acc)
+      | None, _ -> loop (index + 1) depth None start acc
+  in
+  loop 0 0 None 0 []
+
+let top_level_keyword_after text start keywords =
+  let len = String.length text in
+  let rec loop index depth quote =
+    if index >= len then None
+    else
+      match (quote, text.[index]) with
+      | Some q, ch when Char.equal q ch -> loop (index + 1) depth None
+      | Some _, '\\' when index + 1 < len -> loop (index + 2) depth quote
+      | Some _, _ -> loop (index + 1) depth quote
+      | None, ('\'' | '"') as state -> (
+          match state with
+          | None, q -> loop (index + 1) depth (Some q)
+          | _ -> assert false)
+      | None, ('(' | '[' | '{') -> loop (index + 1) (depth + 1) None
+      | None, (')' | ']' | '}') -> loop (index + 1) (max 0 (depth - 1)) None
+      | None, _ when depth = 0 -> (
+          match List.find_opt (keyword_at text index) keywords with
+          | Some _ -> Some index
+          | None -> loop (index + 1) depth None)
+      | None, _ -> loop (index + 1) depth None
+  in
+  loop start 0 None
+
+let strip_alias item =
+  let upper = String.uppercase_ascii item in
+  let item =
+    if String.starts_with ~prefix:"DISTINCT " upper then
+      String.sub item 9 (String.length item - 9) |> String.trim
+    else String.trim item
+  in
+  match find_keyword item "AS" with
+  | Some index ->
+      String.sub item (index + 2) (String.length item - index - 2) |> String.trim
+  | None -> item
+
+let return_columns cypher =
+  match find_keyword cypher "RETURN" with
+  | None -> Error Missing_return
+  | Some index ->
+      let start = index + String.length "RETURN" in
+      let stop =
+        match top_level_keyword_after cypher start [ "ORDER"; "LIMIT"; "SKIP" ] with
+        | None -> String.length cypher
+        | Some stop -> stop
+      in
+      let body = String.sub cypher start (stop - start) in
+      let columns =
+        split_top_level_commas body |> List.map strip_alias
+      in
+      if List.exists (( = ) "") columns then Error Empty_return_item
+      else Ok columns
+
+let rec row_decoder = function
+  | [] -> invalid_arg "Cypher.row_decoder: empty columns"
+  | [ field ] ->
+      Db.Decode.map (fun value -> [ (field, value) ]) (Db.Decode.value field)
+  | field :: rest ->
+      Db.Decode.map
+        (fun (value, rest) -> (field, value) :: rest)
+        (Db.Decode.tuple2 (Db.Decode.value field) (row_decoder rest))
+
+let query conn ~cypher ~params =
+  match (validate_read_only cypher, return_columns cypher) with
+  | Error _ as error, _ | _, (Error _ as error) -> error
+  | Ok (), Ok columns ->
+      Db.Connection.query conn
+        (Db.Query.raw ~cypher ~params ~decode:(row_decoder columns) ())
+      |> Result.map_error (fun cause -> Db_error { operation = "cypher query"; cause })

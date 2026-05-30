@@ -300,6 +300,28 @@ when the live embedding config hash differs from the indexed hash in `Meta`.
 `indago search` and `indago graph` remain available when only vector
 compatibility is unhealthy.
 
+inv-s7hq — `indago cypher QUERY [--param NAME=VALUE]…` runs an arbitrary
+read-only Cypher query against the active vault DB. Mutating keywords
+and procedure calls (CREATE, MERGE, DELETE, SET, REMOVE, DROP, COPY, CALL)
+are rejected at parse time with a usage error before any DB access;
+mutations exist only through markdown files on disk (`inv-fs9k`).
+
+inv-s8ir — `indago cypher` does not acquire the vault lock (`inv-ibfn`) and
+is safe to run alongside `indago index`. The schema it queries is the
+versioned contract pinned by `inv-g0ac`, `inv-g0ae`, `inv-g0ag`, `inv-g0ah`,
+`inv-g0ai`, `inv-g0al`; agents detect drift via `Meta.schema_version`.
+
+inv-s9js — Each row returned by `indago cypher` is one JSONL record
+(`inv-o4sa`); RETURN-clause column names become JSON object keys.
+
+inv-sakt — Search hits emitted by `search`, `vsearch`, and `query` carry a
+`backlinks` field — a list of `{note_id, note_title}` records representing
+the hit's parent Note's incoming `LinksTo` and `Embeds` edges. The list is
+capped at `search.backlinks_cap` (default 5, configurable per vault per
+`inv-vx4h`) and ordered ascending by `note_title` for determinism
+(`inv-s5fn`). A note with no incoming edges emits an empty list, not a
+missing field.
+
 ## Health
 
 inv-h1dc — `indago doctor` is read-only. It never creates, deletes, indexes,

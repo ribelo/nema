@@ -587,6 +587,8 @@ let index_search_fixture conn vault =
     [
       ("b.md", "# Beta\nBanana carrot ^bb\n");
       ("c.md", "# C\nEmbedded\n");
+      ("d.md", "# Delta\n[[b]]\n");
+      ("z.md", "# Zulu\n[[b]]\n");
       ( "a.md",
         "# Alpha\nApple banana #fruit [[b]] [[b#Beta]] [[b#^bb]] ![[c]]\n" );
       ("orphan.md", "# Orphan\nLonely\n");
@@ -653,6 +655,18 @@ let test_graph_query_helpers () =
     in
     Alcotest.(check bool) "backlink from a" true
       (List.exists (fun (id, _) -> String.equal id "a") backlinks);
+    (match Search.hydrate_hit conn ~backlinks_cap:2 ~section_id:"b#1" with
+    | Error error -> Alcotest.failf "hydrate backlinks failed: %a" Search.pp_error error
+    | Ok None -> Alcotest.fail "missing b section"
+    | Ok (Some hit) ->
+        Alcotest.(check (list (pair string string))) "search backlinks capped sorted"
+          [ ("a", "Alpha"); ("d", "Delta") ] hit.backlinks);
+    (match Search.hydrate_hit conn ~backlinks_cap:5 ~section_id:"orphan#1" with
+    | Error error -> Alcotest.failf "hydrate empty backlinks failed: %a" Search.pp_error error
+    | Ok None -> Alcotest.fail "missing orphan section"
+    | Ok (Some hit) ->
+        Alcotest.(check (list (pair string string))) "search backlinks empty" []
+          hit.backlinks);
     Alcotest.(check (list string)) "tagged exact" [ "a" ]
       (Graph_query.tagged conn ~tag:"fruit"
       |> Result.fold ~ok:Fun.id ~error:(fun error ->
@@ -709,6 +723,48 @@ let test_graph_query_helpers () =
           (string_contains_substring "indago rebuild" message)
     | Error error -> Alcotest.failf "unexpected stale config error: %a" Search.pp_error error
     | Ok _ -> Alcotest.fail "stale embedding config unexpectedly searched");
+    (match Cypher.validate_read_only "MATCH (n:Note) CREATE (:Note {id: 'x'}) RETURN n.id" with
+    | Error (Cypher.Mutating_keyword "CREATE") -> ()
+    | Error error -> Alcotest.failf "unexpected mutation error: %a" Cypher.pp_error error
+    | Ok () -> Alcotest.fail "mutating Cypher unexpectedly accepted");
+    (match Cypher.validate_read_only "CALL DROP_FTS_INDEX('Section', 'fts_section_text')" with
+    | Error (Cypher.Mutating_keyword "CALL") -> ()
+    | Error error -> Alcotest.failf "unexpected mutation error: %a" Cypher.pp_error error
+    | Ok () -> Alcotest.fail "CALL DROP_FTS_INDEX unexpectedly accepted");
+    (match Cypher.validate_read_only "CALL CREATE_FTS_INDEX('Section', 'fts_section_text', ['text'])" with
+    | Error (Cypher.Mutating_keyword "CALL") -> ()
+    | Error error -> Alcotest.failf "unexpected mutation error: %a" Cypher.pp_error error
+    | Ok () -> Alcotest.fail "CALL CREATE_FTS_INDEX unexpectedly accepted");
+    Alcotest.(check (list string)) "cypher return columns"
+      [ "id"; "title" ]
+      (Cypher.return_columns
+         "MATCH (n:Note) RETURN n.id AS id, n.title AS title ORDER BY title"
+      |> Result.fold ~ok:Fun.id ~error:(fun error ->
+             Alcotest.failf "return parse failed: %a" Cypher.pp_error error));
+    let rows =
+      Cypher.query conn
+        ~cypher:
+          "MATCH (n:Note) WHERE n.state = $state RETURN n.id AS id, n.title AS title ORDER BY id"
+        ~params:[ Db.Param.string "state" "indexed" ]
+      |> Result.fold ~ok:Fun.id ~error:(fun error ->
+             Alcotest.failf "cypher failed: %a" Cypher.pp_error error)
+    in
+    Alcotest.(check bool) "cypher multi-row" true (List.length rows >= 6);
+    Alcotest.(check (option string)) "cypher first id" (Some "a")
+      (match rows with row :: _ -> Db.Row.string "id" row | [] -> None);
+    let filtered =
+      Cypher.query conn
+        ~cypher:"MATCH (n:Note) WHERE n.id IN $ids RETURN n.id AS id ORDER BY id"
+        ~params:
+          [
+            Db.Param.list "ids"
+              [ Db.Value.String "a"; Db.Value.String "missing" ];
+          ]
+      |> Result.fold ~ok:Fun.id ~error:(fun error ->
+             Alcotest.failf "cypher list param failed: %a" Cypher.pp_error error)
+    in
+    Alcotest.(check (list string)) "cypher list param" [ "a" ]
+      (List.filter_map (Db.Row.string "id") filtered);
     close_conn conn
 
 let test_schema_ddl_shape () =
