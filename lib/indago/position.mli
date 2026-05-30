@@ -2,7 +2,6 @@
 
 type t = private { start_offset : int; end_offset : int }
 
-val make : start_offset:int -> end_offset:int -> (t, string) result
 val unsafe_make : start_offset:int -> end_offset:int -> t
 val start_offset : t -> int
 val end_offset : t -> int
