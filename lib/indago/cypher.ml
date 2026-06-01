@@ -41,14 +41,22 @@ let find_keyword ?(start = 0) text keyword =
   in
   loop start
 
-let find_keyword ?(start = 0) text keyword =
-  let rec loop index =
+let find_keyword_outside_literals ?(start = 0) text keyword =
+  let rec loop index quote =
     if index >= String.length text then None
     else
-      if keyword_at text index keyword then Some index
-      else loop (index + 1)
+      match quote with
+      | Some q when Char.equal text.[index] q -> loop (index + 1) None
+      | Some _ when text.[index] = '\\' && index + 1 < String.length text ->
+          loop (index + 2) quote
+      | Some _ -> loop (index + 1) quote
+      | None when text.[index] = '\'' || text.[index] = '"' ->
+          loop (index + 1) (Some text.[index])
+      | None ->
+          if keyword_at text index keyword then Some index
+          else loop (index + 1) None
   in
-  loop start
+  loop start None
 
 let mutating_call_prefixes = [ "DROP_"; "CREATE_"; "ALTER_"; "TRUNCATE_"; "DELETE_" ]
 
@@ -67,7 +75,7 @@ let find_mutating_call text =
     else index
   in
   let rec loop index =
-    match find_keyword ~start:index text "CALL" with
+    match find_keyword_outside_literals ~start:index text "CALL" with
     | None -> None
     | Some call_index ->
         let after = call_index + 4 in
@@ -90,7 +98,11 @@ let find_mutating_call text =
 
 let validate_read_only cypher =
   let keywords = [ "CREATE"; "MERGE"; "DELETE"; "SET"; "REMOVE"; "DROP"; "COPY" ] in
-  match List.find_opt (fun keyword -> find_keyword cypher keyword <> None) keywords with
+  match
+    List.find_opt
+      (fun keyword -> find_keyword_outside_literals cypher keyword <> None)
+      keywords
+  with
   | Some keyword -> Error (Mutating_keyword keyword)
   | None -> (
       match find_mutating_call cypher with
@@ -174,18 +186,23 @@ let return_columns cypher =
       else Ok columns
 
 let rec row_decoder = function
-  | [] -> invalid_arg "Cypher.row_decoder: empty columns"
+  | [] -> Error Empty_return_item
   | [ field ] ->
-      Db.Decode.map (fun value -> [ (field, value) ]) (Db.Decode.value field)
+      Ok (Db.Decode.map (fun value -> [ (field, value) ]) (Db.Decode.value field))
   | field :: rest ->
-      Db.Decode.map
-        (fun (value, rest) -> (field, value) :: rest)
-        (Db.Decode.tuple2 (Db.Decode.value field) (row_decoder rest))
+      row_decoder rest
+      |> Result.map (fun rest_decoder ->
+             Db.Decode.map
+               (fun (value, rest) -> (field, value) :: rest)
+               (Db.Decode.tuple2 (Db.Decode.value field) rest_decoder))
 
 let query conn ~cypher ~params =
   match (validate_read_only cypher, return_columns cypher) with
   | Error _ as error, _ | _, (Error _ as error) -> error
-  | Ok (), Ok columns ->
+  | Ok (), Ok columns -> (
+      match row_decoder columns with
+      | Error _ as error -> error
+      | Ok decode ->
       Db.Connection.query conn
-        (Db.Query.raw ~cypher ~params ~decode:(row_decoder columns) ())
-      |> Result.map_error (fun cause -> Db_error { operation = "cypher query"; cause })
+        (Db.Query.raw ~cypher ~params ~decode ())
+      |> Result.map_error (fun cause -> Db_error { operation = "cypher query"; cause }))

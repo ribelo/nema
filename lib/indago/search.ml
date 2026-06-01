@@ -106,7 +106,7 @@ let check_embedding_config conn ~(embedding_config : Embedding_config.t) =
       else
         let query =
           Db.Query.raw
-            ~cypher:"MATCH (s:Section) RETURN s.embedding_config_hash"
+            ~cypher:"MATCH (s:Section) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.embedding_config_hash"
             ~decode:Db.Decode.(value "s.embedding_config_hash")
             ()
         in

@@ -86,27 +86,40 @@ let note_ids conn =
        ~decode:Db.Decode.(string "id") ())
   |> db "read Note ids"
 
-let has_edges conn note_id =
-  match (links conn ~note_id, backlinks conn ~note_id) with
-  | Ok [], Ok [] -> Ok false
-  | Ok _, Ok _ -> Ok true
-  | Error _ as error, _ | _, (Error _ as error) -> error
+let edge_note_ids conn =
+  let queries =
+    [
+      ("read outgoing LinksTo note ids", "MATCH (n:Note)-[:LinksTo]->(:Note) RETURN n.id AS id");
+      ("read incoming LinksTo note ids", "MATCH (:Note)-[:LinksTo]->(n:Note) RETURN n.id AS id");
+      ("read outgoing Embeds note ids", "MATCH (n:Note)-[:Embeds]->(:Note) RETURN n.id AS id");
+      ("read incoming Embeds note ids", "MATCH (:Note)-[:Embeds]->(n:Note) RETURN n.id AS id");
+      ("read outgoing LinksToSection note ids", "MATCH (n:Note)-[:LinksToSection]->(:Section) RETURN n.id AS id");
+      ("read incoming LinksToSection note ids", "MATCH (:Note)-[:LinksToSection]->(s:Section) RETURN s.note_id AS id");
+      ("read outgoing LinksToBlock note ids", "MATCH (n:Note)-[:LinksToBlock]->(:Block) RETURN n.id AS id");
+      ("read incoming LinksToBlock note ids", "MATCH (:Note)-[:LinksToBlock]->(b:Block) RETURN b.note_id AS id");
+    ]
+  in
+  List.fold_left
+    (fun result (operation, cypher) ->
+      match result with
+      | Error _ as error -> error
+      | Ok ids ->
+          Db.Connection.query conn
+            (Db.Query.raw ~cypher ~decode:Db.Decode.(string "id") ())
+          |> db operation
+          |> Result.map (fun next -> ids @ next))
+    (Ok []) queries
 
 let orphans conn () =
-  match note_ids conn with
-  | Error _ as error -> error
-  | Ok ids ->
-      List.fold_left
-        (fun result note_id ->
-          match result with
-          | Error _ as error -> error
-          | Ok acc -> (
-              match has_edges conn note_id with
-              | Error _ as error -> error
-              | Ok true -> Ok acc
-              | Ok false -> Ok (note_id :: acc)))
-        (Ok []) ids
-  |> Result.map List.rev
+  match (note_ids conn, edge_note_ids conn) with
+  | Error _ as error, _ | _, (Error _ as error) -> error
+  | Ok ids, Ok connected ->
+      let connected_table = Hashtbl.create (List.length connected) in
+      List.iter (fun id -> Hashtbl.replace connected_table id ()) connected;
+      ids
+      |> List.filter (fun id -> not (Hashtbl.mem connected_table id))
+      |> List.sort String.compare
+      |> Result.ok
 
 let unique_sorted pairs =
   pairs |> List.sort_uniq (fun (left_id, _) (right_id, _) -> String.compare left_id right_id)

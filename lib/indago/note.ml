@@ -128,6 +128,20 @@ let rec to_db_value = function
       Db.Value.Struct
         (List.map (fun (key, value) -> (key, to_db_value value)) fields)
 
+let safe_bare_yaml text =
+  text <> ""
+  && not
+       (String.exists
+          (function
+            | '[' | ']' | '{' | '}' | ':' | '#' | '&' | '*' | '!' | '|' | '>'
+            | '\'' | '"' | '\n' | '\r' | '\t' ->
+                true
+            | _ -> false)
+          text)
+
+let yaml_string_or_bare text =
+  if safe_bare_yaml text then text else yaml_string text
+
 let record_to_json (record : show) =
   Output.Json.Object
     [
@@ -165,6 +179,17 @@ let rec yaml_at indent = function
   | Number v | Bare v -> v
   | String v -> yaml_string v
   | List [] -> "[]"
+  | List values
+    when List.for_all
+           (function Null | Bool _ | Number _ | Bare _ | String _ -> true | _ -> false)
+           values ->
+      "["
+      ^ (values
+        |> List.map (function
+             | Null | Bool _ | Number _ | Bare _ | String _ as value -> yaml_at 0 value
+             | _ -> assert false)
+        |> String.concat ", ")
+      ^ "]"
   | List values ->
       let pad = String.make indent ' ' in
       String.concat "\n"
@@ -188,11 +213,9 @@ let rec yaml_at indent = function
            fields)
 
 let yaml_field (key, value) =
-  match value with
-  | Null | Bool _ | Number _ | Bare _ | String _ ->
-      key ^ ": " ^ yaml_at 0 value
-  | _ ->
-      key ^ ":\n" ^ yaml_at 2 value
+  let rendered = yaml_at 2 value in
+  if String.contains rendered '\n' then key ^ ":\n" ^ rendered
+  else key ^ ": " ^ yaml_at 0 value
 
 let render_frontmatter fields =
   "---\n" ^ String.concat "\n" (List.map yaml_field fields) ^ "\n---\n"
@@ -205,6 +228,27 @@ let merge_fields base updates =
       in
       filtered @ [ (key, value) ])
     base updates
+
+let bare_safe_updates fields =
+  List.map
+    (fun (key, value) ->
+      match value with
+      | String text when safe_bare_yaml text -> (key, Bare text)
+      | _ -> (key, value))
+    fields
+
+let rec bare_safe_value = function
+  | String text when safe_bare_yaml text -> Bare text
+  | List values -> List (List.map bare_safe_value values)
+  | Object fields ->
+      Object (List.map (fun (key, value) -> (key, bare_safe_value value)) fields)
+  | value -> value
+
+let bare_safe_existing fields =
+  List.map
+    (fun (key, value) ->
+      (key, frontmatter_value_of_yaml value |> bare_safe_value))
+    fields
 
 let parse_frontmatter_flag text =
   match String.index_opt text '=' with
@@ -562,12 +606,8 @@ let update ~vault ~ref ~frontmatter ~body =
                       match Frontmatter.parse ~source:raw ~start_offset:0 ~raw with
                       | Error error -> Error (Format.asprintf "%a" Parse_error.pp error)
                       | Ok parsed ->
-                          let existing =
-                            List.map
-                              (fun (k, v) -> (k, frontmatter_value_of_yaml v))
-                              parsed.Ast.fields
-                          in
-                          let merged = merge_fields existing frontmatter in
+                          let existing = bare_safe_existing parsed.Ast.fields in
+                          let merged = merge_fields existing (bare_safe_updates frontmatter) in
                           Ok (render_frontmatter merged))
                 in
                 match frontmatter_text with

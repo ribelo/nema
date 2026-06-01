@@ -1,0 +1,131 @@
+open Indago
+
+let ladybug_ok label = function
+  | Ok value -> value
+  | Error error -> Alcotest.failf "%s: %a" label Db.pp_error error
+
+let eta_ok label = function
+  | Ok value -> value
+  | Error error -> Alcotest.failf "%s: %a" label Eta_ladybug.pp_error error
+
+let require_ladybug_available () =
+  match Eta_ladybug.available () with
+  | Ok () -> true
+  | Error (Eta_ladybug.Library_unavailable message) ->
+      Format.eprintf "LadybugDB native library unavailable: %s@." message;
+      Alcotest.skip ()
+  | Error error -> Alcotest.failf "%a" Eta_ladybug.pp_error error
+
+let config_with_dimensions dimensions =
+  Embedding_config.of_config { Config.default with embedding_dimensions = dimensions }
+
+let close_conn conn = ignore (Db.Connection.close conn)
+
+let mkdir_p path =
+  let rec loop path =
+    if path = "" || Sys.file_exists path then ()
+    else (
+      loop (Filename.dirname path);
+      Unix.mkdir path 0o755)
+  in
+  loop path
+
+let write_file path contents =
+  mkdir_p (Filename.dirname path);
+  Out_channel.with_open_bin path (fun channel -> output_string channel contents)
+
+let count_substring needle haystack =
+  let needle_length = String.length needle in
+  let haystack_length = String.length haystack in
+  let rec loop index count =
+    if index + needle_length > haystack_length then count
+    else if String.sub haystack index needle_length = needle then
+      loop (index + needle_length) (count + 1)
+    else loop (index + 1) count
+  in
+  loop 0 0
+
+let string_contains_substring needle haystack =
+  count_substring needle haystack > 0
+
+let run_index_effect effect =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+  match Eta.Runtime.run rt effect with
+  | Eta.Exit.Ok value -> value
+  | Eta.Exit.Error error ->
+      Alcotest.failf "index effect failed: %a"
+        (Eta.Cause.pp Indexer.pp_error) error
+
+let string_query conn cypher =
+  Db.Connection.query conn
+    (Db.Query.raw ~cypher ~decode:Db.Decode.(string "value") ())
+  |> eta_ok cypher
+  |> function
+  | [ value ] -> value
+  | _ -> Alcotest.fail ("unexpected string: " ^ cypher)
+
+let test_embed_pending_stub_provider () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "indago-embed-%d-%f" (Unix.getpid ()) (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let note_path = Filename.concat vault "note.md" in
+    write_file note_path "# Heading\nBody\n";
+    let conn =
+      Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+    let calls = ref 0 in
+    let seen_payloads = ref [] in
+    let provider : Indexer.embedding_provider =
+      {
+        model_id = "stub-model";
+        dimensions = 4;
+        config_hash = (config_with_dimensions 4).hash;
+        embed =
+          (fun payloads ->
+            incr calls;
+            seen_payloads := payloads;
+            Eta.Effect.pure
+              (List.map (fun _ -> [ 0.1; 0.2; 0.3; 0.4 ]) payloads));
+      }
+    in
+    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
+    Alcotest.(check int) "sections scanned" 1 summary.sections_scanned;
+    Alcotest.(check int) "sections embedded" 1 summary.sections_embedded;
+    Alcotest.(check int) "provider calls" 1 !calls;
+    Alcotest.(check bool) "heading payload includes breadcrumb" true
+      (List.exists
+         (string_contains_substring "Heading\nHeading\n\n# Heading\nBody")
+         !seen_payloads);
+    Alcotest.(check string) "model stored" "stub-model"
+      (string_query conn
+         "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_model_id AS value");
+    Alcotest.(check string) "config hash stored" (config_with_dimensions 4).hash
+      (string_query conn
+         "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_config_hash AS value");
+    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
+    Alcotest.(check int) "sections skipped" 1 summary.sections_skipped;
+    Alcotest.(check int) "provider not recalled" 1 !calls;
+    write_file note_path "# Heading\nChanged body\n";
+    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
+    Alcotest.(check int) "changed section embedded" 1 summary.sections_embedded;
+    Alcotest.(check int) "provider recalled after text change" 2 !calls;
+    close_conn conn
+
+let () =
+  Alcotest.run "indago-embed"
+    [
+      ( "embed",
+        [
+          Alcotest.test_case "embed pending stub provider" `Slow
+            test_embed_pending_stub_provider;
+        ] );
+    ]

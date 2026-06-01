@@ -273,26 +273,28 @@ let section_seeds blocks =
 
 let build_sections ~note_id ~source blocks =
   let seeds = section_seeds blocks in
+  let body_start =
+    match blocks with
+    | [] -> String.length source
+    | block :: _ -> Position.start_offset block.position
+  in
   let first_heading_start =
     match seeds with [] -> String.length source | seed :: _ -> seed.byte_start
   in
   let synthetic =
-    if first_heading_start = 0 then None
-    else
-      Some
-        {
-          section_id = note_id ^ "#0";
-          level = 0;
-          heading = "";
-          heading_id = "";
-          byte_start = 0;
-          byte_end = first_heading_start;
-          text = substring source 0 first_heading_start;
-          parent_id = None;
-        }
+    {
+      section_id = note_id ^ "#0";
+      level = 0;
+      heading = "";
+      heading_id = "";
+      byte_start = body_start;
+      byte_end = first_heading_start;
+      text = substring source body_start first_heading_start;
+      parent_id = None;
+    }
   in
   let rec loop index (stack : indexed_section list) acc = function
-    | [] -> (match synthetic with None -> List.rev acc | Some section -> List.rev (section :: acc))
+    | [] -> List.rev (synthetic :: acc)
     | seed :: rest ->
         let byte_end =
           match rest with [] -> String.length source | next :: _ -> next.byte_start
@@ -305,7 +307,7 @@ let build_sections ~note_id ~source blocks =
         let parent_id =
           match stack with
           | parent :: _ -> Some parent.section_id
-          | [] -> Option.map (fun section -> section.section_id) synthetic
+          | [] -> Some synthetic.section_id
         in
         let section =
           {
@@ -331,20 +333,28 @@ let file_mtime_ms path =
   with Unix.Unix_error (_, _, message) -> Error (File_error message)
 
 let create_note conn ~id ~title ~relative ~filename ~hash ~mtime_ms ~aliases ~state =
+  let alias_params, alias_set =
+    match aliases with
+    | [] -> ([], "n.aliases = NULL")
+    | aliases ->
+        ( [ Db.Param.list "aliases" (List.map (fun a -> Db.Value.String a) aliases) ],
+          "n.aliases = $aliases" )
+  in
   exec "create Note"
     ~params:
-      [
+      ([
         Db.Param.string "id" id;
         Db.Param.string "title" title;
         Db.Param.string "relative_path" relative;
         Db.Param.string "filename" filename;
         Db.Param.string "content_hash" hash;
         Db.Param.int "mtime_ms" mtime_ms;
-        Db.Param.list "aliases" (List.map (fun a -> Db.Value.String a) aliases);
         Db.Param.string "state" state;
       ]
+      @ alias_params)
     conn
-    "MERGE (n:Note {id: $id}) SET n.title = $title, n.relative_path = $relative_path, n.filename = $filename, n.content_hash = $content_hash, n.mtime_ms = $mtime_ms, n.aliases = $aliases, n.state = $state"
+    ("MERGE (n:Note {id: $id}) SET n.title = $title, n.relative_path = $relative_path, n.filename = $filename, n.content_hash = $content_hash, n.mtime_ms = $mtime_ms, "
+    ^ alias_set ^ ", n.state = $state")
 
 let update_note_created conn ~id ~created =
   match created with
@@ -394,38 +404,35 @@ let create_sections_bulk conn ~note_id sections =
     "UNWIND $rows AS r MERGE (s:Section {id: r.id}) SET s.note_id = r.note_id, s.level = r.level, s.heading = r.heading, s.heading_id = r.heading_id, s.byte_start = r.byte_start, s.byte_end = r.byte_end, s.content_hash = r.content_hash, s.text = r.text"
 
 let create_has_sections_bulk conn ~note_id sections =
-  let rows =
-    List.map (fun s ->
-      [
-        ("note_id", Db.Value.String note_id);
-        ("section_id", Db.Value.String s.section_id);
-      ])
-      sections
-  in
-  exec "bulk create HasSection"
-    ~params:[ Db.Param.rows "rows" rows ]
-    conn
-    "UNWIND $rows AS r MATCH (n:Note {id: r.note_id}), (s:Section {id: r.section_id}) MERGE (n)-[:HasSection]->(s)"
+  List.fold_left
+    (fun result s ->
+      Result.bind result (fun () ->
+          exec "create HasSection"
+            ~params:
+              [
+                Db.Param.string "note_id" note_id;
+                Db.Param.string "section_id" s.section_id;
+              ]
+            conn
+            "MATCH (n:Note {id: $note_id}), (s:Section {id: $section_id}) MERGE (n)-[:HasSection]->(s)"))
+    (Ok ()) sections
 
 let create_parent_sections_bulk conn sections =
-  let rows =
-    List.filter_map (fun s ->
-      match s.parent_id with
-      | None -> None
-      | Some parent_id ->
-          Some
-            [
-              ("child_id", Db.Value.String s.section_id);
-              ("parent_id", Db.Value.String parent_id);
-            ])
-      sections
-  in
-  if rows = [] then Ok ()
-  else
-    exec "bulk create ParentSection"
-      ~params:[ Db.Param.rows "rows" rows ]
-      conn
-      "UNWIND $rows AS r MATCH (child:Section {id: r.child_id}), (parent:Section {id: r.parent_id}) MERGE (child)-[:ParentSection]->(parent)"
+  List.fold_left
+    (fun result s ->
+      Result.bind result (fun () ->
+          match s.parent_id with
+          | None -> Ok ()
+          | Some parent_id ->
+              exec "create ParentSection"
+                ~params:
+                  [
+                    Db.Param.string "child_id" s.section_id;
+                    Db.Param.string "parent_id" parent_id;
+                  ]
+                conn
+                "MATCH (child:Section {id: $child_id}), (parent:Section {id: $parent_id}) MERGE (child)-[:ParentSection]->(parent)"))
+    (Ok ()) sections
 
 let create_blocks_bulk conn ~note_id ~source block_ids =
   let rows =
@@ -443,41 +450,41 @@ let create_blocks_bulk conn ~note_id ~source block_ids =
       ])
       block_ids
   in
-  exec "bulk create Block"
-    ~params:[ Db.Param.rows "rows" rows ]
-    conn
-    "UNWIND $rows AS r MERGE (b:Block {id: r.id}) SET b.note_id = r.note_id, b.block_id = r.block_id, b.byte_start = r.byte_start, b.byte_end = r.byte_end, b.text = r.text"
-
-let create_has_blocks_bulk conn ~note_id block_ids =
-  let rows =
-    List.map (fun (block_id, _) ->
-      [
-        ("note_id", Db.Value.String note_id);
-        ("block_id", Db.Value.String (note_id ^ "^" ^ block_id));
-      ])
-      block_ids
-  in
-  exec "bulk create HasBlock"
-    ~params:[ Db.Param.rows "rows" rows ]
-    conn
-    "UNWIND $rows AS r MATCH (n:Note {id: r.note_id}), (b:Block {id: r.block_id}) MERGE (n)-[:HasBlock]->(b)"
-
-let create_tags_bulk conn ~note_id tags =
-  let rows =
-    List.map (fun tag ->
-      [
-        ("name", Db.Value.String tag);
-        ("note_id", Db.Value.String note_id);
-        ("source", Db.Value.String "inline");
-      ])
-      tags
-  in
   if rows = [] then Ok ()
   else
-    exec "bulk merge Tags"
+    exec "bulk create Block"
       ~params:[ Db.Param.rows "rows" rows ]
       conn
-      "UNWIND $rows AS r MERGE (t:Tag {name: r.name}) WITH t, r MATCH (n:Note {id: r.note_id}) MERGE (n)-[:Tagged {source: r.source}]->(t)"
+      "UNWIND $rows AS r MERGE (b:Block {id: r.id}) SET b.note_id = r.note_id, b.block_id = r.block_id, b.byte_start = r.byte_start, b.byte_end = r.byte_end, b.text = r.text"
+
+let create_has_blocks_bulk conn ~note_id block_ids =
+  List.fold_left
+    (fun result (block_id, _) ->
+      Result.bind result (fun () ->
+          exec "create HasBlock"
+            ~params:
+              [
+                Db.Param.string "note_id" note_id;
+                Db.Param.string "block_id" (note_id ^ "^" ^ block_id);
+              ]
+            conn
+            "MATCH (n:Note {id: $note_id}), (b:Block {id: $block_id}) MERGE (n)-[:HasBlock]->(b)"))
+    (Ok ()) block_ids
+
+let create_tags_bulk conn ~note_id tags =
+  List.fold_left
+    (fun result tag ->
+      Result.bind result (fun () ->
+          exec "merge Tag"
+            ~params:
+              [
+                Db.Param.string "name" tag;
+                Db.Param.string "note_id" note_id;
+                Db.Param.string "source" "inline";
+              ]
+            conn
+            "MERGE (t:Tag {name: $name}) WITH t MATCH (n:Note {id: $note_id}) MERGE (n)-[:Tagged {source: $source}]->(t)"))
+    (Ok ()) tags
 
 type note_candidate = {
   id : string;
@@ -518,6 +525,13 @@ let query_note_candidates conn =
 
 let lowercase = String.lowercase_ascii
 
+type note_candidate_index = {
+  all : note_candidate list;
+  by_filename : (string, note_candidate) Hashtbl.t;
+  by_alias : (string, note_candidate) Hashtbl.t;
+  by_title : (string, note_candidate) Hashtbl.t;
+}
+
 let path_without_extension path =
   drop_markdown_extension path
 
@@ -554,36 +568,57 @@ let under_prefix prefix candidate =
 let filename_stem filename =
   filename |> Filename.basename |> drop_markdown_extension
 
-let resolve_from_candidates candidates target =
+let add_candidate table key candidate =
+  Hashtbl.add table (lowercase key) candidate
+
+let build_candidate_index candidates =
+  let size = max 16 (List.length candidates) in
+  let by_filename = Hashtbl.create size in
+  let by_alias = Hashtbl.create size in
+  let by_title = Hashtbl.create size in
+  List.iter
+    (fun candidate ->
+      add_candidate by_filename (filename_stem candidate.filename) candidate;
+      add_candidate by_title candidate.title candidate;
+      List.iter (fun alias -> add_candidate by_alias alias candidate) candidate.aliases)
+    candidates;
+  { all = candidates; by_filename; by_alias; by_title }
+
+let resolve_from_candidates index target =
   let basename = Filename.basename target in
   let target_key = lowercase basename in
-  let scoped =
+  let candidates table key = Hashtbl.find_all table (lowercase key) in
+  let scoped, filename_matches, alias_matches, title_matches =
     match path_prefix target with
-    | None -> candidates
-    | Some prefix -> List.filter (under_prefix prefix) candidates
+    | None ->
+        ( index.all,
+          candidates index.by_filename basename,
+          candidates index.by_alias target,
+          candidates index.by_title target )
+    | Some prefix ->
+        let scoped = List.filter (under_prefix prefix) index.all in
+        ( scoped,
+          List.filter
+            (fun candidate ->
+              String.equal (lowercase (filename_stem candidate.filename)) target_key)
+            scoped,
+          List.filter
+            (fun candidate ->
+              List.exists
+                (fun alias -> String.equal (lowercase alias) (lowercase target))
+                candidate.aliases)
+            scoped,
+          List.filter
+            (fun candidate -> String.equal (lowercase candidate.title) (lowercase target))
+            scoped )
   in
-  let filename_matches =
-    scoped
-    |> List.filter (fun candidate ->
-           String.equal (lowercase (filename_stem candidate.filename)) target_key)
-  in
+  ignore scoped;
   match choose_candidate filename_matches with
   | Some _ as id -> id
   | None -> (
-      let alias_matches =
-        scoped
-        |> List.filter (fun candidate ->
-               List.exists
-                 (fun alias -> String.equal (lowercase alias) (lowercase target))
-                 candidate.aliases)
-      in
       match choose_candidate alias_matches with
       | Some _ as id -> id
-      | None ->
-          scoped
-          |> List.filter (fun candidate ->
-                 String.equal (lowercase candidate.title) (lowercase target))
-          |> choose_candidate)
+      | None -> choose_candidate title_matches)
 
 let first_section_id conn ~target_note ~heading =
   let query =
@@ -619,31 +654,26 @@ let create_section_link conn ~note_id ~target_note link =
             "MATCH (n:Note {id: $source}), (s:Section {id: $section_id}) MERGE (n)-[:LinksToSection]->(s)")
 
 let create_section_and_block_links conn ~note_id pairs =
-  let block_rows =
-    List.filter_map
-      (fun (link, target_note) ->
-        match link.Ast.block with
-        | None -> None
-        | Some block_id ->
-            Some
-              (Db.Value.String note_id, Db.Value.String target_note, Db.Value.String block_id))
-      pairs
-  in
-  let rows = List.map (fun (a, b, c) -> Db.Value.List [ a; b; c ]) block_rows in
-  let result =
-    match rows with
-    | [] -> Ok ()
-    | _ ->
-        exec "create LinksToBlock bulk"
-          ~params:[ Db.Param.list "rows" rows ]
-          conn
-          "UNWIND $rows AS r MATCH (n:Note {id: r[0]}), (b:Block {note_id: r[1], block_id: r[2]}) MERGE (n)-[:LinksToBlock]->(b)"
-  in
-  Result.bind result (fun () ->
-      List.fold_left
-        (fun r (link, target_note) ->
-          Result.bind r (fun () -> create_section_link conn ~note_id ~target_note link))
-        (Ok ()) pairs)
+  List.fold_left
+    (fun result (link, target_note) ->
+      Result.bind result (fun () ->
+          let block_result =
+            match link.Ast.block with
+            | None -> Ok ()
+            | Some block_id ->
+                exec "create LinksToBlock"
+                  ~params:
+                    [
+                      Db.Param.string "source" note_id;
+                      Db.Param.string "target_note" target_note;
+                      Db.Param.string "block_id" block_id;
+                    ]
+                  conn
+                  "MATCH (n:Note {id: $source}), (b:Block {note_id: $target_note, block_id: $block_id}) MERGE (n)-[:LinksToBlock]->(b)"
+          in
+          Result.bind block_result (fun () ->
+              create_section_link conn ~note_id ~target_note link)))
+    (Ok ()) pairs
 
 let create_ghost_notes_bulk conn targets =
   let rows =
@@ -659,20 +689,19 @@ let create_ghost_notes_bulk conn targets =
       "UNWIND $rows AS r MERGE (n:Note {id: r.id}) SET n.title = r.id, n.relative_path = '', n.filename = '', n.content_hash = '', n.state = 'unresolved'"
 
 let create_links_bulk conn ~note_id ~label target_ids =
-  let rows =
-    List.map (fun target ->
-      [
-        ("source", Db.Value.String note_id);
-        ("target", Db.Value.String target);
-      ])
-      target_ids
-  in
-  if rows = [] then Ok ()
-  else
-    exec ("bulk create " ^ label)
-      ~params:[ Db.Param.rows "rows" rows ]
-      conn
-      ("UNWIND $rows AS r MATCH (n:Note {id: r.source}), (t:Note {id: r.target}) MERGE (n)-[:" ^ label ^ "]->(t)")
+  List.fold_left
+    (fun result target ->
+      Result.bind result (fun () ->
+          exec ("create " ^ label)
+            ~params:
+              [
+                Db.Param.string "source" note_id;
+                Db.Param.string "target" target;
+              ]
+            conn
+            ("MATCH (n:Note {id: $source}), (t:Note {id: $target}) MERGE (n)-[:"
+            ^ label ^ "]->(t)")))
+    (Ok ()) target_ids
 
 let cleanup_note conn ~note_id =
   let statements =
@@ -700,10 +729,21 @@ let cleanup_note conn ~note_id =
             conn statement)
     (Ok ()) statements
 
-let resolve_one_link_target ~candidates link =
+let warn_unsafe_wikilink ~note_id target =
+  Output.Stderr.warn
+    (Printf.sprintf
+       "wikilink target rejected outside vault: note_id=%s target=%s action=fix-or-remove-link"
+       note_id target)
+
+let resolve_one_link_target ~note_id ~candidates link =
   let target = drop_markdown_extension link.Ast.target in
-  if unsafe_wikilink_target target then None
-  else resolve_from_candidates candidates target
+  if unsafe_wikilink_target target then (
+    warn_unsafe_wikilink ~note_id target;
+    None)
+  else
+    match resolve_from_candidates candidates target with
+    | Some _ as resolved -> resolved
+    | None -> Some target
 
 let to_ladybug_error = function
   | Db_error { operation; cause } ->
@@ -767,10 +807,11 @@ let index_file_sync conn ~candidates ~vault_root ~path =
           let collected = List.fold_left collect_block empty_collected document.blocks in
           let inline_fields = inline_field_values collected.inline_fields in
           let sections = build_sections ~note_id ~source document.blocks in
+          let candidate_index = build_candidate_index candidates in
           let resolve_pairs xs =
             List.filter_map (fun link ->
                 Option.map (fun target -> (link, target))
-                  (resolve_one_link_target ~candidates link))
+                  (resolve_one_link_target ~note_id ~candidates:candidate_index link))
               xs
           in
           let links_with_target = resolve_pairs collected.links in
@@ -963,7 +1004,7 @@ let sections conn =
   let query =
     Db.Query.raw
       ~cypher:
-        "MATCH (s:Section)<-[:HasSection]-(n:Note) RETURN s.id, s.note_id, s.text, s.embedding_model_id, s.embedding_config_hash, s.level + 0 AS level, s.heading, s.byte_start, n.title"
+        "MATCH (s:Section)<-[:HasSection]-(n:Note) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.id, s.note_id, s.text, s.embedding_model_id, s.embedding_config_hash, s.level + 0 AS level, s.heading, s.byte_start, n.title"
       ~decode:
         Db.Decode.(
           tuple3
@@ -1068,8 +1109,16 @@ let apply_batch conn provider sections vectors =
     sections vectors
 
 let drop_vector_index conn =
-  exec "drop Section vector index" conn
-    "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')"
+  match
+    exec "drop Section vector index" conn
+      "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')"
+  with
+  | Ok () -> Ok ()
+  | Error error ->
+      Output.Stderr.warn
+        (Format.asprintf "drop Section vector index failed before rebuild: %a"
+           pp_error error);
+      Ok ()
 
 let create_vector_index conn =
   exec "create Section vector index" conn Schema.vector_index.create_call

@@ -96,6 +96,35 @@ let test_obsidian_embed_and_block_ids () =
       ()
   | _ -> Alcotest.fail "expected embed and block-bound IDs"
 
+let test_trailing_block_ids_inside_inline_containers () =
+  let document =
+    parse_ok "**Strong block ^strong-id**\n\n[Linked block ^link-id](target.md)\n"
+  in
+  match document.blocks with
+  | [
+   {
+     Ast.value = Paragraph [ { value = Strong [ { value = Text "Strong block"; _ } ]; _ } ];
+     block_id = Some "strong-id";
+     _;
+   };
+   {
+     value =
+       Paragraph
+         [
+           {
+             value =
+               Markdown_link
+                 { label = [ { value = Text "Linked block"; _ } ]; destination = "target.md"; _ };
+             _;
+           };
+         ];
+     block_id = Some "link-id";
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected block IDs extracted through inline containers"
+
 let test_setext_and_ordered_lists () =
   let document = parse_ok "Setext\n======\n\n1. one\n2) two\n" in
   match document.blocks with
@@ -164,6 +193,8 @@ let test_frontmatter_rejects_yaml_features () =
       ("anchor", "---\nkey: &anchor value\n---\n", "frontmatter anchors are not supported");
       ("alias", "---\nkey: *anchor\n---\n", "frontmatter aliases are not supported");
       ("tag", "---\nkey: !Thing value\n---\n", "frontmatter tags are not supported");
+      ("flow alias", "---\nkey: { nested: *anchor }\n---\n", "frontmatter aliases are not supported");
+      ("list tag", "---\nkey: [one, !Thing two]\n---\n", "frontmatter tags are not supported");
     ]
   in
   List.iter
@@ -244,6 +275,49 @@ let test_commonmark_extra_inlines () =
   ] ->
       ()
   | _ -> Alcotest.fail "expected extra CommonMark inline constructors"
+
+let test_nested_emphasis_and_strong () =
+  let document = parse_ok "*a **b** c*\n\n***bold-italic***\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           {
+             value =
+               Emphasis
+                 [
+                   { value = Text "a "; _ };
+                   { value = Strong [ { value = Text "b"; _ } ]; _ };
+                   { value = Text " c"; _ };
+                 ];
+             _;
+           };
+         ];
+     _;
+   };
+   {
+     value =
+       Paragraph
+         [
+           {
+             value =
+               Strong
+                 [
+                   {
+                     value = Emphasis [ { value = Text "bold-italic"; _ } ];
+                     _;
+                   };
+                 ];
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected nested emphasis/strong AST"
 
 let test_reference_links () =
   let document =
@@ -333,6 +407,18 @@ let test_fenced_code_precedes_setext () =
   | [ { Ast.value = Code_block { info = Some "vault/note.md"; contents = "---\n# not a heading\n"; _ }; _ } ] ->
       ()
   | _ -> Alcotest.fail "expected unterminated fenced code block, not setext heading"
+
+let test_variable_length_fenced_code () =
+  let fence = String.make 4 (Char.chr 96) in
+  let source = fence ^ "ocaml\n# not heading\n" ^ fence ^ "\n# Heading\n" in
+  match (parse_ok source).blocks with
+  | [
+   { Ast.value = Code_block { fence = parsed_fence; info = Some "ocaml"; contents; _ }; _ };
+   { value = Heading { level = 1; content = [ { value = Text "Heading"; _ } ] }; _ };
+  ] ->
+      Alcotest.(check string) "fence marker" fence parsed_fence;
+      Alcotest.(check string) "code contents" "# not heading\n" contents
+  | _ -> Alcotest.fail "expected 4-backtick fence to close symmetrically"
 
 let check_position_bounds label source_length position =
   let start_offset = Position.start_offset position in
@@ -972,6 +1058,8 @@ let () =
             test_blocks_and_obsidian_inlines;
           Alcotest.test_case "obsidian embeds and block ids" `Quick
             test_obsidian_embed_and_block_ids;
+          Alcotest.test_case "trailing block ids inside inline containers" `Quick
+            test_trailing_block_ids_inside_inline_containers;
           Alcotest.test_case "setext and ordered lists" `Quick
             test_setext_and_ordered_lists;
           Alcotest.test_case "nested lists and indented code" `Quick
@@ -989,6 +1077,8 @@ let () =
             test_frontmatter_iso_date;
           Alcotest.test_case "commonmark extra inlines" `Quick
             test_commonmark_extra_inlines;
+          Alcotest.test_case "nested emphasis and strong" `Quick
+            test_nested_emphasis_and_strong;
           Alcotest.test_case "reference links" `Quick test_reference_links;
           Alcotest.test_case "html block termination" `Quick
             test_html_block_termination;
@@ -996,6 +1086,8 @@ let () =
             test_code_precedence_and_opaque_extensions;
           Alcotest.test_case "fenced code precedes setext" `Quick
             test_fenced_code_precedes_setext;
+          Alcotest.test_case "variable length fenced code" `Quick
+            test_variable_length_fenced_code;
           Alcotest.test_case "fixture roundtrip" `Quick test_fixture_roundtrip;
           Alcotest.test_case "fixture positions are bounded" `Quick
             test_fixture_positions_are_bounded;

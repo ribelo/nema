@@ -62,40 +62,56 @@ let reject_yaml_feature ~start_offset raw text =
 
 let split_top_level_commas text = split_commas text
 
-let rec parse_scalar text =
+let rec parse_scalar ~start_offset raw text =
   let text = trim text in
+  match reject_yaml_feature ~start_offset raw text with
+  | Error _ as error -> error
+  | Ok () -> (
   match String.lowercase_ascii text with
-  | "" | "null" | "~" -> Ast.Yaml_null
-  | "true" -> Yaml_bool true
-  | "false" -> Yaml_bool false
+  | "" | "null" | "~" -> Ok Ast.Yaml_null
+  | "true" -> Ok (Yaml_bool true)
+  | "false" -> Ok (Yaml_bool false)
   | _ when String.length text >= 2 && text.[0] = '[' && text.[String.length text - 1] = ']' ->
       let inner = String.sub text 1 (String.length text - 2) in
-      Yaml_list (List.map parse_scalar (split_commas inner))
-  | _ when is_number text -> Yaml_number text
-  | _ when is_iso_date text -> Yaml_date text
-  | _ -> Yaml_string (unquote text)
+      parse_list_items ~start_offset raw (split_commas inner)
+      |> Result.map (fun values -> Ast.Yaml_list values)
+  | _ when is_number text -> Ok (Yaml_number text)
+  | _ when is_iso_date text -> Ok (Yaml_date text)
+  | _ -> Ok (Yaml_string (unquote text)))
 
-let parse_flow_object text =
+and parse_list_items ~start_offset raw = function
+  | [] -> Ok []
+  | item :: rest -> (
+      match parse_scalar ~start_offset raw item with
+      | Error _ as error -> error
+      | Ok value ->
+          parse_list_items ~start_offset raw rest
+          |> Result.map (fun values -> value :: values))
+
+let parse_flow_object ~start_offset raw text =
   let inner = String.sub text 1 (String.length text - 2) in
-  split_top_level_commas inner
-  |> List.map (fun field ->
-         match String.index_opt field ':' with
-         | None -> (trim field, Ast.Yaml_null)
-         | Some index ->
-             let key = String.sub field 0 index |> trim |> unquote in
-             let value =
-               String.sub field (index + 1) (String.length field - index - 1)
-               |> parse_scalar
-             in
-             (key, value))
-  |> fun fields -> Ast.Yaml_object fields
+  let rec loop acc = function
+    | [] -> Ok (Ast.Yaml_object (List.rev acc))
+    | field :: rest -> (
+        match String.index_opt field ':' with
+        | None -> loop ((trim field, Ast.Yaml_null) :: acc) rest
+        | Some index -> (
+            let key = String.sub field 0 index |> trim |> unquote in
+            let value_text =
+              String.sub field (index + 1) (String.length field - index - 1)
+            in
+            match parse_scalar ~start_offset raw value_text with
+            | Error _ as error -> error
+            | Ok value -> loop ((key, value) :: acc) rest))
+  in
+  loop [] (split_top_level_commas inner)
 
-let parse_value text =
+let parse_value ~start_offset raw text =
   let text = trim text in
   if String.length text >= 2 && text.[0] = '{'
      && text.[String.length text - 1] = '}'
-  then parse_flow_object text
-  else parse_scalar text
+  then parse_flow_object ~start_offset raw text
+  else parse_scalar ~start_offset raw text
 
 type row = {
   indent : int;
@@ -172,7 +188,9 @@ let rec parse_object ~start_offset raw indent rows =
                 in
                 let value_result =
                   if value_text = "" then parse_nested rest
-                  else Ok (parse_value value_text, rest)
+                  else
+                    parse_value ~start_offset raw value_text
+                    |> Result.map (fun value -> (value, rest))
                 in
                 (match value_result with
                 | Error _ as error -> error
@@ -203,7 +221,9 @@ and parse_list ~start_offset raw indent rows =
                     parse_object ~start_offset raw next.indent rest
                     |> Result.map (fun (fields, rest) -> (Ast.Yaml_object fields, rest))
               | _ -> Ok (Ast.Yaml_null, rest)
-            else Ok (parse_value item_text, rest)
+            else
+              parse_value ~start_offset raw item_text
+              |> Result.map (fun value -> (value, rest))
       in
       (match item_result with
       | Error _ as error -> error

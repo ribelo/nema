@@ -75,206 +75,27 @@ module Json = struct
   let to_string ?(pretty = false) value =
     if pretty then pretty_at 0 value else compact value
 
-  exception Parse_error of string
-
-  let add_utf8 buffer code =
-    if code <= 0x007F then
-      Buffer.add_char buffer (Char.chr code)
-    else if code <= 0x07FF then (
-      Buffer.add_char buffer (Char.chr (0xC0 lor (code lsr 6)));
-      Buffer.add_char buffer (Char.chr (0x80 lor (code land 0x3F))))
-    else if code <= 0xFFFF then (
-      Buffer.add_char buffer (Char.chr (0xE0 lor (code lsr 12)));
-      Buffer.add_char buffer (Char.chr (0x80 lor ((code lsr 6) land 0x3F)));
-      Buffer.add_char buffer (Char.chr (0x80 lor (code land 0x3F))))
-    else if code <= 0x10FFFF then (
-      Buffer.add_char buffer (Char.chr (0xF0 lor (code lsr 18)));
-      Buffer.add_char buffer (Char.chr (0x80 lor ((code lsr 12) land 0x3F)));
-      Buffer.add_char buffer (Char.chr (0x80 lor ((code lsr 6) land 0x3F)));
-      Buffer.add_char buffer (Char.chr (0x80 lor (code land 0x3F))))
-    else raise (Parse_error "invalid unicode code point")
-
-  let unescape_string text =
-    let buffer = Buffer.create (String.length text) in
-    let rec loop index =
-      if index >= String.length text then () else (
-        match text.[index] with
-        | '\\' when index + 1 < String.length text ->
-            (match text.[index + 1] with
-            | 'u' ->
-                if index + 6 > String.length text then
-                  raise (Parse_error "unicode escape missing digits")
-                else
-                  let code =
-                    int_of_string ("0x" ^ String.sub text (index + 2) 4)
-                  in
-                  if code land 0xFC00 = 0xDC00 then
-                    raise (Parse_error "unescaped surrogate")
-                  else if code land 0xFC00 = 0xD800 then
-                    if
-                      index + 12 <= String.length text
-                      && text.[index + 6] = '\\' && text.[index + 7] = 'u'
-                    then
-                      let lo =
-                        int_of_string ("0x" ^ String.sub text (index + 8) 4)
-                      in
-                      let cp = (code - 0xD800) * 0x400 + (lo - 0xDC00) + 0x10000 in
-                      add_utf8 buffer cp;
-                      loop (index + 12)
-                    else raise (Parse_error "incomplete surrogate pair")
-                  else (
-                    add_utf8 buffer code;
-                    loop (index + 2))
-            | ch ->
-                let esc =
-                  match ch with
-                  | '"' -> '"'
-                  | '\\' -> '\\'
-                  | '/' -> '/'
-                  | 'b' -> '\b'
-                  | 'f' -> '\012'
-                  | 'n' -> '\n'
-                  | 'r' -> '\r'
-                  | 't' -> '\t'
-                  | _ -> raise (Parse_error ("unsupported escape: \\" ^ String.make 1 ch))
-                in
-                Buffer.add_char buffer esc;
-                loop (index + 2))
-        | ch ->
-            Buffer.add_char buffer ch;
-            loop (index + 1))
-    in
-    loop 0;
-    Buffer.contents buffer
+  let rec of_yojson = function
+    | `Null -> Null
+    | `Bool value -> Bool value
+    | `Int value -> Int value
+    | `Intlit value | `String value -> String value
+    | `Float value -> Float value
+    | `List values -> List (List.map of_yojson values)
+    | `Assoc fields ->
+        Object (List.map (fun (key, value) -> (key, of_yojson value)) fields)
+    | `Tuple values -> List (List.map of_yojson values)
+    | `Variant (name, value) ->
+        let fields =
+          match value with
+          | None -> [ ("tag", String name) ]
+          | Some value -> [ ("tag", String name); ("value", of_yojson value) ]
+        in
+        Object fields
 
   let parse text =
-    let is_space = function ' ' | '\n' | '\r' | '\t' -> true | _ -> false in
-    let is_digit = function '0' .. '9' -> true | _ -> false in
-    let pos = ref 0 in
-    let length = String.length text in
-    let skip_spaces () =
-      while !pos < length && is_space text.[!pos] do incr pos done
-    in
-    let char () =
-      if !pos >= length then raise (Parse_error "unexpected end of input")
-      else text.[!pos]
-    in
-    let consume expected =
-      if !pos < length && text.[!pos] = expected then incr pos
-      else raise (Parse_error ("expected '" ^ String.make 1 expected ^ "'"))
-    in
-    let literal (expected : string) =
-      let len = String.length expected in
-      if !pos + len <= length && String.sub text !pos len = expected then
-        pos := !pos + len
-      else raise (Parse_error ("expected " ^ expected))
-    in
-    let rec string () =
-      consume '"';
-      let buffer = Buffer.create 16 in
-      while !pos < length && text.[!pos] <> '"' do
-        if text.[!pos] = '\\' then (
-          incr pos;
-          if !pos >= length then raise (Parse_error "unterminated string escape");
-          let ch = text.[!pos] in
-          incr pos;
-          let escaped =
-            match ch with
-            | '"' | '\\' | '/' -> ch
-            | 'b' -> '\b'
-            | 'f' -> '\012'
-            | 'n' -> '\n'
-            | 'r' -> '\r'
-            | 't' -> '\t'
-            | 'u' ->
-                if !pos + 4 <= length then (
-                  let code = "0x" ^ String.sub text !pos 4 in
-                  pos := !pos + 4;
-                  int_of_string code |> Char.chr)
-                else raise (Parse_error "unicode escape missing digits")
-            | _ -> raise (Parse_error ("unsupported escape: \\" ^ String.make 1 ch))
-          in
-          Buffer.add_char buffer escaped)
-        else (
-          Buffer.add_char buffer text.[!pos];
-          incr pos)
-      done;
-      consume '"';
-      Buffer.contents buffer
-    in
-    let number () =
-      let start = !pos in
-      if !pos < length && text.[!pos] = '-' then incr pos;
-      while !pos < length && is_digit text.[!pos] do incr pos done;
-      let has_fraction = !pos < length && text.[!pos] = '.' in
-      if has_fraction then (
-        incr pos;
-        while !pos < length && is_digit text.[!pos] do incr pos done);
-      if !pos < length && (text.[!pos] = 'e' || text.[!pos] = 'E') then (
-        incr pos;
-        if !pos < length && (text.[!pos] = '+' || text.[!pos] = '-') then incr pos;
-        while !pos < length && is_digit text.[!pos] do incr pos done);
-      let raw = String.sub text start (!pos - start) in
-      match int_of_string_opt raw with
-      | Some n when not has_fraction && not (String.contains raw 'e' || String.contains raw 'E') -> Int n
-      | _ -> (
-          match float_of_string_opt raw with
-          | Some f -> Float f
-          | None -> raise (Parse_error ("unexpected token: " ^ raw)))
-    in
-    let rec value () =
-      skip_spaces ();
-      match char () with
-      | '{' -> object_ ()
-      | '[' -> array ()
-      | '"' -> String (string ())
-      | '-' | '0' .. '9' -> number ()
-      | 't' -> literal "true"; Bool true
-      | 'f' -> literal "false"; Bool false
-      | 'n' -> literal "null"; Null
-      | ch -> raise (Parse_error ("unexpected '" ^ String.make 1 ch ^ "'"))
-    and array () =
-      consume '[';
-      skip_spaces ();
-      if !pos < length && text.[!pos] = ']' then (incr pos; List [])
-      else (
-        let items = ref [ value () ] in
-        skip_spaces ();
-        while !pos < length && text.[!pos] = ',' do
-          incr pos;
-          items := value () :: !items;
-          skip_spaces ()
-        done;
-        consume ']';
-        List (List.rev !items))
-    and object_ () =
-      consume '{';
-      skip_spaces ();
-      if !pos < length && text.[!pos] = '}' then (incr pos; Object [])
-      else (
-        let fields = ref [] in
-        let key = string () in
-        skip_spaces ();
-        consume ':';
-        fields := (key, value ()) :: !fields;
-        skip_spaces ();
-        while !pos < length && text.[!pos] = ',' do
-          incr pos;
-          let key = string () in
-          skip_spaces ();
-          consume ':';
-          fields := (key, value ()) :: !fields;
-          skip_spaces ()
-        done;
-        consume '}';
-        Object (List.rev !fields))
-    in
-    try
-      let result = value () in
-      skip_spaces ();
-      if !pos <> length then Error "trailing input"
-      else Ok result
-    with Parse_error message -> Error message
+    try Ok (Yojson.Basic.from_string text |> of_yojson)
+    with Yojson.Json_error message -> Error message
 end
 
 module Tty = struct

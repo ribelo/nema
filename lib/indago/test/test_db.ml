@@ -355,6 +355,34 @@ let test_index_file_structural_smoke () =
 	         "MATCH (:Note {id: 'note'})-[r:Tagged]->(:Tag {name: 'tag'}) RETURN count(r) AS count");
 	    close_conn conn
 
+let test_index_file_empty_and_frontmatter_only_sections () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "indago-empty-sections-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let empty_path = Filename.concat vault "empty.md" in
+    let frontmatter_path = Filename.concat vault "frontmatter-only.md" in
+    write_file empty_path "";
+    write_file frontmatter_path "---\ntitle: Metadata\n---\n";
+    let conn =
+      Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:empty_path);
+    run_index_effect
+      (Indexer.index_file conn ~vault_root:vault ~path:frontmatter_path);
+    Alcotest.(check int64) "empty file section" 1L
+      (int_query conn
+         "MATCH (s:Section {id: 'empty#0', level: 0, text: ''}) RETURN count(s) AS count");
+    Alcotest.(check int64) "frontmatter-only section" 1L
+      (int_query conn
+         "MATCH (s:Section {id: 'frontmatter-only#0', level: 0, text: ''}) RETURN count(s) AS count");
+    close_conn conn
+
 let test_wikilinks_resolve_frontmatter_id_targets () =
   if require_ladybug_available () then
     let vault =
@@ -743,6 +771,14 @@ let test_graph_query_helpers () =
     | Error error ->
         Alcotest.failf "CALL QUERY_FTS_INDEX unexpectedly rejected: %a" Cypher.pp_error
           error);
+    (match
+       Cypher.validate_read_only
+         "MATCH (n:Note) WHERE n.title = 'DROP SET CREATE' RETURN n.id"
+     with
+    | Ok () -> ()
+    | Error error ->
+        Alcotest.failf "string literal mutation words unexpectedly rejected: %a"
+          Cypher.pp_error error);
     Alcotest.(check (list string)) "cypher return columns"
       [ "id"; "title" ]
       (Cypher.return_columns
@@ -833,6 +869,8 @@ let () =
             test_open_vault_rejects_missing_meta;
 	          Alcotest.test_case "index file structural smoke" `Slow
 	            test_index_file_structural_smoke;
+	          Alcotest.test_case "empty and frontmatter-only sections" `Slow
+	            test_index_file_empty_and_frontmatter_only_sections;
 	          Alcotest.test_case "wikilinks resolve frontmatter id targets" `Slow
 	            test_wikilinks_resolve_frontmatter_id_targets;
 	          Alcotest.test_case "note metadata and alias resolution" `Slow
@@ -841,8 +879,6 @@ let () =
 	            test_h1_title_resolution;
 	          Alcotest.test_case "index vault freshness and parse error" `Slow
 	            test_index_vault_freshness_and_parse_error;
-	          Alcotest.test_case "embed pending stub provider" `Slow
-	            test_embed_pending_stub_provider;
 	          Alcotest.test_case "graph and search query helpers" `Slow
 	            test_graph_query_helpers;
 	        ] );

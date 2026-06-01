@@ -19,4 +19,5 @@
   eta_http
   eta_ladybug
   toml
+  yojson
   (alcotest :with-test)))

@@ -270,6 +270,22 @@ let rec parse_inlines ?(references = []) ~base text =
               let acc = emit_text text_start index acc in
               let item = inline (pos (base + index) (base + close + 1)) (Code_span contents) in
               loop (close + 1) (close + 1) (item :: acc))
+      | '*' when index + 2 < len && text.[index + 1] = '*' && text.[index + 2] = '*' -> (
+          match find_from text (index + 3) "***" with
+          | None -> loop (index + 1) text_start acc
+          | Some close ->
+              let inner = String.sub text (index + 3) (close - index - 3) in
+              let acc = emit_text text_start index acc in
+              let item =
+                inline (pos (base + index) (base + close + 3))
+                  (Strong
+                     [
+                       inline (pos (base + index + 2) (base + close + 1))
+                         (Emphasis
+                            (parse_inlines ~references ~base:(base + index + 3) inner));
+                     ])
+              in
+              loop (close + 3) (close + 3) (item :: acc))
       | '*' when index + 1 < len && text.[index + 1] = '*' -> (
           match find_from text (index + 2) "**" with
           | None -> loop (index + 1) text_start acc
@@ -282,7 +298,16 @@ let rec parse_inlines ?(references = []) ~base text =
               in
               loop (close + 2) (close + 2) (item :: acc))
       | '*' -> (
-          match String.index_from_opt text (index + 1) '*' with
+          let rec find_close i =
+            match String.index_from_opt text i '*' with
+            | None -> None
+            | Some close
+              when (close > 0 && text.[close - 1] = '*')
+                   || (close + 1 < len && text.[close + 1] = '*') ->
+                find_close (close + 1)
+            | Some close -> Some close
+          in
+          match find_close (index + 1) with
           | None -> loop (index + 1) text_start acc
           | Some close ->
               let inner = String.sub text (index + 1) (close - index - 1) in
@@ -292,6 +317,22 @@ let rec parse_inlines ?(references = []) ~base text =
                   (Emphasis (parse_inlines ~references ~base:(base + index + 1) inner))
               in
               loop (close + 1) (close + 1) (item :: acc))
+      | '_' when index + 2 < len && text.[index + 1] = '_' && text.[index + 2] = '_' -> (
+          match find_from text (index + 3) "___" with
+          | None -> loop (index + 1) text_start acc
+          | Some close ->
+              let inner = String.sub text (index + 3) (close - index - 3) in
+              let acc = emit_text text_start index acc in
+              let item =
+                inline (pos (base + index) (base + close + 3))
+                  (Strong
+                     [
+                       inline (pos (base + index + 2) (base + close + 1))
+                         (Emphasis
+                            (parse_inlines ~references ~base:(base + index + 3) inner));
+                     ])
+              in
+              loop (close + 3) (close + 3) (item :: acc))
       | '_' when index + 1 < len && text.[index + 1] = '_' -> (
           match find_from text (index + 2) "__" with
           | None -> loop (index + 1) text_start acc
@@ -304,7 +345,16 @@ let rec parse_inlines ?(references = []) ~base text =
               in
               loop (close + 2) (close + 2) (item :: acc))
       | '_' -> (
-          match String.index_from_opt text (index + 1) '_' with
+          let rec find_close i =
+            match String.index_from_opt text i '_' with
+            | None -> None
+            | Some close
+              when (close > 0 && text.[close - 1] = '_')
+                   || (close + 1 < len && text.[close + 1] = '_') ->
+                find_close (close + 1)
+            | Some close -> Some close
+          in
+          match find_close (index + 1) with
           | None -> loop (index + 1) text_start acc
           | Some close ->
               let inner = String.sub text (index + 1) (close - index - 1) in
@@ -379,6 +429,13 @@ let rec extract_trailing_block_id inlines =
         else ({ Ast.value = Text text; position } : Ast.inline) :: rest
     | rest -> rest
   in
+  let trim_container position rest make children =
+    match extract_trailing_block_id children with
+    | children, Some id ->
+        let item = { Ast.position; value = make children } in
+        (List.rev (item :: rest), Some id)
+    | _, None -> (inlines, None)
+  in
   match List.rev inlines with
   | ({ Ast.value = Block_id id; _ } : Ast.inline) :: rest ->
       (List.rev (trim_reversed_trailing_space rest), Some id)
@@ -388,6 +445,20 @@ let rec extract_trailing_block_id inlines =
           let item = { Ast.position; value = Dataview_field { field with value } } in
           (List.rev (item :: rest), Some id)
       | _, None -> (inlines, None))
+  | ({ Ast.value = Emphasis children; position } : Ast.inline) :: rest ->
+      trim_container position rest (fun children -> Ast.Emphasis children) children
+  | ({ Ast.value = Strong children; position } : Ast.inline) :: rest ->
+      trim_container position rest (fun children -> Ast.Strong children) children
+  | ({ Ast.value = Highlight children; position } : Ast.inline) :: rest ->
+      trim_container position rest (fun children -> Ast.Highlight children) children
+  | ({ Ast.value = Markdown_link link; position } : Ast.inline) :: rest ->
+      trim_container position rest
+        (fun label -> Ast.Markdown_link { link with label })
+        link.label
+  | ({ Ast.value = Image image; position } : Ast.inline) :: rest ->
+      trim_container position rest
+        (fun alt -> Ast.Image { image with alt })
+        image.alt
   | _ -> (inlines, None)
 
 let count_heading line =
@@ -420,9 +491,19 @@ let setext_marker line =
 let fence_marker text =
   let text = line_text_without_newline text |> String.trim in
   if String.length text >= 3 then
-    let marker = String.sub text 0 3 in
-    if marker = "```" || marker = "~~~" then
-      Some (marker, String.sub text 3 (String.length text - 3) |> String.trim)
+    let ch = text.[0] in
+    if ch = '`' || ch = '~' then
+      let rec finish index =
+        if index < String.length text && Char.equal text.[index] ch then
+          finish (index + 1)
+        else index
+      in
+      let stop = finish 0 in
+      if stop >= 3 then
+        Some
+          ( String.sub text 0 stop,
+            String.sub text stop (String.length text - stop) |> String.trim )
+      else None
     else None
   else None
 
