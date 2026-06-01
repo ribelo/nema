@@ -99,6 +99,47 @@ let strip_angle_destination destination =
     String.sub destination 1 (len - 2)
   else destination
 
+let find_closing_label text open_index =
+  let len = String.length text in
+  let rec loop depth index =
+    if index >= len then None
+    else
+      match text.[index] with
+      | '\\' -> loop depth (min len (index + 2))
+      | '[' -> loop (depth + 1) (index + 1)
+      | ']' when depth = 0 -> Some index
+      | ']' -> loop (depth - 1) (index + 1)
+      | _ -> loop depth (index + 1)
+  in
+  loop 0 (open_index + 1)
+
+let find_closing_destination text open_index =
+  let len = String.length text in
+  let rec loop depth index =
+    if index >= len then None
+    else
+      match text.[index] with
+      | '\\' -> loop depth (min len (index + 2))
+      | '(' -> loop (depth + 1) (index + 1)
+      | ')' when depth = 0 -> Some index
+      | ')' -> loop (depth - 1) (index + 1)
+      | _ -> loop depth (index + 1)
+  in
+  loop 0 (open_index + 1)
+
+let find_code_span_close text open_index =
+  let len = String.length text in
+  let rec run_length index =
+    if index < len && text.[index] = '`' then 1 + run_length (index + 1) else 0
+  in
+  let width = run_length open_index in
+  let rec loop index =
+    if index + width > len then None
+    else if text.[index] = '`' && run_length index = width then Some (index, width)
+    else loop (index + 1)
+  in
+  loop (open_index + width)
+
 let parse_wikilink ~base body =
   let target_part, alias = split_once body '|' in
   let target, heading, block =
@@ -155,10 +196,10 @@ let rec parse_inlines ?(references = []) ~base text =
               loop (close + 2) (close + 2)
                 (parse_embed ~base:(base + index) body :: acc))
       | '!' when index + 1 < len && text.[index + 1] = '[' -> (
-          match String.index_from_opt text (index + 2) ']' with
+          match find_closing_label text (index + 1) with
           | None -> loop (index + 1) text_start acc
           | Some close when close + 1 < len && text.[close + 1] = '(' -> (
-              match String.index_from_opt text (close + 2) ')' with
+              match find_closing_destination text (close + 1) with
               | None -> loop (index + 1) text_start acc
               | Some dest_close ->
                   let alt_text = String.sub text (index + 2) (close - index - 2) in
@@ -192,10 +233,10 @@ let rec parse_inlines ?(references = []) ~base text =
               let item = inline (pos (base + index) (base + close + 1)) (Footnote_ref label) in
               loop (close + 1) (close + 1) (item :: acc))
       | '[' -> (
-          match String.index_from_opt text (index + 1) ']' with
+          match find_closing_label text index with
           | None -> loop (index + 1) text_start acc
           | Some close when close + 1 < len && text.[close + 1] = '(' -> (
-              match String.index_from_opt text (close + 2) ')' with
+              match find_closing_destination text (close + 1) with
               | None -> loop (index + 1) text_start acc
               | Some dest_close ->
                   let label_text = String.sub text (index + 1) (close - index - 1) in
@@ -263,13 +304,18 @@ let rec parse_inlines ?(references = []) ~base text =
           let item = inline (pos (base + index) (base + index + 2)) Ast.Hard_break in
           loop (index + 2) (index + 2) (item :: acc)
       | '`' -> (
-          match String.index_from_opt text (index + 1) '`' with
+          match find_code_span_close text index with
           | None -> loop (index + 1) text_start acc
-          | Some close ->
-              let contents = String.sub text (index + 1) (close - index - 1) in
+          | Some (close, width) ->
+              let contents =
+                String.sub text (index + width) (close - index - width)
+              in
               let acc = emit_text text_start index acc in
-              let item = inline (pos (base + index) (base + close + 1)) (Code_span contents) in
-              loop (close + 1) (close + 1) (item :: acc))
+              let item =
+                inline (pos (base + index) (base + close + width))
+                  (Code_span contents)
+              in
+              loop (close + width) (close + width) (item :: acc))
       | '*' when index + 2 < len && text.[index + 1] = '*' && text.[index + 2] = '*' -> (
           match find_from text (index + 3) "***" with
           | None -> loop (index + 1) text_start acc
@@ -461,13 +507,37 @@ let rec extract_trailing_block_id inlines =
         image.alt
   | _ -> (inlines, None)
 
-let count_heading line =
+let atx_heading line =
   let text = line_text_without_newline line.text in
   let len = String.length text in
-  let rec loop i = if i < len && text.[i] = '#' then loop (i + 1) else i in
-  let level = loop 0 in
-  if level >= 1 && level <= 6 && level < len && text.[level] = ' ' then Some level
-  else None
+  let rec indent i = if i < len && text.[i] = ' ' then indent (i + 1) else i in
+  let indent = indent 0 in
+  if indent > 3 then None
+  else
+    let rec hashes i = if i < len && text.[i] = '#' then hashes (i + 1) else i in
+    let stop = hashes indent in
+    let level = stop - indent in
+    if level < 1 || level > 6 then None
+    else if stop < len && text.[stop] <> ' ' && text.[stop] <> '\t' then None
+    else
+      let content_start =
+        if stop < len && (text.[stop] = ' ' || text.[stop] = '\t') then stop + 1 else stop
+      in
+      let raw_content = String.sub text content_start (len - content_start) in
+      let rec strip_closing_hashes text =
+        let trimmed = String.trim text in
+        let len = String.length trimmed in
+        let rec hashes i =
+          if i >= 0 && trimmed.[i] = '#' then hashes (i - 1) else i
+        in
+        let before_hashes = hashes (len - 1) in
+        if before_hashes >= 0 && before_hashes + 1 < len
+           && (trimmed.[before_hashes] = ' ' || trimmed.[before_hashes] = '\t')
+        then String.sub trimmed 0 before_hashes |> String.trim
+        else trimmed
+      in
+      let content = strip_closing_hashes raw_content in
+      Some (level, content_start, content)
 
 let is_thematic line =
   let text = line_text_without_newline line.text |> String.trim in
@@ -617,22 +687,23 @@ let rec parse_blocks ~references acc = function
       parse_blocks ~references acc rest
   | line :: marker :: rest
     when fence_marker line.text = None && setext_marker marker <> None ->
-      let text = line_text_without_newline line.text in
-      let level = Option.get (setext_marker marker) in
-      let content, block_id =
-        parse_inlines ~references ~base:line.start_offset text |> extract_trailing_block_id
-      in
-      let value = Ast.Heading { level; content } in
-      parse_blocks ~references
-        (block ?block_id (pos line.start_offset marker.end_offset) value :: acc)
-        rest
-  | line :: rest -> (
-      let text = line_text_without_newline line.text in
-      match count_heading line with
+      (match setext_marker marker with
+      | None -> parse_non_heading ~references acc line (marker :: rest)
       | Some level ->
-          let content = String.sub text (level + 1) (String.length text - level - 1) in
+          let text = line_text_without_newline line.text in
           let content, block_id =
-            parse_inlines ~references ~base:(line.start_offset + level + 1) content
+            parse_inlines ~references ~base:line.start_offset text
+            |> extract_trailing_block_id
+          in
+          let value = Ast.Heading { level; content } in
+          parse_blocks ~references
+            (block ?block_id (pos line.start_offset marker.end_offset) value :: acc)
+            rest)
+  | line :: rest -> (
+      match atx_heading line with
+      | Some (level, content_start, content) ->
+          let content, block_id =
+            parse_inlines ~references ~base:(line.start_offset + content_start) content
             |> extract_trailing_block_id
           in
           let value =
@@ -649,7 +720,11 @@ and parse_non_heading ~references acc line rest =
   match fence_marker line.text with
   | Some (fence, info_text) ->
       let rec collect contents = function
-        | [] -> (List.rev contents, [], line.end_offset)
+        | [] ->
+            let end_offset =
+              match contents with last :: _ -> last.end_offset | [] -> line.end_offset
+            in
+            (List.rev contents, [], end_offset)
         | next :: rest -> (
             match fence_marker next.text with
             | Some (closing, _) when closing = fence -> (List.rev contents, rest, next.end_offset)
@@ -663,7 +738,11 @@ and parse_non_heading ~references acc line rest =
   | None when indented_code_line line <> None -> parse_indented_code ~references acc line rest
   | None when String.trim text = "$$" ->
       let rec collect contents = function
-        | [] -> (List.rev contents, [], line.end_offset)
+        | [] ->
+            let end_offset =
+              match contents with last :: _ -> last.end_offset | [] -> line.end_offset
+            in
+            (List.rev contents, [], end_offset)
         | next :: rest ->
             if String.trim (line_text_without_newline next.text) = "$$" then
               (List.rev contents, rest, next.end_offset)
@@ -787,7 +866,7 @@ and parse_indented_code ~references acc line rest =
   let code_lines, rest = collect [ line ] rest in
   let contents =
     code_lines
-    |> List.map (fun line -> Option.get (indented_code_line line))
+    |> List.filter_map indented_code_line
     |> String.concat "\n"
   in
   let end_offset =
@@ -846,7 +925,7 @@ and parse_list ~references acc line rest =
               }
             in
             parse_items indent (item :: items) rest
-        | Some _ -> assert false
+        | Some (_, _, _) -> (List.rev items, next :: rest)
         | None -> (List.rev items, next :: rest))
     | [] -> (List.rev items, [])
   in
@@ -868,7 +947,7 @@ and parse_paragraph ~references acc first rest =
   let rec collect paragraph_lines = function
     | next :: tail
       when (not (is_blank next))
-           && count_heading next = None
+           && atx_heading next = None
            && (not (is_thematic next))
            && setext_marker next = None
            && fence_marker next.text = None

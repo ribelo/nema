@@ -6,6 +6,11 @@ type error =
       cause : Eta_ladybug.error;
     }
   | Embedding_error of string
+  | Duplicate_note_id of {
+      id : string;
+      existing_relative : string;
+      new_relative : string;
+    }
 
 val pp_error : Format.formatter -> error -> unit
 

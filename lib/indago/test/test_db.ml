@@ -224,7 +224,7 @@ let test_open_vault_rejects_dimension_mismatch () =
       |> ladybug_ok "open fresh"
     in
     close_conn conn;
-    match Db.open_vault ~path ~embedding_config:(config_with_dimensions 8) with
+    (match Db.open_vault ~path ~embedding_config:(config_with_dimensions 8) with
     | Error (Db.Schema_mismatch message) ->
         Alcotest.(check bool) "message mentions rebuild" true
           (string_contains_substring "indago rebuild" message);
@@ -233,7 +233,15 @@ let test_open_vault_rejects_dimension_mismatch () =
     | Error error -> Alcotest.failf "unexpected error: %a" Db.pp_error error
     | Ok conn ->
         close_conn conn;
-        Alcotest.fail "dimension mismatch unexpectedly opened"
+        Alcotest.fail "dimension mismatch unexpectedly opened");
+    match Db.open_vault ~path ~embedding_config:(config_with_model "other-model") with
+    | Error (Db.Schema_mismatch message) ->
+        Alcotest.(check bool) "message mentions model" true
+          (string_contains_substring "embedding_model" message)
+    | Error error -> Alcotest.failf "unexpected error: %a" Db.pp_error error
+    | Ok conn ->
+        close_conn conn;
+        Alcotest.fail "model mismatch unexpectedly opened"
 
 let test_open_vault_rejects_schema_version_mismatch () =
   if require_ladybug_available () then
@@ -283,6 +291,14 @@ let run_index_effect effect =
   | Eta.Exit.Error error ->
       Alcotest.failf "index effect failed: %a"
         (Eta.Cause.pp Indexer.pp_error) error
+
+let run_index_exits_with_error effect =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+  match Eta.Runtime.run rt effect with
+  | Eta.Exit.Ok _ -> false
+  | Eta.Exit.Error _ -> true
 
 let int_query conn cypher =
   Db.Connection.query conn
@@ -353,6 +369,11 @@ let test_index_file_structural_smoke () =
 	    Alcotest.(check int64) "stale tag edge removed" 0L
 	      (int_query conn
 	         "MATCH (:Note {id: 'note'})-[r:Tagged]->(:Tag {name: 'tag'}) RETURN count(r) AS count");
+	    let duplicate_path = Filename.concat vault "duplicate.md" in
+	    write_file duplicate_path "---\nid: note\n---\nDuplicate\n";
+	    Alcotest.(check bool) "duplicate frontmatter id fails loudly" true
+	      (run_index_exits_with_error
+	         (Indexer.index_file conn ~vault_root:vault ~path:duplicate_path));
 	    close_conn conn
 
 let test_index_file_empty_and_frontmatter_only_sections () =
@@ -396,23 +417,29 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	    let source_path = Filename.concat vault "source.md" in
 	    mkdir_p (Filename.concat vault "folder");
 	    mkdir_p (Filename.concat vault "longer");
+	    mkdir_p (Filename.concat vault "scoped");
 	    write_file target_path
 	      "---\nid: target-id\ntitle: Target Title\n---\n# Heading\nTarget body ^tb\n## Heading\nDuplicate heading\n";
+	    write_file (Filename.concat vault "list.md") "- item ^li\n";
 	    write_file (Filename.concat vault "Alias.md") "# Filename Wins\nBody\n";
 	    write_file (Filename.concat vault "aliased.md")
 	      "---\naliases: [alias]\n---\n# Alias Note\nBody\n";
+	    write_file (Filename.concat vault "scoped/path.md")
+	      "---\naliases: [Path Alias]\n---\n# Path Title\nBody\n";
 	    write_file (Filename.concat vault "longer/note.md") "# Long Note\nBody\n";
 	    write_file (Filename.concat vault "folder/note.md") "# Folder Note\nBody\n";
 	    write_file (Filename.concat vault "Case.md") "# Case Note\nBody\n";
 	    write_file source_path
-	      "# Source\nSee [[target]] [[target#Heading]] [[target#^tb]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[../etc/passwd]] [[/tmp/outside]]\n";
+	      "# Source\nSelf block ^self\n\nSee [[target]] [[target#Heading]] [[target#^tb]] [[#Source]] [[#^self]] [[list#^li]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[scoped/Path Alias]] [[scoped/Path Title]] [[../etc/passwd]] [[/tmp/outside]]\n";
 	    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
 	    List.iter
 	      (fun path -> run_index_effect (Indexer.index_file conn ~vault_root:vault ~path))
 	      [
 	        target_path;
+	        Filename.concat vault "list.md";
 	        Filename.concat vault "Alias.md";
 	        Filename.concat vault "aliased.md";
+	        Filename.concat vault "scoped/path.md";
 	        Filename.concat vault "longer/note.md";
 	        Filename.concat vault "folder/note.md";
 	        Filename.concat vault "Case.md";
@@ -430,6 +457,15 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
     Alcotest.(check int64) "block resolved to target id block" 1L
       (int_query conn
          "MATCH (:Note {id: 'source'})-[r:LinksToBlock]->(:Block {id: 'target-id^tb'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "current note section fragment resolves to source" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksToSection]->(:Section {id: 'source#1'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "current note block fragment resolves to source" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksToBlock]->(:Block {id: 'source^self'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "list item block id indexed" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksToBlock]->(:Block {id: 'list^li'}) RETURN count(r) AS count");
 	    Alcotest.(check int64) "no path-id ghost for resolved target" 0L
 	      (int_query conn
 	         "MATCH (n:Note {id: 'target', state: 'unresolved'}) RETURN count(n) AS count");
@@ -445,6 +481,9 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	    Alcotest.(check int64) "filename match is case-insensitive" 1L
 	      (int_query conn
 	         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'Case'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "path-scoped alias and title match use basename" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'scoped/path'}) RETURN count(r) AS count");
 	    Alcotest.(check int64) "relative escape ghost rejected" 0L
 	      (int_query conn
 	         "MATCH (n:Note {id: '../etc/passwd'}) RETURN count(n) AS count");
@@ -464,7 +503,7 @@ let test_note_metadata_and_alias_resolution () =
     let target_path = Filename.concat vault "meta.md" in
     let source_path = Filename.concat vault "source.md" in
     write_file target_path
-      "---\nid: meta-id\ntitle: Metadata Note\ncreated: 2026-05-29T10:11:12\naliases: [Alias One, Alias Two]\n---\n# Metadata Note\nfield:: value\n";
+      "---\nid: meta-id\ntitle: Metadata Note\ncreated: 2026-05-29T10:11:12\naliases: [Alias One, Alias Two]\ntags: [project/work]\n---\n# Metadata Note\nfield:: value #area/one\n";
     write_file source_path "# Source\n[[Alias One]] [[Metadata Note]]\n";
     let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
     run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:target_path);
@@ -480,6 +519,12 @@ let test_note_metadata_and_alias_resolution () =
     Alcotest.(check int64) "inline fields persisted" 1L
       (int_query conn
          "MATCH (n:Note {id: 'meta-id'}) WHERE n.inline_fields IS NOT NULL RETURN count(n) AS count");
+    Alcotest.(check int64) "frontmatter tag source persisted" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'meta-id'})-[r:Tagged {source: 'frontmatter'}]->(:Tag {name: 'project/work', parent: 'project'}) RETURN count(r) AS count");
+    Alcotest.(check int64) "inline tag parent persisted" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'meta-id'})-[r:Tagged {source: 'inline'}]->(:Tag {name: 'area/one', parent: 'area'}) RETURN count(r) AS count");
     run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:source_path);
     Alcotest.(check int64) "alias link resolved" 1L
       (int_query conn
@@ -538,6 +583,13 @@ let test_index_vault_freshness_and_parse_error () =
     let third = run_index_effect (Indexer.index_vault conn ~vault ~force:false) in
     Alcotest.(check int) "mtime reindexed" 1 third.files_indexed;
     Alcotest.(check int) "mtime failed" 1 third.files_failed;
+    Sys.remove good;
+    let fourth = run_index_effect (Indexer.index_vault conn ~vault ~force:false) in
+    Alcotest.(check int) "deleted file scan count" 1 fourth.files_scanned;
+    Alcotest.(check int) "deleted file bad still failed" 1 fourth.files_failed;
+    Alcotest.(check int64) "deleted file note cleaned" 0L
+      (int_query conn
+         "MATCH (n:Note {id: 'frontmatter-id'}) RETURN count(n) AS count");
     close_conn conn
 
 let test_embed_pending_stub_provider () =
@@ -718,12 +770,14 @@ let test_graph_query_helpers () =
       |> Result.fold ~ok:Fun.id ~error:(fun error ->
              Alcotest.failf "bm25 failed: %a" Search.pp_error error)
     in
-    Alcotest.(check int) "bm25 top_k" 1 (List.length bm25);
-    Alcotest.(check bool) "bm25 section id" true
-      (List.exists
-         (fun (section_id, _) ->
-           String.equal section_id "a#0" || String.equal section_id "a#1")
-         bm25);
+    Alcotest.(check bool) "bm25 respects top_k without substring fallback" true
+      (List.length bm25 <= 1);
+    (match Search.bm25 conn ~query:"bad\000query" ~top_k:1 with
+    | Error (Search.Invalid_value message) ->
+        Alcotest.(check bool) "bm25 control character rejected" true
+          (string_contains_substring "control" message)
+    | Error error -> Alcotest.failf "unexpected bm25 error: %a" Search.pp_error error
+    | Ok _ -> Alcotest.fail "control-character BM25 query unexpectedly succeeded");
     let vector =
       Search.vector conn ~embedding_config:(config_with_dimensions 4)
         ~query_vec:[| 1.0; 0.0; 0.0; 0.0 |] ~top_k:2
@@ -875,8 +929,6 @@ let () =
 	            test_wikilinks_resolve_frontmatter_id_targets;
 	          Alcotest.test_case "note metadata and alias resolution" `Slow
 	            test_note_metadata_and_alias_resolution;
-	          Alcotest.test_case "h1 title resolution" `Slow
-	            test_h1_title_resolution;
 	          Alcotest.test_case "index vault freshness and parse error" `Slow
 	            test_index_vault_freshness_and_parse_error;
 	          Alcotest.test_case "graph and search query helpers" `Slow

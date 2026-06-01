@@ -57,10 +57,47 @@ let reject_yaml_feature ~start_offset raw text =
     | '&' -> error ~start_offset raw "frontmatter anchors are not supported"
     | '*' -> error ~start_offset raw "frontmatter aliases are not supported"
     | '!' -> error ~start_offset raw "frontmatter tags are not supported"
+    | '|' | '>' -> error ~start_offset raw "frontmatter block scalars are not supported"
     | _ -> Ok ()
   else Ok ()
 
-let split_top_level_commas text = split_commas text
+let split_top_level_commas text =
+  let len = String.length text in
+  let buffer = Buffer.create len in
+  let push acc =
+    let value = Buffer.contents buffer |> trim in
+    Buffer.clear buffer;
+    if value = "" then acc else value :: acc
+  in
+  let rec loop acc depth quote index =
+    if index >= len then List.rev (push acc)
+    else
+      let ch = text.[index] in
+      match quote with
+      | Some quote ->
+          Buffer.add_char buffer ch;
+          if ch = '\\' && index + 1 < len then (
+            Buffer.add_char buffer text.[index + 1];
+            loop acc depth (Some quote) (index + 2))
+          else if ch = quote then loop acc depth None (index + 1)
+          else loop acc depth (Some quote) (index + 1)
+      | None -> (
+          match ch with
+          | '\'' | '"' ->
+              Buffer.add_char buffer ch;
+              loop acc depth (Some ch) (index + 1)
+          | '[' | '{' ->
+              Buffer.add_char buffer ch;
+              loop acc (depth + 1) None (index + 1)
+          | ']' | '}' ->
+              Buffer.add_char buffer ch;
+              loop acc (max 0 (depth - 1)) None (index + 1)
+          | ',' when depth = 0 -> loop (push acc) depth None (index + 1)
+          | _ ->
+              Buffer.add_char buffer ch;
+              loop acc depth None (index + 1))
+  in
+  loop [] 0 None 0
 
 let rec parse_scalar ~start_offset raw text =
   let text = trim text in
@@ -73,7 +110,7 @@ let rec parse_scalar ~start_offset raw text =
   | "false" -> Ok (Yaml_bool false)
   | _ when String.length text >= 2 && text.[0] = '[' && text.[String.length text - 1] = ']' ->
       let inner = String.sub text 1 (String.length text - 2) in
-      parse_list_items ~start_offset raw (split_commas inner)
+      parse_list_items ~start_offset raw (split_top_level_commas inner)
       |> Result.map (fun values -> Ast.Yaml_list values)
   | _ when is_number text -> Ok (Yaml_number text)
   | _ when is_iso_date text -> Ok (Yaml_date text)
@@ -82,13 +119,13 @@ let rec parse_scalar ~start_offset raw text =
 and parse_list_items ~start_offset raw = function
   | [] -> Ok []
   | item :: rest -> (
-      match parse_scalar ~start_offset raw item with
+        match parse_value ~start_offset raw item with
       | Error _ as error -> error
       | Ok value ->
           parse_list_items ~start_offset raw rest
           |> Result.map (fun values -> value :: values))
 
-let parse_flow_object ~start_offset raw text =
+and parse_flow_object ~start_offset raw text =
   let inner = String.sub text 1 (String.length text - 2) in
   let rec loop acc = function
     | [] -> Ok (Ast.Yaml_object (List.rev acc))
@@ -100,13 +137,13 @@ let parse_flow_object ~start_offset raw text =
             let value_text =
               String.sub field (index + 1) (String.length field - index - 1)
             in
-            match parse_scalar ~start_offset raw value_text with
+            match parse_value ~start_offset raw value_text with
             | Error _ as error -> error
             | Ok value -> loop ((key, value) :: acc) rest))
   in
   loop [] (split_top_level_commas inner)
 
-let parse_value ~start_offset raw text =
+and parse_value ~start_offset raw text =
   let text = trim text in
   if String.length text >= 2 && text.[0] = '{'
      && text.[String.length text - 1] = '}'
@@ -231,7 +268,7 @@ and parse_list ~start_offset raw indent rows =
           match parse_list ~start_offset raw indent rest with
           | Error _ as error -> error
           | Ok (Ast.Yaml_list items, rest) -> Ok (Ast.Yaml_list (item :: items), rest)
-          | Ok _ -> assert false))
+          | Ok (_, rest) -> Ok (Ast.Yaml_list [ item ], rest)))
   | _ -> Ok (Ast.Yaml_list [], rows)
 
 let parse_lines ~start_offset raw =

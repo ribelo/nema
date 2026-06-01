@@ -420,8 +420,14 @@ let read_template vault name =
 
 let note_dir vault =
   let folder = vault.Vault.config.note_folder in
+  let has_parent_segment =
+    folder |> String.split_on_char Filename.dir_sep.[0]
+    |> List.exists (String.equal "..")
+  in
   if folder = "" then Ok vault.root
-  else if Filename.is_relative folder && not (String.contains folder '\000') then
+  else if Filename.is_relative folder
+          && not (String.contains folder '\000' || has_parent_segment)
+  then
     Ok (Filename.concat vault.root folder)
   else Error "note.default_folder must be relative to the vault root"
 

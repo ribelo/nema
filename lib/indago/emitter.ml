@@ -6,7 +6,17 @@ and emit_inline (inline : Ast.inline) =
   | Text text -> text
   | Emphasis children -> "*" ^ emit_inlines children ^ "*"
   | Strong children -> "**" ^ emit_inlines children ^ "**"
-  | Code_span contents -> "`" ^ contents ^ "`"
+  | Code_span contents ->
+      let max_backticks =
+        let rec loop index current best =
+          if index >= String.length contents then max current best
+          else if contents.[index] = '`' then loop (index + 1) (current + 1) best
+          else loop (index + 1) 0 (max current best)
+        in
+        loop 0 0 0
+      in
+      let fence = String.make (max 1 (max_backticks + 1)) '`' in
+      fence ^ contents ^ fence
   | Markdown_link { label; destination; title } ->
       let title =
         match title with

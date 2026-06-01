@@ -62,6 +62,8 @@ let embedding_meta conn =
 
 let bm25 conn ~query ~top_k =
   if String.trim query = "" || top_k <= 0 then Ok []
+  else if String.exists (fun ch -> Char.code ch < 0x20) query then
+    Error (Invalid_value "BM25 query must not contain control characters")
   else
     let cypher =
       "CALL QUERY_FTS_INDEX('Section', 'fts_section_text', $query) RETURN node.id, score LIMIT $top_k"
@@ -84,16 +86,7 @@ let bm25 conn ~query ~top_k =
       when contains_substring message "fts_section_text" ->
         Error (Schema_error "query Section BM25 index failed; expected indexes from inv-i7bj")
     | Error _ as error -> error
-    | Ok (_ :: _ as rows) -> Ok rows
-    | Ok [] ->
-        let cypher =
-          "MATCH (s:Section) WHERE contains(lower(s.text), lower($query)) RETURN s.id, 1.0 AS score ORDER BY s.id LIMIT $top_k"
-        in
-        Db.Connection.query conn
-          (Db.Query.raw ~cypher ~params
-             ~decode:Db.Decode.(tuple2 (string "s.id") (float "score"))
-             ())
-	        |> db "query Section text"
+    | Ok rows -> Ok rows
 
 let check_embedding_config conn ~(embedding_config : Embedding_config.t) =
   match embedding_meta conn with

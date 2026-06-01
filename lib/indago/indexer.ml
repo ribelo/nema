@@ -6,6 +6,11 @@ type error =
       cause : Eta_ladybug.error;
     }
   | Embedding_error of string
+  | Duplicate_note_id of {
+      id : string;
+      existing_relative : string;
+      new_relative : string;
+    }
 
 let pp_error ppf = function
   | File_error message -> Format.pp_print_string ppf message
@@ -13,6 +18,10 @@ let pp_error ppf = function
   | Db_error { operation; cause } ->
       Format.fprintf ppf "%s: %a" operation Eta_ladybug.pp_error cause
   | Embedding_error message -> Format.pp_print_string ppf message
+  | Duplicate_note_id { id; existing_relative; new_relative } ->
+      Format.fprintf ppf
+        "duplicate note id %S: already used by %S, cannot index %S; fix frontmatter id or delete/recreate the vault"
+        id existing_relative new_relative
 
 type summary = {
   files_scanned : int;
@@ -107,7 +116,7 @@ type collected = {
   links : Ast.wikilink list;
   embeds : Ast.wikilink list;
   tags : string list;
-  block_ids : (string * Ast.block) list;
+  block_ids : (string * Position.t) list;
   inline_fields : (string * string) list;
 }
 
@@ -131,6 +140,11 @@ let rec collect_inline acc ({ Ast.value; _ } : Ast.inline) =
 
 and collect_list_item acc (item : Ast.list_item) =
   let acc = List.fold_left collect_inline acc item.content in
+  let acc =
+    match item.block_id with
+    | None -> acc
+    | Some id -> { acc with block_ids = (id, item.position) :: acc.block_ids }
+  in
   List.fold_left collect_list_item acc item.children
 
 and collect_block acc (block : Ast.block) =
@@ -144,7 +158,7 @@ and collect_block acc (block : Ast.block) =
   in
   match block.block_id with
   | None -> acc
-  | Some id -> { acc with block_ids = (id, block) :: acc.block_ids }
+  | Some id -> { acc with block_ids = (id, block.position) :: acc.block_ids }
 
 let uniq strings =
   List.fold_left
@@ -202,6 +216,16 @@ let yaml_string_list key fields =
       else None)
     fields
   |> Option.value ~default:[]
+
+let frontmatter_tags fields =
+  let strip_hash tag =
+    if String.length tag > 0 && tag.[0] = '#' then
+      String.sub tag 1 (String.length tag - 1)
+    else tag
+  in
+  yaml_string_list "tags" fields @ yaml_string_list "tag" fields
+  |> List.map strip_hash
+  |> List.filter (fun tag -> tag <> "")
 
 (* Round-trips through JSON string serialization; see update_note_json comment. *)
 let inline_field_values fields =
@@ -332,29 +356,54 @@ let file_mtime_ms path =
   try Ok (Int64.of_float ((Unix.stat path).st_mtime *. 1000.))
   with Unix.Unix_error (_, _, message) -> Error (File_error message)
 
-let create_note conn ~id ~title ~relative ~filename ~hash ~mtime_ms ~aliases ~state =
-  let alias_params, alias_set =
-    match aliases with
-    | [] -> ([], "n.aliases = NULL")
-    | aliases ->
-        ( [ Db.Param.list "aliases" (List.map (fun a -> Db.Value.String a) aliases) ],
-          "n.aliases = $aliases" )
+let timestamp_of_mtime_ms mtime_ms =
+  let time = Int64.to_float mtime_ms /. 1000. in
+  let tm = Unix.gmtime time in
+  Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d"
+    (tm.tm_year + 1900) (tm.tm_mon + 1) tm.tm_mday tm.tm_hour tm.tm_min tm.tm_sec
+
+let existing_note_relative conn id =
+  let query =
+    Db.Query.raw
+      ~params:[ Db.Param.string "id" id ]
+      ~cypher:"MATCH (n:Note {id: $id}) RETURN n.relative_path"
+      ~decode:Db.Decode.(string "n.relative_path")
+      ()
   in
-  exec "create Note"
-    ~params:
-      ([
-        Db.Param.string "id" id;
-        Db.Param.string "title" title;
-        Db.Param.string "relative_path" relative;
-        Db.Param.string "filename" filename;
-        Db.Param.string "content_hash" hash;
-        Db.Param.int "mtime_ms" mtime_ms;
-        Db.Param.string "state" state;
-      ]
-      @ alias_params)
-    conn
-    ("MERGE (n:Note {id: $id}) SET n.title = $title, n.relative_path = $relative_path, n.filename = $filename, n.content_hash = $content_hash, n.mtime_ms = $mtime_ms, "
-    ^ alias_set ^ ", n.state = $state")
+  Db.Connection.query conn query |> db "check duplicate Note id"
+
+let create_note conn ~id ~title ~relative ~filename ~hash ~mtime_ms ~aliases ~state =
+  match existing_note_relative conn id with
+  | Error _ as error -> error
+  | Ok (existing :: _) when existing <> "" && not (String.equal existing relative) ->
+      Error
+        (Duplicate_note_id
+           { id; existing_relative = existing; new_relative = relative })
+  | Ok _ ->
+      let alias_params, alias_set =
+        match aliases with
+        | [] -> ([], "n.aliases = NULL")
+        | aliases ->
+            ( [ Db.Param.list "aliases" (List.map (fun a -> Db.Value.String a) aliases) ],
+              "n.aliases = $aliases" )
+      in
+      exec "create Note"
+        ~params:
+          ([
+            Db.Param.string "id" id;
+            Db.Param.string "title" title;
+            Db.Param.string "relative_path" relative;
+            Db.Param.string "filename" filename;
+            Db.Param.string "zk_id" id;
+            Db.Param.string "content_hash" hash;
+            Db.Param.int "mtime_ms" mtime_ms;
+            Db.Param.string "modified" (timestamp_of_mtime_ms mtime_ms);
+            Db.Param.string "state" state;
+          ]
+          @ alias_params)
+        conn
+        ("MERGE (n:Note {id: $id}) SET n.title = $title, n.relative_path = $relative_path, n.filename = $filename, n.zk_id = $zk_id, n.content_hash = $content_hash, n.mtime_ms = $mtime_ms, n.modified = CAST($modified, \"TIMESTAMP\"), "
+        ^ alias_set ^ ", n.state = $state")
 
 let update_note_created conn ~id ~created =
   match created with
@@ -436,10 +485,10 @@ let create_parent_sections_bulk conn sections =
 
 let create_blocks_bulk conn ~note_id ~source block_ids =
   let rows =
-    List.map (fun (block_id, (block : Ast.block)) ->
+    List.map (fun (block_id, position) ->
       let id = note_id ^ "^" ^ block_id in
-      let byte_start = Position.start_offset block.position in
-      let byte_end = Position.end_offset block.position in
+      let byte_start = Position.start_offset position in
+      let byte_end = Position.end_offset position in
       [
         ("id", Db.Value.String id);
         ("note_id", Db.Value.String note_id);
@@ -471,19 +520,35 @@ let create_has_blocks_bulk conn ~note_id block_ids =
             "MATCH (n:Note {id: $note_id}), (b:Block {id: $block_id}) MERGE (n)-[:HasBlock]->(b)"))
     (Ok ()) block_ids
 
-let create_tags_bulk conn ~note_id tags =
+let tag_parent tag =
+  match List.rev (String.split_on_char '/' tag) with
+  | [] | [ _ ] -> None
+  | _ :: parent_parts -> Some (String.concat "/" (List.rev parent_parts))
+
+let create_tags_bulk conn ~note_id ~source tags =
   List.fold_left
     (fun result tag ->
       Result.bind result (fun () ->
+          let parent = tag_parent tag in
+          let parent_params, parent_cypher =
+            match parent with
+            | None -> ([], "SET t.parent = NULL")
+            | Some parent ->
+                ( [ Db.Param.string "parent" parent ],
+                  "MERGE (:Tag {name: $parent}) SET t.parent = $parent" )
+          in
           exec "merge Tag"
             ~params:
-              [
-                Db.Param.string "name" tag;
-                Db.Param.string "note_id" note_id;
-                Db.Param.string "source" "inline";
-              ]
+              ([
+                 Db.Param.string "name" tag;
+                 Db.Param.string "note_id" note_id;
+                 Db.Param.string "source" source;
+               ]
+              @ parent_params)
             conn
-            "MERGE (t:Tag {name: $name}) WITH t MATCH (n:Note {id: $note_id}) MERGE (n)-[:Tagged {source: $source}]->(t)"))
+            ("MERGE (t:Tag {name: $name}) "
+            ^ parent_cypher
+            ^ " WITH t MATCH (n:Note {id: $note_id}) MERGE (n)-[:Tagged {source: $source}]->(t)")))
     (Ok ()) tags
 
 type note_candidate = {
@@ -605,11 +670,11 @@ let resolve_from_candidates index target =
           List.filter
             (fun candidate ->
               List.exists
-                (fun alias -> String.equal (lowercase alias) (lowercase target))
+                (fun alias -> String.equal (lowercase alias) target_key)
                 candidate.aliases)
             scoped,
           List.filter
-            (fun candidate -> String.equal (lowercase candidate.title) (lowercase target))
+            (fun candidate -> String.equal (lowercase candidate.title) target_key)
             scoped )
   in
   ignore scoped;
@@ -706,6 +771,8 @@ let create_links_bulk conn ~note_id ~label target_ids =
 let cleanup_note conn ~note_id =
   let statements =
     [
+      "MATCH (:Note)-[r:LinksTo]->(n:Note {id: $note_id}) DELETE r";
+      "MATCH (:Note)-[r:Embeds]->(n:Note {id: $note_id}) DELETE r";
       "MATCH (n:Note {id: $note_id})-[r:Tagged]->(:Tag) DELETE r";
       "MATCH (n:Note {id: $note_id})-[r:LinksTo]->(:Note) DELETE r";
       "MATCH (n:Note {id: $note_id})-[r:Embeds]->(:Note) DELETE r";
@@ -729,6 +796,37 @@ let cleanup_note conn ~note_id =
             conn statement)
     (Ok ()) statements
 
+let delete_indexed_note conn ~note_id =
+  let ( let* ) = Result.bind in
+  let* () = cleanup_note conn ~note_id in
+  exec "delete stale Note"
+    ~params:[ Db.Param.string "note_id" note_id ]
+    conn "MATCH (n:Note {id: $note_id}) DELETE n"
+
+let indexed_note_paths conn =
+  let query =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (n:Note {state: 'indexed'}) RETURN n.id, n.relative_path"
+      ~decode:Db.Decode.(tuple2 (string "n.id") (string "n.relative_path"))
+      ()
+  in
+  Db.Connection.query conn query |> db "read indexed Note paths"
+
+let cleanup_deleted_files conn current_relatives =
+  let current = Hashtbl.create (List.length current_relatives) in
+  List.iter (fun relative -> Hashtbl.replace current relative ()) current_relatives;
+  match indexed_note_paths conn with
+  | Error _ as error -> error
+  | Ok rows ->
+      List.fold_left
+        (fun result (id, relative) ->
+          Result.bind result (fun () ->
+              if relative <> "" && not (Hashtbl.mem current relative) then
+                delete_indexed_note conn ~note_id:id
+              else Ok ()))
+        (Ok ()) rows
+
 let warn_unsafe_wikilink ~note_id target =
   Output.Stderr.warn
     (Printf.sprintf
@@ -737,7 +835,8 @@ let warn_unsafe_wikilink ~note_id target =
 
 let resolve_one_link_target ~note_id ~candidates link =
   let target = drop_markdown_extension link.Ast.target in
-  if unsafe_wikilink_target target then (
+  if target = "" then Some note_id
+  else if unsafe_wikilink_target target then (
     warn_unsafe_wikilink ~note_id target;
     None)
   else
@@ -804,6 +903,11 @@ let index_file_sync conn ~candidates ~vault_root ~path =
             | None -> []
             | Some frontmatter -> yaml_string_list "aliases" frontmatter.fields
           in
+          let frontmatter_tags =
+            match document.frontmatter with
+            | None -> []
+            | Some frontmatter -> frontmatter_tags frontmatter.fields
+          in
           let collected = List.fold_left collect_block empty_collected document.blocks in
           let inline_fields = inline_field_values collected.inline_fields in
           let sections = build_sections ~note_id ~source document.blocks in
@@ -845,7 +949,11 @@ let index_file_sync conn ~candidates ~vault_root ~path =
                 let* () = create_parent_sections_bulk conn sections in
                 let* () = create_blocks_bulk conn ~note_id ~source collected.block_ids in
                 let* () = create_has_blocks_bulk conn ~note_id collected.block_ids in
-                let* () = create_tags_bulk conn ~note_id (uniq collected.tags) in
+                let* () = create_tags_bulk conn ~note_id ~source:"inline" (uniq collected.tags) in
+                let* () =
+                  create_tags_bulk conn ~note_id ~source:"frontmatter"
+                    (uniq frontmatter_tags)
+                in
                 let* () = create_ghost_notes_bulk conn ghost_ids in
                 let* () = create_links_bulk conn ~note_id ~label:"LinksTo" link_targets in
                 let* () = create_links_bulk conn ~note_id ~label:"Embeds" embed_targets in
@@ -892,41 +1000,48 @@ let fresh conn ~vault_root path =
 
 let index_vault_sync conn ~(vault : Vault.t) ~force =
   let files = Vault.walk_files vault in
-  (* Fetch all Note ids once per vault for link target resolution *)
-  let candidates_result = query_note_candidates conn in
+  let current_relatives =
+    List.map (fun path -> relative_path ~root:vault.root path) files
+  in
   let summary =
-    List.fold_left
-    (fun result path ->
-      let summary =
-        match result with
-        | Ok summary -> summary
-        | Error _ -> { files_scanned = 0; files_indexed = 0; files_skipped = 0; files_failed = 0 }
-      in
-      let summary = { summary with files_scanned = summary.files_scanned + 1 } in
-      let should_index =
-        if force then Ok true else fresh conn ~vault_root:vault.root path |> Result.map not
-      in
-      match should_index with
-      | Error error ->
-          Output.Stderr.error
-            (Format.asprintf "index failed for %s: %a" path pp_error error);
-          Ok { summary with files_failed = summary.files_failed + 1 }
-      | Ok false -> Ok { summary with files_skipped = summary.files_skipped + 1 }
-      | Ok true -> (
-          match candidates_result with
-          | Error error ->
-              Output.Stderr.error
-                (Format.asprintf "index failed for %s: %a" path pp_error error);
-              Ok { summary with files_failed = summary.files_failed + 1 }
-          | Ok candidates -> (
-              match index_file_sync conn ~candidates ~vault_root:vault.root ~path with
-              | Ok () -> Ok { summary with files_indexed = summary.files_indexed + 1 }
-              | Error error ->
-                  Output.Stderr.error
-                    (Format.asprintf "index failed for %s: %a" path pp_error error);
-                  Ok { summary with files_failed = summary.files_failed + 1 })))
-    (Ok { files_scanned = 0; files_indexed = 0; files_skipped = 0; files_failed = 0 })
-    files
+    match cleanup_deleted_files conn current_relatives with
+    | Error error -> Error error
+    | Ok () ->
+        let candidates_result = query_note_candidates conn in
+        List.fold_left
+          (fun result path ->
+            let summary =
+              match result with
+              | Ok summary -> summary
+              | Error _ ->
+                  { files_scanned = 0; files_indexed = 0; files_skipped = 0; files_failed = 0 }
+            in
+            let summary = { summary with files_scanned = summary.files_scanned + 1 } in
+            let should_index =
+              if force then Ok true
+              else fresh conn ~vault_root:vault.root path |> Result.map not
+            in
+            match should_index with
+            | Error error ->
+                Output.Stderr.error
+                  (Format.asprintf "index failed for %s: %a" path pp_error error);
+                Ok { summary with files_failed = summary.files_failed + 1 }
+            | Ok false -> Ok { summary with files_skipped = summary.files_skipped + 1 }
+            | Ok true -> (
+                match candidates_result with
+                | Error error ->
+                    Output.Stderr.error
+                      (Format.asprintf "index failed for %s: %a" path pp_error error);
+                    Ok { summary with files_failed = summary.files_failed + 1 }
+                | Ok candidates -> (
+                    match index_file_sync conn ~candidates ~vault_root:vault.root ~path with
+                    | Ok () -> Ok { summary with files_indexed = summary.files_indexed + 1 }
+                    | Error error ->
+                        Output.Stderr.error
+                          (Format.asprintf "index failed for %s: %a" path pp_error error);
+                        Ok { summary with files_failed = summary.files_failed + 1 })))
+          (Ok { files_scanned = 0; files_indexed = 0; files_skipped = 0; files_failed = 0 })
+          files
   in
   match summary with
   | Error _ as error -> error

@@ -420,6 +420,107 @@ let test_variable_length_fenced_code () =
       Alcotest.(check string) "code contents" "# not heading\n" contents
   | _ -> Alcotest.fail "expected 4-backtick fence to close symmetrically"
 
+let test_code_span_backtick_runs_and_link_delimiters () =
+  let source =
+    "Span ``code ` inside`` and [nested [label]](https://example.test/a(b)c) ![alt [x]](img(a).png)\n"
+  in
+  let document = parse_ok source in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Text "Span "; _ };
+           { value = Code_span "code ` inside"; _ };
+           { value = Text " and "; _ };
+           {
+             value =
+               Markdown_link
+                 {
+                   label = [ { value = Text "nested [label]"; _ } ];
+                   destination = "https://example.test/a(b)c";
+                   _;
+                 };
+             _;
+           };
+           { value = Text " "; _ };
+           {
+             value =
+               Image
+                 {
+                   alt = [ { value = Text "alt [x]"; _ } ];
+                   destination = "img(a).png";
+                   _;
+                 };
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      let emitted = Emitter.emit document in
+      let contains_code_span =
+        let needle = "``code ` inside``" in
+        let rec loop index =
+          index + String.length needle <= String.length emitted
+          && (String.sub emitted index (String.length needle) = needle
+             || loop (index + 1))
+        in
+        loop 0
+      in
+      Alcotest.(check bool) "emitter keeps multi-backtick span" true
+        contains_code_span
+  | _ -> Alcotest.fail "expected code span and nested link/image delimiters"
+
+let test_atx_heading_normalization_and_unclosed_positions () =
+  let fence = String.make 3 (Char.chr 96) in
+  let source = "   #\n   # Heading ###\n" ^ fence ^ "\ncode\n" in
+  let document = parse_ok source in
+  match document.blocks with
+  | [
+   { Ast.value = Heading { level = 1; content = [] }; _ };
+   { value = Heading { level = 1; content = [ { value = Text "Heading"; _ } ] }; _ };
+   { value = Code_block _; position = code_pos; _ };
+  ] ->
+      check_position "unclosed code" code_pos
+        (String.length "   #\n   # Heading ###\n") (String.length source);
+      let math_source = "$$\nmath\n" in
+      (match (parse_ok math_source).blocks with
+      | [ { Ast.value = Math_block _; position = math_pos; _ } ] ->
+          check_position "unclosed math" math_pos 0 (String.length math_source)
+      | _ -> Alcotest.fail "expected unclosed math block")
+  | _ -> Alcotest.fail "expected normalized ATX headings and unclosed blocks"
+
+let test_frontmatter_flow_commas_and_block_scalars () =
+  let document =
+    parse_ok
+      "---\naliases: [\"a,b\", c]\nmeta: {nested: [x, y], quoted: \"q,r\"}\n---\nbody\n"
+  in
+  (match document.frontmatter with
+  | Some
+      {
+        Ast.fields =
+          [
+            ("aliases", Yaml_list [ Yaml_string "a,b"; Yaml_string "c" ]);
+            ( "meta",
+              Yaml_object
+                [
+                  ("nested", Yaml_list [ Yaml_string "x"; Yaml_string "y" ]);
+                  ("quoted", Yaml_string "q,r");
+                ] );
+          ];
+        _;
+      } ->
+      ()
+  | _ -> Alcotest.fail "expected quoted and nested flow values");
+  match Parser.parse "---\nbody: |\n  text\n---\n" with
+  | Ok _ -> Alcotest.fail "expected block scalar rejection"
+  | Error error ->
+      Alcotest.(check string)
+        "block scalar message" "frontmatter block scalars are not supported"
+        (Parse_error.message error)
+
 let check_position_bounds label source_length position =
   let start_offset = Position.start_offset position in
   let end_offset = Position.end_offset position in
@@ -693,7 +794,8 @@ let test_config_layering () =
   write_file
     (Filename.concat vault ".indago/config.toml")
     (String.concat "\n" [ "[note]"; "default_folder = \"local#notes\""; "" ]);
-  Unix.putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
+  let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
+  putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
   match Config.load ~vault_root:vault with
   | Error message -> Alcotest.fail message
   | Ok config ->
@@ -877,6 +979,26 @@ let test_note_create_default_and_collision () =
           | Ok second ->
               Alcotest.(check string) "collision basename"
                 "202605271234-my-title-2.md" (Filename.basename second)))
+
+let test_note_default_folder_rejects_traversal () =
+  let root = temp_dir "note-folder-traversal" in
+  let vault_root = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault_root ".indago");
+  write_file (Filename.concat vault_root ".indago/config.toml")
+    (String.concat "\n" [ "[note]"; "default_folder = \"../outside\""; "" ]);
+  match Vault.resolve (Explicit vault_root) with
+  | Error message -> Alcotest.fail message
+  | Ok vault -> (
+      let now = local_time 2026 5 27 12 34 0 in
+      match
+        Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000"
+          ~vault ~title:"Outside" ~template:None ~edit:false ()
+      with
+      | Ok _ -> Alcotest.fail "traversing note.default_folder unexpectedly accepted"
+      | Error message ->
+          Alcotest.(check bool) "relative error" true
+            (string_contains_substring
+               "note.default_folder must be relative to the vault root" message))
 
 let test_note_template_substitution () =
   let root = temp_dir "note-template" in
@@ -1088,6 +1210,12 @@ let () =
             test_fenced_code_precedes_setext;
           Alcotest.test_case "variable length fenced code" `Quick
             test_variable_length_fenced_code;
+          Alcotest.test_case "code span runs and link delimiters" `Quick
+            test_code_span_backtick_runs_and_link_delimiters;
+          Alcotest.test_case "ATX headings and unclosed positions" `Quick
+            test_atx_heading_normalization_and_unclosed_positions;
+          Alcotest.test_case "frontmatter flow commas and block scalars" `Quick
+            test_frontmatter_flow_commas_and_block_scalars;
           Alcotest.test_case "fixture roundtrip" `Quick test_fixture_roundtrip;
           Alcotest.test_case "fixture positions are bounded" `Quick
             test_fixture_positions_are_bounded;
@@ -1127,6 +1255,8 @@ let () =
           Alcotest.test_case "slug" `Quick test_note_slug;
           Alcotest.test_case "create default and collision" `Quick
             test_note_create_default_and_collision;
+          Alcotest.test_case "default folder rejects traversal" `Quick
+            test_note_default_folder_rejects_traversal;
           Alcotest.test_case "template substitution" `Quick
             test_note_template_substitution;
           Alcotest.test_case "create frontmatter flags" `Quick
