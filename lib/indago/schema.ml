@@ -16,7 +16,7 @@ type index_def = {
   create_call : string;
 }
 
-let schema_version = 3
+let schema_version = 4
 
 let node_tables ~embedding_dimensions =
   [
@@ -92,6 +92,17 @@ let node_tables ~embedding_dimensions =
           ("embedding_config_hash", "STRING");
         ];
     };
+    {
+      name = "EmbeddingCache";
+      primary_key = Some "id";
+      columns =
+        [
+          ("id", "STRING");
+          ("content_hash", "STRING");
+          ("embedding_config_hash", "STRING");
+          ("embedding", "STRING");
+        ];
+    };
   ]
 
 let rel_tables =
@@ -162,7 +173,7 @@ let vector_index =
       "CALL CREATE_VECTOR_INDEX('Section', 'hnsw_section_embedding', 'embedding')";
   }
 
-let indexes ~embedding_dimensions:_ = []
+let indexes ~embedding_dimensions:_ = [ fts_index ]
 
 let ddl ~embedding_dimensions =
   List.map node_ddl (node_tables ~embedding_dimensions)

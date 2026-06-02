@@ -11,6 +11,10 @@ type error =
       existing_relative : string;
       new_relative : string;
     }
+  | Duplicate_block_id of {
+      note_id : string;
+      block_id : string;
+    }
 
 let pp_error ppf = function
   | File_error message -> Format.pp_print_string ppf message
@@ -22,6 +26,10 @@ let pp_error ppf = function
       Format.fprintf ppf
         "duplicate note id %S: already used by %S, cannot index %S; fix frontmatter id or delete/recreate the vault"
         id existing_relative new_relative
+  | Duplicate_block_id { note_id; block_id } ->
+      Format.fprintf ppf
+        "duplicate block id %S in note %S; make block ids unique before indexing"
+        block_id note_id
 
 type summary = {
   files_scanned : int;
@@ -77,7 +85,9 @@ let drop_markdown_extension path =
   else path
 
 let contains_parent_segment path =
-  path |> String.split_on_char '/'
+  path
+  |> String.map (function '\\' -> '/' | char -> char)
+  |> String.split_on_char '/'
   |> List.exists (String.equal "..")
 
 let unsafe_wikilink_target target =
@@ -91,74 +101,9 @@ let yaml_string key fields =
       else None)
     fields
 
-let inline_text inlines =
-  let buffer = Buffer.create 64 in
-  let rec inline ({ Ast.value; _ } : Ast.inline) =
-    match value with
-    | Text text | Code_span text | Autolink text | Html_inline text | Math_span text ->
-        Buffer.add_string buffer text
-    | Emphasis children | Strong children | Highlight children -> List.iter inline children
-    | Markdown_link { label; _ } | Image { alt = label; _ } -> List.iter inline label
-    | Soft_break | Hard_break -> Buffer.add_char buffer '\n'
-    | Wikilink link | Embed link -> Buffer.add_string buffer link.target
-    | Tag tag -> Buffer.add_string buffer ("#" ^ tag)
-    | Block_id id -> Buffer.add_string buffer ("^" ^ id)
-    | Dataview_field { key; value } ->
-        Buffer.add_string buffer key;
-        Buffer.add_string buffer ":: ";
-        List.iter inline value
-    | Footnote_ref label -> Buffer.add_string buffer label
-  in
-  List.iter inline inlines;
-  Buffer.contents buffer
+let inline_text = Indexer_ast_collect.inline_text
 
-type collected = {
-  links : Ast.wikilink list;
-  embeds : Ast.wikilink list;
-  tags : string list;
-  block_ids : (string * Position.t) list;
-  inline_fields : (string * string) list;
-}
-
-let empty_collected =
-  { links = []; embeds = []; tags = []; block_ids = []; inline_fields = [] }
-
-let rec collect_inline acc ({ Ast.value; _ } : Ast.inline) =
-  match value with
-  | Wikilink link -> { acc with links = link :: acc.links }
-  | Embed link -> { acc with embeds = link :: acc.embeds }
-  | Tag tag -> { acc with tags = tag :: acc.tags }
-  | Emphasis children | Strong children | Highlight children
-  | Markdown_link { label = children; _ } | Image { alt = children; _ } ->
-      List.fold_left collect_inline acc children
-  | Dataview_field { key; value = children } ->
-      let acc =
-        { acc with inline_fields = (key, inline_text children) :: acc.inline_fields }
-      in
-        List.fold_left collect_inline acc children
-  | _ -> acc
-
-and collect_list_item acc (item : Ast.list_item) =
-  let acc = List.fold_left collect_inline acc item.content in
-  let acc =
-    match item.block_id with
-    | None -> acc
-    | Some id -> { acc with block_ids = (id, item.position) :: acc.block_ids }
-  in
-  List.fold_left collect_list_item acc item.children
-
-and collect_block acc (block : Ast.block) =
-  let acc =
-    match block.value with
-    | Heading { content; _ } | Paragraph content | Footnote_def { content; _ } ->
-        List.fold_left collect_inline acc content
-    | Callout { title; _ } -> List.fold_left collect_inline acc title
-    | List items -> List.fold_left collect_list_item acc items
-    | _ -> acc
-  in
-  match block.block_id with
-  | None -> acc
-  | Some id -> { acc with block_ids = (id, block.position) :: acc.block_ids }
+let substring source start stop = String.sub source start (max 0 (stop - start))
 
 let uniq strings =
   List.fold_left
@@ -166,36 +111,11 @@ let uniq strings =
     [] strings
   |> List.rev
 
-let yaml_number_value text =
-  match Int64.of_string_opt text with
-  | Some value -> Db.Value.Int value
-  | None -> (
-      match Float.of_string_opt text with
-      | Some value -> Db.Value.Float value
-      | None -> Db.Value.String text)
-
-let rec yaml_json = function
-  | Ast.Yaml_null -> Output.Json.Null
-  | Yaml_bool value -> Bool value
-  | Yaml_number value -> (
-      match int_of_string_opt value with
-      | Some value -> Int value
-      | None -> (
-          match Float.of_string_opt value with
-          | Some value -> Float value
-          | None -> String value))
-  | Yaml_date value | Yaml_string value -> String value
-  | Yaml_list values -> List (List.map yaml_json values)
-  | Yaml_object fields -> Object (List.map (fun (key, value) -> (key, yaml_json value)) fields)
+let json_for_db value = Output.Json.to_string value
 
 let frontmatter_fields = function
   | None -> "{}"
-  | Some (frontmatter : Ast.frontmatter) ->
-      Output.Json.to_string
-        (Output.Json.Object
-           (List.map (fun (key, value) -> (key, yaml_json value)) frontmatter.fields))
-
-(* Round-trips through JSON string serialization; see update_note_json comment. *)
+  | Some _ as frontmatter -> Indexer_frontmatter.json frontmatter |> json_for_db
 
 let yaml_string_list key fields =
   List.find_map
@@ -227,41 +147,15 @@ let frontmatter_tags fields =
   |> List.map strip_hash
   |> List.filter (fun tag -> tag <> "")
 
-(* Round-trips through JSON string serialization; see update_note_json comment. *)
 let inline_field_values fields =
   fields
   |> List.rev
-  |> List.map (fun (key, value) -> (key, Output.Json.String value))
-  |> fun fields -> Output.Json.to_string (Object fields)
+  |> List.map (fun (key, value) ->
+         Output.Json.Object
+           [ ("key", Output.Json.String key); ("value", Output.Json.String value) ])
+  |> fun fields -> json_for_db (List fields)
 
-let substring source start stop =
-  String.sub source start (max 0 (stop - start))
-
-let slug text =
-  let buffer = Buffer.create (String.length text) in
-  let add_dash pending_dash =
-    if Buffer.length buffer > 0 && not pending_dash then Buffer.add_char buffer '-';
-    true
-  in
-  let pending_dash =
-    String.fold_left
-      (fun pending_dash char ->
-        match char with
-        | 'A' .. 'Z' ->
-            Buffer.add_char buffer (Char.lowercase_ascii char);
-            false
-        | 'a' .. 'z' | '0' .. '9' ->
-            Buffer.add_char buffer char;
-            false
-        | _ -> add_dash pending_dash)
-      true text
-  in
-  let value = Buffer.contents buffer in
-  if pending_dash && String.length value > 0 && value.[String.length value - 1] = '-' then
-    String.sub value 0 (String.length value - 1)
-  else value
-
-type indexed_section = {
+type indexed_section = Indexer_sections.indexed_section = {
   section_id : string;
   level : int;
   heading : string;
@@ -272,95 +166,99 @@ type indexed_section = {
   parent_id : string option;
 }
 
-type heading_seed = {
-  level : int;
-  heading : string;
-  heading_id : string;
-  byte_start : int;
-}
-
-let section_seeds blocks =
-  List.filter_map
-    (fun (block : Ast.block) ->
-      match block.value with
-      | Heading { level; content } ->
-          let heading = inline_text content in
-          Some
-            {
-              level;
-              heading;
-              heading_id = slug heading;
-              byte_start = Position.start_offset block.position;
-            }
-      | _ -> None)
-    blocks
-
-let build_sections ~note_id ~source blocks =
-  let seeds = section_seeds blocks in
-  let body_start =
-    match blocks with
-    | [] -> String.length source
-    | block :: _ -> Position.start_offset block.position
-  in
-  let first_heading_start =
-    match seeds with [] -> String.length source | seed :: _ -> seed.byte_start
-  in
-  let synthetic =
-    {
-      section_id = note_id ^ "#0";
-      level = 0;
-      heading = "";
-      heading_id = "";
-      byte_start = body_start;
-      byte_end = first_heading_start;
-      text = substring source body_start first_heading_start;
-      parent_id = None;
-    }
-  in
-  let rec loop index (stack : indexed_section list) acc = function
-    | [] -> List.rev (synthetic :: acc)
-    | seed :: rest ->
-        let byte_end =
-          match rest with [] -> String.length source | next :: _ -> next.byte_start
-        in
-        let stack =
-          List.filter
-            (fun (parent : indexed_section) -> parent.level < seed.level)
-            stack
-        in
-        let parent_id =
-          match stack with
-          | parent :: _ -> Some parent.section_id
-          | [] -> Some synthetic.section_id
-        in
-        let section =
-          {
-            section_id = note_id ^ "#" ^ string_of_int index;
-            level = seed.level;
-            heading = seed.heading;
-            heading_id = seed.heading_id;
-            byte_start = seed.byte_start;
-            byte_end;
-            text = substring source seed.byte_start byte_end;
-            parent_id;
-          }
-        in
-        loop (index + 1) (section :: stack) (section :: acc) rest
-  in
-  loop 1 [] [] seeds
+let build_sections = Indexer_sections.build
 
 let exec operation ?params conn statement =
   Db.Connection.exec ?params conn statement |> db operation
 
-let file_mtime_ms path =
-  try Ok (Int64.of_float ((Unix.stat path).st_mtime *. 1000.))
+let rec ensure_dir path =
+  if Sys.file_exists path then
+    if Sys.is_directory path then Ok ()
+    else Error (File_error (path ^ " exists and is not a directory"))
+  else
+    try
+      Result.bind (ensure_dir (Filename.dirname path)) (fun () ->
+          Unix.mkdir path 0o755;
+          Ok ())
+    with
+    | Unix.Unix_error (_, _, message) | Sys_error message ->
+        Error (File_error message)
+
+let read_lock_holder path =
+  try
+    match String.trim (In_channel.with_open_bin path In_channel.input_all) with
+    | "" -> "unknown"
+    | pid -> pid
+  with Sys_error _ -> "unknown"
+
+let lock_held_error path =
+  Error
+    (File_error
+       (Printf.sprintf "vault is locked by another indago process: %s (pid %s)"
+          path (read_lock_holder path)))
+
+let write_lock_holder fd =
+  let pid = string_of_int (Unix.getpid ()) in
+  Unix.ftruncate fd 0;
+  ignore (Unix.write_substring fd pid 0 (String.length pid))
+
+let with_vault_lock_sync ~vault_root f =
+  let lock_path = Filename.concat (Vault.marker_dir vault_root) "lock" in
+  try
+    match ensure_dir (Vault.marker_dir vault_root) with
+    | Error _ as error -> error
+    | Ok () ->
+    let fd = Unix.openfile lock_path [ Unix.O_RDWR; Unix.O_CREAT ] 0o644 in
+    Fun.protect
+      ~finally:(fun () ->
+        (try Unix.lockf fd Unix.F_ULOCK 0 with _ -> ());
+        Unix.close fd)
+      (fun () ->
+        (match Unix.lockf fd Unix.F_TLOCK 0 with
+        | exception Unix.Unix_error (Unix.EACCES, _, _)
+        | exception Unix.Unix_error (Unix.EAGAIN, _, _) ->
+            lock_held_error lock_path
+        | exception Unix.Unix_error (_, _, message) -> Error (File_error message)
+        | () ->
+            write_lock_holder fd;
+            f ()))
+  with
+  | Unix.Unix_error (_, _, message) -> Error (File_error message)
+  | Sys_error message -> Error (File_error message)
+
+let acquire_vault_lock_sync ~vault_root =
+  let lock_path = Filename.concat (Vault.marker_dir vault_root) "lock" in
+  try
+    match ensure_dir (Vault.marker_dir vault_root) with
+    | Error _ as error -> error
+    | Ok () ->
+    let fd = Unix.openfile lock_path [ Unix.O_RDWR; Unix.O_CREAT ] 0o644 in
+    (match Unix.lockf fd Unix.F_TLOCK 0 with
+    | exception Unix.Unix_error (Unix.EACCES, _, _)
+    | exception Unix.Unix_error (Unix.EAGAIN, _, _) ->
+        Unix.close fd;
+        lock_held_error lock_path
+    | exception Unix.Unix_error (_, _, message) ->
+        Unix.close fd;
+        Error (File_error message)
+    | () ->
+        write_lock_holder fd;
+        Ok fd)
+  with
+  | Unix.Unix_error (_, _, message) -> Error (File_error message)
+  | Sys_error message -> Error (File_error message)
+
+let release_vault_lock_sync fd =
+  try
+    Unix.lockf fd Unix.F_ULOCK 0;
+    Unix.close fd;
+    Ok ()
   with Unix.Unix_error (_, _, message) -> Error (File_error message)
 
-let timestamp_of_mtime_ms mtime_ms =
-  let time = Int64.to_float mtime_ms /. 1000. in
-  let tm = Unix.gmtime time in
-  Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d"
-    (tm.tm_year + 1900) (tm.tm_mon + 1) tm.tm_mday tm.tm_hour tm.tm_min tm.tm_sec
+let freshness_error = function
+  | Indexer_freshness.File_error message -> File_error message
+
+let timestamp_of_mtime_ms = Indexer_freshness.timestamp_of_mtime_ms
 
 let existing_note_relative conn id =
   let query =
@@ -407,7 +305,10 @@ let create_note conn ~id ~title ~relative ~filename ~hash ~mtime_ms ~aliases ~st
 
 let update_note_created conn ~id ~created =
   match created with
-  | None -> Ok ()
+  | None ->
+      exec "clear Note created"
+        ~params:[ Db.Param.string "id" id ]
+        conn "MATCH (n:Note {id: $id}) SET n.created = NULL"
   | Some created ->
       exec "set Note created"
         ~params:[ Db.Param.string "id" id; Db.Param.string "created" created ]
@@ -416,11 +317,8 @@ let update_note_created conn ~id ~created =
 
 let update_note_json conn ~id ~frontmatter ~inline_fields =
   (* LadybugDB has no JSON Param variant, so frontmatter and inline_fields are
-     serialised to JSON strings and CAST in Cypher.  The double-serialization
-     (Output.Json.t -> string -> Param.string -> CAST AS JSON) is lossy for
-     strings that contain JSON-escape-worthy characters.  If LadybugDB adds a
-     Param.json variant or DuckDB accepts STRUCT/MAP as JSON, switch to
-     Param.struct_ / Param.map. *)
+     serialised once with Output.Json and CAST at the Cypher boundary.  Keep
+     JSON escaping centralized before this point. *)
   exec "set Note JSON"
     ~params:
       [
@@ -484,6 +382,18 @@ let create_parent_sections_bulk conn sections =
     (Ok ()) sections
 
 let create_blocks_bulk conn ~note_id ~source block_ids =
+  let seen = Hashtbl.create (List.length block_ids) in
+  match
+    List.find_opt
+      (fun (block_id, _) ->
+        if Hashtbl.mem seen block_id then true
+        else (
+          Hashtbl.add seen block_id ();
+          false))
+      block_ids
+  with
+  | Some (block_id, _) -> Error (Duplicate_block_id { note_id; block_id })
+  | None ->
   let rows =
     List.map (fun (block_id, position) ->
       let id = note_id ^ "^" ^ block_id in
@@ -499,12 +409,12 @@ let create_blocks_bulk conn ~note_id ~source block_ids =
       ])
       block_ids
   in
-  if rows = [] then Ok ()
-  else
-    exec "bulk create Block"
-      ~params:[ Db.Param.rows "rows" rows ]
-      conn
-      "UNWIND $rows AS r MERGE (b:Block {id: r.id}) SET b.note_id = r.note_id, b.block_id = r.block_id, b.byte_start = r.byte_start, b.byte_end = r.byte_end, b.text = r.text"
+    if rows = [] then Ok ()
+    else
+      exec "bulk create Block"
+        ~params:[ Db.Param.rows "rows" rows ]
+        conn
+        "UNWIND $rows AS r MERGE (b:Block {id: r.id}) SET b.note_id = r.note_id, b.block_id = r.block_id, b.byte_start = r.byte_start, b.byte_end = r.byte_end, b.text = r.text"
 
 let create_has_blocks_bulk conn ~note_id block_ids =
   List.fold_left
@@ -525,10 +435,43 @@ let tag_parent tag =
   | [] | [ _ ] -> None
   | _ :: parent_parts -> Some (String.concat "/" (List.rev parent_parts))
 
+let tag_ancestors tag =
+  let parts = String.split_on_char '/' tag in
+  let rec loop prefix acc = function
+    | [] | [ _ ] -> List.rev acc
+    | part :: rest ->
+        let name =
+          match prefix with
+          | "" -> part
+          | prefix -> prefix ^ "/" ^ part
+        in
+        loop name (name :: acc) rest
+  in
+  loop "" [] parts
+
 let create_tags_bulk conn ~note_id ~source tags =
   List.fold_left
     (fun result tag ->
       Result.bind result (fun () ->
+          let ancestors = tag_ancestors tag in
+          let merge_ancestors =
+            List.fold_left
+              (fun result ancestor ->
+                Result.bind result (fun () ->
+                    let parent = tag_parent ancestor in
+                    let parent_params, parent_cypher =
+                      match parent with
+                      | None -> ([], "SET t.parent = NULL")
+                      | Some parent ->
+                          ( [ Db.Param.string "parent" parent ],
+                            "MERGE (:Tag {name: $parent}) SET t.parent = $parent" )
+                    in
+                    exec "merge parent Tag"
+                      ~params:(Db.Param.string "name" ancestor :: parent_params)
+                      conn ("MERGE (t:Tag {name: $name}) " ^ parent_cypher)))
+              (Ok ()) ancestors
+          in
+          Result.bind merge_ancestors (fun () ->
           let parent = tag_parent tag in
           let parent_params, parent_cypher =
             match parent with
@@ -548,10 +491,10 @@ let create_tags_bulk conn ~note_id ~source tags =
             conn
             ("MERGE (t:Tag {name: $name}) "
             ^ parent_cypher
-            ^ " WITH t MATCH (n:Note {id: $note_id}) MERGE (n)-[:Tagged {source: $source}]->(t)")))
+            ^ " WITH t MATCH (n:Note {id: $note_id}) MERGE (n)-[:Tagged {source: $source}]->(t)"))))
     (Ok ()) tags
 
-type note_candidate = {
+type note_candidate = Indexer_link_resolver.note_candidate = {
   id : string;
   relative_path : string;
   filename : string;
@@ -559,11 +502,131 @@ type note_candidate = {
   aliases : string list;
 }
 
+type note_metadata = {
+  note_id : string;
+  relative_path : string;
+  filename : string;
+  display_title : string;
+  h1_title : string;
+  aliases : string list;
+  created : string option;
+  frontmatter_tags : string list;
+}
+
+let first_h1_title blocks =
+  List.find_map
+    (fun (block : Ast.block) ->
+      match block.value with
+      | Heading { level = 1; content } -> Some (inline_text content)
+      | _ -> None)
+    blocks
+
+let extract_note_metadata ~relative_path ~filename (document : Document.t) =
+  let note_id =
+    match document.frontmatter with
+    | Some frontmatter -> (
+        match yaml_string "id" frontmatter.fields with
+        | Some id -> id
+        | None -> drop_markdown_extension relative_path)
+    | None -> drop_markdown_extension relative_path
+  in
+  let h1_title = Option.value (first_h1_title document.blocks) ~default:"" in
+  let display_title =
+    match document.frontmatter with
+    | Some frontmatter -> (
+        match yaml_string "title" frontmatter.fields with
+        | Some title -> title
+        | None ->
+            if String.equal h1_title "" then
+              Filename.basename (drop_markdown_extension relative_path)
+            else h1_title)
+    | None ->
+        if String.equal h1_title "" then
+          Filename.basename (drop_markdown_extension relative_path)
+        else h1_title
+  in
+  let aliases =
+    match document.frontmatter with
+    | None -> []
+    | Some frontmatter -> yaml_string_list "aliases" frontmatter.fields
+  in
+  let created =
+    match document.frontmatter with
+    | None -> None
+    | Some frontmatter -> yaml_string "created" frontmatter.fields
+  in
+  let frontmatter_tags =
+    match document.frontmatter with
+    | None -> []
+    | Some frontmatter -> frontmatter_tags frontmatter.fields
+  in
+  {
+    note_id;
+    relative_path;
+    filename;
+    display_title;
+    h1_title;
+    aliases;
+    created;
+    frontmatter_tags;
+  }
+
+let note_candidate_of_file ~vault_root path =
+  try
+    let source = In_channel.with_open_bin path In_channel.input_all in
+    match Parser.parse source with
+    | Error error ->
+        Output.Stderr.error
+          (Format.asprintf "candidate parse failed for %s: %a" path
+             Parse_error.pp error);
+        None
+    | Ok document ->
+        let relative = relative_path ~root:vault_root path in
+        let metadata =
+          extract_note_metadata ~relative_path:relative
+            ~filename:(Filename.basename path) document
+        in
+        Some
+          {
+            id = metadata.note_id;
+            relative_path = metadata.relative_path;
+            filename = metadata.filename;
+            title = metadata.h1_title;
+            aliases = metadata.aliases;
+          }
+  with Sys_error message ->
+    Output.Stderr.error
+      (Printf.sprintf "candidate read failed for %s: %s" path message);
+    None
+
+let merge_note_candidates existing planned =
+  let table = Hashtbl.create (List.length existing + List.length planned) in
+  List.iter (fun candidate -> Hashtbl.replace table candidate.id candidate) existing;
+  List.iter (fun candidate -> Hashtbl.replace table candidate.id candidate) planned;
+  Hashtbl.fold (fun _ candidate acc -> candidate :: acc) table []
+
 let string_list_value = function
   | Db.Value.List values ->
       values
       |> List.filter_map (function Db.Value.String value -> Some value | _ -> None)
   | _ -> []
+
+let h1_titles conn =
+  let query =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (n:Note)-[:HasSection]->(s:Section) WHERE s.level = 1 RETURN n.id, s.heading ORDER BY s.byte_start"
+      ~decode:Db.Decode.(tuple2 (string "n.id") (string "s.heading"))
+      ()
+  in
+  Db.Connection.query conn query |> db "resolve Note H1 titles"
+  |> Result.map (fun rows ->
+         let table = Hashtbl.create (List.length rows) in
+         List.iter
+           (fun (id, heading) ->
+             if not (Hashtbl.mem table id) then Hashtbl.add table id heading)
+           rows;
+         table)
 
 let query_note_candidates conn =
   let query =
@@ -576,114 +639,27 @@ let query_note_candidates conn =
             (string "n.title") (value "n.aliases"))
       ()
   in
-  Db.Connection.query conn query |> db "resolve Note target"
-  |> Result.map
-       (List.map
-          (fun (((id, relative_path, filename), title, aliases)) ->
-            {
-              id;
-              relative_path;
-              filename;
-              title;
-              aliases = string_list_value aliases;
-            }))
+  match
+    ( Db.Connection.query conn query |> db "resolve Note target",
+      h1_titles conn )
+  with
+  | Error _ as error, _ -> error
+  | _, (Error _ as error) -> error
+  | Ok rows, Ok h1_titles ->
+      Ok
+        (List.map
+           (fun (((id, relative_path, filename), _display_title, aliases)) ->
+             {
+               id;
+               relative_path;
+               filename;
+               title = Option.value (Hashtbl.find_opt h1_titles id) ~default:"";
+               aliases = string_list_value aliases;
+             })
+           rows)
 
-let lowercase = String.lowercase_ascii
-
-type note_candidate_index = {
-  all : note_candidate list;
-  by_filename : (string, note_candidate) Hashtbl.t;
-  by_alias : (string, note_candidate) Hashtbl.t;
-  by_title : (string, note_candidate) Hashtbl.t;
-}
-
-let path_without_extension path =
-  drop_markdown_extension path
-
-let starts_with ~prefix value =
-  let prefix_length = String.length prefix in
-  String.length value >= prefix_length
-  && String.sub value 0 prefix_length = prefix
-
-let path_prefix target =
-  match List.rev (String.split_on_char '/' target) with
-  | [] | [ _ ] -> None
-  | _ :: reversed_prefix ->
-      Some (String.concat "/" (List.rev reversed_prefix))
-
-let candidate_path_key candidate =
-  path_without_extension candidate.relative_path
-
-let candidate_sort left right =
-  let left_path = candidate_path_key left in
-  let right_path = candidate_path_key right in
-  match Int.compare (String.length left_path) (String.length right_path) with
-  | 0 -> String.compare (lowercase left_path) (lowercase right_path)
-  | value -> value
-
-let choose_candidate candidates =
-  match List.sort candidate_sort candidates with
-  | [] -> None
-  | candidate :: _ -> Some candidate.id
-
-let under_prefix prefix candidate =
-  starts_with ~prefix:(lowercase prefix ^ "/")
-    (lowercase (candidate_path_key candidate))
-
-let filename_stem filename =
-  filename |> Filename.basename |> drop_markdown_extension
-
-let add_candidate table key candidate =
-  Hashtbl.add table (lowercase key) candidate
-
-let build_candidate_index candidates =
-  let size = max 16 (List.length candidates) in
-  let by_filename = Hashtbl.create size in
-  let by_alias = Hashtbl.create size in
-  let by_title = Hashtbl.create size in
-  List.iter
-    (fun candidate ->
-      add_candidate by_filename (filename_stem candidate.filename) candidate;
-      add_candidate by_title candidate.title candidate;
-      List.iter (fun alias -> add_candidate by_alias alias candidate) candidate.aliases)
-    candidates;
-  { all = candidates; by_filename; by_alias; by_title }
-
-let resolve_from_candidates index target =
-  let basename = Filename.basename target in
-  let target_key = lowercase basename in
-  let candidates table key = Hashtbl.find_all table (lowercase key) in
-  let scoped, filename_matches, alias_matches, title_matches =
-    match path_prefix target with
-    | None ->
-        ( index.all,
-          candidates index.by_filename basename,
-          candidates index.by_alias target,
-          candidates index.by_title target )
-    | Some prefix ->
-        let scoped = List.filter (under_prefix prefix) index.all in
-        ( scoped,
-          List.filter
-            (fun candidate ->
-              String.equal (lowercase (filename_stem candidate.filename)) target_key)
-            scoped,
-          List.filter
-            (fun candidate ->
-              List.exists
-                (fun alias -> String.equal (lowercase alias) target_key)
-                candidate.aliases)
-            scoped,
-          List.filter
-            (fun candidate -> String.equal (lowercase candidate.title) target_key)
-            scoped )
-  in
-  ignore scoped;
-  match choose_candidate filename_matches with
-  | Some _ as id -> id
-  | None -> (
-      match choose_candidate alias_matches with
-      | Some _ as id -> id
-      | None -> choose_candidate title_matches)
+let resolve_note_candidate candidates target =
+  Indexer_link_resolver.resolve_candidate candidates target
 
 let first_section_id conn ~target_note ~heading =
   let query =
@@ -753,6 +729,12 @@ let create_ghost_notes_bulk conn targets =
       conn
       "UNWIND $rows AS r MERGE (n:Note {id: r.id}) SET n.title = r.id, n.relative_path = '', n.filename = '', n.content_hash = '', n.state = 'unresolved'"
 
+let create_planned_note_stubs conn candidates =
+  candidates
+  |> List.map (fun (candidate : note_candidate) -> candidate.id)
+  |> uniq
+  |> create_ghost_notes_bulk conn
+
 let create_links_bulk conn ~note_id ~label target_ids =
   List.fold_left
     (fun result target ->
@@ -768,33 +750,85 @@ let create_links_bulk conn ~note_id ~label target_ids =
             ^ label ^ "]->(t)")))
     (Ok ()) target_ids
 
+let promote_ghost_notes conn ~note_id ghost_ids =
+  let ghost_ids =
+    ghost_ids
+    |> List.filter (fun id -> id <> "" && not (String.equal id note_id))
+    |> uniq
+  in
+  if ghost_ids = [] then Ok ()
+  else
+    let params =
+      [
+        Db.Param.string "note_id" note_id;
+        Db.Param.list "ghost_ids"
+          (List.map (fun id -> Db.Value.String id) ghost_ids);
+      ]
+    in
+    let ( let* ) = Result.bind in
+    let* () =
+      exec "promote ghost LinksTo"
+        ~params conn
+        "MATCH (target:Note {id: $note_id}) MATCH (source:Note)-[r:LinksTo]->(ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) MERGE (source)-[:LinksTo]->(target) DELETE r"
+    in
+    let* () =
+      exec "promote ghost Embeds"
+        ~params conn
+        "MATCH (target:Note {id: $note_id}) MATCH (source:Note)-[r:Embeds]->(ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) MERGE (source)-[:Embeds]->(target) DELETE r"
+    in
+    exec "delete promoted ghost Notes"
+      ~params conn
+      "MATCH (ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) DETACH DELETE ghost"
+
 let cleanup_note conn ~note_id =
   let statements =
     [
-      "MATCH (:Note)-[r:LinksTo]->(n:Note {id: $note_id}) DELETE r";
-      "MATCH (:Note)-[r:Embeds]->(n:Note {id: $note_id}) DELETE r";
-      "MATCH (n:Note {id: $note_id})-[r:Tagged]->(:Tag) DELETE r";
-      "MATCH (n:Note {id: $note_id})-[r:LinksTo]->(:Note) DELETE r";
-      "MATCH (n:Note {id: $note_id})-[r:Embeds]->(:Note) DELETE r";
-      "MATCH (n:Note {id: $note_id})-[r:LinksToSection]->(:Section) DELETE r";
-      "MATCH (n:Note {id: $note_id})-[r:LinksToBlock]->(:Block) DELETE r";
-      "MATCH (n:Note {id: $note_id})-[r:HasSection]->(:Section) DELETE r";
-      "MATCH (n:Note {id: $note_id})-[r:HasBlock]->(:Block) DELETE r";
-      "MATCH (s:Section {note_id: $note_id})-[r:ParentSection]->(:Section) DELETE r";
-      "MATCH (:Section)-[r:ParentSection]->(s:Section {note_id: $note_id}) DELETE r";
-      "MATCH (s:Section {note_id: $note_id}) DELETE s";
-      "MATCH (b:Block {note_id: $note_id}) DELETE b";
+      ("cleanup Note Tagged", "MATCH (n:Note {id: $note_id})-[r:Tagged]->(:Tag) DELETE r");
+      ("cleanup Note LinksTo", "MATCH (n:Note {id: $note_id})-[r:LinksTo]->(:Note) DELETE r");
+      ("cleanup Note Embeds", "MATCH (n:Note {id: $note_id})-[r:Embeds]->(:Note) DELETE r");
+      ("cleanup Note LinksToSection", "MATCH (n:Note {id: $note_id})-[r:LinksToSection]->(:Section) DELETE r");
+      ("cleanup Note LinksToBlock", "MATCH (n:Note {id: $note_id})-[r:LinksToBlock]->(:Block) DELETE r");
+      ("cleanup Note HasSection", "MATCH (n:Note {id: $note_id})-[r:HasSection]->(:Section) DELETE r");
+      ("cleanup Note HasBlock", "MATCH (n:Note {id: $note_id})-[r:HasBlock]->(:Block) DELETE r");
+      ("cleanup Section ParentSection outgoing", "MATCH (s:Section {note_id: $note_id})-[r:ParentSection]->(:Section) DELETE r");
+      ("cleanup Section ParentSection incoming", "MATCH (:Section)-[r:ParentSection]->(s:Section {note_id: $note_id}) DELETE r");
+      ("cleanup Section LinksToSection incoming", "MATCH (:Note)-[r:LinksToSection]->(s:Section {note_id: $note_id}) DELETE r");
+      ("cleanup Sections", "MATCH (s:Section {note_id: $note_id}) DELETE s");
+      ("cleanup Block LinksToBlock incoming", "MATCH (:Note)-[r:LinksToBlock]->(b:Block {note_id: $note_id}) DELETE r");
+      ("cleanup Blocks", "MATCH (b:Block {note_id: $note_id}) DELETE b");
     ]
   in
   List.fold_left
-    (fun result statement ->
+    (fun result (operation, statement) ->
       match result with
       | Error _ as error -> error
       | Ok () ->
-          exec "cleanup Note"
+          exec operation
             ~params:[ Db.Param.string "note_id" note_id ]
             conn statement)
     (Ok ()) statements
+
+let delete_indexed_notes_for_relative_except conn ~relative ~note_id =
+  let query =
+    Db.Query.raw
+      ~params:[ Db.Param.string "relative" relative; Db.Param.string "note_id" note_id ]
+      ~cypher:
+        "MATCH (n:Note {relative_path: $relative, state: 'indexed'}) WHERE n.id <> $note_id RETURN n.id"
+      ~decode:Db.Decode.(string "n.id")
+      ()
+  in
+  match Db.Connection.query conn query |> db "read stale Note ids for relative path" with
+  | Error _ as error -> error
+  | Ok ids ->
+      List.fold_left
+        (fun result id ->
+          Result.bind result (fun () ->
+              let ( let* ) = Result.bind in
+              let* () = cleanup_note conn ~note_id:id in
+              exec "delete stale Note for relative path"
+                ~params:[ Db.Param.string "note_id" id ]
+                conn "MATCH (n:Note {id: $note_id}) DELETE n"))
+        (Ok ()) ids
 
 let delete_indexed_note conn ~note_id =
   let ( let* ) = Result.bind in
@@ -821,11 +855,11 @@ let cleanup_deleted_files conn current_relatives =
   | Ok rows ->
       List.fold_left
         (fun result (id, relative) ->
-          Result.bind result (fun () ->
+          Result.bind result (fun deleted ->
               if relative <> "" && not (Hashtbl.mem current relative) then
-                delete_indexed_note conn ~note_id:id
-              else Ok ()))
-        (Ok ()) rows
+                delete_indexed_note conn ~note_id:id |> Result.map (fun () -> true)
+              else Ok deleted))
+        (Ok false) rows
 
 let warn_unsafe_wikilink ~note_id target =
   Output.Stderr.warn
@@ -840,7 +874,7 @@ let resolve_one_link_target ~note_id ~candidates link =
     warn_unsafe_wikilink ~note_id target;
     None)
   else
-    match resolve_from_candidates candidates target with
+    match Indexer_link_resolver.resolve candidates target with
     | Some _ as resolved -> resolved
     | None -> Some target
 
@@ -852,66 +886,47 @@ let to_ladybug_error = function
       Eta_ladybug.Invalid_value
         (Format.asprintf "index file: %a" pp_error error)
 
-let index_file_sync conn ~candidates ~vault_root ~path =
-  let source =
-    try Ok (In_channel.with_open_bin path In_channel.input_all)
-    with Sys_error message -> Error (File_error message)
-  in
-  match source with
+let missing_index_error error =
+  let text = Format.asprintf "%a" pp_error error |> String.lowercase_ascii in
+  List.exists
+    (fun needle -> String_util.contains_substring ~needle text)
+    [ "does not exist"; "not found"; "no such"; "unknown index"; "connection_query: unknown" ]
+
+let ignore_missing_index_drop index_name = function
+  | Ok () -> Ok ()
+  | Error error when missing_index_error error ->
+      Output.Stderr.warn
+        (Format.asprintf
+           "drop %s skipped because the index does not exist: %a" index_name
+           pp_error error);
+      Ok ()
   | Error _ as error -> error
-  | Ok source -> (
+
+let index_file_sync conn ~candidates ~vault_root ~path =
+  match Indexer_freshness.read_snapshot path |> Result.map_error freshness_error with
+  | Error _ as error -> error
+  | Ok { source; mtime_ms } -> (
       match Parser.parse source with
       | Error error -> Error (Parse_error error)
       | Ok document ->
           let relative = relative_path ~root:vault_root path in
-          let note_id =
-            match document.frontmatter with
-            | Some frontmatter -> (
-                match yaml_string "id" frontmatter.fields with
-                | Some id -> id
-                | None -> drop_markdown_extension relative)
-            | None -> drop_markdown_extension relative
+          let metadata =
+            extract_note_metadata ~relative_path:relative
+              ~filename:(Filename.basename path) document
           in
-          let h1_title =
-            List.find_map
-              (fun (block : Ast.block) ->
-                match block.value with
-                | Heading { level = 1; content } -> Some (inline_text content)
-                | _ -> None)
+          let note_id = metadata.note_id in
+          let title = metadata.display_title in
+          let frontmatter = frontmatter_fields document.frontmatter in
+          let created = metadata.created in
+          let aliases = metadata.aliases in
+          let frontmatter_tags = metadata.frontmatter_tags in
+          let collected = Indexer_ast_collect.blocks document.blocks in
+          let inline_fields = inline_field_values collected.inline_fields in
+          let sections =
+            build_sections ~body_start:document.body_start ~note_id ~source
               document.blocks
           in
-          let title =
-            match document.frontmatter with
-            | Some frontmatter -> (
-                match yaml_string "title" frontmatter.fields with
-                | Some title -> title
-                | None ->
-                    Option.value h1_title
-                      ~default:(Filename.basename (drop_markdown_extension relative)))
-            | None ->
-                Option.value h1_title
-                  ~default:(Filename.basename (drop_markdown_extension relative))
-          in
-          let frontmatter = frontmatter_fields document.frontmatter in
-          let created =
-            match document.frontmatter with
-            | None -> None
-            | Some frontmatter -> yaml_string "created" frontmatter.fields
-          in
-          let aliases =
-            match document.frontmatter with
-            | None -> []
-            | Some frontmatter -> yaml_string_list "aliases" frontmatter.fields
-          in
-          let frontmatter_tags =
-            match document.frontmatter with
-            | None -> []
-            | Some frontmatter -> frontmatter_tags frontmatter.fields
-          in
-          let collected = List.fold_left collect_block empty_collected document.blocks in
-          let inline_fields = inline_field_values collected.inline_fields in
-          let sections = build_sections ~note_id ~source document.blocks in
-          let candidate_index = build_candidate_index candidates in
+          let candidate_index = Indexer_link_resolver.build candidates in
           let resolve_pairs xs =
             List.filter_map (fun link ->
                 Option.map (fun target -> (link, target))
@@ -923,6 +938,17 @@ let index_file_sync conn ~candidates ~vault_root ~path =
           let link_targets = List.map snd links_with_target in
           let embed_targets = List.map snd embeds_with_target in
           let all_targets = link_targets @ embed_targets |> uniq in
+          let promotion_ghost_ids =
+            [
+              drop_markdown_extension relative;
+              drop_markdown_extension (Filename.basename path);
+              title;
+              metadata.h1_title;
+            ]
+            @ aliases
+            |> List.filter (fun id -> not (String.equal id ""))
+            |> uniq
+          in
           let candidate_table =
             let t = Hashtbl.create (List.length candidates) in
             List.iter (fun (c : note_candidate) -> Hashtbl.add t c.id ()) candidates;
@@ -935,12 +961,17 @@ let index_file_sync conn ~candidates ~vault_root ~path =
               let result =
                 let ( let* ) = Result.bind in
                 let hash = Digest.string source |> Digest.to_hex in
-                let* mtime_ms = file_mtime_ms path in
+                let* () =
+                  delete_indexed_notes_for_relative_except conn ~relative ~note_id
+                in
                 let* () = cleanup_note conn ~note_id in
                 let* () =
                   create_note conn ~id:note_id ~title ~relative
                     ~filename:(Filename.basename path) ~hash ~mtime_ms
                     ~aliases ~state:"indexed"
+                in
+                let* () =
+                  promote_ghost_notes conn ~note_id promotion_ghost_ids
                 in
                 let* () = update_note_created conn ~id:note_id ~created in
                 let* () = update_note_json conn ~id:note_id ~frontmatter ~inline_fields in
@@ -966,9 +997,10 @@ let index_file_sync conn ~candidates ~vault_root ~path =
 
 let index_file conn ~vault_root ~path =
   Eta.Effect.sync (fun () ->
+      with_vault_lock_sync ~vault_root (fun () ->
       match query_note_candidates conn with
       | Error _ as error -> error
-      | Ok candidates -> index_file_sync conn ~candidates ~vault_root ~path)
+      | Ok candidates -> index_file_sync conn ~candidates ~vault_root ~path))
   |> Eta.Effect.bind Eta.Effect.from_result
 
 let existing_file_state conn relative =
@@ -981,22 +1013,19 @@ let existing_file_state conn relative =
   in
   Db.Connection.query conn query |> db "read Note freshness state"
 
-let file_hash path =
-  try
-    let source = In_channel.with_open_bin path In_channel.input_all in
-    Ok (Digest.string source |> Digest.to_hex)
-  with Sys_error message -> Error (File_error message)
-
 let fresh conn ~vault_root path =
   let relative = relative_path ~root:vault_root path in
-  match (file_hash path, file_mtime_ms path, existing_file_state conn relative) with
-  | Ok hash, Ok mtime_ms, Ok [ (stored_hash, stored_mtime_ms) ] ->
+  match
+    ( Indexer_freshness.read_snapshot path |> Result.map_error freshness_error,
+      existing_file_state conn relative )
+  with
+  | Ok { source; mtime_ms }, Ok [ (stored_hash, stored_mtime_ms) ] ->
+      let hash = Digest.string source |> Digest.to_hex in
       Ok (String.equal hash stored_hash && mtime_ms <= stored_mtime_ms)
-  | Ok _, Ok _, Ok [] -> Ok false
-  | Ok _, Ok _, Ok _ -> Ok false
-  | Error _ as error, _, _ -> error
-  | _, (Error _ as error), _ -> error
-  | _, _, (Error _ as error) -> error
+  | Ok _, Ok [] -> Ok false
+  | Ok _, Ok _ -> Ok false
+  | Error _ as error, _ -> error
+  | _, (Error _ as error) -> error
 
 let index_vault_sync conn ~(vault : Vault.t) ~force =
   let files = Vault.walk_files vault in
@@ -1004,10 +1033,38 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
     List.map (fun path -> relative_path ~root:vault.root path) files
   in
   let summary =
-    match cleanup_deleted_files conn current_relatives with
+    match
+      Db.Connection.transaction conn (fun conn ->
+          cleanup_deleted_files conn current_relatives
+          |> Result.map_error to_ladybug_error)
+      |> db "cleanup deleted files transaction"
+    with
     | Error error -> Error error
-    | Ok () ->
-        let candidates_result = query_note_candidates conn in
+    | Ok deleted_files ->
+        let planned_candidates =
+          List.filter_map (note_candidate_of_file ~vault_root:vault.root) files
+        in
+        let existing_result = query_note_candidates conn in
+        let planned_stubs_result =
+          match existing_result with
+          | Error _ as error -> error
+          | Ok existing ->
+              let existing_ids = Hashtbl.create (List.length existing) in
+              List.iter
+                (fun (candidate : note_candidate) ->
+                  Hashtbl.replace existing_ids candidate.id ())
+                existing;
+              planned_candidates
+              |> List.filter (fun (candidate : note_candidate) ->
+                     not (Hashtbl.mem existing_ids candidate.id))
+              |> create_planned_note_stubs conn
+        in
+        let candidates_result =
+          existing_result
+          |> Result.map (fun existing -> merge_note_candidates existing planned_candidates)
+        in
+        let indexed_files = ref [] in
+        let index_result =
         List.fold_left
           (fun result path ->
             let summary =
@@ -1035,35 +1092,61 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                     Ok { summary with files_failed = summary.files_failed + 1 }
                 | Ok candidates -> (
                     match index_file_sync conn ~candidates ~vault_root:vault.root ~path with
-                    | Ok () -> Ok { summary with files_indexed = summary.files_indexed + 1 }
+                    | Ok () ->
+                        indexed_files := path :: !indexed_files;
+                        Ok { summary with files_indexed = summary.files_indexed + 1 }
                     | Error error ->
                         Output.Stderr.error
                           (Format.asprintf "index failed for %s: %a" path pp_error error);
                         Ok { summary with files_failed = summary.files_failed + 1 })))
           (Ok { files_scanned = 0; files_indexed = 0; files_skipped = 0; files_failed = 0 })
           files
+        in
+        let reconcile_result summary =
+          match query_note_candidates conn with
+          | Error _ as error -> error
+          | Ok final_candidates ->
+              List.fold_left
+                (fun result path ->
+                  Result.bind result (fun () ->
+                      index_file_sync conn ~candidates:final_candidates
+                        ~vault_root:vault.root ~path))
+                (Ok ()) !indexed_files
+              |> Result.map (fun () -> summary)
+        in
+        (match planned_stubs_result with
+        | Error _ as error -> error
+        | Ok () -> Result.bind index_result reconcile_result)
+        |> Result.map (fun summary -> (summary, deleted_files))
   in
   match summary with
   | Error _ as error -> error
-  | Ok summary when summary.files_indexed = 0 -> Ok summary
-  | Ok summary -> (
-      ignore
-        (exec "drop Section FTS index" conn
-           "CALL DROP_FTS_INDEX('Section', 'fts_section_text')");
-      match exec "create Section FTS index" conn Schema.fts_index.create_call with
-      | Ok () -> Ok summary
-      | Error _ as error -> error)
+  | Ok (summary, false) when summary.files_indexed = 0 -> Ok summary
+  | Ok (summary, _) -> (
+      match
+        exec "drop Section FTS index" conn
+          "CALL DROP_FTS_INDEX('Section', 'fts_section_text')"
+        |> ignore_missing_index_drop "Section FTS index"
+      with
+      | Error _ as error -> error
+      | Ok () -> (
+          match exec "create Section FTS index" conn Schema.fts_index.create_call with
+          | Ok () -> Ok summary
+          | Error _ as error -> error))
 
 let index_vault conn ~vault ~force =
-  Eta.Effect.sync (fun () -> index_vault_sync conn ~vault ~force)
+  Eta.Effect.sync (fun () ->
+      with_vault_lock_sync ~vault_root:vault.Vault.root (fun () ->
+          index_vault_sync conn ~vault ~force))
   |> Eta.Effect.bind Eta.Effect.from_result
 
-type section = {
+type section = Indexer_embedding_queue.section = {
   section_id : string;
   note_id : string;
   note_title : string;
   section_text : string;
   section_payload : string;
+  content_hash : string;
   level : int;
   heading : string;
   byte_start : int;
@@ -1071,61 +1154,17 @@ type section = {
   embedding_config_hash : Db.Value.t;
 }
 
-let embedding_payload ~title ~breadcrumb ~text =
-  if String.equal breadcrumb "" then title ^ "\n\n" ^ text
-  else title ^ "\n" ^ breadcrumb ^ "\n\n" ^ text
-
-let attach_embedding_payloads rows =
-  let sorted =
-    List.sort
-      (fun left right ->
-        match String.compare left.note_id right.note_id with
-        | 0 -> Int.compare left.byte_start right.byte_start
-        | value -> value)
-      rows
-  in
-  let rec run current_note stack acc = function
-    | [] -> List.rev acc
-    | section :: rest ->
-        let stack =
-          if String.equal current_note section.note_id then stack else []
-        in
-        let stack =
-          List.filter (fun parent -> parent.level < section.level) stack
-        in
-        let breadcrumb =
-          if section.level = 0 || String.equal section.heading "" then ""
-          else
-            List.rev_map (fun parent -> parent.heading) stack
-            @ [ section.heading ]
-            |> String.concat " > "
-        in
-        let section =
-          {
-            section with
-            section_payload =
-              embedding_payload ~title:section.note_title ~breadcrumb
-                ~text:section.section_text;
-          }
-        in
-        let stack =
-          if section.level = 0 then stack else section :: stack
-        in
-        run section.note_id stack (section :: acc) rest
-  in
-  run "" [] [] sorted
-
 let sections conn =
   let query =
     Db.Query.raw
       ~cypher:
-        "MATCH (s:Section)<-[:HasSection]-(n:Note) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.id, s.note_id, s.text, s.embedding_model_id, s.embedding_config_hash, s.level + 0 AS level, s.heading, s.byte_start, n.title"
+        "MATCH (s:Section)<-[:HasSection]-(n:Note) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.id, s.note_id, s.text, s.content_hash, s.embedding_model_id, s.embedding_config_hash, s.level + 0 AS level, s.heading, s.byte_start, n.title"
       ~decode:
         Db.Decode.(
           tuple3
             (tuple3 (string "s.id") (string "s.note_id") (string "s.text"))
             (tuple3
-               (tuple2 (value "s.embedding_model_id")
+               (tuple3 (string "s.content_hash") (value "s.embedding_model_id")
                   (value "s.embedding_config_hash"))
                (int "level") (string "s.heading"))
             (tuple2 (int "s.byte_start") (string "n.title")))
@@ -1136,51 +1175,21 @@ let sections conn =
        (fun rows ->
          rows
          |> List.map
-              (fun ((section_id, note_id, section_text), ((embedding_model_id, embedding_config_hash), level, heading), (byte_start, note_title)) ->
+              (fun ((section_id, note_id, section_text), ((content_hash, embedding_model_id, embedding_config_hash), level, heading), (byte_start, note_title)) ->
                 {
                   section_id;
                   note_id;
                   note_title;
                   section_text;
                   section_payload = section_text;
+                  content_hash;
                   level = Int64.to_int level;
                   heading;
                   byte_start = Int64.to_int byte_start;
                   embedding_model_id;
                   embedding_config_hash;
                 })
-         |> attach_embedding_payloads)
-
-let needs_embedding provider section =
-  match (section.embedding_model_id, section.embedding_config_hash) with
-  | Db.Value.String model_id, Db.Value.String config_hash ->
-      (not (String.equal model_id provider.model_id))
-      || not (String.equal config_hash provider.config_hash)
-  | _ -> true
-
-let truncate_payload section_id text =
-  let max_bytes = 32 * 1024 in
-  if String.length text <= max_bytes then text
-  else (
-    Output.Stderr.warn
-      (Printf.sprintf "embedding payload truncated for %s by %d bytes" section_id
-         (String.length text - max_bytes));
-    String.sub text 0 max_bytes)
-
-let rec take n acc = function
-  | [] -> (List.rev acc, [])
-  | rest when n = 0 -> (List.rev acc, rest)
-  | item :: rest -> take (n - 1) (item :: acc) rest
-
-let batches size items =
-  if size <= 0 then invalid_arg "Indexer.embed_pending: batch_size must be positive";
-  let rec loop acc = function
-    | [] -> List.rev acc
-    | items ->
-        let batch, rest = take size [] items in
-        loop (batch :: acc) rest
-  in
-  loop [] items
+         |> Indexer_embedding_queue.attach_payloads)
 
 let update_embedding conn provider section vector =
   if List.length vector <> provider.dimensions then
@@ -1201,12 +1210,82 @@ let update_embedding conn provider section vector =
       conn
       "MATCH (s:Section {id: $id}) SET s.embedding = $embedding, s.embedding_model_id = $model_id, s.embedding_config_hash = $config_hash"
 
+let cache_id ~content_hash ~config_hash = content_hash ^ ":" ^ config_hash
+
+let vector_json vector =
+  Output.Json.List (List.map (fun value -> Output.Json.Float value) vector)
+  |> Output.Json.to_string
+
+let vector_of_json text =
+  match Output.Json.parse text with
+  | Ok (Output.Json.List values) ->
+      let rec loop acc = function
+        | [] -> Some (List.rev acc)
+        | Output.Json.Float value :: rest -> loop (value :: acc) rest
+        | Output.Json.Int value :: rest -> loop (float_of_int value :: acc) rest
+        | _ -> None
+      in
+      loop [] values
+  | _ -> None
+
+let vector_of_db_value = function
+  | Db.Value.String text -> vector_of_json text
+  | _ -> None
+
+let cached_embedding conn provider section =
+  let query =
+    Db.Query.raw
+      ~params:
+        [
+          Db.Param.string "id"
+            (cache_id ~content_hash:section.content_hash
+               ~config_hash:provider.config_hash);
+        ]
+      ~cypher:"MATCH (c:EmbeddingCache {id: $id}) RETURN c.embedding"
+      ~decode:Db.Decode.(value "c.embedding")
+      ()
+  in
+  match Db.Connection.query conn query |> db "read EmbeddingCache" with
+  | Error _ as error -> error
+  | Ok [] -> Ok None
+  | Ok [ value ] -> (
+      match vector_of_db_value value with
+      | Some vector -> Ok (Some vector)
+      | None ->
+          Error
+            (Embedding_error
+               (Printf.sprintf "cached embedding has invalid vector value for %s: %s"
+                  section.section_id
+                  (Db.value_to_json value |> Output.Json.to_string))))
+  | Ok _ ->
+      Error
+        (Embedding_error
+           ("duplicate cached embedding for " ^ section.section_id))
+
+let write_embedding_cache conn provider section vector =
+  exec "write EmbeddingCache"
+    ~params:
+      [
+        Db.Param.string "id"
+          (cache_id ~content_hash:section.content_hash
+             ~config_hash:provider.config_hash);
+        Db.Param.string "content_hash" section.content_hash;
+        Db.Param.string "config_hash" provider.config_hash;
+        Db.Param.string "embedding" (vector_json vector);
+      ]
+    conn
+    "MERGE (c:EmbeddingCache {id: $id}) SET c.content_hash = $content_hash, c.embedding_config_hash = $config_hash, c.embedding = $embedding"
+
 let apply_batch conn provider sections vectors =
   let rec loop summary sections vectors =
     match (sections, vectors) with
     | [], [] -> Ok summary
     | section :: sections, vector :: vectors -> (
-        match update_embedding conn provider section vector with
+        match
+          let ( let* ) = Result.bind in
+          let* () = update_embedding conn provider section vector in
+          write_embedding_cache conn provider section vector
+        with
         | Ok () ->
             loop
               { summary with sections_embedded = summary.sections_embedded + 1 }
@@ -1224,16 +1303,9 @@ let apply_batch conn provider sections vectors =
     sections vectors
 
 let drop_vector_index conn =
-  match
-    exec "drop Section vector index" conn
-      "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')"
-  with
-  | Ok () -> Ok ()
-  | Error error ->
-      Output.Stderr.warn
-        (Format.asprintf "drop Section vector index failed before rebuild: %a"
-           pp_error error);
-      Ok ()
+  exec "drop Section vector index" conn
+    "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')"
+  |> ignore_missing_index_drop "Section vector index"
 
 let create_vector_index conn =
   exec "create Section vector index" conn Schema.vector_index.create_call
@@ -1257,18 +1329,42 @@ let rec par_map f = function
 let result_sync f =
   Eta.Effect.sync f |> Eta.Effect.bind Eta.Effect.from_result
 
-let embed_pending conn provider ?(batch_size = 16) () =
+let embed_pending conn ~vault_root provider ?(batch_size = 16) () =
   let concurrency = default_embedding_concurrency in
   let open Eta.Effect in
+  result_sync (fun () -> acquire_vault_lock_sync ~vault_root)
+  |> bind (fun lock_fd ->
   from_result (sections conn)
   |> bind (fun all_sections ->
-         let pending, skipped =
-           List.partition (needs_embedding provider) all_sections
+         let queue_provider =
+           {
+             Indexer_embedding_queue.model_id = provider.model_id;
+             config_hash = provider.config_hash;
+           }
          in
+         let needs_provider, skipped =
+           List.partition
+             (Indexer_embedding_queue.needs_embedding queue_provider)
+             all_sections
+         in
+         let cached_result =
+           List.fold_left
+             (fun result section ->
+               Result.bind result (fun (cached_count, pending) ->
+                   match cached_embedding conn provider section with
+                   | Error _ as error -> error
+                   | Ok None -> Ok (cached_count, section :: pending)
+                   | Ok (Some vector) ->
+                       update_embedding conn provider section vector
+                       |> Result.map (fun () -> (cached_count + 1, pending))))
+             (Ok (0, [])) needs_provider
+         in
+         from_result cached_result |> bind (fun (cached_count, pending_rev) ->
+         let pending = List.rev pending_rev in
          let initial =
            {
              sections_scanned = List.length all_sections;
-             sections_embedded = 0;
+             sections_embedded = cached_count;
              sections_skipped = List.length skipped;
              sections_failed = 0;
            }
@@ -1276,7 +1372,9 @@ let embed_pending conn provider ?(batch_size = 16) () =
          let fetch (batch : section list) =
            let payloads =
              List.map
-               (fun section -> truncate_payload section.section_id section.section_payload)
+               (fun section ->
+                 Indexer_embedding_queue.truncate_payload
+                   ~section_id:section.section_id section.section_payload)
                batch
            in
            provider.embed payloads |> map (fun vectors -> (batch, vectors))
@@ -1295,7 +1393,7 @@ let embed_pending conn provider ?(batch_size = 16) () =
              fetched
          in
          let rec run summary batches =
-           match take concurrency [] batches with
+           match Indexer_embedding_queue.take concurrency batches with
            | [], [] -> pure summary
            | window, rest ->
                par_map fetch window
@@ -1303,13 +1401,18 @@ let embed_pending conn provider ?(batch_size = 16) () =
                |> bind (fun window_summary ->
                       run (merge_embedding_summary summary window_summary) rest)
          in
-         match pending with
-         | [] -> pure initial
-         | _ ->
+         match (cached_count, pending) with
+         | 0, [] -> pure initial
+         | _, [] ->
+             result_sync (fun () -> drop_vector_index conn)
+             |> bind (fun () -> pure initial)
+             |> finally (result_sync (fun () -> create_vector_index conn))
+         | _, _ ->
              result_sync (fun () -> drop_vector_index conn)
              |> bind (fun () ->
-                    run initial (batches batch_size pending))
-             |> finally (result_sync (fun () -> create_vector_index conn)))
+                    run initial (Indexer_embedding_queue.batches batch_size pending))
+             |> finally (result_sync (fun () -> create_vector_index conn))))
+  |> finally (result_sync (fun () -> release_vault_lock_sync lock_fd)))
 
 let vectors_of_response (response : Eta_ai.embedding_response) =
   let vectors =
@@ -1318,8 +1421,7 @@ let vectors_of_response (response : Eta_ai.embedding_response) =
            match embedding.Eta_ai.embedding with
            | Eta_ai.Embedding_float vector -> Ok vector
            | Embedding_base64 _ ->
-               Error
-                 (Embedding_error "embedding provider returned base64 vectors"))
+               Error (Embedding_error "embedding provider returned base64 vectors"))
   in
   List.fold_right
     (fun result acc ->
@@ -1330,20 +1432,11 @@ let vectors_of_response (response : Eta_ai.embedding_response) =
     vectors (Ok [])
 
 let openrouter_embedding_provider client ~api_key ~model_id ~dimensions =
-  let config_hash =
-    Embedding_config.(
-      (of_config
-         {
-           Config.default with
-           embedding_model = model_id;
-           embedding_dimensions = dimensions;
-         })
-        .hash)
-  in
+  let embedding_config = Embedding_config.openrouter ~model:model_id ~dimensions in
   {
     model_id;
     dimensions;
-    config_hash;
+    config_hash = embedding_config.hash;
     embed =
       (fun payloads ->
         let request =
@@ -1351,13 +1444,12 @@ let openrouter_embedding_provider client ~api_key ~model_id ~dimensions =
             ~input:(Eta_ai.Embedding_texts payloads)
         in
         Eta_ai_openrouter.Embeddings.run_with_routing client ~api_key
-          ~input_type:"search_document" request
+          ~input_type:embedding_config.document_input_type request
         |> Eta.Effect.map_error (fun error ->
                Embedding_error (Embedding.error_to_string error))
         |> Eta.Effect.timeout_as (Eta.Duration.seconds 120)
              ~on_timeout:
-               (Embedding_error
-                  "embedding provider timed out after 120 seconds")
+               (Embedding_error "embedding provider timed out after 120 seconds")
         |> Eta.Effect.bind (fun response ->
                Eta.Effect.from_result (vectors_of_response response)));
   }

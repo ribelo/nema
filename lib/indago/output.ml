@@ -1,4 +1,6 @@
 module Json = struct
+  (* Indago keeps this small JSON type as an output boundary so parser, indexer,
+     and CLI code do not expose Yojson constructors as public API. *)
   type t =
     | Null
     | Bool of bool
@@ -8,72 +10,19 @@ module Json = struct
     | List of t list
     | Object of (string * t) list
 
-  let escape_string text =
-    (* Non-BMP characters (code points > U+FFFF) are passed through as raw UTF-8
-       bytes.  This is correct for the project's emit-back-what-you-read contract
-       (inv-p7go: source texts are UTF-8), but will produce technically invalid
-       JSON if the input contains surrogates or overlong sequences. *)
-    let buffer = Buffer.create (String.length text + 2) in
-    String.iter
-      (function
-        | '"' -> Buffer.add_string buffer "\\\""
-        | '\\' -> Buffer.add_string buffer "\\\\"
-        | '\n' -> Buffer.add_string buffer "\\n"
-        | '\r' -> Buffer.add_string buffer "\\r"
-        | '\t' -> Buffer.add_string buffer "\\t"
-        | '\b' -> Buffer.add_string buffer "\\b"
-        | '\012' -> Buffer.add_string buffer "\\f"
-        | char ->
-            if Char.code char < 0x20 then
-              Buffer.add_string buffer
-                (Printf.sprintf "\\u%04x" (Char.code char))
-            else Buffer.add_char buffer char)
-      text;
-    Buffer.contents buffer
-
-  let quote text = "\"" ^ escape_string text ^ "\""
-
-  let rec compact = function
-    | Null -> "null"
-    | Bool true -> "true"
-    | Bool false -> "false"
-    | Int value -> Int.to_string value
-    | Float value ->
-        let text = Printf.sprintf "%.17g" value in
-        if String.contains text '.' || String.contains text 'e' || String.contains text 'E'
-        then text
-        else text ^ ".0"
-    | String value -> quote value
-    | List items -> "[" ^ (items |> List.map compact |> String.concat ",") ^ "]"
+  let rec to_yojson = function
+    | Null -> `Null
+    | Bool value -> `Bool value
+    | Int value -> `Int value
+    | Float value -> `Float value
+    | String value -> `String value
+    | List values -> `List (List.map to_yojson values)
     | Object fields ->
-        let field (key, value) = quote key ^ ":" ^ compact value in
-        "{" ^ (fields |> List.map field |> String.concat ",") ^ "}"
-
-  let spaces count = String.make count ' '
-
-  let rec pretty_at indent = function
-    | Null | Bool _ | Int _ | Float _ | String _ as scalar -> compact scalar
-    | List [] -> "[]"
-    | List items ->
-        let child_indent = indent + 2 in
-        let items =
-          items
-          |> List.map (fun item -> spaces child_indent ^ pretty_at child_indent item)
-          |> String.concat ",\n"
-        in
-        "[\n" ^ items ^ "\n" ^ spaces indent ^ "]"
-    | Object [] -> "{}"
-    | Object fields ->
-        let child_indent = indent + 2 in
-        let field (key, value) =
-          spaces child_indent ^ quote key ^ ": " ^ pretty_at child_indent value
-        in
-        "{\n"
-        ^ (fields |> List.map field |> String.concat ",\n")
-        ^ "\n" ^ spaces indent ^ "}"
+        `Assoc (List.map (fun (key, value) -> (key, to_yojson value)) fields)
 
   let to_string ?(pretty = false) value =
-    if pretty then pretty_at 0 value else compact value
+    if pretty then Yojson.Safe.pretty_to_string (to_yojson value)
+    else Yojson.Safe.to_string (to_yojson value)
 
   let rec of_yojson = function
     | `Null -> Null
@@ -107,6 +56,8 @@ module Mode = struct
 
   let resolve ~json ~pretty () =
     match (json, pretty) with
+    (* The CLI validates flag conflicts before reaching this pure resolver.
+       Pretty wins here so direct library callers get readable output. *)
     | Some true, Some true -> Pretty
     | Some true, _ -> Compact
     | _, Some true -> Pretty

@@ -52,16 +52,19 @@ let reference (reference : Ast.reference_definition) =
       ("title", string_option reference.title);
     ]
 
-let wikilink link =
+let rec wikilink link =
   Json.Object
     [
       ("target", String link.Ast.target);
       ("heading", string_option link.heading);
       ("block", string_option link.block);
-      ("alias", string_option link.alias);
+      ( "alias",
+        match link.alias with
+        | None -> Null
+        | Some alias -> List (List.map of_inline alias) );
     ]
 
-let rec of_inline (inline : Ast.inline) =
+and of_inline (inline : Ast.inline) =
   let fields =
     match inline.value with
     | Text text -> [ ("kind", Json.String "text"); ("text", String text) ]
@@ -120,9 +123,10 @@ let rec list_item (item : Ast.list_item) =
       ("block_id", string_option item.block_id);
       ("content", List (List.map of_inline item.content));
       ("children", List (List.map list_item item.children));
+      ("blocks", List (List.map of_block item.blocks));
     ]
 
-let of_block (block : Ast.block) =
+and of_block (block : Ast.block) =
   let fields =
     match block.value with
     | Heading { level; content } ->
@@ -145,14 +149,18 @@ let of_block (block : Ast.block) =
     | Indented_code_block contents ->
         [ ("kind", String "indented_code"); ("contents", String contents) ]
     | Math_block contents -> [ ("kind", String "math_block"); ("contents", String contents) ]
-    | Block_quote contents -> [ ("kind", String "blockquote"); ("contents", String contents) ]
+    | Block_quote contents ->
+        [
+          ("kind", String "blockquote");
+          ("contents", Json.List (List.map of_block contents));
+        ]
     | Html_block html -> [ ("kind", String "html_block"); ("html", String html) ]
     | Callout { kind; title; contents } ->
         [
           ("kind", String "callout");
           ("callout_kind", String kind);
           ("title", List (List.map of_inline title));
-          ("contents", String contents);
+          ("contents", Json.List (List.map of_block contents));
         ]
     | List items -> [ ("kind", String "list"); ("items", Json.List (List.map list_item items)) ]
     | Footnote_def { label; content } ->
@@ -173,6 +181,7 @@ let of_document (document : Document.t) =
   Json.Object
     [
       ("position", position document.position);
+      ("body_start", Int document.body_start);
       ( "frontmatter",
         match document.frontmatter with None -> Null | Some frontmatter -> of_frontmatter frontmatter
       );

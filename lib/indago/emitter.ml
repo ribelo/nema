@@ -16,7 +16,14 @@ and emit_inline (inline : Ast.inline) =
         loop 0 0 0
       in
       let fence = String.make (max 1 (max_backticks + 1)) '`' in
-      fence ^ contents ^ fence
+      let needs_padding =
+        String.length contents > 0
+        && (contents.[0] = '`' || contents.[String.length contents - 1] = '`'
+           || contents.[0] = ' '
+           || contents.[String.length contents - 1] = ' ')
+      in
+      if needs_padding then fence ^ " " ^ contents ^ " " ^ fence
+      else fence ^ contents ^ fence
   | Markdown_link { label; destination; title } ->
       let title =
         match title with
@@ -45,7 +52,7 @@ and emit_inline (inline : Ast.inline) =
       let alias =
         match alias with
         | None -> ""
-        | Some alias -> "|" ^ alias
+        | Some alias -> "|" ^ emit_inlines alias
       in
       "[[" ^ target ^ anchor ^ alias ^ "]]"
   | Embed { target; heading; block; alias } ->
@@ -58,7 +65,7 @@ and emit_inline (inline : Ast.inline) =
       let alias =
         match alias with
         | None -> ""
-        | Some alias -> "|" ^ alias
+        | Some alias -> "|" ^ emit_inlines alias
       in
       "![[" ^ target ^ anchor ^ alias ^ "]]"
   | Tag tag -> "#" ^ tag
@@ -74,10 +81,11 @@ let emit_code_kind = function
   | Excalidraw -> Some "excalidraw"
   | Generic -> None
 
-let emit_block block =
+let rec emit_block block =
   match block.Ast.value with
   | Heading { level; content } ->
-      String.make level '#' ^ " " ^ emit_inlines content ^ "\n"
+      let hashes = String.make level '#' in
+      if content = [] then hashes ^ "\n" else hashes ^ " " ^ emit_inlines content ^ "\n"
   | Paragraph inlines -> emit_inlines inlines ^ "\n"
   | Thematic_break -> "---\n"
   | Code_block { fence; info; contents; kind } ->
@@ -86,6 +94,10 @@ let emit_block block =
         | Some info -> info
         | None -> Option.value ~default:"" (emit_code_kind kind)
       in
+      let contents =
+        if contents = "" || contents.[String.length contents - 1] = '\n' then contents
+        else contents ^ "\n"
+      in
       fence ^ info ^ "\n" ^ contents ^ fence ^ "\n"
   | Indented_code_block contents ->
       contents |> String.split_on_char '\n'
@@ -93,18 +105,17 @@ let emit_block block =
       |> String.concat "\n"
       |> fun text -> text ^ "\n"
   | Math_block contents -> "$$\n" ^ contents ^ "$$\n"
-  | Block_quote contents ->
-      contents |> String.split_on_char '\n'
-      |> List.map (fun line -> "> " ^ line)
-      |> String.concat "\n"
-      |> fun text -> text ^ "\n"
+  | Block_quote contents -> quote_text (emit_blocks contents)
   | Html_block contents -> contents ^ "\n"
   | Callout { kind; title; contents } ->
       let title = emit_inlines title in
       let first = "> [!" ^ kind ^ "]" ^ if title = "" then "" else " " ^ title in
       let body =
-        if contents = "" then []
-        else contents |> String.split_on_char '\n' |> List.map (fun line -> "> " ^ line)
+        match contents with
+        | [] -> []
+        | contents ->
+            let lines = emit_blocks contents |> lines_without_final_blank in
+            List.map (fun line -> "> " ^ line) lines
       in
       String.concat "\n" (first :: body) ^ "\n"
   | List items ->
@@ -126,14 +137,40 @@ let emit_block block =
                  String.make indent ' ' ^ item.marker ^ " " ^ task
                  ^ emit_inlines item.content ^ block_id
                in
-               match item.children with
-               | [] -> line
-               | children -> line ^ "\n" ^ emit_items (indent + 2) children)
+               let child_text =
+                 match item.children with
+                 | [] -> ""
+                 | children -> "\n" ^ emit_items (indent + 2) children
+               in
+               let block_text =
+                 match item.blocks with
+                 | [] -> ""
+                 | blocks ->
+                     let block_indent = String.make (indent + 2) ' ' in
+                     emit_blocks blocks
+                     |> lines_without_final_blank
+                     |> List.map (fun line -> block_indent ^ line)
+                     |> String.concat "\n"
+                     |> fun text -> "\n" ^ text
+               in
+               line ^ child_text ^ block_text)
         |> String.concat "\n"
       in
       emit_items 0 items ^ "\n"
   | Footnote_def { label; content } ->
       "[^" ^ label ^ "]: " ^ emit_inlines content ^ "\n"
+
+and quote_text text =
+  let lines = lines_without_final_blank text in
+  lines |> List.map (fun line -> "> " ^ line) |> String.concat "\n" |> fun text -> text ^ "\n"
+
+and lines_without_final_blank text =
+  match String.split_on_char '\n' text |> List.rev with
+  | "" :: rest -> List.rev rest
+  | lines -> List.rev lines
+
+and emit_blocks blocks =
+  blocks |> List.map emit_block |> String.concat "\n"
 
 let emit document =
   let frontmatter =

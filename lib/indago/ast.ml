@@ -26,10 +26,10 @@ type wikilink = {
   target : string;
   heading : string option;
   block : string option;
-  alias : string option;
+  alias : inline list option;
 }
 
-type inline = {
+and inline = {
   position : Position.t;
   value : inline_value;
 }
@@ -63,9 +63,10 @@ type list_item = {
   block_id : string option;
   content : inline list;
   children : list_item list;
+  blocks : block list;
 }
 
-type block = {
+and block = {
   position : Position.t;
   block_id : string option;
   value : block_value;
@@ -78,15 +79,16 @@ and block_value =
   | Code_block of { fence : string; info : string option; contents : string; kind : code_kind }
   | Indented_code_block of string
   | Math_block of string
-  | Block_quote of string
+  | Block_quote of block list
   | Html_block of string
-  | Callout of { kind : string; title : inline list; contents : string }
+  | Callout of { kind : string; title : inline list; contents : block list }
   | List of list_item list
   | Footnote_def of { label : string; content : inline list }
 
 type document = {
   position : Position.t;
   frontmatter : frontmatter option;
+  body_start : int;
   references : reference_definition list;
   blocks : block list;
 }
@@ -127,13 +129,13 @@ let equal_reference_definition left right =
   && String.equal left.destination right.destination
   && equal_option String.equal left.title right.title
 
-let equal_wikilink left right =
+let rec equal_wikilink left right =
   String.equal left.target right.target
   && equal_option String.equal left.heading right.heading
   && equal_option String.equal left.block right.block
-  && equal_option String.equal left.alias right.alias
+  && equal_option (equal_list equal_inline) left.alias right.alias
 
-let rec equal_inline (left : inline) (right : inline) =
+and equal_inline (left : inline) (right : inline) =
   equal_inline_value left.value right.value
 
 and equal_inline_value (left : inline_value) (right : inline_value) =
@@ -175,8 +177,9 @@ let rec equal_list_item left right =
   && equal_option String.equal left.block_id right.block_id
   && equal_list equal_inline left.content right.content
   && equal_list equal_list_item left.children right.children
+  && equal_list equal_block left.blocks right.blocks
 
-let rec equal_block (left : block) (right : block) =
+and equal_block (left : block) (right : block) =
   equal_option String.equal left.block_id right.block_id
   && equal_block_value left.value right.value
 
@@ -193,12 +196,12 @@ and equal_block_value (left : block_value) (right : block_value) =
       && equal_code_kind left.kind right.kind
   | Indented_code_block left, Indented_code_block right -> String.equal left right
   | Math_block left, Math_block right -> String.equal left right
-  | Block_quote left, Block_quote right -> String.equal left right
+  | Block_quote left, Block_quote right -> equal_list equal_block left right
   | Html_block left, Html_block right -> String.equal left right
   | Callout left, Callout right ->
       String.equal left.kind right.kind
       && equal_list equal_inline left.title right.title
-      && String.equal left.contents right.contents
+      && equal_list equal_block left.contents right.contents
   | List left, List right -> equal_list equal_list_item left right
   | Footnote_def left, Footnote_def right ->
       String.equal left.label right.label && equal_list equal_inline left.content right.content
@@ -206,5 +209,6 @@ and equal_block_value (left : block_value) (right : block_value) =
 
 let equal_document left right =
   equal_option equal_frontmatter left.frontmatter right.frontmatter
+  && Int.equal left.body_start right.body_start
   && equal_list equal_reference_definition left.references right.references
   && equal_list equal_block left.blocks right.blocks

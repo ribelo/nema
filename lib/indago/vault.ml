@@ -8,6 +8,17 @@ type selection =
   | Explicit of string
   | Global
 
+type error =
+  | Config_error of Config.error
+  | No_local_vault_marker
+
+let pp_error ppf = function
+  | Config_error error -> Config.pp_error ppf error
+  | No_local_vault_marker ->
+      Format.pp_print_string ppf "no local vault marker found"
+
+let show_error error = Format.asprintf "%a" pp_error error
+
 let marker_dir root = Filename.concat root ".indago"
 
 let home () =
@@ -35,7 +46,7 @@ let normalize path =
 let config_vault_root root =
   let path = Filename.concat (marker_dir root) "config.toml" in
   match Config.load_file path with
-  | Error message -> Error message
+  | Error error -> Error (Config_error error)
   | Ok config -> (
       match config.vault_root with
       | None -> Ok root
@@ -45,7 +56,7 @@ let config_vault_root root =
 
 let rec walk_up dir =
   if is_dir (marker_dir dir) then config_vault_root dir
-  else match parent dir with None -> Error "no local vault marker found" | Some dir -> walk_up dir
+  else match parent dir with None -> Error No_local_vault_marker | Some dir -> walk_up dir
 
 let discover_root ~cwd =
   match walk_up (normalize cwd) with
@@ -62,7 +73,7 @@ let resolve selection =
   | Error _ as error -> error
   | Ok root -> (
       match Config.load ~vault_root:root with
-      | Error _ as error -> error
+      | Error error -> Error (Config_error error)
       | Ok config -> Ok { root; config })
 
 let excluded_dir name =
@@ -82,12 +93,23 @@ let validate_utf8 text =
       let first = byte index in
       if first land 0x80 = 0 then loop (index + 1)
       else if first land 0xE0 = 0xC0 then
-        continuation (index + 1) && loop (index + 2)
+        first >= 0xC2 && continuation (index + 1) && loop (index + 2)
       else if first land 0xF0 = 0xE0 then
-        continuation (index + 1) && continuation (index + 2) && loop (index + 3)
+        index + 2 < len
+        && continuation (index + 1)
+        && continuation (index + 2)
+        && (first <> 0xE0 || byte (index + 1) >= 0xA0)
+        && (first <> 0xED || byte (index + 1) < 0xA0)
+        && loop (index + 3)
       else if first land 0xF8 = 0xF0 then
-        continuation (index + 1) && continuation (index + 2)
-        && continuation (index + 3) && loop (index + 4)
+        index + 3 < len
+        && first <= 0xF4
+        && continuation (index + 1)
+        && continuation (index + 2)
+        && continuation (index + 3)
+        && (first <> 0xF0 || byte (index + 1) >= 0x90)
+        && (first <> 0xF4 || byte (index + 1) < 0x90)
+        && loop (index + 4)
       else false
   in
   loop 0

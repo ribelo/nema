@@ -131,7 +131,7 @@ let parse_cypher_params flags =
     | [] -> Ok (List.rev acc)
     | flag :: rest -> (
         match Note.parse_frontmatter_flag flag with
-        | Error _ as error -> error
+        | Error error -> Error (Note.show_error error)
         | Ok field -> loop (cypher_param_of_field field :: acc) rest)
   in
   loop [] flags

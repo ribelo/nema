@@ -26,10 +26,10 @@ type wikilink = {
   target : string;
   heading : string option;
   block : string option;
-  alias : string option;
+  alias : inline list option;
 }
 
-type inline = {
+and inline = {
   position : Position.t;
   value : inline_value;
 }
@@ -63,9 +63,10 @@ type list_item = {
   block_id : string option;
   content : inline list;
   children : list_item list;
+  blocks : block list;
 }
 
-type block = {
+and block = {
   position : Position.t;
   block_id : string option;
   value : block_value;
@@ -78,15 +79,16 @@ and block_value =
   | Code_block of { fence : string; info : string option; contents : string; kind : code_kind }
   | Indented_code_block of string
   | Math_block of string
-  | Block_quote of string
+  | Block_quote of block list
   | Html_block of string
-  | Callout of { kind : string; title : inline list; contents : string }
+  | Callout of { kind : string; title : inline list; contents : block list }
   | List of list_item list
   | Footnote_def of { label : string; content : inline list }
 
 type document = {
   position : Position.t;
   frontmatter : frontmatter option;
+  body_start : int;
   references : reference_definition list;
   blocks : block list;
 }

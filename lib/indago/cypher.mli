@@ -2,6 +2,7 @@ type error =
   | Mutating_keyword of string
   | Missing_return
   | Empty_return_item
+  | Unsupported_return of string
   | Db_error of {
       operation : string;
       cause : Eta_ladybug.error;

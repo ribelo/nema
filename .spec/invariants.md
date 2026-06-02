@@ -269,8 +269,27 @@ for the duration of structural and embedding write phases. A second
 concurrent `indago index` aborts with a structured stderr error naming the
 holding PID; it does not queue.
 
-inv-ibfn — Read-only commands (`search`, `graph`) do not acquire the
-vault lock and tolerate concurrent indexing.
+inv-ibfn — Read-only commands (`search`, `vsearch`, `query`, `graph`,
+`cypher`, `note show`) do not acquire any lock and tolerate concurrent
+indexing or note edits.
+
+inv-ibga — `indago note new` does not acquire any lock. It creates files
+atomically with `O_CREAT | O_EXCL` and on `EEXIST` increments the `-N`
+suffix per `inv-n1go` and retries. Two concurrent `note new` invocations
+can never produce two files at the same path.
+
+inv-ibhb — `indago note update <ref>` acquires an exclusive `flock` on
+`<vault>/.indago/notes-lock` for the read-modify-write window. The lock is
+separate from `<vault>/.indago/lock` (which is held by `init` and `index`)
+so note edits do not block on indexing. The rewrite is atomic via
+`<path>.tmp` + `Unix.rename`. A second concurrent `note update` waits on
+the lock; it does not abort.
+
+inv-ibic — `note new` and `note update` do not coordinate with `index`
+through locking. They coexist via filesystem atomicity: `index` reading a
+file mid-write either sees the pre-rename inode (old content) or the
+post-rename inode (new content), never partial bytes. Stale content is
+recaptured on the next index pass via mtime comparison (`inv-i6ai`).
 
 inv-icgp — Per-file parse errors are logged to stderr as structured records
 and indexing continues for remaining files. The whole batch never aborts on

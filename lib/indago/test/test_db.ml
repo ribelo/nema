@@ -47,7 +47,9 @@ let config_with_model model =
   Embedding_config.of_config
     { Config.default with embedding_model = model; embedding_dimensions = 4 }
 
-let close_conn conn = ignore (Db.Connection.close conn)
+let close_conn conn =
+  ignore (Db.Connection.close conn);
+  Gc.full_major ()
 
 let mkdir_p path =
   let rec loop path =
@@ -419,7 +421,7 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	    mkdir_p (Filename.concat vault "longer");
 	    mkdir_p (Filename.concat vault "scoped");
 	    write_file target_path
-	      "---\nid: target-id\ntitle: Target Title\n---\n# Heading\nTarget body ^tb\n## Heading\nDuplicate heading\n";
+	      "---\nid: target-id\ntitle: Frontmatter Display Title\n---\n# Heading\nTarget body ^tb\n## Heading\nDuplicate heading\n";
 	    write_file (Filename.concat vault "list.md") "- item ^li\n";
 	    write_file (Filename.concat vault "Alias.md") "# Filename Wins\nBody\n";
 	    write_file (Filename.concat vault "aliased.md")
@@ -430,7 +432,7 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	    write_file (Filename.concat vault "folder/note.md") "# Folder Note\nBody\n";
 	    write_file (Filename.concat vault "Case.md") "# Case Note\nBody\n";
 	    write_file source_path
-	      "# Source\nSelf block ^self\n\nSee [[target]] [[target#Heading]] [[target#^tb]] [[#Source]] [[#^self]] [[list#^li]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[scoped/Path Alias]] [[scoped/Path Title]] [[../etc/passwd]] [[/tmp/outside]]\n";
+	      "# Source\nSelf block ^self\n\nSee [[target]] [[Heading]] [[Frontmatter Display Title]] [[target#Heading]] [[target#^tb]] [[#Source]] [[#^self]] [[list#^li]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[scoped/Path Alias]] [[scoped/Path Title]] [[../etc/passwd]] [[/tmp/outside]]\n";
 	    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
 	    List.iter
 	      (fun path -> run_index_effect (Indexer.index_file conn ~vault_root:vault ~path))
@@ -448,6 +450,12 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
     Alcotest.(check int64) "link resolved to target id" 1L
       (int_query conn
          "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'target-id'}) RETURN count(r) AS count");
+    Alcotest.(check int64) "h1 title does not leave ghost" 0L
+      (int_query conn
+         "MATCH (n:Note {id: 'Heading', state: 'unresolved'}) RETURN count(n) AS count");
+    Alcotest.(check int64) "frontmatter title is not link title fallback" 1L
+      (int_query conn
+         "MATCH (n:Note {id: 'Frontmatter Display Title', state: 'unresolved'}) RETURN count(n) AS count");
 	    Alcotest.(check int64) "heading resolved to target id section" 1L
 	      (int_query conn
 	         "MATCH (:Note {id: 'source'})-[r:LinksToSection]->(:Section {id: 'target-id#1'}) RETURN count(r) AS count");
@@ -503,7 +511,7 @@ let test_note_metadata_and_alias_resolution () =
     let target_path = Filename.concat vault "meta.md" in
     let source_path = Filename.concat vault "source.md" in
     write_file target_path
-      "---\nid: meta-id\ntitle: Metadata Note\ncreated: 2026-05-29T10:11:12\naliases: [Alias One, Alias Two]\ntags: [project/work]\n---\n# Metadata Note\nfield:: value #area/one\n";
+      "---\nid: meta-id\ntitle: Metadata Note\ncreated: 2026-05-29T10:11:12\naliases: [Alias One, Alias Two]\ntags: [project/work]\n---\n# Metadata Note\nfield:: value #area/one\nfield:: second\n";
     write_file source_path "# Source\n[[Alias One]] [[Metadata Note]]\n";
     let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
     run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:target_path);
@@ -529,6 +537,74 @@ let test_note_metadata_and_alias_resolution () =
     Alcotest.(check int64) "alias link resolved" 1L
       (int_query conn
          "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'meta-id'}) RETURN count(r) AS count");
+    close_conn conn
+
+let test_ghost_notes_promote_to_real_metadata_target () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "indago-ghost-promote-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let source_path = Filename.concat vault "source.md" in
+    let target_path = Filename.concat vault "target.md" in
+    write_file source_path "# Source\n[[Alias One]] [[Metadata Note]] [[target]]\n";
+    write_file target_path
+      "---\nid: meta-id\ntitle: Metadata Note\naliases: [Alias One]\n---\n# Body\n";
+    let conn =
+      Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:source_path);
+    Alcotest.(check int64) "ghost alias exists before target" 1L
+      (int_query conn
+         "MATCH (n:Note {id: 'Alias One', state: 'unresolved'}) RETURN count(n) AS count");
+    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:target_path);
+    Alcotest.(check int64) "alias ghost removed" 0L
+      (int_query conn
+         "MATCH (n:Note {id: 'Alias One', state: 'unresolved'}) RETURN count(n) AS count");
+    Alcotest.(check int64) "title ghost removed" 0L
+      (int_query conn
+         "MATCH (n:Note {id: 'Metadata Note', state: 'unresolved'}) RETURN count(n) AS count");
+    Alcotest.(check int64) "path ghost removed" 0L
+      (int_query conn
+         "MATCH (n:Note {id: 'target', state: 'unresolved'}) RETURN count(n) AS count");
+    Alcotest.(check int64) "ghost links redirected to canonical note" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'meta-id'}) RETURN count(r) AS count");
+    close_conn conn
+
+let test_index_vault_resolves_planned_later_targets () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "indago-planned-target-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    write_file (Filename.concat vault "a.md")
+      "# Source\n[[b]] [[b#Heading]] [[b#^block]]\n";
+    write_file (Filename.concat vault "b.md")
+      "---\ntitle: Display Only\n---\n# Heading\nBody ^block\n";
+    let conn =
+      Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    let vault_record = { Vault.root = vault; config = Config.default } in
+    let summary = run_index_effect (Indexer.index_vault conn ~vault:vault_record ~force:true) in
+    Alcotest.(check int) "planned files indexed" 2 summary.files_indexed;
+    Alcotest.(check int64) "planned note edge" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'a'})-[r:LinksTo]->(:Note {id: 'b'}) RETURN count(r) AS count");
+    Alcotest.(check int64) "planned section edge" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'a'})-[r:LinksToSection]->(:Section {id: 'b#1'}) RETURN count(r) AS count");
+    Alcotest.(check int64) "planned block edge" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'a'})-[r:LinksToBlock]->(:Block {id: 'b^block'}) RETURN count(r) AS count");
     close_conn conn
 
 let test_h1_title_resolution () =
@@ -621,7 +697,7 @@ let test_embed_pending_stub_provider () =
 	                 payloads));
       }
     in
-	    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
+	    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
 		    Alcotest.(check int) "sections scanned" 1 summary.sections_scanned;
 		    Alcotest.(check int) "sections embedded" 1 summary.sections_embedded;
 	    Alcotest.(check int) "provider calls" 1 !calls;
@@ -635,14 +711,17 @@ let test_embed_pending_stub_provider () =
 		    Alcotest.(check string) "config hash stored" (config_with_dimensions 4).hash
 		      (string_query conn
 			         "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_config_hash AS value");
-		    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
+		    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
 			    Alcotest.(check int) "sections skipped" 1 summary.sections_skipped;
 		    Alcotest.(check int) "provider not recalled" 1 !calls;
 		    write_file note_path "# Heading\nChanged body\n";
 		    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
-		    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
+		    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
 		    Alcotest.(check int) "changed section embedded" 1 summary.sections_embedded;
 		    Alcotest.(check int) "provider recalled after text change" 2 !calls;
+		    Alcotest.(check int64) "embedding cache row" 1L
+		      (int_query conn
+		         "MATCH (c:EmbeddingCache) RETURN count(c) AS count");
 		    close_conn conn
 
 let test_search_rrf () =
@@ -659,8 +738,45 @@ let test_search_rrf () =
   in
   Alcotest.(check (list string)) "one-list order" [ "b"; "a" ]
     (List.map fst tied);
+  let deduped =
+    Search.rrf ~bm25:[ ("a", 1.0); ("a", 0.5); ("b", 0.1) ] ~vector:[] ~top_k:2 ()
+  in
+  Alcotest.(check (list string)) "dedupes within ranked list" [ "a"; "b" ]
+    (List.map fst deduped);
+  (match List.assoc_opt "b" deduped with
+  | Some score ->
+      Alcotest.(check (float 0.000001)) "duplicate rows still consume rank"
+        (1.0 /. 63.0) score
+  | None -> Alcotest.fail "expected b in deduped RRF results");
   Alcotest.(check (list string)) "empty rrf" []
     (Search.rrf ~bm25:[] ~vector:[] ~top_k:10 () |> List.map fst)
+
+let test_bm25_query_text () =
+  Alcotest.(check (option string)) "blank bm25" None
+    (Search.bm25_query_text "  "
+    |> Result.fold ~ok:Fun.id ~error:(fun error ->
+           Alcotest.failf "blank query failed: %a" Search.pp_error error));
+  Alcotest.(check (option string)) "quoted literal bm25"
+    (Some "\"alpha\" \"AND\" \"tag:\\\"x\\\"\"")
+    (Search.bm25_query_text "alpha AND tag:\"x\""
+    |> Result.fold ~ok:Fun.id ~error:(fun error ->
+           Alcotest.failf "literal query failed: %a" Search.pp_error error));
+  Alcotest.(check (option string)) "tabs split bm25 terms"
+    (Some "\"alpha\" \"beta\"")
+    (Search.bm25_query_text "alpha\tbeta"
+    |> Result.fold ~ok:Fun.id ~error:(fun error ->
+           Alcotest.failf "tab query failed: %a" Search.pp_error error));
+  match Search.bm25_query_text "bad\000query" with
+  | Error (Search.Invalid_value _) -> ()
+  | Error error -> Alcotest.failf "unexpected bm25 error: %a" Search.pp_error error
+  | Ok _ -> Alcotest.fail "control-character query was accepted"
+
+let test_heading_breadcrumb () =
+  Alcotest.(check string) "breadcrumb"
+    "H1 > H2 > H3"
+    (Search.heading_breadcrumb [ ""; "H1"; " H2 " ] "H3");
+  Alcotest.(check string) "empty breadcrumb" ""
+    (Search.heading_breadcrumb [] "")
 
 let index_search_fixture conn vault =
   let files =
@@ -679,12 +795,9 @@ let index_search_fixture conn vault =
       let path = Filename.concat vault name in
       write_file path contents;
       run_index_effect (Indexer.index_file conn ~vault_root:vault ~path))
-    files;
-  (match Db.Connection.exec conn Schema.fts_index.create_call with
-  | Ok () -> ()
-  | Error error -> Alcotest.failf "create fts failed: %a" Eta_ladybug.pp_error error)
+    files
 
-let embed_search_fixture conn =
+let embed_search_fixture conn ~vault_root =
   let provider : Indexer.embedding_provider =
     {
       model_id = "stub-model";
@@ -703,7 +816,103 @@ let embed_search_fixture conn =
                payloads));
     }
   in
-  ignore (run_index_effect (Indexer.embed_pending conn provider ()))
+  ignore (run_index_effect (Indexer.embed_pending conn ~vault_root provider ()))
+
+let test_cypher_helpers () =
+  (match Cypher.validate_read_only "MATCH (n:Note) CREATE (:Note {id: 'x'}) RETURN n.id" with
+  | Error (Cypher.Mutating_keyword "CREATE") -> ()
+  | Error error -> Alcotest.failf "unexpected mutation error: %a" Cypher.pp_error error
+  | Ok () -> Alcotest.fail "mutating Cypher unexpectedly accepted");
+  (match Cypher.validate_read_only "CALL DROP_FTS_INDEX('Section', 'fts_section_text')" with
+  | Error (Cypher.Mutating_keyword "CALL DROP_FTS_INDEX") -> ()
+  | Error error -> Alcotest.failf "unexpected mutation error: %a" Cypher.pp_error error
+  | Ok () -> Alcotest.fail "CALL DROP_FTS_INDEX unexpectedly accepted");
+  (match Cypher.validate_read_only "CALL CREATE_FTS_INDEX('Section', 'fts_section_text', ['text'])" with
+  | Error (Cypher.Mutating_keyword "CALL CREATE_FTS_INDEX") -> ()
+  | Error error -> Alcotest.failf "unexpected mutation error: %a" Cypher.pp_error error
+  | Ok () -> Alcotest.fail "CALL CREATE_FTS_INDEX unexpectedly accepted");
+  (match
+     Cypher.validate_read_only
+       "CALL QUERY_FTS_INDEX('Section', 'fts_section_text', 'word') YIELD node, score RETURN node.id AS id, score"
+   with
+  | Ok () -> ()
+  | Error error ->
+      Alcotest.failf "CALL QUERY_FTS_INDEX unexpectedly rejected: %a" Cypher.pp_error
+        error);
+  (match
+     Cypher.validate_read_only
+       "MATCH (n:Note) WHERE n.title = 'DROP SET CREATE' RETURN n.id AS id"
+   with
+  | Ok () -> ()
+  | Error error ->
+      Alcotest.failf "string literal mutation words unexpectedly rejected: %a"
+        Cypher.pp_error error);
+  (match
+     Cypher.validate_read_only
+       "// CREATE in a comment\nMATCH (n:Note) WHERE n.remove IS NULL RETURN n.id AS id /* DELETE */"
+   with
+  | Ok () -> ()
+  | Error error ->
+      Alcotest.failf "comment/property mutation words unexpectedly rejected: %a"
+        Cypher.pp_error error);
+  (match Cypher.validate_read_only "CALL db.CREATE_THING() RETURN 1 AS value" with
+  | Error (Cypher.Mutating_keyword "CALL DB.CREATE_THING") -> ()
+  | Error error -> Alcotest.failf "unexpected mutating call error: %a" Cypher.pp_error error
+  | Ok () -> Alcotest.fail "dotted mutating procedure was accepted");
+  Alcotest.(check (list string)) "cypher return columns"
+    [ "id"; "title" ]
+    (Cypher.return_columns
+       "MATCH (n:Note) RETURN n.id AS id, n.title AS title ORDER BY title"
+    |> Result.fold ~ok:Fun.id ~error:(fun error ->
+           Alcotest.failf "return parse failed: %a" Cypher.pp_error error));
+  Alcotest.(check (list string)) "cypher return ignores comments"
+    [ "id" ]
+    (Cypher.return_columns
+       "// RETURN bogus\nMATCH (n:Note) RETURN n.id AS id /* RETURN bogus */"
+    |> Result.fold ~ok:Fun.id ~error:(fun error ->
+           Alcotest.failf "commented return parse failed: %a" Cypher.pp_error error));
+  Alcotest.(check (list string)) "cypher return ignores nested subquery return"
+    [ "id" ]
+    (Cypher.return_columns
+       "CALL { MATCH (n:Note) RETURN n } WITH n RETURN n.id AS id"
+    |> Result.fold ~ok:Fun.id ~error:(fun error ->
+           Alcotest.failf "subquery return parse failed: %a" Cypher.pp_error error));
+  (match Cypher.return_columns "MATCH (n) RETURN *" with
+  | Error (Cypher.Unsupported_return _) -> ()
+  | Error error -> Alcotest.failf "unexpected RETURN * error: %a" Cypher.pp_error error
+  | Ok _ -> Alcotest.fail "RETURN * unexpectedly accepted");
+  (match Cypher.return_columns "MATCH (n) RETURN n.id" with
+  | Error (Cypher.Unsupported_return _) -> ()
+  | Error error -> Alcotest.failf "unexpected unaliased expression error: %a" Cypher.pp_error error
+  | Ok _ -> Alcotest.fail "unaliased expression unexpectedly accepted");
+  (match Cypher.return_columns "MATCH (n) RETURN n.id AS id UNION MATCH (m) RETURN m.id AS id" with
+  | Error (Cypher.Unsupported_return _) -> ()
+  | Error error -> Alcotest.failf "unexpected UNION error: %a" Cypher.pp_error error
+  | Ok _ -> Alcotest.fail "UNION unexpectedly accepted")
+
+let test_link_candidate_resolution () =
+  let candidate id relative_path title aliases =
+    {
+      Indexer.id;
+      relative_path;
+      filename = Filename.basename relative_path;
+      title;
+      aliases;
+    }
+  in
+  let candidates =
+    [
+      candidate "alpha/zettel" "alpha/zettel.md" "Shared" [];
+      candidate "beta/deep/zettel" "beta/deep/zettel.md" "Shared" [];
+      candidate "gamma/deep/zettel" "gamma/deep/zettel.md" "Other" [ "Shared Alias" ];
+    ]
+  in
+  Alcotest.(check (option string)) "shortest unique suffix beats full path length"
+    (Some "beta/deep/zettel")
+    (Indexer.resolve_note_candidate candidates "deep/zettel");
+  Alcotest.(check (option string)) "alias resolution uses same candidate chooser"
+    (Some "gamma/deep/zettel")
+    (Indexer.resolve_note_candidate candidates "Shared Alias")
 
 let test_graph_query_helpers () =
   if require_ladybug_available () then
@@ -764,7 +973,7 @@ let test_graph_query_helpers () =
       (List.exists (fun (id, distance) -> String.equal id "a" && distance = 0) neighborhood);
     Alcotest.(check bool) "neighbor b" true
       (List.exists (fun (id, distance) -> String.equal id "b" && distance = 1) neighborhood);
-    embed_search_fixture conn;
+    embed_search_fixture conn ~vault_root:vault;
     let bm25 =
       Search.bm25 conn ~query:"Apple" ~top_k:1
       |> Result.fold ~ok:Fun.id ~error:(fun error ->
@@ -833,12 +1042,30 @@ let test_graph_query_helpers () =
     | Error error ->
         Alcotest.failf "string literal mutation words unexpectedly rejected: %a"
           Cypher.pp_error error);
+    (match
+       Cypher.validate_read_only
+         "// CREATE in a comment\nMATCH (n:Note) WHERE n.remove IS NULL RETURN n.id /* DELETE */"
+     with
+    | Ok () -> ()
+    | Error error ->
+        Alcotest.failf "comment/property mutation words unexpectedly rejected: %a"
+          Cypher.pp_error error);
+    (match Cypher.validate_read_only "CALL db.CREATE_THING() RETURN 1 AS value" with
+    | Error (Cypher.Mutating_keyword "CALL DB.CREATE_THING") -> ()
+    | Error error -> Alcotest.failf "unexpected mutating call error: %a" Cypher.pp_error error
+    | Ok () -> Alcotest.fail "dotted mutating procedure was accepted");
     Alcotest.(check (list string)) "cypher return columns"
       [ "id"; "title" ]
       (Cypher.return_columns
          "MATCH (n:Note) RETURN n.id AS id, n.title AS title ORDER BY title"
       |> Result.fold ~ok:Fun.id ~error:(fun error ->
              Alcotest.failf "return parse failed: %a" Cypher.pp_error error));
+    Alcotest.(check (list string)) "cypher return ignores comments"
+      [ "id" ]
+      (Cypher.return_columns
+         "// RETURN bogus\nMATCH (n:Note) RETURN n.id AS id /* RETURN bogus */"
+      |> Result.fold ~ok:Fun.id ~error:(fun error ->
+             Alcotest.failf "commented return parse failed: %a" Cypher.pp_error error));
     let rows =
       Cypher.query conn
         ~cypher:
@@ -870,7 +1097,7 @@ let test_schema_ddl_shape () =
     (Schema.schema_version > 0);
   let ddl = Schema.ddl ~embedding_dimensions:4 in
   let joined = String.concat "\n" ddl in
-  Alcotest.(check int) "node table count" 5
+  Alcotest.(check int) "node table count" 6
     (count_substring "CREATE NODE TABLE" joined);
   Alcotest.(check int) "rel table count" 8
     (count_substring "CREATE REL TABLE" joined);
@@ -880,7 +1107,7 @@ let test_schema_ddl_shape () =
         (List.exists
            (fun (table : Schema.node_table) -> String.equal table.name name)
            (Schema.node_tables ~embedding_dimensions:4)))
-	    [ "Note"; "Section"; "Block"; "Tag"; "Meta" ];
+	    [ "Note"; "Section"; "Block"; "Tag"; "Meta"; "EmbeddingCache" ];
   List.iter
     (fun name ->
       Alcotest.(check bool) (name ^ " rel") true
@@ -902,7 +1129,13 @@ let test_schema_ddl_shape () =
   Alcotest.(check bool) "fts index is structural artifact" true
     (string_contains_substring "CREATE_FTS_INDEX" Schema.fts_index.create_call);
   Alcotest.(check bool) "vector index is embedding-phase artifact" true
-    (string_contains_substring "CREATE_VECTOR_INDEX" Schema.vector_index.create_call)
+    (string_contains_substring "CREATE_VECTOR_INDEX" Schema.vector_index.create_call);
+  Alcotest.(check int) "schema index count" 1
+    (List.length (Schema.indexes ~embedding_dimensions:4));
+  Alcotest.(check bool) "ddl creates fts index" true
+    (string_contains_substring "CREATE_FTS_INDEX" joined);
+  Alcotest.(check bool) "ddl defers vector index to embedding" false
+    (string_contains_substring "CREATE_VECTOR_INDEX" joined)
 
 let () =
   Alcotest.run "indago-db"
@@ -927,8 +1160,12 @@ let () =
 	            test_index_file_empty_and_frontmatter_only_sections;
 	          Alcotest.test_case "wikilinks resolve frontmatter id targets" `Slow
 	            test_wikilinks_resolve_frontmatter_id_targets;
-	          Alcotest.test_case "note metadata and alias resolution" `Slow
-	            test_note_metadata_and_alias_resolution;
+          Alcotest.test_case "note metadata and alias resolution" `Slow
+            test_note_metadata_and_alias_resolution;
+          Alcotest.test_case "ghost notes promote to real metadata target" `Slow
+            test_ghost_notes_promote_to_real_metadata_target;
+          Alcotest.test_case "index vault resolves planned later targets" `Slow
+            test_index_vault_resolves_planned_later_targets;
 	          Alcotest.test_case "index vault freshness and parse error" `Slow
 	            test_index_vault_freshness_and_parse_error;
 	          Alcotest.test_case "graph and search query helpers" `Slow
@@ -937,6 +1174,11 @@ let () =
       ( "search",
         [
           Alcotest.test_case "rrf" `Quick test_search_rrf;
+          Alcotest.test_case "bm25 query text" `Quick test_bm25_query_text;
+          Alcotest.test_case "heading breadcrumb" `Quick test_heading_breadcrumb;
+          Alcotest.test_case "cypher helpers" `Quick test_cypher_helpers;
+          Alcotest.test_case "link candidate resolution" `Quick
+            test_link_candidate_resolution;
         ] );
       ( "schema",
         [

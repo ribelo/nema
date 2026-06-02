@@ -18,16 +18,16 @@ let is_number text =
   let len = String.length text in
   len > 0
   &&
-  let rec loop i seen_digit =
+  let rec loop i seen_digit seen_dot =
     if i = len then seen_digit
     else
       match text.[i] with
-      | '0' .. '9' -> loop (i + 1) true
-      | '-' | '+' when i = 0 -> loop (i + 1) seen_digit
-      | '.' when seen_digit -> loop (i + 1) seen_digit
+      | '0' .. '9' -> loop (i + 1) true seen_dot
+      | '-' | '+' when i = 0 -> loop (i + 1) seen_digit seen_dot
+      | '.' when seen_digit && not seen_dot -> loop (i + 1) seen_digit true
       | _ -> false
   in
-  loop 0 false
+  loop 0 false false
 
 let is_iso_date text =
   String.length text = 10
@@ -38,28 +38,68 @@ let is_iso_date text =
   && is_digit text.[3] && is_digit text.[5] && is_digit text.[6]
   && is_digit text.[8] && is_digit text.[9]
 
+let looks_like_number text =
+  let len = String.length text in
+  let start =
+    if len > 0 && (text.[0] = '-' || text.[0] = '+') then 1 else 0
+  in
+  start < len
+  && String.for_all
+       (function '0' .. '9' | '.' -> true | _ -> false)
+       (String.sub text start (len - start))
+  && String.exists (function '0' .. '9' -> true | _ -> false) text
+
 let unquote text =
   let len = String.length text in
   if len >= 2 then
     match (text.[0], text.[len - 1]) with
-    | '"', '"' | '\'', '\'' -> String.sub text 1 (len - 2)
+    | '\'', '\'' -> String.sub text 1 (len - 2)
+    | '"', '"' ->
+        let buffer = Buffer.create (len - 2) in
+        let rec loop index =
+          if index >= len - 1 then Buffer.contents buffer
+          else if text.[index] = '\\' && index + 1 < len - 1 then (
+            let ch =
+              match text.[index + 1] with
+              | '"' -> '"'
+              | '\\' -> '\\'
+              | 'n' -> '\n'
+              | 'r' -> '\r'
+              | 't' -> '\t'
+              | other -> other
+            in
+            Buffer.add_char buffer ch;
+            loop (index + 2))
+          else (
+            Buffer.add_char buffer text.[index];
+            loop (index + 1))
+        in
+        loop 1
     | _ -> text
   else text
 
-let split_commas text =
-  text |> String.split_on_char ',' |> List.map trim
-  |> List.filter (fun item -> item <> "")
-
 let reject_yaml_feature ~start_offset raw text =
   let text = trim text in
-  if String.length text > 0 then
-    match text.[0] with
-    | '&' -> error ~start_offset raw "frontmatter anchors are not supported"
-    | '*' -> error ~start_offset raw "frontmatter aliases are not supported"
-    | '!' -> error ~start_offset raw "frontmatter tags are not supported"
-    | '|' | '>' -> error ~start_offset raw "frontmatter block scalars are not supported"
-    | _ -> Ok ()
-  else Ok ()
+  let rec loop index quote =
+    if index >= String.length text then Ok ()
+    else
+      match quote with
+      | Some q when Char.equal text.[index] q -> loop (index + 1) None
+      | Some _ when text.[index] = '\\' && index + 1 < String.length text ->
+          loop (index + 2) quote
+      | Some _ -> loop (index + 1) quote
+      | None when text.[index] = '\'' || text.[index] = '"' ->
+          loop (index + 1) (Some text.[index])
+      | None -> (
+          match text.[index] with
+          | '&' -> error ~start_offset raw "frontmatter anchors are not supported"
+          | '*' -> error ~start_offset raw "frontmatter aliases are not supported"
+          | '!' -> error ~start_offset raw "frontmatter tags are not supported"
+          | '|' | '>' when index = 0 ->
+              error ~start_offset raw "frontmatter block scalars are not supported"
+          | _ -> loop (index + 1) None)
+  in
+  loop 0 None
 
 let split_top_level_commas text =
   let len = String.length text in
@@ -67,7 +107,7 @@ let split_top_level_commas text =
   let push acc =
     let value = Buffer.contents buffer |> trim in
     Buffer.clear buffer;
-    if value = "" then acc else value :: acc
+    value :: acc
   in
   let rec loop acc depth quote index =
     if index >= len then List.rev (push acc)
@@ -99,6 +139,27 @@ let split_top_level_commas text =
   in
   loop [] 0 None 0
 
+let find_top_level_colon text =
+  let len = String.length text in
+  let rec loop depth quote index =
+    if index >= len then None
+    else
+      let ch = text.[index] in
+      match quote with
+      | Some quote ->
+          if ch = '\\' && index + 1 < len then loop depth (Some quote) (index + 2)
+          else if ch = quote then loop depth None (index + 1)
+          else loop depth (Some quote) (index + 1)
+      | None -> (
+          match ch with
+          | '\'' | '"' -> loop depth (Some ch) (index + 1)
+          | '[' | '{' -> loop (depth + 1) None (index + 1)
+          | ']' | '}' -> loop (max 0 (depth - 1)) None (index + 1)
+          | ':' when depth = 0 -> Some index
+          | _ -> loop depth None (index + 1))
+  in
+  loop 0 None 0
+
 let rec parse_scalar ~start_offset raw text =
   let text = trim text in
   match reject_yaml_feature ~start_offset raw text with
@@ -110,14 +171,21 @@ let rec parse_scalar ~start_offset raw text =
   | "false" -> Ok (Yaml_bool false)
   | _ when String.length text >= 2 && text.[0] = '[' && text.[String.length text - 1] = ']' ->
       let inner = String.sub text 1 (String.length text - 2) in
-      parse_list_items ~start_offset raw (split_top_level_commas inner)
+      let items =
+        if trim inner = "" then [] else split_top_level_commas inner
+      in
+      parse_list_items ~start_offset raw items
       |> Result.map (fun values -> Ast.Yaml_list values)
   | _ when is_number text -> Ok (Yaml_number text)
+  | _ when looks_like_number text ->
+      error ~start_offset raw "frontmatter number is malformed"
   | _ when is_iso_date text -> Ok (Yaml_date text)
   | _ -> Ok (Yaml_string (unquote text)))
 
 and parse_list_items ~start_offset raw = function
   | [] -> Ok []
+  | item :: _ when trim item = "" ->
+      error ~start_offset raw "frontmatter flow list contains an empty item"
   | item :: rest -> (
         match parse_value ~start_offset raw item with
       | Error _ as error -> error
@@ -127,13 +195,18 @@ and parse_list_items ~start_offset raw = function
 
 and parse_flow_object ~start_offset raw text =
   let inner = String.sub text 1 (String.length text - 2) in
+  let fields = if trim inner = "" then [] else split_top_level_commas inner in
   let rec loop acc = function
     | [] -> Ok (Ast.Yaml_object (List.rev acc))
     | field :: rest -> (
-        match String.index_opt field ':' with
-        | None -> loop ((trim field, Ast.Yaml_null) :: acc) rest
+        match find_top_level_colon field with
+        | None -> error ~start_offset raw "frontmatter flow object field must contain ':'"
         | Some index -> (
-            let key = String.sub field 0 index |> trim |> unquote in
+            let key_text = String.sub field 0 index |> trim in
+            match reject_yaml_feature ~start_offset raw key_text with
+            | Error _ as error -> error
+            | Ok () ->
+            let key = unquote key_text in
             let value_text =
               String.sub field (index + 1) (String.length field - index - 1)
             in
@@ -141,7 +214,7 @@ and parse_flow_object ~start_offset raw text =
             | Error _ as error -> error
             | Ok value -> loop ((key, value) :: acc) rest))
   in
-  loop [] (split_top_level_commas inner)
+  loop [] fields
 
 and parse_value ~start_offset raw text =
   let text = trim text in
@@ -210,6 +283,9 @@ let rec parse_object ~start_offset raw indent rows =
           in
           if key = "" then error_row ~start_offset row "frontmatter key must not be empty"
           else
+            match reject_yaml_feature ~start_offset raw key with
+            | Error _ as error -> error
+            | Ok () ->
             match reject_yaml_feature ~start_offset raw value_text with
             | Error _ as error -> error
             | Ok () ->
@@ -259,8 +335,25 @@ and parse_list ~start_offset raw indent rows =
                     |> Result.map (fun (fields, rest) -> (Ast.Yaml_object fields, rest))
               | _ -> Ok (Ast.Yaml_null, rest)
             else
-              parse_value ~start_offset raw item_text
-              |> Result.map (fun value -> (value, rest))
+              match String.index_opt item_text ':' with
+              | Some index when index > 0 ->
+                  let key_text = String.sub item_text 0 index |> trim in
+                  let key = unquote key_text in
+                  let value_text =
+                    String.sub item_text (index + 1) (String.length item_text - index - 1)
+                    |> trim
+                  in
+                  Result.bind (reject_yaml_feature ~start_offset raw key_text) (fun () ->
+                  Result.bind (parse_value ~start_offset raw value_text) (fun value ->
+                         match rest with
+                         | next :: _ when next.indent > indent ->
+                             parse_object ~start_offset raw next.indent rest
+                             |> Result.map (fun (fields, rest) ->
+                                    (Ast.Yaml_object ((key, value) :: fields), rest))
+                         | _ -> Ok (Ast.Yaml_object [ (key, value) ], rest)))
+              | _ ->
+                  parse_value ~start_offset raw item_text
+                  |> Result.map (fun value -> (value, rest))
       in
       (match item_result with
       | Error _ as error -> error

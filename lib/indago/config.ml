@@ -18,6 +18,28 @@ type partial = {
   search_backlinks_cap : int option;
 }
 
+type error =
+  | Parse_error of { source : string; line : int; column : int; message : string }
+  | Type_error of { key : string; expected : string; actual : string }
+  | Unknown_key of string
+  | Unsupported_value of { key : string; expected : string; actual : string }
+  | Invalid_value of { key : string; message : string }
+  | Io_error of string
+
+let pp_error ppf = function
+  | Parse_error { source; line; column; message } ->
+      Format.fprintf ppf "%s:%d:%d: %s" source line column message
+  | Type_error { key; expected; actual } ->
+      Format.fprintf ppf "config key %s must be %s, got %s" key expected actual
+  | Unknown_key key -> Format.fprintf ppf "unknown config key: %s" key
+  | Unsupported_value { key; expected; actual } ->
+      Format.fprintf ppf "%s must be %s, got %S" key expected actual
+  | Invalid_value { key; message } ->
+      Format.fprintf ppf "%s %s" key message
+  | Io_error message -> Format.pp_print_string ppf message
+
+let show_error error = Format.asprintf "%a" pp_error error
+
 let default : t =
   {
     vault_root = None;
@@ -57,8 +79,13 @@ let global_template_dir () =
   Filename.concat (Filename.concat (xdg_config_home ()) "indago") "templates"
 
 let parse_error source message location =
-  Printf.sprintf "%s:%d:%d: %s" source location.Toml.Parser.line
-    location.column message
+  Parse_error
+    {
+      source;
+      line = location.Toml.Parser.line;
+      column = location.column;
+      message;
+    }
 
 let type_name = function
   | Toml.Types.TBool _ -> "bool"
@@ -81,16 +108,13 @@ let rec flatten_table prefix table =
 let expect_string path = function
   | Toml.Types.TString value -> Ok value
   | value ->
-      Error
-        (Printf.sprintf "config key %s must be a string, got %s" path
-           (type_name value))
+      Error (Type_error { key = path; expected = "a string"; actual = type_name value })
 
 let expect_int path = function
   | Toml.Types.TInt value -> Ok value
   | value ->
       Error
-        (Printf.sprintf "config key %s must be an integer, got %s" path
-           (type_name value))
+        (Type_error { key = path; expected = "an integer"; actual = type_name value })
 
 let set partial path value =
   match path with
@@ -110,8 +134,12 @@ let set partial path value =
           Ok { partial with embedding_provider = Some value }
       | Ok value ->
           Error
-            (Printf.sprintf "embedding.provider must be \"openrouter\", got %S"
-               value))
+            (Unsupported_value
+               {
+                 key = "embedding.provider";
+                 expected = "\"openrouter\"";
+                 actual = value;
+               }))
   | "embedding.model" ->
       expect_string path value
       |> Result.map (fun value -> { partial with embedding_model = Some value })
@@ -123,9 +151,15 @@ let set partial path value =
       (match expect_int path value with
       | Error _ as error -> error
       | Ok value ->
-          if value < 0 then Error "search.backlinks_cap must be non-negative"
+          if value < 0 then
+            Error
+              (Invalid_value
+                 {
+                   key = "search.backlinks_cap";
+                   message = "must be non-negative";
+                 })
           else Ok { partial with search_backlinks_cap = Some value })
-  | _ -> Error ("unknown config key: " ^ path)
+  | _ -> Error (Unknown_key path)
 
 let parse ?(source = "<string>") contents =
   match Toml.Parser.from_string contents with
@@ -145,7 +179,7 @@ let load_partial path =
   if not (exists path) then Ok empty_partial
   else
     try In_channel.with_open_bin path In_channel.input_all |> parse ~source:path
-    with Sys_error message -> Error message
+    with Sys_error message -> Error (Io_error message)
 
 let load_file path =
   load_partial path

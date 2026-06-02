@@ -26,15 +26,6 @@ let pp_error ppf = function
 
 let show_error error = Format.asprintf "%a" pp_error error
 
-let contains_substring haystack needle =
-  let needle_len = String.length needle in
-  let haystack_len = String.length haystack in
-  let rec loop index =
-    index + needle_len <= haystack_len
-    && (String.sub haystack index needle_len = needle || loop (index + 1))
-  in
-  needle_len = 0 || loop 0
-
 let db operation = function
   | Ok value -> Ok value
   | Error cause -> Error (Db_error { operation; cause })
@@ -60,13 +51,51 @@ let embedding_meta conn =
   | Ok [] -> Error (Schema_error "missing Meta row; delete .indago/ and re-init")
   | Ok _ -> Error (Schema_error "multiple Meta rows; delete .indago/ and re-init")
 
-let bm25 conn ~query ~top_k =
-  if String.trim query = "" || top_k <= 0 then Ok []
-  else if String.exists (fun ch -> Char.code ch < 0x20) query then
+let query_separator = function
+  | ' ' | '\t' | '\n' | '\r' -> true
+  | _ -> false
+
+let bm25_query_text query =
+  let query = String.trim query in
+  if query = "" then Ok None
+  else if
+    String.exists
+      (fun ch -> Char.code ch < 0x20 && not (query_separator ch))
+      query
+  then
     Error (Invalid_value "BM25 query must not contain control characters")
   else
+    let quote_token token =
+      let buffer = Buffer.create (String.length token + 2) in
+      Buffer.add_char buffer '"';
+      String.iter
+        (function
+          | '"' -> Buffer.add_string buffer "\\\""
+          | '\\' -> Buffer.add_string buffer "\\\\"
+          | char -> Buffer.add_char buffer char)
+        token;
+      Buffer.add_char buffer '"';
+      Buffer.contents buffer
+    in
+    query
+    |> String.split_on_char ' '
+    |> List.concat_map (String.split_on_char '\t')
+    |> List.concat_map (String.split_on_char '\n')
+    |> List.concat_map (String.split_on_char '\r')
+    |> List.map String.trim
+    |> List.filter (( <> ) "")
+    |> List.map quote_token
+    |> String.concat " "
+    |> fun query -> Ok (Some query)
+
+let bm25 conn ~query ~top_k =
+  if top_k <= 0 then Ok []
+  else match bm25_query_text query with
+  | Error _ as error -> error
+  | Ok None -> Ok []
+  | Ok (Some query) ->
     let cypher =
-      "CALL QUERY_FTS_INDEX('Section', 'fts_section_text', $query) RETURN node.id, score LIMIT $top_k"
+      "CALL QUERY_FTS_INDEX('Section', 'fts_section_text', $query) RETURN node.id, score ORDER BY score DESC, node.id ASC LIMIT $top_k"
     in
     let params =
       [
@@ -83,7 +112,7 @@ let bm25 conn ~query ~top_k =
     in
     match fts with
     | Error (Db_error { cause = Eta_ladybug.Driver_error { message; _ }; _ })
-      when contains_substring message "fts_section_text" ->
+      when String_util.contains_substring ~needle:"fts_section_text" message ->
         Error (Schema_error "query Section BM25 index failed; expected indexes from inv-i7bj")
     | Error _ as error -> error
     | Ok rows -> Ok rows
@@ -160,22 +189,38 @@ let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
                   in
                   match vector_result with
                   | Error (Db_error { cause = Eta_ladybug.Driver_error { message; _ }; _ })
-                    when contains_substring message "hnsw_section_embedding" ->
+                    when String_util.contains_substring
+                           ~needle:"hnsw_section_embedding" message ->
                       Error (Schema_error "query Section vector index failed; expected indexes from inv-i7bj")
                   | Error _ as error -> error
-                  | Ok rows -> Ok (List.sort (fun (_, left) (_, right) -> Float.compare left right) rows))
+                  | Ok rows ->
+                      Ok
+                        (List.sort
+                           (fun (left_id, left) (right_id, right) ->
+                             match Float.compare left right with
+                             | 0 -> String.compare left_id right_id
+                             | order -> order)
+                           rows))
 
 let rrf ~bm25 ~vector ~top_k ?(k = 60) () =
   if top_k <= 0 then []
   else
     let table = Hashtbl.create 32 in
     let add ranked =
-      List.iteri
-        (fun index (section_id, _) ->
+      let seen = Hashtbl.create (List.length ranked) in
+      let rec loop index = function
+        | [] -> ()
+        | (section_id, _) :: rest ->
+            if Hashtbl.mem seen section_id then loop (index + 1) rest
+            else (
+              Hashtbl.add seen section_id ();
           let rank = index + 1 in
           let previous = Option.value (Hashtbl.find_opt table section_id) ~default:0.0 in
-          Hashtbl.replace table section_id (previous +. (1.0 /. float_of_int (k + rank))))
-        ranked
+              Hashtbl.replace table section_id
+                (previous +. (1.0 /. float_of_int (k + rank)));
+              loop (index + 1) rest)
+      in
+      loop 0 ranked
     in
     add bm25;
     add vector;
@@ -203,6 +248,30 @@ let backlinks conn ~note_id ~cap =
          ())
     |> db "hydrate search hit backlinks"
 
+let heading_breadcrumb ancestors heading =
+  ancestors @ [ heading ]
+  |> List.map String.trim
+  |> List.filter (( <> ) "")
+  |> String.concat " > "
+
+let section_ancestor_headings conn ~section_id =
+  let query =
+    Db.Query.raw
+      ~params:[ Db.Param.string "section_id" section_id ]
+      ~cypher:
+        "MATCH (s:Section {id: $section_id})-[:ParentSection*]->(parent:Section) WHERE parent.heading <> '' RETURN parent.level, parent.byte_start, parent.heading ORDER BY parent.level ASC, parent.byte_start ASC"
+      ~decode:
+        Db.Decode.(tuple3 (int "parent.level") (int "parent.byte_start") (string "parent.heading"))
+      ()
+  in
+  Db.Connection.query conn query
+  |> db "hydrate search hit heading breadcrumb"
+  |> Result.map (fun rows ->
+         rows
+         |> List.filter_map (fun (_level, _byte_start, heading) ->
+                let heading = String.trim heading in
+                if heading = "" then None else Some heading))
+
 let hydrate_hit conn ~backlinks_cap ~section_id =
   let cypher =
     "MATCH (s:Section {id: $section_id})<-[:HasSection]-(n:Note) RETURN s.id, n.id, n.title, n.relative_path, s.heading, s.byte_start, s.byte_end"
@@ -222,9 +291,12 @@ let hydrate_hit conn ~backlinks_cap ~section_id =
   | Error _ as error -> error
   | Ok [] -> Ok None
   | Ok [ ((section_id, note_id, note_title), (note_path, heading, byte_start), byte_end) ] ->
-      (match backlinks conn ~note_id ~cap:backlinks_cap with
-      | Error _ as error -> error
-      | Ok backlinks ->
+      (match
+         ( backlinks conn ~note_id ~cap:backlinks_cap,
+           section_ancestor_headings conn ~section_id )
+       with
+      | Error _ as error, _ | _, (Error _ as error) -> error
+      | Ok backlinks, Ok ancestors ->
           Ok
             (Some
                {
@@ -233,7 +305,7 @@ let hydrate_hit conn ~backlinks_cap ~section_id =
                  note_title;
                  note_path;
                  heading;
-                 heading_breadcrumb = heading;
+                 heading_breadcrumb = heading_breadcrumb ancestors heading;
                  byte_start = Int64.to_int byte_start;
                  byte_end = Int64.to_int byte_end;
                  backlinks;

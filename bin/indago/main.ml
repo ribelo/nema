@@ -76,7 +76,7 @@ let init_vault vault_path global_vault positional =
         else
           Scaffold.with_lock_file (Filename.concat marker "lock") (fun () ->
               match Config.load ~vault_root:root with
-              | Error message -> Error message
+              | Error error -> Error (Config.show_error error)
               | Ok config -> (
                   match
                     Db.open_fresh ~path:database
@@ -136,7 +136,7 @@ let note_new vault_path global_vault template edit frontmatter_flags json_input 
     | Some json -> (
         match Scaffold.read_json_argument json with
         | Error _ as error -> error
-        | Ok text -> Note.parse_new_json text)
+        | Ok text -> Note.parse_new_json text |> Result.map_error Note.show_error)
     | None -> (
         match title with
         | None -> Error "TITLE is required unless --json is used"
@@ -151,8 +151,11 @@ let note_new vault_path global_vault template edit frontmatter_flags json_input 
       Output.Exit.code Usage_error
   | Ok (title, frontmatter, body) ->
       Scaffold.with_vault vault_path global_vault (fun vault ->
-          match Note.create ~vault ~title ~frontmatter ?body ~template ~edit () with
-          | Error message -> Error (`Error message)
+          match
+            Scaffold.run_effect Note.pp_error
+              (Note.create ~vault ~title ~frontmatter ?body ~template ~edit ())
+          with
+          | Error error -> Error (`Error error)
           | Ok path ->
               print_endline path;
               Ok (Output.Exit.code Ok))
@@ -160,7 +163,7 @@ let note_new vault_path global_vault template edit frontmatter_flags json_input 
 let note_show vault_path global_vault json pretty ref =
   Scaffold.with_vault vault_path global_vault (fun vault ->
       match Note.show ~vault ~ref with
-      | Error message -> Error (`Error message)
+      | Error error -> Error (`Error (Note.show_error error))
       | Ok record ->
           (let mode = Output.Mode.resolve ~json:(Some json) ~pretty:(Some pretty) () in
           if json || mode = Output.Mode.Compact then
@@ -176,7 +179,7 @@ let note_update vault_path global_vault frontmatter_flags json_input ref =
     | Some json -> (
         match Scaffold.read_json_argument json with
         | Error _ as error -> error
-        | Ok text -> Note.parse_update_json text)
+        | Ok text -> Note.parse_update_json text |> Result.map_error Note.show_error)
     | None -> (
         match Scaffold.parse_frontmatter_flags frontmatter_flags with
         | Error _ as error -> error
@@ -190,7 +193,7 @@ let note_update vault_path global_vault frontmatter_flags json_input ref =
   | Ok (frontmatter, body) ->
       Scaffold.with_vault vault_path global_vault (fun vault ->
           match Note.update ~vault ~ref ~frontmatter ~body with
-          | Error message -> Error (`Error message)
+          | Error error -> Error (`Error (Note.show_error error))
           | Ok path ->
               print_endline path;
               Ok (Output.Exit.code Ok))
@@ -508,7 +511,8 @@ let doctor_vault vault_path global_vault strict online json pretty =
   in
   begin
     match Vault.resolve (Scaffold.vault_selection vault_path global_vault) with
-    | Error message ->
+    | Error error ->
+        let message = Vault.show_error error in
         add_key_check () |> ignore;
         add ~id:"vault" ~status:`Unhealthy ~severity:`Critical ~message
           ~remediation:"run from a vault, pass --vault PATH, or run indago init"

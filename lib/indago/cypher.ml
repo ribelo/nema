@@ -2,6 +2,7 @@ type error =
   | Mutating_keyword of string
   | Missing_return
   | Empty_return_item
+  | Unsupported_return of string
   | Db_error of {
       operation : string;
       cause : Eta_ladybug.error;
@@ -14,6 +15,8 @@ let pp_error ppf = function
       Format.pp_print_string ppf "cypher query must contain a RETURN clause"
   | Empty_return_item ->
       Format.pp_print_string ppf "cypher RETURN clause contains an empty item"
+  | Unsupported_return reason ->
+      Format.fprintf ppf "unsupported cypher RETURN clause: %s" reason
   | Db_error { operation; cause } ->
       Format.fprintf ppf "%s: %a" operation Eta_ladybug.pp_error cause
 
@@ -29,7 +32,7 @@ let keyword_at text index keyword =
   && String.equal
        (String.sub text index len |> String.uppercase_ascii)
        keyword
-  && (index = 0 || not (is_word text.[index - 1]))
+  && (index = 0 || (not (is_word text.[index - 1])) && text.[index - 1] <> '.')
   && (index + len = String.length text || not (is_word text.[index + len]))
 
 let find_keyword ?(start = 0) text keyword =
@@ -38,6 +41,15 @@ let find_keyword ?(start = 0) text keyword =
     else
       if keyword_at text index keyword then Some index
       else loop (index + 1)
+  in
+  loop start
+
+let find_substring text start needle =
+  let len = String.length text and needle_len = String.length needle in
+  let rec loop index =
+    if index + needle_len > len then None
+    else if String.sub text index needle_len = needle then Some index
+    else loop (index + 1)
   in
   loop start
 
@@ -52,6 +64,14 @@ let find_keyword_outside_literals ?(start = 0) text keyword =
       | Some _ -> loop (index + 1) quote
       | None when text.[index] = '\'' || text.[index] = '"' ->
           loop (index + 1) (Some text.[index])
+      | None when index + 1 < String.length text && text.[index] = '/' && text.[index + 1] = '/' -> (
+          match String.index_from_opt text (index + 2) '\n' with
+          | None -> None
+          | Some next -> loop (next + 1) None)
+      | None when index + 1 < String.length text && text.[index] = '/' && text.[index + 1] = '*' -> (
+          match find_substring text (index + 2) "*/" with
+          | None -> None
+          | Some next -> loop (next + 2) None)
       | None ->
           if keyword_at text index keyword then Some index
           else loop (index + 1) None
@@ -59,6 +79,13 @@ let find_keyword_outside_literals ?(start = 0) text keyword =
   loop start None
 
 let mutating_call_prefixes = [ "DROP_"; "CREATE_"; "ALTER_"; "TRUNCATE_"; "DELETE_" ]
+
+let mutating_call_name proc_name =
+  String.split_on_char '.' proc_name
+  |> List.exists (fun segment ->
+         List.exists
+           (fun prefix -> String.starts_with ~prefix segment)
+           mutating_call_prefixes)
 
 let find_mutating_call text =
   let rec skip_ws index =
@@ -70,7 +97,7 @@ let find_mutating_call text =
     else index
   in
   let rec read_name index =
-    if index < String.length text && is_word text.[index] then
+    if index < String.length text && (is_word text.[index] || text.[index] = '.') then
       read_name (index + 1)
     else index
   in
@@ -86,11 +113,7 @@ let find_mutating_call text =
             String.sub text proc_start (proc_end - proc_start)
             |> String.uppercase_ascii
           in
-          if
-            List.exists
-              (fun prefix -> String.starts_with ~prefix proc_name)
-              mutating_call_prefixes
-          then Some proc_name
+          if mutating_call_name proc_name then Some proc_name
           else loop proc_end
         else loop proc_end
   in
@@ -151,6 +174,57 @@ let top_level_keyword_after text start keywords =
   in
   loop start 0 None
 
+let top_level_keyword text keyword = top_level_keyword_after text 0 [ keyword ]
+
+let simple_identifier text =
+  let len = String.length text in
+  len > 0
+  &&
+  match text.[0] with
+  | 'A' .. 'Z' | 'a' .. 'z' | '_' ->
+      let rec loop index =
+        if index = len then true
+        else if is_word text.[index] then loop (index + 1)
+        else false
+      in
+      loop 1
+  | _ -> false
+
+let strip_comments text =
+  let len = String.length text in
+  let buf = Buffer.create len in
+  let rec loop index quote =
+    if index >= len then ()
+    else
+      match quote with
+      | Some q when Char.equal text.[index] q ->
+          Buffer.add_char buf text.[index];
+          loop (index + 1) None
+      | Some _ when text.[index] = '\\' && index + 1 < len ->
+          Buffer.add_char buf text.[index];
+          Buffer.add_char buf text.[index + 1];
+          loop (index + 2) quote
+      | Some _ ->
+          Buffer.add_char buf text.[index];
+          loop (index + 1) quote
+      | None when text.[index] = '\'' || text.[index] = '"' ->
+          Buffer.add_char buf text.[index];
+          loop (index + 1) (Some text.[index])
+      | None
+        when index + 1 < len && text.[index] = '/' && text.[index + 1] = '/' ->
+          ()
+      | None
+        when index + 1 < len && text.[index] = '/' && text.[index + 1] = '*' -> (
+          match find_substring text (index + 2) "*/" with
+          | None -> ()
+          | Some next -> loop (next + 2) None)
+      | None ->
+          Buffer.add_char buf text.[index];
+          loop (index + 1) None
+  in
+  loop 0 None;
+  Buffer.contents buf
+
 let strip_alias item =
   let upper = String.uppercase_ascii item in
   let item =
@@ -158,18 +232,26 @@ let strip_alias item =
       String.sub item 9 (String.length item - 9) |> String.trim
     else String.trim item
   in
-  match find_keyword item "AS" with
-  | Some index ->
-      String.sub item (index + 2) (String.length item - index - 2) |> String.trim
-  | None -> item
+  let item = strip_comments item |> String.trim in
+  if String.equal item "*" then Error (Unsupported_return "RETURN * is not supported")
+  else
+    match find_keyword_outside_literals item "AS" with
+    | Some index ->
+        let alias =
+          String.sub item (index + 2) (String.length item - index - 2)
+          |> String.trim
+        in
+        if String.equal alias "" then Error Empty_return_item
+        else if simple_identifier alias then Ok alias
+        else Error (Unsupported_return ("invalid return alias: " ^ alias))
+    | None ->
+        if simple_identifier item then Ok item
+        else Error (Unsupported_return ("return expression must use AS alias: " ^ item))
 
 let return_columns cypher =
-  (* Fragile: parses the user's Cypher source string for RETURN and ORDER/BY/LIMIT/SKIP.
-     Does not handle WITH ... RETURN, UNION, RETURN *, CALL ... YIELD ... or other
-     Cypher shapes correctly.  The proper fix is to ask Eta_ladybug to expose the
-     result-column schema from the driver after query preparation, removing the need
-     for a client-side parser entirely. *)
-  match find_keyword cypher "RETURN" with
+  if top_level_keyword cypher "UNION" <> None then
+    Error (Unsupported_return "UNION queries are not supported")
+  else match top_level_keyword cypher "RETURN" with
   | None -> Error Missing_return
   | Some index ->
       let start = index + String.length "RETURN" in
@@ -180,10 +262,16 @@ let return_columns cypher =
       in
       let body = String.sub cypher start (stop - start) in
       let columns =
-        split_top_level_commas body |> List.map strip_alias
+        split_top_level_commas body
       in
-      if List.exists (( = ) "") columns then Error Empty_return_item
-      else Ok columns
+      let rec collect acc = function
+        | [] -> Ok (List.rev acc)
+        | item :: rest -> (
+            match strip_alias item with
+            | Ok column -> collect (column :: acc) rest
+            | Error _ as error -> error)
+      in
+      collect [] columns
 
 let rec row_decoder = function
   | [] -> Error Empty_return_item

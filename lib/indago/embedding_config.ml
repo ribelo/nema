@@ -36,5 +36,13 @@ let of_config (config : Config.t) =
   in
   { base with hash = hash base }
 
+let openrouter ~model ~dimensions =
+  of_config
+    {
+      Config.default with
+      embedding_model = model;
+      embedding_dimensions = dimensions;
+    }
+
 let canonical config =
   canonical_without_hash config ^ "\nhash=" ^ config.hash

@@ -20,3 +20,10 @@ module Search = Search
 module Graph_query = Graph_query
 module Health = Health
 module Cypher = Cypher
+
+module Private = struct
+  module Slug = Slug
+  module Indexer_frontmatter = Indexer_frontmatter
+  module Indexer_sections = Indexer_sections
+  module Indexer_embedding_queue = Indexer_embedding_queue
+end

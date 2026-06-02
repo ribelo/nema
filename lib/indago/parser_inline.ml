@@ -1,0 +1,575 @@
+let pos start_offset end_offset = Position.unsafe_make ~start_offset ~end_offset
+let inline position value : Ast.inline = { Ast.position; value }
+let starts_with_at source index prefix =
+  let prefix_len = String.length prefix in
+  index + prefix_len <= String.length source
+  && String.sub source index prefix_len = prefix
+
+let find_from source start needle =
+  let len = String.length source and needle_len = String.length needle in
+  let rec loop index =
+    if index + needle_len > len then None
+    else if starts_with_at source index needle then Some index
+    else loop (index + 1)
+  in
+  loop start
+
+let text_inline ~base text = inline (pos base (base + String.length text)) (Ast.Text text)
+
+let normalize_code_span contents =
+  let len = String.length contents in
+  if len >= 2 && contents.[0] = ' ' && contents.[len - 1] = ' ' then
+    let inner = String.sub contents 1 (len - 2) in
+    if String.exists (fun ch -> ch <> ' ' && ch <> '\t' && ch <> '\n' && ch <> '\r') inner
+    then inner
+    else contents
+  else contents
+
+let split_once text ch =
+  match String.index_opt text ch with
+  | None -> (text, None)
+  | Some index ->
+      ( String.sub text 0 index,
+        Some (String.sub text (index + 1) (String.length text - index - 1)) )
+
+let lookup_reference = Parser_reference.lookup
+let parse_link_target = Parser_reference.parse_target
+let strip_angle_destination = Parser_reference.strip_angle_destination
+
+let find_closing_label text open_index =
+  let len = String.length text in
+  let rec loop depth index =
+    if index >= len then None
+    else
+      match text.[index] with
+      | '\\' -> loop depth (min len (index + 2))
+      | '[' -> loop (depth + 1) (index + 1)
+      | ']' when depth = 0 -> Some index
+      | ']' -> loop (depth - 1) (index + 1)
+      | _ -> loop depth (index + 1)
+  in
+  loop 0 (open_index + 1)
+
+let find_closing_destination text open_index =
+  let len = String.length text in
+  let rec loop depth index =
+    if index >= len then None
+    else
+      match text.[index] with
+      | '\\' -> loop depth (min len (index + 2))
+      | '(' -> loop (depth + 1) (index + 1)
+      | ')' when depth = 0 -> Some index
+      | ')' -> loop (depth - 1) (index + 1)
+      | _ -> loop depth (index + 1)
+  in
+  loop 0 (open_index + 1)
+
+let find_code_span_close text open_index =
+  let len = String.length text in
+  let rec run_length index =
+    if index < len && text.[index] = '`' then 1 + run_length (index + 1) else 0
+  in
+  let width = run_length open_index in
+  let rec loop index =
+    if index + width > len then None
+    else if text.[index] = '`' && run_length index = width then Some (index, width)
+    else loop (index + 1)
+  in
+  loop (open_index + width)
+
+let syntax_skip text index =
+  match text.[index] with
+  | '`' -> (
+      match find_code_span_close text index with
+      | None -> index + 1
+      | Some (close, width) -> close + width)
+  | '!' when index + 2 < String.length text && starts_with_at text (index + 1) "[[" -> (
+      match find_from text (index + 3) "]]" with
+      | None -> index + 1
+      | Some close -> close + 2)
+  | '[' when index + 1 < String.length text && text.[index + 1] = '[' -> (
+      match find_from text (index + 2) "]]" with
+      | None -> index + 1
+      | Some close -> close + 2)
+  | '[' -> (
+      match find_closing_label text index with
+      | Some close when close + 1 < String.length text && text.[close + 1] = '(' -> (
+          match find_closing_destination text (close + 1) with
+          | None -> index + 1
+          | Some dest_close -> dest_close + 1)
+      | Some close when close + 1 < String.length text && text.[close + 1] = '[' -> (
+          match String.index_from_opt text (close + 2) ']' with
+          | None -> index + 1
+          | Some ref_close -> ref_close + 1)
+      | _ -> index + 1)
+  | _ -> index + 1
+
+let find_delimiter text start delimiter =
+  let len = String.length text and delimiter_len = String.length delimiter in
+  let rec loop index =
+    if index + delimiter_len > len then None
+    else if starts_with_at text index delimiter then Some index
+    else loop (syntax_skip text index)
+  in
+  loop start
+
+let escaped_at text index =
+  let rec count backslashes i =
+    if i >= 0 && text.[i] = '\\' then count (backslashes + 1) (i - 1)
+    else backslashes
+  in
+  count 0 (index - 1) mod 2 = 1
+
+let valid_math_open text index =
+  index + 1 < String.length text
+  && not (escaped_at text index)
+  && (index = 0 || text.[index - 1] <> '$')
+  && text.[index + 1] <> '$'
+  && not
+       (match text.[index + 1] with
+       | ' ' | '\t' | '\n' | '\r' | '0' .. '9' -> true
+       | _ -> false)
+
+let valid_math_close text index =
+  index > 0
+  && not (escaped_at text index)
+  && (index = 0 || text.[index - 1] <> '$')
+  && (index + 1 >= String.length text || text.[index + 1] <> '$')
+  && not (match text.[index - 1] with ' ' | '\t' | '\n' | '\r' -> true | _ -> false)
+
+let find_math_close text start =
+  let rec loop index =
+    match find_delimiter text index "$" with
+    | None -> None
+    | Some close when valid_math_close text close -> Some close
+    | Some close -> loop (close + 1)
+  in
+  loop start
+
+let is_alnum = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' -> true
+  | _ -> false
+
+let intraword_underscore text index width =
+  let before = index > 0 && is_alnum text.[index - 1] in
+  let after = index + width < String.length text && is_alnum text.[index + width] in
+  before && after
+
+let parse_wikilink_parts body =
+  let target_part, alias = split_once body '|' in
+  let target, heading, block =
+    match String.index_opt target_part '#' with
+    | None -> (target_part, None, None)
+    | Some index ->
+        let target = String.sub target_part 0 index in
+        let fragment =
+          String.sub target_part (index + 1) (String.length target_part - index - 1)
+        in
+        if String.starts_with ~prefix:"^" fragment then
+          (target, None, Some (String.sub fragment 1 (String.length fragment - 1)))
+        else (target, Some fragment, None)
+  in
+  (target, heading, block, alias)
+
+let is_tag_char = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' | '-' | '/' -> true
+  | _ -> false
+
+let is_word_char = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' -> true
+  | _ -> false
+
+let is_autolink text =
+  (String.starts_with ~prefix:"http://" text
+  || String.starts_with ~prefix:"https://" text
+  || String.starts_with ~prefix:"mailto:" text)
+  && not (String.contains text ' ')
+
+let dataview_key text =
+  let key = String.trim text in
+  if key = "" || String.exists (function ' ' | '\t' | '\n' -> true | _ -> false) key then
+    None
+  else Some key
+
+let rec parse_inlines ?(references = []) ~base text =
+  let len = String.length text in
+  let parse_wikilink_node ~bang ~base body =
+    let target, heading, block, alias_text = parse_wikilink_parts body in
+    let alias =
+      Option.map
+        (fun alias ->
+          let marker_len = if bang then 3 else 2 in
+          parse_inlines ~references
+            ~base:(base + marker_len + String.length body - String.length alias)
+            alias)
+        alias_text
+    in
+    let link = { Ast.target; heading; block; alias } in
+    if bang then inline (pos base (base + String.length body + 5)) (Embed link)
+    else inline (pos base (base + String.length body + 4)) (Wikilink link)
+  in
+  let rec emit_text from until acc =
+    if until <= from then acc
+    else text_inline ~base:(base + from) (String.sub text from (until - from)) :: acc
+  and emit_delimited index text_start acc ~width ~delimiter ~make =
+    match find_delimiter text (index + width) delimiter with
+    | None -> loop (index + 1) text_start acc
+    | Some close ->
+        let inner = String.sub text (index + width) (close - index - width) in
+        let acc = emit_text text_start index acc in
+        let item =
+          inline (pos (base + index) (base + close + width))
+            (make ~inner ~inner_base:(base + index + width) ~close)
+        in
+        loop (close + width) (close + width) (item :: acc)
+  and emit_single_delimited index text_start acc ~delimiter ~invalid_close ~make =
+    let rec find_close i =
+      match find_delimiter text i delimiter with
+      | None -> None
+      | Some close when invalid_close close -> find_close (close + 1)
+      | Some close -> Some close
+    in
+    match find_close (index + 1) with
+    | None -> loop (index + 1) text_start acc
+    | Some close ->
+        let inner = String.sub text (index + 1) (close - index - 1) in
+        let acc = emit_text text_start index acc in
+        let item =
+          inline (pos (base + index) (base + close + 1))
+            (make ~inner ~inner_base:(base + index + 1))
+        in
+        loop (close + 1) (close + 1) (item :: acc)
+  and loop index text_start acc =
+    if index >= len then List.rev (emit_text text_start len acc)
+    else
+      match text.[index] with
+      | '!' when index + 2 < len && starts_with_at text (index + 1) "[[" -> (
+          (* Obsidian wikilinks are closed by the first literal ]]. Escaped
+             closers inside aliases are not part of Indago's current syntax. *)
+          match find_from text (index + 3) "]]" with
+          | None -> loop (index + 1) text_start acc
+          | Some close ->
+              let body = String.sub text (index + 3) (close - index - 3) in
+              let acc = emit_text text_start index acc in
+              loop (close + 2) (close + 2)
+                (parse_wikilink_node ~bang:true ~base:(base + index) body :: acc))
+      | '!' when index + 1 < len && text.[index + 1] = '[' -> (
+          match find_closing_label text (index + 1) with
+          | None -> loop (index + 1) text_start acc
+          | Some close when close + 1 < len && text.[close + 1] = '(' -> (
+              match find_closing_destination text (close + 1) with
+              | None -> loop (index + 1) text_start acc
+              | Some dest_close ->
+                  let alt_text = String.sub text (index + 2) (close - index - 2) in
+                  let destination, title =
+                    String.sub text (close + 2) (dest_close - close - 2)
+                    |> parse_link_target
+                  in
+                  let destination = strip_angle_destination destination in
+                  let acc = emit_text text_start index acc in
+                  let alt = parse_inlines ~references ~base:(base + index + 2) alt_text in
+                  let item =
+                    inline (pos (base + index) (base + dest_close + 1))
+                      (Ast.Image { alt; destination; title })
+                  in
+                  loop (dest_close + 1) (dest_close + 1) (item :: acc))
+          | Some _ -> loop (index + 1) text_start acc)
+      | '[' when index + 1 < len && text.[index + 1] = '[' -> (
+          match find_from text (index + 2) "]]" with
+          | None -> loop (index + 1) text_start acc
+          | Some close ->
+              let body = String.sub text (index + 2) (close - index - 2) in
+              let acc = emit_text text_start index acc in
+              loop (close + 2) (close + 2)
+                (parse_wikilink_node ~bang:false ~base:(base + index) body :: acc))
+      | '[' when index + 2 < len && text.[index + 1] = '^' -> (
+          match String.index_from_opt text (index + 2) ']' with
+          | None -> loop (index + 1) text_start acc
+          | Some close ->
+              let label = String.sub text (index + 2) (close - index - 2) in
+              let acc = emit_text text_start index acc in
+              let item = inline (pos (base + index) (base + close + 1)) (Footnote_ref label) in
+              loop (close + 1) (close + 1) (item :: acc))
+      | '[' when (
+          match find_closing_label text index with
+          | Some close when close > index + 3 ->
+              let inner = String.sub text (index + 1) (close - index - 1) in
+              find_from inner 0 "::" <> None
+          | _ -> false) -> (
+          match find_closing_label text index with
+          | Some close ->
+              let inner = String.sub text (index + 1) (close - index - 1) in
+              (match find_from inner 0 "::" with
+              | Some sep -> (
+                  match dataview_key (String.sub inner 0 sep) with
+                  | None -> loop (index + 1) text_start acc
+                  | Some key ->
+                      let raw_value =
+                        String.sub inner (sep + 2) (String.length inner - sep - 2)
+                      in
+                      let value_text = String.trim raw_value in
+                      let leading =
+                        String.length raw_value - String.length (String.trim raw_value)
+                      in
+                      let acc = emit_text text_start index acc in
+                      let item =
+                        inline (pos (base + index) (base + close + 1))
+                          (Dataview_field
+                             {
+                               key;
+                               value =
+                                 parse_inlines ~references
+                                   ~base:(base + index + 1 + sep + 2 + leading)
+                                   value_text;
+                             })
+                      in
+                      loop (close + 1) (close + 1) (item :: acc))
+              | None -> loop (index + 1) text_start acc)
+          | None -> loop (index + 1) text_start acc)
+      | '[' -> (
+          match find_closing_label text index with
+          | None -> loop (index + 1) text_start acc
+          | Some close when close + 1 < len && text.[close + 1] = '(' -> (
+              match find_closing_destination text (close + 1) with
+              | None -> loop (index + 1) text_start acc
+              | Some dest_close ->
+                  let label_text = String.sub text (index + 1) (close - index - 1) in
+                  let destination, title =
+                    String.sub text (close + 2) (dest_close - close - 2)
+                    |> parse_link_target
+                  in
+                  let destination = strip_angle_destination destination in
+                  let acc = emit_text text_start index acc in
+                  let label = parse_inlines ~references ~base:(base + index + 1) label_text in
+                  let item =
+                    inline (pos (base + index) (base + dest_close + 1))
+                      (Markdown_link { label; destination; title })
+                  in
+                  loop (dest_close + 1) (dest_close + 1) (item :: acc))
+          | Some close when close + 1 < len && text.[close + 1] = '[' -> (
+              match String.index_from_opt text (close + 2) ']' with
+              | None -> loop (index + 1) text_start acc
+              | Some ref_close -> (
+                  let label_text = String.sub text (index + 1) (close - index - 1) in
+                  let reference_text =
+                    String.sub text (close + 2) (ref_close - close - 2)
+                  in
+                  let reference_label =
+                    if reference_text = "" then label_text else reference_text
+                  in
+                  match lookup_reference references reference_label with
+                  | None -> loop (index + 1) text_start acc
+                  | Some (destination, title) ->
+                      let acc = emit_text text_start index acc in
+                      let label =
+                        parse_inlines ~references ~base:(base + index + 1) label_text
+                      in
+                      let item =
+                        inline (pos (base + index) (base + ref_close + 1))
+                          (Markdown_link { label; destination; title })
+                      in
+                      loop (ref_close + 1) (ref_close + 1) (item :: acc)))
+          | Some _ -> loop (index + 1) text_start acc)
+      | '<' -> (
+          match String.index_from_opt text (index + 1) '>' with
+          | None -> loop (index + 1) text_start acc
+          | Some close ->
+              let contents = String.sub text (index + 1) (close - index - 1) in
+              let acc = emit_text text_start index acc in
+              let value =
+                if is_autolink contents then Ast.Autolink contents
+                else Ast.Html_inline (String.sub text index (close - index + 1))
+              in
+              let item = inline (pos (base + index) (base + close + 1)) value in
+              loop (close + 1) (close + 1) (item :: acc))
+      | '\n' ->
+          let hard = index >= 2 && text.[index - 1] = ' ' && text.[index - 2] = ' ' in
+          let acc =
+            if hard then emit_text text_start (index - 2) acc
+            else emit_text text_start index acc
+          in
+          let item =
+            inline (pos (base + if hard then index - 2 else index) (base + index + 1))
+              (if hard then Ast.Hard_break else Ast.Soft_break)
+          in
+          loop (index + 1) (index + 1) (item :: acc)
+      | '\\' when index + 1 < len && text.[index + 1] = '\n' ->
+          let acc = emit_text text_start index acc in
+          let item = inline (pos (base + index) (base + index + 2)) Ast.Hard_break in
+          loop (index + 2) (index + 2) (item :: acc)
+      | '`' -> (
+          match find_code_span_close text index with
+          | None -> loop (index + 1) text_start acc
+          | Some (close, width) ->
+              let contents =
+                String.sub text (index + width) (close - index - width)
+                |> normalize_code_span
+              in
+              let acc = emit_text text_start index acc in
+              let item =
+                inline (pos (base + index) (base + close + width))
+                  (Code_span contents)
+              in
+              loop (close + width) (close + width) (item :: acc))
+      | '*' when index + 2 < len && text.[index + 1] = '*' && text.[index + 2] = '*' -> (
+          emit_delimited index text_start acc ~width:3 ~delimiter:"***"
+            ~make:(fun ~inner ~inner_base ~close ->
+              Strong
+                [
+                  inline (pos (base + index + 2) (base + close + 1))
+                    (Emphasis (parse_inlines ~references ~base:inner_base inner));
+                ]))
+      | '*' when index + 1 < len && text.[index + 1] = '*' -> (
+          emit_delimited index text_start acc ~width:2 ~delimiter:"**"
+            ~make:(fun ~inner ~inner_base ~close:_ ->
+              Strong (parse_inlines ~references ~base:inner_base inner)))
+      | '*' -> (
+          emit_single_delimited index text_start acc ~delimiter:"*"
+            ~invalid_close:(fun close ->
+              (close > 0 && text.[close - 1] = '*')
+              || (close + 1 < len && text.[close + 1] = '*'))
+            ~make:(fun ~inner ~inner_base ->
+              Emphasis (parse_inlines ~references ~base:inner_base inner)))
+      | '_' when index + 2 < len && text.[index + 1] = '_' && text.[index + 2] = '_' -> (
+          if intraword_underscore text index 3 then loop (index + 1) text_start acc
+          else
+            emit_delimited index text_start acc ~width:3 ~delimiter:"___"
+              ~make:(fun ~inner ~inner_base ~close ->
+                Strong
+                  [
+                    inline (pos (base + index + 2) (base + close + 1))
+                      (Emphasis (parse_inlines ~references ~base:inner_base inner));
+                  ]))
+      | '_' when index + 1 < len && text.[index + 1] = '_' -> (
+          if intraword_underscore text index 2 then loop (index + 1) text_start acc
+          else
+            emit_delimited index text_start acc ~width:2 ~delimiter:"__"
+              ~make:(fun ~inner ~inner_base ~close:_ ->
+                Strong (parse_inlines ~references ~base:inner_base inner)))
+      | '_' -> (
+          if intraword_underscore text index 1 then loop (index + 1) text_start acc
+          else
+            emit_single_delimited index text_start acc ~delimiter:"_"
+              ~invalid_close:(fun close ->
+                (close > 0 && text.[close - 1] = '_')
+                || (close + 1 < len && text.[close + 1] = '_')
+                || intraword_underscore text close 1)
+              ~make:(fun ~inner ~inner_base ->
+                Emphasis (parse_inlines ~references ~base:inner_base inner)))
+      | '=' when index + 1 < len && text.[index + 1] = '=' -> (
+          emit_delimited index text_start acc ~width:2 ~delimiter:"=="
+            ~make:(fun ~inner ~inner_base ~close:_ ->
+              Highlight (parse_inlines ~references ~base:inner_base inner)))
+      | '$' when valid_math_open text index -> (
+          match find_math_close text (index + 1) with
+          | None -> loop (index + 1) text_start acc
+          | Some close ->
+              let contents = String.sub text (index + 1) (close - index - 1) in
+              let acc = emit_text text_start index acc in
+              let item = inline (pos (base + index) (base + close + 1)) (Math_span contents) in
+              loop (close + 1) (close + 1) (item :: acc))
+      | '^' when index + 1 < len && is_tag_char text.[index + 1] ->
+          let rec finish i = if i < len && is_tag_char text.[i] then finish (i + 1) else i in
+          let stop = finish (index + 1) in
+          let ident = String.sub text (index + 1) (stop - index - 1) in
+          let acc = emit_text text_start index acc in
+          let item = inline (pos (base + index) (base + stop)) (Block_id ident) in
+          loop stop stop (item :: acc)
+      | '#' when index + 1 < len && is_tag_char text.[index + 1]
+                 && (index = 0 || not (is_word_char text.[index - 1])) ->
+          let rec finish i = if i < len && is_tag_char text.[i] then finish (i + 1) else i in
+          let stop = finish (index + 1) in
+          let tag = String.sub text (index + 1) (stop - index - 1) in
+          let acc = emit_text text_start index acc in
+          let item = inline (pos (base + index) (base + stop)) (Tag tag) in
+          loop stop stop (item :: acc)
+      | ':' when index + 1 < len && text.[index + 1] = ':' ->
+          let key = String.sub text text_start (index - text_start) |> dataview_key in
+          (match key with
+          | Some key ->
+            let raw_value = String.sub text (index + 2) (len - index - 2) in
+            let value_text = String.trim raw_value in
+            let leading = String.length raw_value - String.length (String.trim raw_value) in
+            let item =
+              inline (pos (base + text_start) (base + len))
+                (Dataview_field
+                   { key; value = parse_inlines ~references ~base:(base + index + 2 + leading) value_text })
+            in
+            List.rev (item :: acc)
+          | None -> loop (index + 1) text_start acc)
+      | _ -> loop (index + 1) text_start acc
+  in
+  loop 0 0 []
+
+let rec extract_trailing_block_id inlines =
+  let rec right_trim text =
+    let rec loop index =
+      if index < 0 then ""
+      else
+        match text.[index] with
+        | ' ' | '\t' | '\r' | '\n' -> loop (index - 1)
+        | _ -> String.sub text 0 (index + 1)
+    in
+    loop (String.length text - 1)
+  in
+  let rec drop_reversed_trailing_space = function
+    | ({ Ast.value = Text text; _ } : Ast.inline) :: rest when String.trim text = "" ->
+        drop_reversed_trailing_space rest
+    | rest -> rest
+  in
+  let trim_reversed_trailing_space = function
+    | ({ Ast.value = Text text; position } : Ast.inline) :: rest ->
+        let trimmed = right_trim text in
+        if trimmed = "" then rest
+        else if String.length trimmed < String.length text then
+          let position =
+            pos (Position.start_offset position)
+              (Position.start_offset position + String.length trimmed)
+          in
+          { Ast.position; value = Text trimmed } :: rest
+        else ({ Ast.value = Text text; position } : Ast.inline) :: rest
+    | rest -> rest
+  in
+  let trim_container position rest make children =
+    match extract_trailing_block_id children with
+    | children, Some id ->
+        let item = { Ast.position; value = make children } in
+        (List.rev (item :: rest), Some id)
+    | _, None -> (inlines, None)
+  in
+  match List.rev inlines |> drop_reversed_trailing_space with
+  | ({ Ast.value = Block_id id; _ } : Ast.inline) :: rest ->
+      (List.rev (trim_reversed_trailing_space rest), Some id)
+  | ({ Ast.value = Dataview_field field; position } : Ast.inline) :: rest -> (
+      match extract_trailing_block_id field.value with
+      | value, Some id ->
+          let item = { Ast.position; value = Dataview_field { field with value } } in
+          (List.rev (item :: rest), Some id)
+      | _, None -> (inlines, None))
+  | ({ Ast.value = Emphasis children; position } : Ast.inline) :: rest ->
+      trim_container position rest (fun children -> Ast.Emphasis children) children
+  | ({ Ast.value = Strong children; position } : Ast.inline) :: rest ->
+      trim_container position rest (fun children -> Ast.Strong children) children
+  | ({ Ast.value = Highlight children; position } : Ast.inline) :: rest ->
+      trim_container position rest (fun children -> Ast.Highlight children) children
+  | ({ Ast.value = Markdown_link link; position } : Ast.inline) :: rest ->
+      trim_container position rest
+        (fun label -> Ast.Markdown_link { link with label })
+        link.label
+  | ({ Ast.value = Image image; position } : Ast.inline) :: rest ->
+      trim_container position rest
+        (fun alt -> Ast.Image { image with alt })
+        image.alt
+  | ({ Ast.value = Wikilink ({ alias = Some alias; _ } as link); position } : Ast.inline)
+    :: rest ->
+      trim_container position rest
+        (fun alias -> Ast.Wikilink { link with alias = Some alias })
+        alias
+  | ({ Ast.value = Embed ({ alias = Some alias; _ } as link); position } : Ast.inline)
+    :: rest ->
+      trim_container position rest
+        (fun alias -> Ast.Embed { link with alias = Some alias })
+        alias
+  | _ -> (inlines, None)
+
+let parse ?references ~base text = parse_inlines ?references ~base text

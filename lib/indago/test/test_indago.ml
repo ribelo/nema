@@ -30,7 +30,10 @@ let test_frontmatter_and_heading () =
               (fun (node : Ast.inline) ->
                 match node with
                 | { Ast.value = Wikilink { target; heading; alias; _ }; _ } ->
-                    target = "Target" && heading = Some "Part" && alias = Some "Alias"
+                    target = "Target" && heading = Some "Part"
+                    && (match alias with
+                    | Some [ { value = Text "Alias"; _ } ] -> true
+                    | _ -> false)
                 | _ -> false)
               content
           in
@@ -70,12 +73,38 @@ let test_blocks_and_obsidian_inlines () =
       Alcotest.(check (option bool)) "done checked" (Some true) first.checked;
       Alcotest.(check (option bool)) "todo checked" (Some false) second.checked;
       Alcotest.(check string) "callout kind" "warning" kind;
-      Alcotest.(check string) "callout contents" "Body with ![[Embed#^block]]" contents;
+      (match contents with
+      | [ { Ast.value = Paragraph [ { value = Text "Body with "; _ }; { value = Embed { block = Some "block"; _ }; _ } ]; _ } ] -> ()
+      | _ -> Alcotest.fail "callout body was not parsed as blocks");
       Alcotest.(check string) "dataview key" "field" key;
       Alcotest.(check bool) "dataview value parsed" true (List.length value >= 3);
       Alcotest.(check string) "footnote label" "n" label;
       Alcotest.(check string) "mermaid contents" "graph TD\n" code
   | _ -> Alcotest.fail "unexpected block shape"
+
+let test_footnote_definition_continuation () =
+  let document = parse_ok "[^n]: first\n    second [[Note]]\n\nAfter\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Footnote_def
+         {
+           label = "n";
+           content =
+             [
+               { value = Text "first"; _ };
+               { value = Soft_break; _ };
+               { value = Text "second "; _ };
+               { value = Wikilink { target = "Note"; _ }; _ };
+             ];
+         };
+     _;
+   };
+   { value = Paragraph [ { value = Text "After"; _ } ]; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected multiline footnote definition"
 
 let test_obsidian_embed_and_block_ids () =
   let document = parse_ok "Paragraph ![[Image#^asset]] ^para\n- item ^li\n" in
@@ -95,6 +124,37 @@ let test_obsidian_embed_and_block_ids () =
   ] ->
       ()
   | _ -> Alcotest.fail "expected embed and block-bound IDs"
+
+let test_wikilink_alias_inline_ast_and_block_id () =
+  let document = parse_ok "[[note|**alias** ^alias-id]]\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           {
+             value =
+               Wikilink
+                 {
+                   target = "note";
+                   alias =
+                     Some
+                       [
+                         { value = Strong [ { value = Text "alias"; _ } ]; _ };
+                       ];
+                   _;
+                 };
+             _;
+           };
+         ];
+     block_id = Some "alias-id";
+     _;
+   };
+  ] ->
+      Alcotest.(check string) "roundtrip alias"
+        "[[note|**alias**]] ^alias-id\n" (Emitter.emit document)
+  | _ -> Alcotest.fail "expected wikilink alias as inline AST and trailing block id"
 
 let test_trailing_block_ids_inside_inline_containers () =
   let document =
@@ -135,9 +195,41 @@ let test_setext_and_ordered_lists () =
       ()
   | _ -> Alcotest.fail "expected setext heading and ordered list"
 
+let test_setext_does_not_steal_non_paragraph_blocks () =
+  let document = parse_ok "- item\n---\n\n> quote\n---\n" in
+  match document.blocks with
+  | [
+   { Ast.value = List [ { content = [ { value = Text "item"; _ } ]; _ } ]; _ };
+   { value = Thematic_break; _ };
+   { value = Block_quote [ { value = Paragraph [ { value = Text "quote"; _ } ]; _ } ]; _ };
+   { value = Thematic_break; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected non-paragraph lines not to become setext headings"
+
+let test_pipe_tables_are_plain_paragraphs () =
+  let document = parse_ok "| A | B |\n|---|---|\n| 1 | 2 |\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Text "| A | B |"; _ };
+           { value = Soft_break; _ };
+           { value = Text "|---|---|"; _ };
+           { value = Soft_break; _ };
+           { value = Text "| 1 | 2 |"; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected pipe tables to stay unsupported as paragraph text"
+
 let test_nested_lists_and_indented_code () =
   let document =
-    parse_ok "- parent\n  - child\n    1. grandchild\n- sibling\n\n    code\n    line\n"
+    parse_ok "- parent\n  - child\n    1. grandchild\n- sibling\n\n    code\n\n    line\n"
   in
   match document.blocks with
   | [
@@ -165,14 +257,116 @@ let test_nested_lists_and_indented_code () =
                ];
              _;
            };
-           { content = [ { value = Text "sibling"; _ } ]; children = []; _ };
+           {
+             content = [ { value = Text "sibling"; _ } ];
+             children = [];
+             blocks = [ { value = Indented_code_block "code\n\nline"; _ } ];
+             _;
+           };
          ];
      _;
    };
-   { value = Indented_code_block "code\nline"; _ };
   ] ->
       ()
   | _ -> Alcotest.fail "expected nested list and indented code block"
+
+let test_list_item_continuation_paragraph () =
+  let document = parse_ok "- first\n  continued [[Note]]\n- second\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       List
+         [
+           {
+             content =
+               [
+                 { value = Text "first"; _ };
+                 { value = Soft_break; _ };
+                 { value = Text "continued "; _ };
+                 { value = Wikilink { target = "Note"; _ }; _ };
+               ];
+             _;
+           };
+           { content = [ { value = Text "second"; _ } ]; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected list continuation paragraph"
+
+let test_list_item_continuation_blocks () =
+  let document = parse_ok "- first\n  > quoted [[Note]]\n\n    code\n- second\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       List
+         [
+           {
+             content = [ { value = Text "first"; _ } ];
+             blocks =
+               [
+                 {
+                   value =
+                     Block_quote
+                       [
+                         {
+                           value =
+                             Paragraph
+                               [
+                                 { value = Text "quoted "; _ };
+                                 { value = Wikilink { target = "Note"; _ }; _ };
+                               ];
+                           _;
+                         };
+                       ];
+                   _;
+                 };
+                 { value = Indented_code_block "code"; _ };
+               ];
+             _;
+           };
+           { content = [ { value = Text "second"; _ } ]; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected list continuation blocks"
+
+let test_loose_list_item_continuation_block () =
+  let document = parse_ok "- first\n\n  continued [[Note]]\n- second\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       List
+         [
+           {
+             content = [ { value = Text "first"; _ } ];
+             blocks =
+               [
+                 {
+                   value =
+                     Paragraph
+                       [
+                         { value = Text "continued "; _ };
+                         { value = Wikilink { target = "Note"; _ }; _ };
+                       ];
+                   _;
+                 };
+               ];
+             _;
+           };
+           { content = [ { value = Text "second"; _ } ]; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected loose list item continuation block"
 
 let test_frontmatter_errors () =
   match Parser.parse "---\ntitle without separator\n---\n" with
@@ -193,6 +387,8 @@ let test_frontmatter_rejects_yaml_features () =
       ("anchor", "---\nkey: &anchor value\n---\n", "frontmatter anchors are not supported");
       ("alias", "---\nkey: *anchor\n---\n", "frontmatter aliases are not supported");
       ("tag", "---\nkey: !Thing value\n---\n", "frontmatter tags are not supported");
+      ("trailing anchor", "---\nkey: value &anchor\n---\n", "frontmatter anchors are not supported");
+      ("trailing tag", "---\nkey: value !Thing\n---\n", "frontmatter tags are not supported");
       ("flow alias", "---\nkey: { nested: *anchor }\n---\n", "frontmatter aliases are not supported");
       ("list tag", "---\nkey: [one, !Thing two]\n---\n", "frontmatter tags are not supported");
     ]
@@ -235,11 +431,44 @@ let test_frontmatter_nested_object () =
       ()
   | _ -> Alcotest.fail "expected nested YAML object"
 
+let test_frontmatter_list_objects_and_escapes () =
+  let document =
+    parse_ok
+      "---\nitems:\n  - key: \"line\\nvalue\"\n    flag: true\nquoted: \"a \\\"quote\\\" and \\\\ slash\"\n---\nbody\n"
+  in
+  match document.frontmatter with
+  | Some
+      {
+        Ast.fields =
+          [
+            ( "items",
+              Yaml_list
+                [
+                  Yaml_object
+                    [
+                      ("key", Yaml_string "line\nvalue");
+                      ("flag", Yaml_bool true);
+                    ];
+                ] );
+            ("quoted", Yaml_string "a \"quote\" and \\ slash");
+          ];
+        _;
+      } ->
+      ()
+  | _ -> Alcotest.fail "expected YAML list object and unescaped string"
+
 let test_frontmatter_iso_date () =
   let document = parse_ok "---\ndate: 2026-05-27\n---\nbody\n" in
   match document.frontmatter with
   | Some { Ast.fields = [ ("date", Yaml_date "2026-05-27") ]; _ } -> ()
   | _ -> Alcotest.fail "expected ISO date frontmatter scalar"
+
+let test_frontmatter_rejects_malformed_number () =
+  match Parser.parse "---\nversion: 1.2.3\n---\nbody\n" with
+  | Ok _ -> Alcotest.fail "expected malformed number rejection"
+  | Error error ->
+      Alcotest.(check string)
+        "malformed number" "frontmatter number is malformed" (Parse_error.message error)
 
 let test_commonmark_extra_inlines () =
   let document =
@@ -319,10 +548,71 @@ let test_nested_emphasis_and_strong () =
       ()
   | _ -> Alcotest.fail "expected nested emphasis/strong AST"
 
+let test_inline_delimiters_skip_opaque_constructs () =
+  let document =
+    parse_ok "**a `**` b** foo_bar_baz ==x `==` y== $x ` $ ` y$\n"
+  in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Strong [ { value = Text "a "; _ }; { value = Code_span "**"; _ }; { value = Text " b"; _ } ]; _ };
+           { value = Text " foo_bar_baz "; _ };
+           { value = Highlight [ { value = Text "x "; _ }; { value = Code_span "=="; _ }; { value = Text " y"; _ } ]; _ };
+           { value = Text " "; _ };
+           { value = Math_span "x ` $ ` y"; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected delimiter parsing to skip code spans and intraword underscores"
+
+let test_trailing_block_id_ignores_trailing_spaces () =
+  let document = parse_ok "  text ^id  \n" in
+  match document.blocks with
+  | [
+   {
+     Ast.block_id = Some "id";
+     value = Paragraph [ { value = Text "  text"; _ } ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected trailing spaces after block id to be ignored"
+
+let test_math_span_delimiter_rules () =
+  let document =
+    parse_ok
+      "Cost is $5 and \\$escaped\\$ but $x + y$ works and $ no math $ and $$blockish$$ stays\n"
+  in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Text "Cost is $5 and \\$escaped\\$ but "; _ };
+           { value = Math_span "x + y"; _ };
+           { value = Text " works and $ no math $ and $$blockish$$ stays"; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected math spans to reject escaped and whitespace delimiters"
+
+let test_first_line_thematic_break_not_frontmatter_error () =
+  match (parse_ok "---\n").blocks with
+  | [ { Ast.value = Thematic_break; _ } ] -> ()
+  | _ -> Alcotest.fail "expected first-line thematic break"
+
 let test_reference_links () =
   let document =
     parse_ok
-      "See [the site][site], [collapsed][], and [inline](<https://example.com/inline> \"Inline title\").\n\n[site]: https://example.com \"Site title\"\n[collapsed]: /local 'Local title'\n"
+      "See [the site][site], [collapsed][], [Über][über], and [inline](<https://example.com/inline> \"Inline title\").\n\n[site]: https://example.com \"Site title\"\n[collapsed]: /local 'Local title'\n[Über]: /unicode\n"
   in
   match document with
   | {
@@ -330,6 +620,7 @@ let test_reference_links () =
      [
        { label = "site"; destination = "https://example.com"; title = Some "Site title"; _ };
        { label = "collapsed"; destination = "/local"; title = Some "Local title"; _ };
+       { label = "Über"; destination = "/unicode"; title = None; _ };
      ];
    blocks =
      [
@@ -341,6 +632,8 @@ let test_reference_links () =
                { value = Markdown_link { destination = "https://example.com"; title = Some "Site title"; _ }; _ };
                { value = Text ", "; _ };
                { value = Markdown_link { destination = "/local"; title = Some "Local title"; _ }; _ };
+               { value = Text ", "; _ };
+               { value = Markdown_link { destination = "/unicode"; title = None; _ }; _ };
                { value = Text ", and "; _ };
                { value = Markdown_link { destination = "https://example.com/inline"; title = Some "Inline title"; _ }; _ };
                { value = Text "."; _ };
@@ -364,6 +657,26 @@ let test_html_block_termination () =
   ] ->
       ()
   | _ -> Alcotest.fail "expected HTML block termination"
+
+let test_autolink_and_inline_html_at_line_start () =
+  let document = parse_ok "<https://example.com>\n\n<span>inline</span>\n\n<divergent>\n" in
+  match document.blocks with
+  | [
+   { Ast.value = Paragraph [ { value = Autolink "https://example.com"; _ } ]; _ };
+   {
+     value =
+       Paragraph
+         [
+           { value = Html_inline "<span>"; _ };
+           { value = Text "inline"; _ };
+           { value = Html_inline "</span>"; _ };
+         ];
+     _;
+   };
+   { value = Paragraph [ { value = Html_inline "<divergent>"; _ } ]; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected line-start autolink and inline HTML paragraphs"
 
 let test_code_precedence_and_opaque_extensions () =
   let fence = String.make 3 (Char.chr 96) in
@@ -409,8 +722,9 @@ let test_fenced_code_precedes_setext () =
   | _ -> Alcotest.fail "expected unterminated fenced code block, not setext heading"
 
 let test_variable_length_fenced_code () =
-  let fence = String.make 4 (Char.chr 96) in
-  let source = fence ^ "ocaml\n# not heading\n" ^ fence ^ "\n# Heading\n" in
+  let fence = String.make 3 (Char.chr 96) in
+  let longer_fence = String.make 4 (Char.chr 96) in
+  let source = fence ^ "ocaml\n# not heading\n" ^ longer_fence ^ "\n# Heading\n" in
   match (parse_ok source).blocks with
   | [
    { Ast.value = Code_block { fence = parsed_fence; info = Some "ocaml"; contents; _ }; _ };
@@ -473,24 +787,157 @@ let test_code_span_backtick_runs_and_link_delimiters () =
         contains_code_span
   | _ -> Alcotest.fail "expected code span and nested link/image delimiters"
 
+let test_code_span_emit_backtick_roundtrip () =
+  let tick = String.make 1 (Char.chr 96) in
+  let cases = [ tick; tick ^ tick; "a" ^ tick; tick ^ "a"; " a " ] in
+  List.iter
+    (fun contents ->
+      let document =
+        {
+          Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+          frontmatter = None;
+          body_start = 0;
+          references = [];
+          blocks =
+            [
+              {
+                position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                block_id = None;
+                value =
+                  Paragraph
+                    [
+                      {
+                        position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                        value = Text "x ";
+                      };
+                      {
+                        position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                        value = Code_span contents;
+                      };
+                      {
+                        position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                        value = Text " y";
+                      };
+                    ];
+              };
+            ];
+        }
+      in
+      let emitted = Emitter.emit document in
+      match Parser.parse emitted with
+      | Ok { blocks = [ { value = Paragraph [ { value = Text "x "; _ }; { value = Code_span reparsed; _ }; { value = Text " y"; _ } ]; _ } ]; _ } ->
+          Alcotest.(check string) ("code span " ^ contents) contents reparsed
+      | Ok _ -> Alcotest.failf "unexpected reparsed shape for %S: %S" contents emitted
+      | Error error -> Alcotest.failf "failed to reparse %S: %a" emitted Parse_error.pp error)
+    cases
+
 let test_atx_heading_normalization_and_unclosed_positions () =
   let fence = String.make 3 (Char.chr 96) in
-  let source = "   #\n   # Heading ###\n" ^ fence ^ "\ncode\n" in
+  let source = "   #\n   # ###\n   # Heading ###\n" ^ fence ^ "\ncode\n" in
   let document = parse_ok source in
   match document.blocks with
   | [
    { Ast.value = Heading { level = 1; content = [] }; _ };
+   { value = Heading { level = 1; content = [] }; _ };
    { value = Heading { level = 1; content = [ { value = Text "Heading"; _ } ] }; _ };
    { value = Code_block _; position = code_pos; _ };
   ] ->
+      Alcotest.(check string) "empty heading emit"
+        ("#\n\n#\n\n# Heading\n\n" ^ fence ^ "\ncode\n" ^ fence ^ "\n")
+        (Emitter.emit document);
       check_position "unclosed code" code_pos
-        (String.length "   #\n   # Heading ###\n") (String.length source);
+        (String.length "   #\n   # ###\n   # Heading ###\n") (String.length source);
       let math_source = "$$\nmath\n" in
       (match (parse_ok math_source).blocks with
       | [ { Ast.value = Math_block _; position = math_pos; _ } ] ->
           check_position "unclosed math" math_pos 0 (String.length math_source)
       | _ -> Alcotest.fail "expected unclosed math block")
   | _ -> Alcotest.fail "expected normalized ATX headings and unclosed blocks"
+
+let test_fenced_code_rejects_invalid_closer () =
+  let fence = String.make 3 (Char.chr 96) in
+  let source =
+    fence ^ "\nbody\n" ^ fence ^ " not-close\nstill code\n" ^ fence
+    ^ "\n# After\n    " ^ fence ^ "\n"
+  in
+  match (parse_ok source).blocks with
+  | [
+   { Ast.value = Code_block { contents; _ }; _ };
+   { value = Heading { level = 1; content = [ { value = Text "After"; _ } ] }; _ };
+   { value = Indented_code_block _; _ };
+  ] ->
+      Alcotest.(check string) "invalid closer stays in code"
+        ("body\n" ^ fence ^ " not-close\nstill code\n")
+        contents
+  | _ -> Alcotest.fail "expected trailing text and 4-space fence not to close code"
+
+let test_nested_block_positions_use_original_source () =
+  let quote_source = "> quoted ^qid\n" in
+  (match (parse_ok quote_source).blocks with
+  | [ { Ast.value = Block_quote [ { block_id = Some "qid"; position; value = Paragraph [ { value = Text "quoted"; _ } ]; _ } ]; _ } ] ->
+      check_position "quoted paragraph" position 2 (String.length quote_source)
+  | _ -> Alcotest.fail "expected quoted block id with original position");
+  let callout_source = "> [!note] Title\n> body ^cid\n" in
+  match (parse_ok callout_source).blocks with
+  | [
+   {
+     Ast.value =
+       Callout
+         {
+           title = [ { value = Text "Title"; position = title_pos } ];
+           contents = [ { block_id = Some "cid"; position = body_pos; value = Paragraph [ { value = Text "body"; _ } ]; _ } ];
+           _;
+         };
+     _;
+   };
+  ] ->
+      check_position "callout title" title_pos 10 15;
+      check_position "callout body" body_pos 18 (String.length callout_source)
+  | _ -> Alcotest.fail "expected callout nested positions in original source"
+
+let test_indented_blockquote_and_code_emit_newline () =
+  let document = parse_ok "  > quoted\n" in
+  (match document.blocks with
+  | [ { Ast.value = Block_quote [ { value = Paragraph [ { value = Text "quoted"; _ } ]; _ } ]; _ } ] -> ()
+  | _ -> Alcotest.fail "expected indented blockquote marker to be stripped");
+  let fence = String.make 3 (Char.chr 96) in
+  let emitted =
+    Emitter.emit
+      {
+        Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+        frontmatter = None;
+        body_start = 0;
+        references = [];
+        blocks =
+          [
+            {
+              position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+              block_id = None;
+              value = Code_block { fence; info = None; contents = "no newline"; kind = Generic };
+            };
+          ];
+      }
+  in
+  Alcotest.(check string) "code fence separated" (fence ^ "\nno newline\n" ^ fence ^ "\n") emitted
+
+let test_bracketed_dataview_field () =
+  let document = parse_ok "[key:: **value**]\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           {
+             value = Dataview_field { key = "key"; value = [ { value = Strong [ { value = Text "value"; _ } ]; _ } ] };
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected bracketed Dataview field"
 
 let test_frontmatter_flow_commas_and_block_scalars () =
   let document =
@@ -521,6 +968,21 @@ let test_frontmatter_flow_commas_and_block_scalars () =
         "block scalar message" "frontmatter block scalars are not supported"
         (Parse_error.message error)
 
+let test_frontmatter_rejects_malformed_flow_and_keys () =
+  let expect_error label source =
+    match Parser.parse source with
+    | Ok _ -> Alcotest.failf "%s unexpectedly parsed" label
+    | Error _ -> ()
+  in
+  expect_error "anchor key" "---\n&anchor: value\n---\n";
+  expect_error "tag key" "---\n!tag: value\n---\n";
+  expect_error "empty flow list item" "---\nitems: [a,,b]\n---\n";
+  expect_error "colonless flow object field" "---\nmeta: {a, b: c}\n---\n";
+  let document = parse_ok "---\nmeta: {\"a:b\": 1}\n---\n" in
+  match document.frontmatter with
+  | Some { Ast.fields = [ ("meta", Yaml_object [ ("a:b", Yaml_number "1") ]) ]; _ } -> ()
+  | _ -> Alcotest.fail "expected quoted flow object key containing colon"
+
 let check_position_bounds label source_length position =
   let start_offset = Position.start_offset position in
   let end_offset = Position.end_offset position in
@@ -545,20 +1007,23 @@ let rec check_inline_positions source_length (inline : Ast.inline) =
 let rec check_list_item_positions source_length (item : Ast.list_item) =
   check_position_bounds "list item" source_length item.position;
   List.iter (check_inline_positions source_length) item.content;
-  List.iter (check_list_item_positions source_length) item.children
+  List.iter (check_list_item_positions source_length) item.children;
+  List.iter (check_block_positions source_length) item.blocks
 
-let check_block_positions source_length (block : Ast.block) =
+and check_block_positions source_length (block : Ast.block) =
   check_position_bounds "block" source_length block.position;
   match block.value with
   | Heading { content; _ } | Paragraph content ->
       List.iter (check_inline_positions source_length) content
-  | Callout { title; _ } ->
-      List.iter (check_inline_positions source_length) title
+  | Callout { title; contents; _ } ->
+      List.iter (check_inline_positions source_length) title;
+      List.iter (check_block_positions source_length) contents
+  | Block_quote contents -> List.iter (check_block_positions source_length) contents
   | List items -> List.iter (check_list_item_positions source_length) items
   | Footnote_def { content; _ } ->
       List.iter (check_inline_positions source_length) content
   | Thematic_break | Code_block _ | Indented_code_block _ | Math_block _
-  | Block_quote _ | Html_block _ ->
+  | Html_block _ ->
       ()
 
 let rec fixture_files root =
@@ -657,7 +1122,7 @@ let test_output_json_compact_and_pretty () =
     "{\"kind\":\"paragraph\",\"text\":\"line\\nquote \\\"ok\\\"\",\"items\":[true,null,3,1.0]}"
     (Output.Json.to_string json);
   Alcotest.(check string) "pretty"
-    "{\n  \"kind\": \"paragraph\",\n  \"text\": \"line\\nquote \\\"ok\\\"\",\n  \"items\": [\n    true,\n    null,\n    3,\n    1.0\n  ]\n}"
+    "{\n  \"kind\": \"paragraph\",\n  \"text\": \"line\\nquote \\\"ok\\\"\",\n  \"items\": [ true, null, 3, 1.0 ]\n}"
     (Output.Json.to_string ~pretty:true json)
 
 let test_output_mode_tty_and_forced_flags () =
@@ -753,6 +1218,92 @@ let test_json_view_document () =
       | _ -> Alcotest.fail "code block must be an object")
   | _ -> Alcotest.fail "expected heading and code fence blocks"
 
+let test_indexer_frontmatter_json_preserves_raw () =
+  let source =
+    String.concat "\n"
+      [
+        "---";
+        "# preserved comment";
+        "title: \"Quoted\"";
+        "tags: [one, two]";
+        "---";
+        "# Body";
+        "";
+      ]
+  in
+  let document = parse_ok source in
+  let json =
+    Private.Indexer_frontmatter.json_string document.frontmatter |> Output.Json.parse
+  in
+  match json with
+  | Error message -> Alcotest.fail message
+  | Ok (Object fields) ->
+      Alcotest.(check string) "raw frontmatter preserved"
+        "# preserved comment\ntitle: \"Quoted\"\ntags: [one, two]\n"
+        (match json_field "raw" fields with
+        | String raw -> raw
+        | _ -> Alcotest.fail "raw must be a string");
+      (match json_field "fields" fields with
+      | Object yaml_fields ->
+          Alcotest.(check string) "parsed title still available" "Quoted"
+            (match json_field "title" yaml_fields with
+            | String title -> title
+            | _ -> Alcotest.fail "title must be a string")
+      | _ -> Alcotest.fail "fields must be an object")
+  | Ok _ -> Alcotest.fail "frontmatter JSON must be an object"
+
+let test_indexer_sections_unique_heading_ids () =
+  let source = "# Same\nIntro\n## Same\nChild\n# Same\nAgain\n# !!!\nOther\n# !!!\n" in
+  let document = parse_ok source in
+  let sections =
+    Private.Indexer_sections.build ~note_id:"note" ~source document.blocks
+  in
+  Alcotest.(check (list string))
+    "heading ids" [ ""; "same"; "same-2"; "same-3"; "section"; "section-2" ]
+    (List.map
+       (fun (section : Private.Indexer_sections.indexed_section) ->
+         section.heading_id)
+       sections)
+
+let test_indexer_sections_preserve_whitespace_only_text () =
+  let source = "  \n\t\n" in
+  let document = parse_ok source in
+  let sections =
+    Private.Indexer_sections.build ~note_id:"note" ~source document.blocks
+  in
+  match sections with
+  | [ section ] ->
+      Alcotest.(check string) "synthetic text" source section.text
+  | _ -> Alcotest.fail "expected one synthetic section"
+
+let test_indexer_resolves_unicode_case_insensitively () =
+  let candidates =
+    [
+      {
+        Indexer.id = "unicode";
+        relative_path = "Notes/Überblick.md";
+        filename = "Überblick.md";
+        title = "Straße";
+        aliases = [ "Résumé" ];
+      };
+    ]
+  in
+  Alcotest.(check (option string)) "filename" (Some "unicode")
+    (Indexer.resolve_note_candidate candidates "überblick");
+  Alcotest.(check (option string)) "alias" (Some "unicode")
+    (Indexer.resolve_note_candidate candidates "résumé");
+  Alcotest.(check (option string)) "title" (Some "unicode")
+    (Indexer.resolve_note_candidate candidates "straße")
+
+let test_health_check_json () =
+  let check =
+    Health.make ~id:"inv-h1dc" ~severity:Health.Error ~status:Health.Fail
+      ~message:"missing index" ~remediation:"run indago rebuild" ()
+  in
+  Alcotest.(check string) "health json"
+    "{\"id\":\"inv-h1dc\",\"severity\":\"error\",\"status\":\"fail\",\"message\":\"missing index\",\"remediation\":\"run indago rebuild\"}"
+    (Health.check_to_json check |> Output.Json.to_string)
+
 let mkdir_p path =
   let rec loop path =
     if path = "" || Sys.file_exists path then ()
@@ -797,7 +1348,7 @@ let test_config_layering () =
   let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
   putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
   match Config.load ~vault_root:vault with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail (Config.show_error error)
   | Ok config ->
       Alcotest.(check string) "local note folder" "local#notes" config.note_folder;
       Alcotest.(check int) "global file limit" 12 config.max_file_size_bytes;
@@ -813,7 +1364,8 @@ let test_config_rejects_bad_toml () =
   write_file (Filename.concat vault ".indago/config.toml") "[note\ndefault_folder = \"x\"\n";
   match Config.load ~vault_root:vault with
   | Ok _ -> Alcotest.fail "expected malformed TOML to fail"
-  | Error message ->
+  | Error error ->
+      let message = Config.show_error error in
       Alcotest.(check bool) "has parser location" true
         (string_contains_substring ".indago/config.toml:" message)
 
@@ -828,12 +1380,14 @@ let test_config_rejects_unknown_and_wrong_type () =
     (String.concat "\n" [ "[files]"; "max_file_size_bytes = \"large\""; "" ]);
   (match Config.load ~vault_root:unknown with
   | Ok _ -> Alcotest.fail "expected unknown config key to fail"
-  | Error message ->
+  | Error error ->
+      let message = Config.show_error error in
       Alcotest.(check bool) "unknown key" true
         (string_contains_substring "unknown config key: surprise" message));
   match Config.load ~vault_root:wrong with
   | Ok _ -> Alcotest.fail "expected wrong config type to fail"
-	  | Error message ->
+	  | Error error ->
+	      let message = Config.show_error error in
 	      Alcotest.(check bool) "wrong type" true
 	        (string_contains_substring
 	           "config key files.max_file_size_bytes must be an integer" message)
@@ -849,13 +1403,14 @@ let test_config_embedding_provider () =
   write_file (Filename.concat invalid ".indago/config.toml")
     "[embedding]\nprovider = \"local\"\n";
   (match Config.load ~vault_root:valid with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail (Config.show_error error)
   | Ok config ->
       Alcotest.(check string) "provider" "openrouter"
         config.embedding_provider);
   match Config.load ~vault_root:invalid with
   | Ok _ -> Alcotest.fail "unsupported provider unexpectedly accepted"
-  | Error message ->
+  | Error error ->
+      let message = Config.show_error error in
       Alcotest.(check bool) "provider rejected" true
         (string_contains_substring
            "embedding.provider must be \"openrouter\"" message)
@@ -867,7 +1422,7 @@ let test_config_search_backlinks_cap () =
   write_file (Filename.concat vault ".indago/config.toml")
     (String.concat "\n" [ "[search]"; "backlinks_cap = 2"; "" ]);
   match Config.load ~vault_root:vault with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail (Config.show_error error)
   | Ok config ->
       Alcotest.(check int) "backlinks cap" 2 config.search_backlinks_cap
 
@@ -902,10 +1457,10 @@ let test_vault_discovery_and_repo_root_config () =
   write_file (Filename.concat repo ".indago/config.toml") "vault_root = \"notes\"\n";
   (match Vault.discover_root ~cwd:repo with
   | Ok found -> Alcotest.(check string) "repo root marker" vault found
-  | Error message -> Alcotest.fail message);
+  | Error error -> Alcotest.fail (Vault.show_error error));
   match Vault.discover_root ~cwd:nested with
   | Ok found -> Alcotest.(check string) "nested marker" vault found
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail (Vault.show_error error)
 
 let test_vault_walker_scope () =
   let root = temp_dir "walk" in
@@ -919,13 +1474,27 @@ let test_vault_walker_scope () =
   write_file (Filename.concat vault_root "node_modules/pkg/file.md") "skip";
   write_file (Filename.concat vault_root "large.md") "12345";
   write_file (Filename.concat vault_root "bad.md") (String.make 1 (Char.chr 0xFF));
+  write_file (Filename.concat vault_root "overlong.md")
+    (String.init 2 (function 0 -> Char.chr 0xC0 | _ -> Char.chr 0xAF));
+  write_file (Filename.concat vault_root "surrogate.md")
+    (String.init 3 (function
+      | 0 -> Char.chr 0xED
+      | 1 -> Char.chr 0xA0
+      | _ -> Char.chr 0x80));
+  write_file (Filename.concat vault_root "max.md")
+    (String.init 4 (function
+      | 0 -> Char.chr 0xF4
+      | 1 -> Char.chr 0x8F
+      | 2 -> Char.chr 0xBF
+      | _ -> Char.chr 0xBF));
   write_file (Filename.concat vault_root ".indago/config.toml")
-    (String.concat "\n" [ "[files]"; "max_file_size_bytes = 3"; "" ]);
+    (String.concat "\n" [ "[files]"; "max_file_size_bytes = 4"; "" ]);
   match Vault.resolve (Explicit vault_root) with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok vault ->
       let names = Vault.walk_files vault |> List.map Filename.basename in
-      Alcotest.(check (list string)) "scoped markdown files" [ "a.md"; "b.markdown" ] names
+      Alcotest.(check (list string)) "scoped markdown files"
+        [ "a.md"; "b.markdown"; "max.md" ] names
 
 let local_time year month day hour minute second =
   let tm =
@@ -943,9 +1512,31 @@ let local_time year month day hour minute second =
   in
   fst (Unix.mktime tm)
 
+let run_note_effect effect =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+  match Eta.Runtime.run rt effect with
+  | Eta.Exit.Ok value -> Ok value
+  | Eta.Exit.Error error ->
+      Error (Format.asprintf "%a" (Eta.Cause.pp Note.pp_error) error)
+
 let test_note_slug () =
   Alcotest.(check string) "slug" "hello-ai-agents-2026"
     (Note.slug "Hello, AI Agents! 2026")
+
+let test_slug_policies () =
+  Alcotest.(check string) "filename fallback" "note" (Private.Slug.filename "!!!");
+  Alcotest.(check string) "empty heading slug" "" (Private.Slug.heading "!!!");
+  Alcotest.(check string) "heading words" "hello-ai"
+    (Private.Slug.heading "Hello AI");
+  Alcotest.(check string) "Unicode heading slug" "zażółć-gęślą"
+    (Private.Slug.heading "Zażółć gęślą")
+
+let test_embedding_payload_truncates_on_utf8_boundary () =
+  Alcotest.(check string) "partial UTF-8 codepoint removed" "a"
+    (Private.Indexer_embedding_queue.truncate_payload ~max_bytes:2
+       ~section_id:"note#1" "aé")
 
 let test_note_create_default_and_collision () =
   let root = temp_dir "note-default" in
@@ -954,14 +1545,15 @@ let test_note_create_default_and_collision () =
   write_file (Filename.concat vault_root ".indago/config.toml")
     (String.concat "\n" [ "[note]"; "default_folder = \"zettelkasten\""; "" ]);
   match Vault.resolve (Explicit vault_root) with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok vault -> (
       let now = local_time 2026 5 27 12 34 0 in
       match
-        Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000" ~vault
-          ~title:"My Title" ~template:None ~edit:false ()
+        run_note_effect
+          (Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000"
+             ~vault ~title:"My Title" ~template:None ~edit:false ())
       with
-      | Error message -> Alcotest.fail message
+      | Error error -> Alcotest.fail error
       | Ok first -> (
           Alcotest.(check string) "first basename" "202605271234-my-title.md"
             (Filename.basename first);
@@ -972,10 +1564,12 @@ let test_note_create_default_and_collision () =
                  "---\nid: 202605271234\ncreated: 2026-05-27T12:34:00\naliases: [\"My Title\"]\n---\n# My Title\n"
                contents);
           match
-            Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000"
-              ~vault ~title:"My Title" ~template:None ~edit:false ()
+            run_note_effect
+              (Note.create ~now
+                 ~uuid:"00000000-0000-4000-8000-000000000000" ~vault
+                 ~title:"My Title" ~template:None ~edit:false ())
           with
-          | Error message -> Alcotest.fail message
+          | Error error -> Alcotest.fail error
           | Ok second ->
               Alcotest.(check string) "collision basename"
                 "202605271234-my-title-2.md" (Filename.basename second)))
@@ -987,15 +1581,17 @@ let test_note_default_folder_rejects_traversal () =
   write_file (Filename.concat vault_root ".indago/config.toml")
     (String.concat "\n" [ "[note]"; "default_folder = \"../outside\""; "" ]);
   match Vault.resolve (Explicit vault_root) with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok vault -> (
       let now = local_time 2026 5 27 12 34 0 in
       match
-        Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000"
-          ~vault ~title:"Outside" ~template:None ~edit:false ()
+        run_note_effect
+          (Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000"
+             ~vault ~title:"Outside" ~template:None ~edit:false ())
       with
       | Ok _ -> Alcotest.fail "traversing note.default_folder unexpectedly accepted"
-      | Error message ->
+      | Error error ->
+          let message = error in
           Alcotest.(check bool) "relative error" true
             (string_contains_substring
                "note.default_folder must be relative to the vault root" message))
@@ -1007,14 +1603,16 @@ let test_note_template_substitution () =
   write_file (Filename.concat vault_root ".indago/templates/zettel.md")
     "Body {{title}} {{date:%Y-%m-%d}} {{time:%H:%M}} {{uuid}}\n";
   match Vault.resolve (Explicit vault_root) with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok vault -> (
       let now = local_time 2026 5 27 12 34 0 in
       match
-        Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111" ~vault
-          ~title:"Templated Note" ~template:(Some "zettel") ~edit:false ()
+        run_note_effect
+          (Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111"
+             ~vault ~title:"Templated Note" ~template:(Some "zettel")
+             ~edit:false ())
       with
-      | Error message -> Alcotest.fail message
+      | Error error -> Alcotest.fail error
       | Ok path ->
           let contents = In_channel.with_open_bin path In_channel.input_all in
           Alcotest.(check bool) "template body" true
@@ -1029,7 +1627,7 @@ let note_vault name =
   write_file (Filename.concat vault_root ".indago/config.toml")
     (String.concat "\n" [ "[note]"; "default_folder = \"zettelkasten\""; "" ]);
   match Vault.resolve (Explicit vault_root) with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok vault -> vault
 
 let read_file path = In_channel.with_open_bin path In_channel.input_all
@@ -1042,13 +1640,15 @@ let test_note_create_frontmatter_flags () =
     |> List.map (fun flag ->
            match Note.parse_frontmatter_flag flag with
            | Ok field -> field
-           | Error message -> Alcotest.fail message)
+           | Error error -> Alcotest.fail (Note.show_error error))
   in
   match
-    Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111" ~vault
-      ~title:"Fix Parser" ~frontmatter:fields ~template:None ~edit:false ()
+    run_note_effect
+      (Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111"
+         ~vault ~title:"Fix Parser" ~frontmatter:fields ~template:None
+         ~edit:false ())
   with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail error
   | Ok path ->
       let contents = read_file path in
       Alcotest.(check bool) "type" true
@@ -1068,14 +1668,15 @@ let test_note_create_json_body () =
       Note.parse_new_json
         "{\"title\":\"Fix Parser\",\"frontmatter\":{\"type\":\"task\",\"priority\":1},\"body\":\"## Description\\nBody\\n\"}"
     with
-    | Error message -> Alcotest.fail message
+    | Error error -> Alcotest.fail (Note.show_error error)
     | Ok value -> value
   in
   match
-    Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111" ~vault
-      ~title ~frontmatter:fields ?body ~template:None ~edit:false ()
+    run_note_effect
+      (Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111"
+         ~vault ~title ~frontmatter:fields ?body ~template:None ~edit:false ())
   with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail error
   | Ok path ->
       let contents = read_file path in
       Alcotest.(check bool) "body replaced" true
@@ -1087,25 +1688,27 @@ let test_note_update_and_show () =
   let vault = note_vault "note-update-show" in
   let now = local_time 2026 5 27 12 34 0 in
   match
-    Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111" ~vault
-      ~title:"Fix Parser" ~frontmatter:[ ("status", String "open") ]
-      ~body:"Body bytes\n" ~template:None ~edit:false ()
+    run_note_effect
+      (Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111"
+         ~vault ~title:"Fix Parser"
+         ~frontmatter:[ ("status", String "open") ] ~body:"Body bytes\n"
+         ~template:None ~edit:false ())
   with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail error
   | Ok path -> (
       match
         Note.update ~vault ~ref:"202605271234-fix-parser"
           ~frontmatter:[ ("status", String "in_progress"); ("priority", Number "1") ]
           ~body:None
       with
-      | Error message -> Alcotest.fail message
+      | Error error -> Alcotest.fail (Note.show_error error)
       | Ok updated ->
           Alcotest.(check string) "resolved path" path updated;
           let contents = read_file path in
           Alcotest.(check bool) "body preserved" true
             (String.ends_with ~suffix:"Body bytes\n" contents);
           match Note.show ~vault ~ref:path with
-          | Error message -> Alcotest.fail message
+          | Error error -> Alcotest.fail (Note.show_error error)
           | Ok record ->
               Alcotest.(check string) "show path" path record.path;
               Alcotest.(check string) "show body" "Body bytes\n" record.body;
@@ -1123,11 +1726,11 @@ let test_note_update_json_body_and_no_frontmatter () =
       Note.parse_update_json
         "{\"frontmatter\":{\"status\":\"done\"},\"body\":\"New body\\n\"}"
     with
-    | Error message -> Alcotest.fail message
+    | Error error -> Alcotest.fail (Note.show_error error)
     | Ok value -> value
   in
   match Note.update ~vault ~ref:"plain" ~frontmatter ~body with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail (Note.show_error error)
   | Ok updated ->
       Alcotest.(check string) "updated path" path updated;
       Alcotest.(check string) "updated contents"
@@ -1144,7 +1747,7 @@ let test_note_update_preserves_unrelated_frontmatter_lines () =
       ~frontmatter:[ ("status", Note.Bare "in_progress") ]
       ~body:None
   with
-  | Error message -> Alcotest.fail message
+  | Error error -> Alcotest.fail (Note.show_error error)
   | Ok _ ->
       Alcotest.(check string) "preserved contents"
         "---\nid: raw\ncustom: [one, two]\nstatus: in_progress\n---\nBody\n"
@@ -1160,12 +1763,14 @@ let test_note_resolve_ambiguous_and_missing_mode () =
   write_file (Filename.concat right "same.md") "B\n";
   (match Note.resolve_ref ~vault ~ref:"same" with
   | Ok _ -> Alcotest.fail "expected ambiguous ref"
-  | Error message ->
+  | Error error ->
+      let message = Note.show_error error in
       Alcotest.(check bool) "ambiguous" true
         (string_contains_substring "ambiguous" message));
   match Note.parse_update_json "{}" with
   | Ok _ -> Alcotest.fail "expected missing update input"
-  | Error message ->
+  | Error error ->
+      let message = Note.show_error error in
       Alcotest.(check bool) "missing input" true
         (string_contains_substring "requires" message)
 
@@ -1178,14 +1783,28 @@ let () =
             test_frontmatter_and_heading;
           Alcotest.test_case "blocks and obsidian inlines" `Quick
             test_blocks_and_obsidian_inlines;
+          Alcotest.test_case "footnote definition continuation" `Quick
+            test_footnote_definition_continuation;
           Alcotest.test_case "obsidian embeds and block ids" `Quick
             test_obsidian_embed_and_block_ids;
+          Alcotest.test_case "wikilink alias inline AST and block id" `Quick
+            test_wikilink_alias_inline_ast_and_block_id;
           Alcotest.test_case "trailing block ids inside inline containers" `Quick
             test_trailing_block_ids_inside_inline_containers;
           Alcotest.test_case "setext and ordered lists" `Quick
             test_setext_and_ordered_lists;
+          Alcotest.test_case "setext non-paragraph false positives" `Quick
+            test_setext_does_not_steal_non_paragraph_blocks;
+          Alcotest.test_case "pipe tables unsupported as paragraph" `Quick
+            test_pipe_tables_are_plain_paragraphs;
           Alcotest.test_case "nested lists and indented code" `Quick
             test_nested_lists_and_indented_code;
+          Alcotest.test_case "list item continuation paragraph" `Quick
+            test_list_item_continuation_paragraph;
+          Alcotest.test_case "list item continuation blocks" `Quick
+            test_list_item_continuation_blocks;
+          Alcotest.test_case "loose list item continuation block" `Quick
+            test_loose_list_item_continuation_block;
           Alcotest.test_case "frontmatter errors" `Quick test_frontmatter_errors;
           Alcotest.test_case "frontmatter error position" `Quick
             test_frontmatter_error_position;
@@ -1195,15 +1814,29 @@ let () =
             test_frontmatter_multiline_list;
           Alcotest.test_case "frontmatter nested object" `Quick
             test_frontmatter_nested_object;
+          Alcotest.test_case "frontmatter list objects and escapes" `Quick
+            test_frontmatter_list_objects_and_escapes;
           Alcotest.test_case "frontmatter ISO date" `Quick
             test_frontmatter_iso_date;
+          Alcotest.test_case "frontmatter rejects malformed number" `Quick
+            test_frontmatter_rejects_malformed_number;
           Alcotest.test_case "commonmark extra inlines" `Quick
             test_commonmark_extra_inlines;
           Alcotest.test_case "nested emphasis and strong" `Quick
             test_nested_emphasis_and_strong;
+          Alcotest.test_case "inline delimiters skip opaque constructs" `Quick
+            test_inline_delimiters_skip_opaque_constructs;
+          Alcotest.test_case "trailing block id ignores trailing spaces" `Quick
+            test_trailing_block_id_ignores_trailing_spaces;
+          Alcotest.test_case "math span delimiter rules" `Quick
+            test_math_span_delimiter_rules;
+          Alcotest.test_case "first-line thematic break" `Quick
+            test_first_line_thematic_break_not_frontmatter_error;
           Alcotest.test_case "reference links" `Quick test_reference_links;
           Alcotest.test_case "html block termination" `Quick
             test_html_block_termination;
+          Alcotest.test_case "autolink and inline HTML at line start" `Quick
+            test_autolink_and_inline_html_at_line_start;
           Alcotest.test_case "code precedence and opaque extensions" `Quick
             test_code_precedence_and_opaque_extensions;
           Alcotest.test_case "fenced code precedes setext" `Quick
@@ -1212,10 +1845,22 @@ let () =
             test_variable_length_fenced_code;
           Alcotest.test_case "code span runs and link delimiters" `Quick
             test_code_span_backtick_runs_and_link_delimiters;
+          Alcotest.test_case "code span emit backtick roundtrip" `Quick
+            test_code_span_emit_backtick_roundtrip;
           Alcotest.test_case "ATX headings and unclosed positions" `Quick
             test_atx_heading_normalization_and_unclosed_positions;
+          Alcotest.test_case "fenced code rejects invalid closer" `Quick
+            test_fenced_code_rejects_invalid_closer;
+          Alcotest.test_case "nested block positions use original source" `Quick
+            test_nested_block_positions_use_original_source;
+          Alcotest.test_case "indented blockquote and code emit newline" `Quick
+            test_indented_blockquote_and_code_emit_newline;
+          Alcotest.test_case "bracketed Dataview field" `Quick
+            test_bracketed_dataview_field;
           Alcotest.test_case "frontmatter flow commas and block scalars" `Quick
             test_frontmatter_flow_commas_and_block_scalars;
+          Alcotest.test_case "frontmatter rejects malformed flow and keys" `Quick
+            test_frontmatter_rejects_malformed_flow_and_keys;
           Alcotest.test_case "fixture roundtrip" `Quick test_fixture_roundtrip;
           Alcotest.test_case "fixture positions are bounded" `Quick
             test_fixture_positions_are_bounded;
@@ -1232,6 +1877,20 @@ let () =
       ( "json view",
         [
           Alcotest.test_case "document shape" `Quick test_json_view_document;
+          Alcotest.test_case "indexer frontmatter preserves raw" `Quick
+            test_indexer_frontmatter_json_preserves_raw;
+          Alcotest.test_case "indexer section heading ids are unique" `Quick
+            test_indexer_sections_unique_heading_ids;
+          Alcotest.test_case "indexer preserves whitespace-only synthetic section"
+            `Quick test_indexer_sections_preserve_whitespace_only_text;
+          Alcotest.test_case "indexer resolves Unicode case-insensitively"
+            `Quick test_indexer_resolves_unicode_case_insensitively;
+          Alcotest.test_case "embedding truncates on UTF-8 boundary" `Quick
+            test_embedding_payload_truncates_on_utf8_boundary;
+        ] );
+      ( "health",
+        [
+          Alcotest.test_case "check json" `Quick test_health_check_json;
         ] );
       ( "vault",
         [
@@ -1253,6 +1912,7 @@ let () =
       ( "note",
         [
           Alcotest.test_case "slug" `Quick test_note_slug;
+          Alcotest.test_case "slug policies" `Quick test_slug_policies;
           Alcotest.test_case "create default and collision" `Quick
             test_note_create_default_and_collision;
           Alcotest.test_case "default folder rejects traversal" `Quick

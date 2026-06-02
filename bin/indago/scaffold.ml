@@ -112,7 +112,7 @@ let with_conn_close conn f =
 
 let resolve_open_vault vault_path global_vault =
   match Vault.resolve (vault_selection vault_path global_vault) with
-  | Error message -> Error (`Error message)
+  | Error error -> Error (`Error (Vault.show_error error))
   | Ok vault -> (
       match open_vault_conn vault with
       | Error _ as error -> error
@@ -124,7 +124,8 @@ let with_conn_close conn f =
 let with_vault vault_path global_vault f =
   try
     match Vault.resolve (vault_selection vault_path global_vault) with
-    | Error message ->
+    | Error error ->
+        let message = Vault.show_error error in
         Output.Stderr.error message;
         Output.Exit.code Internal_error
     | Ok vault -> (
@@ -199,7 +200,7 @@ let with_embedded_conn vault_path global_vault query f =
 let run_embedding_phase conn vault key =
   let api_key = Eta_ai.api_key key in
   run_effect_with_http Indexer.pp_error (fun client ->
-      Indexer.embed_pending conn (embedding_provider client vault api_key) ())
+      Indexer.embed_pending conn ~vault_root:vault.Vault.root (embedding_provider client vault api_key) ())
 
 let validate_search_args query top =
   if String.trim query = "" then Error "search query must not be empty"
@@ -239,7 +240,7 @@ let parse_frontmatter_flags flags =
     | [] -> Ok (List.rev acc)
     | flag :: rest -> (
         match Note.parse_frontmatter_flag flag with
-        | Error _ as error -> error
+        | Error error -> Error (Note.show_error error)
         | Ok field -> loop (field :: acc) rest)
   in
   loop [] flags

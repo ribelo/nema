@@ -1,5 +1,18 @@
 val slug : string -> string
 
+type error =
+  | Invalid_value of string
+  | Json_error of string
+  | Io_error of string
+  | Parse_error of Parse_error.t
+  | Vault_marker_missing of string
+  | Note_ref_not_found of string
+  | Ambiguous_note_ref of string
+  | Editor_failed of int
+
+val pp_error : Format.formatter -> error -> unit
+val show_error : error -> string
+
 type frontmatter_value =
   | Null
   | Bool of bool
@@ -15,9 +28,9 @@ type show = {
   body : string;
 }
 
-val parse_frontmatter_flag : string -> (string * frontmatter_value, string) result
-val parse_new_json : string -> (string * (string * frontmatter_value) list * string option, string) result
-val parse_update_json : string -> ((string * frontmatter_value) list * string option, string) result
+val parse_frontmatter_flag : string -> (string * frontmatter_value, error) result
+val parse_new_json : string -> (string * (string * frontmatter_value) list * string option, error) result
+val parse_update_json : string -> ((string * frontmatter_value) list * string option, error) result
 
 val create :
   ?now:float ->
@@ -30,20 +43,20 @@ val create :
   template:string option ->
   edit:bool ->
   unit ->
-  (string, string) result
+  (string, error) Eta.Effect.t
 
-val resolve_ref : vault:Vault.t -> ref:string -> (string, string) result
+val resolve_ref : vault:Vault.t -> ref:string -> (string, error) result
 
 val update :
   vault:Vault.t ->
   ref:string ->
   frontmatter:(string * frontmatter_value) list ->
   body:string option ->
-  (string, string) result
+  (string, error) result
 
 val to_json : frontmatter_value -> Output.Json.t
 val to_db_value : frontmatter_value -> Db.Value.t
 val record_to_json : show -> Output.Json.t
 val record_to_pretty : show -> string
 
-val show : vault:Vault.t -> ref:string -> (show, string) result
+val show : vault:Vault.t -> ref:string -> (show, error) result

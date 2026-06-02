@@ -66,6 +66,17 @@ let string_query conn cypher =
   | [ value ] -> value
   | _ -> Alcotest.fail ("unexpected string: " ^ cypher)
 
+let int_query conn cypher =
+  Db.Connection.query conn
+    (Db.Query.raw ~cypher ~decode:Db.Decode.(int "count") ())
+  |> eta_ok cypher
+  |> function
+  | [ value ] -> value
+  | _ -> Alcotest.fail ("unexpected count: " ^ cypher)
+
+let exec_ok conn cypher =
+  Db.Connection.exec conn cypher |> eta_ok cypher
+
 let test_embed_pending_stub_provider () =
   if require_ladybug_available () then
     let vault =
@@ -96,7 +107,7 @@ let test_embed_pending_stub_provider () =
               (List.map (fun _ -> [ 0.1; 0.2; 0.3; 0.4 ]) payloads));
       }
     in
-    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
+    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
     Alcotest.(check int) "sections scanned" 1 summary.sections_scanned;
     Alcotest.(check int) "sections embedded" 1 summary.sections_embedded;
     Alcotest.(check int) "provider calls" 1 !calls;
@@ -110,14 +121,33 @@ let test_embed_pending_stub_provider () =
     Alcotest.(check string) "config hash stored" (config_with_dimensions 4).hash
       (string_query conn
          "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_config_hash AS value");
-    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
+    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
     Alcotest.(check int) "sections skipped" 1 summary.sections_skipped;
     Alcotest.(check int) "provider not recalled" 1 !calls;
     write_file note_path "# Heading\nChanged body\n";
     run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
-    let summary = run_index_effect (Indexer.embed_pending conn provider ()) in
+    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
     Alcotest.(check int) "changed section embedded" 1 summary.sections_embedded;
     Alcotest.(check int) "provider recalled after text change" 2 !calls;
+    Alcotest.(check int64) "embedding cache rows" 2L
+      (int_query conn
+         "MATCH (c:EmbeddingCache) RETURN count(c) AS count");
+    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+    exec_ok conn "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')";
+    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
+    Alcotest.(check int) "cache hit section embedded" 1 summary.sections_embedded;
+    Alcotest.(check int) "provider not recalled for cache hit" 2 !calls;
+    (match
+       Search.vector conn ~embedding_config:(config_with_dimensions 4)
+         ~query_vec:[| 0.1; 0.2; 0.3; 0.4 |] ~top_k:1
+     with
+    | Ok [ ("note#1", _) ] -> ()
+    | Ok rows ->
+        Alcotest.failf "unexpected vector rows: %s"
+          (String.concat ", " (List.map fst rows))
+    | Error error ->
+        Alcotest.failf "cache-only embedding did not rebuild vector index: %a"
+          Search.pp_error error);
     close_conn conn
 
 let () =

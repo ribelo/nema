@@ -23,6 +23,35 @@ let pair_query conn operation cypher params =
        ())
   |> db operation
 
+let concat_pair_queries conn params queries =
+  let rec loop acc = function
+    | [] -> Ok (List.rev acc)
+    | (operation, cypher) :: rest ->
+        Result.bind (pair_query conn operation cypher params) (fun rows ->
+            loop (List.rev_append rows acc) rest)
+  in
+  loop [] queries
+
+let unique_pairs pairs =
+  List.sort_uniq
+    (fun (left_id, left_kind) (right_id, right_kind) ->
+      match String.compare left_id right_id with
+      | 0 -> String.compare left_kind right_kind
+      | cmp -> cmp)
+    pairs
+
+let concat_id_queries conn queries =
+  let rec loop acc = function
+    | [] -> Ok (List.rev acc)
+    | (operation, cypher) :: rest ->
+        Db.Connection.query conn
+          (Db.Query.raw ~cypher ~decode:Db.Decode.(string "id") ())
+        |> db operation
+        |> fun result ->
+        Result.bind result (fun ids -> loop (List.rev_append ids acc) rest)
+  in
+  loop [] queries
+
 let links conn ~note_id =
   let params = [ Db.Param.string "note_id" note_id ] in
   let queries =
@@ -37,14 +66,7 @@ let links conn ~note_id =
         "MATCH (:Note {id: $note_id})-[:LinksToBlock]->(target:Block) RETURN target.note_id AS id, 'links_to_block' AS edge_kind" );
     ]
   in
-  List.fold_left
-    (fun result (operation, cypher) ->
-      match result with
-      | Error _ as error -> error
-      | Ok rows ->
-          pair_query conn operation cypher params
-          |> Result.map (fun next -> rows @ next))
-    (Ok []) queries
+  concat_pair_queries conn params queries |> Result.map unique_pairs
 
 let backlinks conn ~note_id =
   let params = [ Db.Param.string "note_id" note_id ] in
@@ -60,14 +82,7 @@ let backlinks conn ~note_id =
         "MATCH (source:Note)-[:LinksToBlock]->(:Block {note_id: $note_id}) RETURN source.id AS id, 'links_to_block' AS edge_kind" );
     ]
   in
-  List.fold_left
-    (fun result (operation, cypher) ->
-      match result with
-      | Error _ as error -> error
-      | Ok rows ->
-          pair_query conn operation cypher params
-          |> Result.map (fun next -> rows @ next))
-    (Ok []) queries
+  concat_pair_queries conn params queries |> Result.map unique_pairs
 
 let tagged conn ~tag =
   let cypher =
@@ -82,7 +97,8 @@ let tagged conn ~tag =
 
 let note_ids conn =
   Db.Connection.query conn
-    (Db.Query.raw ~cypher:"MATCH (n:Note) RETURN n.id AS id"
+    (Db.Query.raw
+       ~cypher:"MATCH (n:Note) WHERE n.state = 'indexed' RETURN n.id AS id"
        ~decode:Db.Decode.(string "id") ())
   |> db "read Note ids"
 
@@ -99,16 +115,7 @@ let edge_note_ids conn =
       ("read incoming LinksToBlock note ids", "MATCH (:Note)-[:LinksToBlock]->(b:Block) RETURN b.note_id AS id");
     ]
   in
-  List.fold_left
-    (fun result (operation, cypher) ->
-      match result with
-      | Error _ as error -> error
-      | Ok ids ->
-          Db.Connection.query conn
-            (Db.Query.raw ~cypher ~decode:Db.Decode.(string "id") ())
-          |> db operation
-          |> Result.map (fun next -> ids @ next))
-    (Ok []) queries
+  concat_id_queries conn queries
 
 let orphans conn () =
   match (note_ids conn, edge_note_ids conn) with
@@ -148,17 +155,17 @@ let neighborhood conn ~note_id ~depth =
                    Hashtbl.add seen id ();
                    true))
         in
-        let acc = acc @ List.map (fun id -> (id, distance)) fresh in
+        let acc = List.rev_append (List.rev_map (fun id -> (id, distance)) fresh) acc in
         if distance = depth then Ok acc
         else
           List.fold_left
             (fun result id ->
               match result with
               | Error _ as error -> error
-              | Ok next -> neighbors conn id |> Result.map (fun ids -> next @ ids))
+              | Ok next -> neighbors conn id |> Result.map (fun ids -> List.rev_append ids next))
             (Ok []) fresh
           |> (function
           | Error _ as error -> error
           | Ok next -> loop (distance + 1) next acc)
     in
-    loop 0 [ note_id ] [] |> Result.map unique_sorted
+    loop 0 [ note_id ] [] |> Result.map (fun rows -> unique_sorted (List.rev rows))

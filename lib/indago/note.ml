@@ -32,24 +32,30 @@ let format_time tm fmt =
   in
   loop 0
 
-let slug title =
-  let buffer = Buffer.create (String.length title) in
-  let add_dash () =
-    if Buffer.length buffer > 0 then
-      let last = Buffer.nth buffer (Buffer.length buffer - 1) in
-      if last <> '-' then Buffer.add_char buffer '-'
-  in
-  String.iter
-    (function
-      | 'A' .. 'Z' as ch -> Buffer.add_char buffer (Char.lowercase_ascii ch)
-      | 'a' .. 'z' | '0' .. '9' as ch -> Buffer.add_char buffer ch
-      | _ -> add_dash ())
-    title;
-  let text = Buffer.contents buffer in
-  let len = String.length text in
-  if len = 0 then "note"
-  else if text.[len - 1] = '-' then String.sub text 0 (len - 1)
-  else text
+let slug = Slug.filename
+
+type error =
+  | Invalid_value of string
+  | Json_error of string
+  | Io_error of string
+  | Parse_error of Parse_error.t
+  | Vault_marker_missing of string
+  | Note_ref_not_found of string
+  | Ambiguous_note_ref of string
+  | Editor_failed of int
+
+let pp_error ppf = function
+  | Invalid_value message | Json_error message | Io_error message ->
+      Format.pp_print_string ppf message
+  | Parse_error error -> Parse_error.pp ppf error
+  | Vault_marker_missing path ->
+      Format.fprintf ppf "vault marker not found: %s" path
+  | Note_ref_not_found ref -> Format.fprintf ppf "note ref not found: %s" ref
+  | Ambiguous_note_ref ref -> Format.fprintf ppf "note ref is ambiguous: %s" ref
+  | Editor_failed status ->
+      Format.fprintf ppf "editor exited with status %d" status
+
+let show_error error = Format.asprintf "%a" pp_error error
 
 let yaml_string text =
   let buffer = Buffer.create (String.length text + 2) in
@@ -139,9 +145,6 @@ let safe_bare_yaml text =
             | _ -> false)
           text)
 
-let yaml_string_or_bare text =
-  if safe_bare_yaml text then text else yaml_string text
-
 let record_to_json (record : show) =
   Output.Json.Object
     [
@@ -183,12 +186,12 @@ let rec yaml_at indent = function
     when List.for_all
            (function Null | Bool _ | Number _ | Bare _ | String _ -> true | _ -> false)
            values ->
+      let scalar_yaml = function
+        | Null | Bool _ | Number _ | Bare _ | String _ as value -> yaml_at 0 value
+        | List _ | Object _ -> invalid_arg "scalar_yaml"
+      in
       "["
-      ^ (values
-        |> List.map (function
-             | Null | Bool _ | Number _ | Bare _ | String _ as value -> yaml_at 0 value
-             | _ -> assert false)
-        |> String.concat ", ")
+      ^ (values |> List.map scalar_yaml |> String.concat ", ")
       ^ "]"
   | List values ->
       let pad = String.make indent ' ' in
@@ -252,15 +255,15 @@ let bare_safe_existing fields =
 
 let parse_frontmatter_flag text =
   match String.index_opt text '=' with
-  | None -> Error "frontmatter must have KEY=VALUE shape"
-  | Some 0 -> Error "frontmatter key must not be empty"
+  | None -> Error (Invalid_value "frontmatter must have KEY=VALUE shape")
+  | Some 0 -> Error (Invalid_value "frontmatter key must not be empty")
   | Some index ->
       let key = String.sub text 0 index |> String.trim in
       let value =
         String.sub text (index + 1) (String.length text - index - 1)
         |> String.trim
       in
-      if key = "" then Error "frontmatter key must not be empty"
+      if key = "" then Error (Invalid_value "frontmatter key must not be empty")
       else
         let value =
           if String.length value >= 4 && String.starts_with ~prefix:"[[" value
@@ -288,7 +291,7 @@ let parse_frontmatter_flag text =
 
 let parse_new_json text =
   match Output.Json.parse text with
-  | Error _ as error -> error
+  | Error message -> Error (Json_error message)
   | Ok (Output.Json.Object fields) -> (
       let find_string key =
         match List.assoc_opt key fields with
@@ -298,69 +301,84 @@ let parse_new_json text =
       in
       match find_string "title" with
       | None ->
-          if List.mem_assoc "title" fields then Error "title must be a string"
-          else Error "title is required"
+          if List.mem_assoc "title" fields then Error (Invalid_value "title must be a string")
+          else Error (Invalid_value "title is required")
       | Some title -> (
           let frontmatter =
             match List.assoc_opt "frontmatter" fields with
             | None -> Ok []
             | Some (Output.Json.Object fs) ->
                 Ok (List.map (fun (k, v) -> (k, of_json v)) fs)
-            | Some _ -> Error "frontmatter must be a JSON object"
+            | Some _ -> Error (Invalid_value "frontmatter must be a JSON object")
           in
           let body =
             match List.assoc_opt "body" fields with
             | None -> Ok None
             | Some (Output.Json.String b) -> Ok (Some b)
-            | Some _ -> Error "body must be a string"
+            | Some _ -> Error (Invalid_value "body must be a string")
           in
           match (frontmatter, body) with
           | Ok frontmatter, Ok body -> Ok (title, frontmatter, body)
           | Error _ as error, _ | _, (Error _ as error) -> error))
-  | Ok _ -> Error "JSON input must be an object"
+  | Ok _ -> Error (Invalid_value "JSON input must be an object")
 
 let parse_update_json text =
   match Output.Json.parse text with
-  | Error _ as error -> error
+  | Error message -> Error (Json_error message)
   | Ok (Output.Json.Object fields) ->
-      if List.mem_assoc "title" fields then Error "title is not accepted by note update"
+      if List.mem_assoc "title" fields then
+        Error (Invalid_value "title is not accepted by note update")
       else begin
         let frontmatter =
           match List.assoc_opt "frontmatter" fields with
           | None -> Ok []
           | Some (Output.Json.Object fs) ->
               Ok (List.map (fun (k, v) -> (k, of_json v)) fs)
-          | Some _ -> Error "frontmatter must be a JSON object"
+          | Some _ -> Error (Invalid_value "frontmatter must be a JSON object")
         in
         let body =
           match List.assoc_opt "body" fields with
           | None -> Ok None
           | Some (Output.Json.String b) -> Ok (Some b)
-          | Some _ -> Error "body must be a string"
+          | Some _ -> Error (Invalid_value "body must be a string")
         in
         match (frontmatter, body) with
-        | Ok [], Ok None -> Error "note update requires frontmatter or body"
+        | Ok [], Ok None -> Error (Invalid_value "note update requires frontmatter or body")
         | Ok frontmatter, Ok body -> Ok (frontmatter, body)
         | Error _ as error, _ | _, (Error _ as error) -> error
       end
-  | Ok _ -> Error "JSON input must be an object"
+  | Ok _ -> Error (Invalid_value "JSON input must be an object")
 
-let () = Random.self_init ()
+let random_uuid_bytes () =
+  let path = "/dev/urandom" in
+  try
+    let fd = Unix.openfile path [ Unix.O_RDONLY ] 0 in
+    let channel = Unix.in_channel_of_descr fd in
+    let bytes = Bytes.create 16 in
+    (try
+       really_input channel bytes 0 16;
+       close_in channel;
+       Ok bytes
+     with exn ->
+       close_in_noerr channel;
+       Error (Io_error (Printexc.to_string exn)))
+  with Unix.Unix_error (_, _, message) -> Error (Io_error message)
 
 let uuid4 () =
   let hex = "0123456789abcdef" in
-  let nibble () = hex.[Random.int 16] in
-  let buffer = Buffer.create 36 in
-  for index = 0 to 35 do
-    match index with
-    | 8 | 13 | 18 | 23 -> Buffer.add_char buffer '-'
-    | 14 -> Buffer.add_char buffer '4'
-    | 19 ->
-        let value = 8 + Random.int 4 in
-        Buffer.add_char buffer hex.[value]
-    | _ -> Buffer.add_char buffer (nibble ())
-  done;
-  Buffer.contents buffer
+  random_uuid_bytes ()
+  |> Result.map (fun bytes ->
+         Bytes.set bytes 6 (Char.chr ((Char.code (Bytes.get bytes 6) land 0x0f) lor 0x40));
+         Bytes.set bytes 8 (Char.chr ((Char.code (Bytes.get bytes 8) land 0x3f) lor 0x80));
+         let buffer = Buffer.create 36 in
+         for index = 0 to 15 do
+           if index = 4 || index = 6 || index = 8 || index = 10 then
+             Buffer.add_char buffer '-';
+           let byte = Char.code (Bytes.get bytes index) in
+           Buffer.add_char buffer hex.[byte lsr 4];
+           Buffer.add_char buffer hex.[byte land 0x0f]
+         done;
+         Buffer.contents buffer)
 
 let replace_placeholders ~tm ~title ~uuid template =
   let rec loop index acc =
@@ -415,8 +433,8 @@ let read_template vault name =
   let path = if Sys.file_exists local then local else global in
   if Sys.file_exists path then
     try Ok (In_channel.with_open_bin path In_channel.input_all)
-    with Sys_error message -> Error message
-  else Error ("template not found: " ^ name)
+    with Sys_error message -> Error (Io_error message)
+  else Error (Invalid_value ("template not found: " ^ name))
 
 let note_dir vault =
   let folder = vault.Vault.config.note_folder in
@@ -429,15 +447,20 @@ let note_dir vault =
           && not (String.contains folder '\000' || has_parent_segment)
   then
     Ok (Filename.concat vault.root folder)
-  else Error "note.default_folder must be relative to the vault root"
+  else Error (Invalid_value "note.default_folder must be relative to the vault root")
 
-let available_path dir base =
+let open_available_path dir base =
   let rec loop suffix =
     let name =
       if suffix = 1 then base ^ ".md" else Printf.sprintf "%s-%d.md" base suffix
     in
     let path = Filename.concat dir name in
-    if Sys.file_exists path then loop (suffix + 1) else path
+    try
+      let fd = Unix.openfile path [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL ] 0o644 in
+      Ok (path, fd)
+    with
+    | Unix.Unix_error (Unix.EEXIST, _, _) -> loop (suffix + 1)
+    | Unix.Unix_error (_, _, message) -> Error (Io_error message)
   in
   loop 1
 
@@ -461,17 +484,21 @@ let render ~tm ~uuid ~title ?body ?(frontmatter = []) template =
   in
   render_frontmatter fields ^ Option.value body ~default:default_body
 
-let create ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~title ~template ~edit () =
-  if String.trim title = "" then Error "note title must not be empty"
+let create_sync ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~title ~template ~edit () =
+  if String.trim title = "" then Error (Invalid_value "note title must not be empty")
   else if not (marker_exists vault) then
-    Error ("vault marker not found: " ^ Vault.marker_dir vault.root)
+    Error (Vault_marker_missing (Vault.marker_dir vault.root))
   else
     let now = Option.value now ~default:(Unix.gettimeofday ()) in
     let tm = Unix.localtime now in
-    let uuid = Option.value uuid ~default:(uuid4 ()) in
-    match note_dir vault with
-    | Error _ as error -> error
-    | Ok dir -> (
+    let uuid =
+      match uuid with
+      | Some uuid -> Ok uuid
+      | None -> uuid4 ()
+    in
+    match (uuid, note_dir vault) with
+    | Error _ as error, _ | _, (Error _ as error) -> error
+    | Ok uuid, Ok dir -> (
         let template_result =
           match template with None -> Ok None | Some name -> read_template vault name |> Result.map Option.some
         in
@@ -480,9 +507,20 @@ let create ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~title ~template 
         | Ok template -> (
             try
               mkdir_p dir;
-              let path = available_path dir (timestamp tm ^ "-" ^ slug title) in
+              let path, fd =
+                match open_available_path dir (timestamp tm ^ "-" ^ slug title) with
+                | Ok value -> value
+                | Error error -> raise (Sys_error (show_error error))
+              in
               let contents = render ~tm ~uuid ~title ?body ~frontmatter template in
-              Out_channel.with_open_bin path (fun channel -> output_string channel contents);
+              let channel = Unix.out_channel_of_descr fd in
+              (try
+                 output_string channel contents;
+                 close_out channel
+               with exn ->
+                 close_out_noerr channel;
+                 (try Unix.unlink path with _ -> ());
+                 raise exn);
               if edit then
                 let editor =
                   match editor with
@@ -490,14 +528,20 @@ let create ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~title ~template 
                   | None -> Option.value (Sys.getenv_opt "EDITOR") ~default:"vi"
                 in
                 let status = Sys.command (editor ^ " " ^ Filename.quote path) in
-                if status <> 0 then Error (Printf.sprintf "editor exited with status %d" status)
+                if status <> 0 then Error (Editor_failed status)
                 else Ok path
               else Ok path
-            with Sys_error message -> Error message))
+            with Sys_error message -> Error (Io_error message)))
+
+let create ?now ?uuid ?editor ?frontmatter ?body ~vault ~title ~template ~edit () =
+  Eta.Effect.sync (fun () ->
+      create_sync ?now ?uuid ?editor ?frontmatter ?body ~vault ~title ~template
+        ~edit ())
+  |> Eta.Effect.bind Eta.Effect.from_result
 
 let read_file path =
   try Ok (In_channel.with_open_bin path In_channel.input_all)
-  with Sys_error message -> Error message
+  with Sys_error message -> Error (Io_error message)
 
 let write_file_atomic path contents =
   let tmp =
@@ -511,10 +555,10 @@ let write_file_atomic path contents =
   with
   | Sys_error message ->
       (try if Sys.file_exists tmp then Unix.unlink tmp with _ -> ());
-      Error message
+      Error (Io_error message)
   | Unix.Unix_error (_, _, message) ->
       (try if Sys.file_exists tmp then Unix.unlink tmp with _ -> ());
-      Error message
+      Error (Io_error message)
 
 let has_md_suffix path = Filename.check_suffix path ".md"
 
@@ -552,15 +596,15 @@ let resolve_ref ~vault ~ref =
       in
       match matches with
       | [ path ] -> Ok path
-      | [] -> Error ("note ref not found: " ^ ref)
-      | _ -> Error ("note ref is ambiguous: " ^ ref)
+      | [] -> Error (Note_ref_not_found ref)
+      | _ -> Error (Ambiguous_note_ref ref)
 
 let split_frontmatter source =
   let lines = String.split_on_char '\n' source in
   match lines with
   | first :: rest when String.trim first = "---" ->
       let rec loop raw = function
-        | [] -> Error "unterminated frontmatter"
+        | [] -> Error (Invalid_value "unterminated frontmatter")
         | line :: tail when String.trim line = "---" ->
             let raw_text = String.concat "\n" (List.rev raw) in
             let body = String.concat "\n" tail in
@@ -582,7 +626,7 @@ let show ~vault ~ref =
           | Ok (None, body) -> Ok { path; frontmatter = []; body }
           | Ok (Some raw, body) -> (
               match Frontmatter.parse ~source:raw ~start_offset:0 ~raw with
-              | Error error -> Error (Format.asprintf "%a" Parse_error.pp error)
+              | Error error -> Error (Parse_error error)
               | Ok frontmatter ->
                   let fields =
                     List.map
@@ -593,7 +637,8 @@ let show ~vault ~ref =
                   Ok { path; frontmatter = fields; body })))
 
 let update ~vault ~ref ~frontmatter ~body =
-  if frontmatter = [] && body = None then Error "note update requires frontmatter or body"
+  if frontmatter = [] && body = None then
+    Error (Invalid_value "note update requires frontmatter or body")
   else
     match resolve_ref ~vault ~ref with
     | Error _ as error -> error
@@ -610,7 +655,7 @@ let update ~vault ~ref ~frontmatter ~body =
                   | None -> Ok (render_frontmatter frontmatter)
                   | Some raw -> (
                       match Frontmatter.parse ~source:raw ~start_offset:0 ~raw with
-                      | Error error -> Error (Format.asprintf "%a" Parse_error.pp error)
+                      | Error error -> Error (Parse_error error)
                       | Ok parsed ->
                           let existing = bare_safe_existing parsed.Ast.fields in
                           let merged = merge_fields existing (bare_safe_updates frontmatter) in

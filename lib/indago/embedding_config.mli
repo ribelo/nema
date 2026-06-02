@@ -9,4 +9,5 @@ type t = {
 }
 
 val of_config : Config.t -> t
+val openrouter : model:string -> dimensions:int -> t
 val canonical : t -> string
