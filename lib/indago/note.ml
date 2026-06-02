@@ -614,6 +614,27 @@ let split_frontmatter source =
       loop [] rest
   | _ -> Ok (None, source)
 
+let with_notes_lock ~vault f =
+  let lock_path = Filename.concat (Vault.marker_dir vault.Vault.root) "notes-lock" in
+  try
+    let fd = Unix.openfile lock_path [ Unix.O_RDWR; Unix.O_CREAT ] 0o644 in
+    let close () = try Unix.close fd with _ -> () in
+    try
+      Unix.lockf fd Unix.F_LOCK 0;
+      let result = f () in
+      (try Unix.lockf fd Unix.F_ULOCK 0 with _ -> ());
+      close ();
+      result
+    with exn ->
+      (try Unix.lockf fd Unix.F_ULOCK 0 with _ -> ());
+      close ();
+      raise exn
+  with Unix.Unix_error (code, name, arg) ->
+    Error
+      (Io_error
+         (Printf.sprintf "notes lock failed for %s: %s(%s, %s)" lock_path
+            name (Unix.error_message code) arg))
+
 let show ~vault ~ref =
   match resolve_ref ~vault ~ref with
   | Error _ as error -> error
@@ -640,31 +661,32 @@ let update ~vault ~ref ~frontmatter ~body =
   if frontmatter = [] && body = None then
     Error (Invalid_value "note update requires frontmatter or body")
   else
-    match resolve_ref ~vault ~ref with
-    | Error _ as error -> error
-    | Ok path -> (
-        match read_file path with
+    with_notes_lock ~vault (fun () ->
+        match resolve_ref ~vault ~ref with
         | Error _ as error -> error
-        | Ok source -> (
-            match split_frontmatter source with
+        | Ok path -> (
+            match read_file path with
             | Error _ as error -> error
-            | Ok (raw, old_body) -> (
-                let body = Option.value body ~default:old_body in
-                let frontmatter_text =
-                  match raw with
-                  | None -> Ok (render_frontmatter frontmatter)
-                  | Some raw -> (
-                      match Frontmatter.parse ~source:raw ~start_offset:0 ~raw with
-                      | Error error -> Error (Parse_error error)
-                      | Ok parsed ->
-                          let existing = bare_safe_existing parsed.Ast.fields in
-                          let merged = merge_fields existing (bare_safe_updates frontmatter) in
-                          Ok (render_frontmatter merged))
-                in
-                match frontmatter_text with
+            | Ok source -> (
+                match split_frontmatter source with
                 | Error _ as error -> error
-                | Ok text ->
-                    let contents = text ^ body in
-                    match write_file_atomic path contents with
+                | Ok (raw, old_body) -> (
+                    let body = Option.value body ~default:old_body in
+                    let frontmatter_text =
+                      match raw with
+                      | None -> Ok (render_frontmatter frontmatter)
+                      | Some raw -> (
+                          match Frontmatter.parse ~source:raw ~start_offset:0 ~raw with
+                          | Error error -> Error (Parse_error error)
+                          | Ok parsed ->
+                              let existing = bare_safe_existing parsed.Ast.fields in
+                              let merged = merge_fields existing (bare_safe_updates frontmatter) in
+                              Ok (render_frontmatter merged))
+                    in
+                    match frontmatter_text with
                     | Error _ as error -> error
-                    | Ok () -> Ok path)))
+                    | Ok text ->
+                        let contents = text ^ body in
+                        match write_file_atomic path contents with
+                        | Error _ as error -> error
+                        | Ok () -> Ok path))))

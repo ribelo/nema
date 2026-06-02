@@ -71,6 +71,27 @@ parsing are integrated, not separately materialized.
 inv-p4dl — Parser scope is CommonMark inline + Obsidian core (wikilinks,
 frontmatter, tags, block IDs, callouts, embeds) + Dataview inline fields +
 Mermaid + math + footnotes + Excalidraw detection.
+inv-p4dm — Wikilink syntax is the Obsidian-core subset
+`[[target#heading|alias]]`, `[[target#^block|alias]]`, and embeds with the
+same body grammar. Literal `|`, `#`, or `]]` inside wikilink targets,
+fragments, or aliases are unsupported and must remain literal text rather
+than being interpreted through an escaping grammar.
+inv-p4dn — Pipe tables are unsupported in v1 and remain ordinary paragraph
+text. Indago does not infer a table AST or table-specific index records.
+inv-p4do — HTML blocks are a small raw-block subset: comments, processing
+instructions, declarations, and paired raw tags recognized by the parser.
+Indago does not claim full CommonMark HTML block coverage.
+inv-p4dp — Blockquotes require each quoted line to carry an explicit `>`
+marker. CommonMark lazy continuation and unquoted blank continuation are
+outside the v1 parser subset.
+inv-p4dr — Lists support explicit space-separated unordered markers, ordered
+markers, task markers, nested list items, indented code, and continuation
+blocks covered by parser fixtures. Full CommonMark tab expansion and every
+edge case of list interruption/continuation are outside the v1 parser subset.
+inv-p4dq — A trailing block ID may be extracted through simple inline
+formatting containers and wikilink/embed aliases. The inline container
+position remains the original syntactic source span, while the container's
+content after extraction omits the trailing `^id`.
 inv-p5em — Math, Mermaid, and Excalidraw contents are stored as opaque strings
 on their containing block; the parser does not interpret them.
 inv-p6fn — Frontmatter is a supported YAML subset that round-trips through
@@ -306,6 +327,10 @@ inv-s1bj — `indago search QUERY` returns BM25-ranked `Section` hits,
 `indago vsearch QUERY` returns vector-ranked `Section` hits, and
 `indago query QUERY` returns Reciprocal Rank Fusion of BM25 and vector
 retrieval. All hits are paired with their parent `Note`.
+inv-s1bk — BM25 query text is treated as conservative literal token search:
+control characters are rejected, whitespace separates terms, and each term
+is quoted before it is passed to LadybugDB FTS. Phrase, prefix, boolean, and
+field-specific FTS syntax are not user-facing query language in v1.
 inv-s2ck — Indago never makes LLM calls. Synthesis, summarization, and answer
 generation are the caller's responsibility; Indago returns retrieval results
 and graph data, nothing more.

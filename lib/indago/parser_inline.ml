@@ -104,21 +104,22 @@ let syntax_skip text index =
       | _ -> index + 1)
   | _ -> index + 1
 
-let find_delimiter text start delimiter =
-  let len = String.length text and delimiter_len = String.length delimiter in
-  let rec loop index =
-    if index + delimiter_len > len then None
-    else if starts_with_at text index delimiter then Some index
-    else loop (syntax_skip text index)
-  in
-  loop start
-
 let escaped_at text index =
   let rec count backslashes i =
     if i >= 0 && text.[i] = '\\' then count (backslashes + 1) (i - 1)
     else backslashes
   in
   count 0 (index - 1) mod 2 = 1
+
+let find_delimiter text start delimiter =
+  let len = String.length text and delimiter_len = String.length delimiter in
+  let rec loop index =
+    if index + delimiter_len > len then None
+    else if starts_with_at text index delimiter && not (escaped_at text index) then
+      Some index
+    else loop (syntax_skip text index)
+  in
+  loop start
 
 let valid_math_open text index =
   index + 1 < String.length text
@@ -154,6 +155,23 @@ let intraword_underscore text index width =
   let before = index > 0 && is_alnum text.[index - 1] in
   let after = index + width < String.length text && is_alnum text.[index + width] in
   before && after
+
+let is_space = function
+  | ' ' | '\t' | '\n' | '\r' -> true
+  | _ -> false
+
+let can_open_delimiter text index width =
+  index + width < String.length text && not (is_space text.[index + width])
+
+let can_close_delimiter text index =
+  index > 0 && not (is_space text.[index - 1])
+
+let is_escapable = function
+  | '!' | '"' | '#' | '$' | '%' | '&' | '\'' | '(' | ')' | '*' | '+' | ','
+  | '-' | '.' | '/' | ':' | ';' | '<' | '=' | '>' | '?' | '@' | '[' | '\\'
+  | ']' | '^' | '_' | '`' | '{' | '|' | '}' | '~' ->
+      true
+  | _ -> false
 
 let parse_wikilink_parts body =
   let target_part, alias = split_once body '|' in
@@ -243,6 +261,16 @@ let rec parse_inlines ?(references = []) ~base text =
     if index >= len then List.rev (emit_text text_start len acc)
     else
       match text.[index] with
+      | '\\' when index + 1 < len && text.[index + 1] = '\n' ->
+          let acc = emit_text text_start index acc in
+          let item = inline (pos (base + index) (base + index + 2)) Ast.Hard_break in
+          loop (index + 2) (index + 2) (item :: acc)
+      | '\\' when index + 1 < len && is_escapable text.[index + 1] ->
+          let acc = emit_text text_start index acc in
+          let item =
+            text_inline ~base:(base + index) (String.make 1 text.[index + 1])
+          in
+          loop (index + 2) (index + 2) (item :: acc)
       | '!' when index + 2 < len && starts_with_at text (index + 1) "[[" -> (
           (* Obsidian wikilinks are closed by the first literal ]]. Escaped
              closers inside aliases are not part of Indago's current syntax. *)
@@ -250,9 +278,13 @@ let rec parse_inlines ?(references = []) ~base text =
           | None -> loop (index + 1) text_start acc
           | Some close ->
               let body = String.sub text (index + 3) (close - index - 3) in
-              let acc = emit_text text_start index acc in
-              loop (close + 2) (close + 2)
-                (parse_wikilink_node ~bang:true ~base:(base + index) body :: acc))
+              let target, heading, block, alias_text = parse_wikilink_parts body in
+              if target = "" && heading = None && block = None && alias_text <> None then
+                loop (index + 1) text_start acc
+              else
+                let acc = emit_text text_start index acc in
+                loop (close + 2) (close + 2)
+                  (parse_wikilink_node ~bang:true ~base:(base + index) body :: acc))
       | '!' when index + 1 < len && text.[index + 1] = '[' -> (
           match find_closing_label text (index + 1) with
           | None -> loop (index + 1) text_start acc
@@ -279,9 +311,13 @@ let rec parse_inlines ?(references = []) ~base text =
           | None -> loop (index + 1) text_start acc
           | Some close ->
               let body = String.sub text (index + 2) (close - index - 2) in
-              let acc = emit_text text_start index acc in
-              loop (close + 2) (close + 2)
-                (parse_wikilink_node ~bang:false ~base:(base + index) body :: acc))
+              let target, heading, block, alias_text = parse_wikilink_parts body in
+              if target = "" && heading = None && block = None && alias_text <> None then
+                loop (index + 1) text_start acc
+              else
+                let acc = emit_text text_start index acc in
+                loop (close + 2) (close + 2)
+                  (parse_wikilink_node ~bang:false ~base:(base + index) body :: acc))
       | '[' when index + 2 < len && text.[index + 1] = '^' -> (
           match String.index_from_opt text (index + 2) ']' with
           | None -> loop (index + 1) text_start acc
@@ -393,10 +429,6 @@ let rec parse_inlines ?(references = []) ~base text =
               (if hard then Ast.Hard_break else Ast.Soft_break)
           in
           loop (index + 1) (index + 1) (item :: acc)
-      | '\\' when index + 1 < len && text.[index + 1] = '\n' ->
-          let acc = emit_text text_start index acc in
-          let item = inline (pos (base + index) (base + index + 2)) Ast.Hard_break in
-          loop (index + 2) (index + 2) (item :: acc)
       | '`' -> (
           match find_code_span_close text index with
           | None -> loop (index + 1) text_start acc
@@ -412,7 +444,8 @@ let rec parse_inlines ?(references = []) ~base text =
               in
               loop (close + width) (close + width) (item :: acc))
       | '*' when index + 2 < len && text.[index + 1] = '*' && text.[index + 2] = '*' -> (
-          emit_delimited index text_start acc ~width:3 ~delimiter:"***"
+          if not (can_open_delimiter text index 3) then loop (index + 1) text_start acc
+          else emit_delimited index text_start acc ~width:3 ~delimiter:"***"
             ~make:(fun ~inner ~inner_base ~close ->
               Strong
                 [
@@ -420,18 +453,22 @@ let rec parse_inlines ?(references = []) ~base text =
                     (Emphasis (parse_inlines ~references ~base:inner_base inner));
                 ]))
       | '*' when index + 1 < len && text.[index + 1] = '*' -> (
-          emit_delimited index text_start acc ~width:2 ~delimiter:"**"
+          if not (can_open_delimiter text index 2) then loop (index + 1) text_start acc
+          else emit_delimited index text_start acc ~width:2 ~delimiter:"**"
             ~make:(fun ~inner ~inner_base ~close:_ ->
               Strong (parse_inlines ~references ~base:inner_base inner)))
       | '*' -> (
-          emit_single_delimited index text_start acc ~delimiter:"*"
+          if not (can_open_delimiter text index 1) then loop (index + 1) text_start acc
+          else emit_single_delimited index text_start acc ~delimiter:"*"
             ~invalid_close:(fun close ->
               (close > 0 && text.[close - 1] = '*')
-              || (close + 1 < len && text.[close + 1] = '*'))
+              || (close + 1 < len && text.[close + 1] = '*')
+              || not (can_close_delimiter text close))
             ~make:(fun ~inner ~inner_base ->
               Emphasis (parse_inlines ~references ~base:inner_base inner)))
       | '_' when index + 2 < len && text.[index + 1] = '_' && text.[index + 2] = '_' -> (
-          if intraword_underscore text index 3 then loop (index + 1) text_start acc
+          if intraword_underscore text index 3 || not (can_open_delimiter text index 3)
+          then loop (index + 1) text_start acc
           else
             emit_delimited index text_start acc ~width:3 ~delimiter:"___"
               ~make:(fun ~inner ~inner_base ~close ->
@@ -441,19 +478,22 @@ let rec parse_inlines ?(references = []) ~base text =
                       (Emphasis (parse_inlines ~references ~base:inner_base inner));
                   ]))
       | '_' when index + 1 < len && text.[index + 1] = '_' -> (
-          if intraword_underscore text index 2 then loop (index + 1) text_start acc
+          if intraword_underscore text index 2 || not (can_open_delimiter text index 2)
+          then loop (index + 1) text_start acc
           else
             emit_delimited index text_start acc ~width:2 ~delimiter:"__"
               ~make:(fun ~inner ~inner_base ~close:_ ->
                 Strong (parse_inlines ~references ~base:inner_base inner)))
       | '_' -> (
-          if intraword_underscore text index 1 then loop (index + 1) text_start acc
+          if intraword_underscore text index 1 || not (can_open_delimiter text index 1)
+          then loop (index + 1) text_start acc
           else
             emit_single_delimited index text_start acc ~delimiter:"_"
               ~invalid_close:(fun close ->
                 (close > 0 && text.[close - 1] = '_')
                 || (close + 1 < len && text.[close + 1] = '_')
-                || intraword_underscore text close 1)
+                || intraword_underscore text close 1
+                || not (can_close_delimiter text close))
               ~make:(fun ~inner ~inner_base ->
                 Emphasis (parse_inlines ~references ~base:inner_base inner)))
       | '=' when index + 1 < len && text.[index + 1] = '=' -> (

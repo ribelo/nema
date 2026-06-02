@@ -42,6 +42,4 @@ type t = {
 }
 
 val persist : Db.Connection.t -> t -> (unit, error) result
-val create_planned_note_stubs :
-  Db.Connection.t -> Indexer_link_resolver.note_candidate list -> (unit, error) result
 val cleanup_deleted_files : Db.Connection.t -> string list -> (bool, error) result

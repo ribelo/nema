@@ -128,26 +128,41 @@ let check_embedding_config conn ~(embedding_config : Embedding_config.t) =
       else
         let query =
           Db.Query.raw
-            ~cypher:"MATCH (s:Section) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.embedding_config_hash"
-            ~decode:Db.Decode.(value "s.embedding_config_hash")
+            ~cypher:"MATCH (s:Section) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.embedding_config_hash, s.embedding"
+            ~decode:Db.Decode.(tuple2 (value "s.embedding_config_hash") (value "s.embedding"))
             ()
         in
         match
           Db.Connection.query conn query |> db "read Section embedding coverage"
         with
         | Error _ as error -> error
-        | Ok hashes
+        | Ok rows
           when List.for_all
                  (function
-                   | Db.Value.String hash ->
+                   | Db.Value.String _, Db.Value.Null -> false
+                   | Db.Value.String hash, _ ->
                        String.equal hash embedding_config.hash
                    | _ -> false)
-                 hashes ->
+                 rows ->
             Ok ()
         | Ok _ ->
             Error
               (Schema_error
-                 "section embeddings are missing or stale; run indago rebuild")
+                "section embeddings are missing or stale; run indago rebuild")
+
+let embedded_section_count conn ~(embedding_config : Embedding_config.t) =
+  let query =
+    Db.Query.raw
+      ~params:[ Db.Param.string "config_hash" embedding_config.hash ]
+      ~cypher:
+        "MATCH (s:Section) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') AND s.embedding_config_hash = $config_hash RETURN count(s) AS count"
+      ~decode:Db.Decode.(int "count")
+      ()
+  in
+  match Db.Connection.query conn query |> db "count embedded Sections" with
+  | Error _ as error -> error
+  | Ok [ count ] -> Ok (Int64.to_int count)
+  | Ok _ -> Error (Schema_error "unexpected embedded Section count result")
 
 let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
   if top_k <= 0 then Ok []
@@ -165,9 +180,13 @@ let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
           match check_embedding_config conn ~embedding_config with
           | Error _ as error -> error
           | Ok () -> (
-              match vector_literal query_vec with
+              match embedded_section_count conn ~embedding_config with
               | Error _ as error -> error
-              | Ok literal ->
+              | Ok 0 -> Ok []
+              | Ok _ -> (
+                  match vector_literal query_vec with
+                  | Error _ as error -> error
+                  | Ok literal ->
                   (* DuckDB's hnsw extension requires a literal vector argument in
                      CALL QUERY_VECTOR_INDEX; it does not support $param placeholders.
                      This is the one remaining string-concatenated Cypher in Indago.
@@ -200,7 +219,7 @@ let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
                              match Float.compare left right with
                              | 0 -> String.compare left_id right_id
                              | order -> order)
-                           rows))
+                           rows)))
 
 let rrf ~bm25 ~vector ~top_k ?(k = 60) () =
   if top_k <= 0 then []

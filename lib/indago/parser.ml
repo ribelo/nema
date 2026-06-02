@@ -84,9 +84,9 @@ let fence_marker text =
       in
       let stop = finish 0 in
       if stop >= 3 then
-        Some
-          ( String.sub text 0 stop,
-            String.sub text stop (String.length text - stop) |> String.trim )
+        let info = String.sub text stop (String.length text - stop) |> String.trim in
+        if ch = '`' && String.contains info '`' then None
+        else Some (String.sub text 0 stop, info)
       else None
     else None
   else None
@@ -663,6 +663,7 @@ and parse_paragraph ~references acc first rest =
            && (not (is_thematic next))
            && setext_marker next = None
            && fence_marker next.text = None
+           && reference_definition next = None
            && (not (String.starts_with ~prefix:">" (String.trim (line_text_without_newline next.text))))
            && list_marker next.text = None ->
         collect (next :: paragraph_lines) tail
@@ -687,7 +688,13 @@ let parse_frontmatter source source_lines =
   match source_lines with
   | first :: rest when line_text_without_newline first.text = "---" ->
       let rec find_close raw_lines = function
-        | [] -> Ok (None, 0, source_lines)
+        | [] ->
+            if raw_lines = [] then Ok (None, 0, source_lines)
+            else
+              Error
+                (Parse_error.make
+                   ~position:(pos first.start_offset first.end_offset)
+                   ~message:"frontmatter closing delimiter is missing")
         | line :: tail when line_text_without_newline line.text = "---" ->
             let raw = String.concat "" (List.map (fun line -> line.text) (List.rev raw_lines)) in
             let start_offset = first.end_offset in

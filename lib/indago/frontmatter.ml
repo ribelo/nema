@@ -80,6 +80,11 @@ let unquote text =
 
 let reject_yaml_feature ~start_offset raw text =
   let text = trim text in
+  let feature_token index =
+    (index = 0 || match text.[index - 1] with ' ' | '\t' -> true | _ -> false)
+    && index + 1 < String.length text
+    && (match text.[index + 1] with ' ' | '\t' -> false | _ -> true)
+  in
   let rec loop index quote =
     if index >= String.length text then Ok ()
     else
@@ -92,9 +97,12 @@ let reject_yaml_feature ~start_offset raw text =
           loop (index + 1) (Some text.[index])
       | None -> (
           match text.[index] with
-          | '&' -> error ~start_offset raw "frontmatter anchors are not supported"
-          | '*' -> error ~start_offset raw "frontmatter aliases are not supported"
-          | '!' -> error ~start_offset raw "frontmatter tags are not supported"
+          | '&' when feature_token index ->
+              error ~start_offset raw "frontmatter anchors are not supported"
+          | '*' when feature_token index ->
+              error ~start_offset raw "frontmatter aliases are not supported"
+          | '!' when feature_token index ->
+              error ~start_offset raw "frontmatter tags are not supported"
           | '|' | '>' when index = 0 ->
               error ~start_offset raw "frontmatter block scalars are not supported"
           | _ -> loop (index + 1) None)
@@ -203,16 +211,18 @@ and parse_flow_object ~start_offset raw text =
         | None -> error ~start_offset raw "frontmatter flow object field must contain ':'"
         | Some index -> (
             let key_text = String.sub field 0 index |> trim in
-            match reject_yaml_feature ~start_offset raw key_text with
-            | Error _ as error -> error
-            | Ok () ->
-            let key = unquote key_text in
-            let value_text =
-              String.sub field (index + 1) (String.length field - index - 1)
-            in
-            match parse_value ~start_offset raw value_text with
-            | Error _ as error -> error
-            | Ok value -> loop ((key, value) :: acc) rest))
+            if key_text = "" then error ~start_offset raw "frontmatter key must not be empty"
+            else
+              match reject_yaml_feature ~start_offset raw key_text with
+              | Error _ as error -> error
+              | Ok () ->
+                  let key = unquote key_text in
+                  let value_text =
+                    String.sub field (index + 1) (String.length field - index - 1)
+                  in
+                  match parse_value ~start_offset raw value_text with
+                  | Error _ as error -> error
+                  | Ok value -> loop ((key, value) :: acc) rest))
   in
   loop [] fields
 
@@ -243,6 +253,11 @@ let row_of_line ~line_start line =
 let error_row ~start_offset row message =
   error_at ~start_offset ~line_start:row.line_start ~line_length:row.line_length
     message
+
+let reject_yaml_feature_row ~start_offset row text =
+  match reject_yaml_feature ~start_offset "" text with
+  | Ok () -> Ok ()
+  | Error error -> error_row ~start_offset row (Parse_error.message error)
 
 let rows_of_raw raw =
   let rec loop offset acc =
@@ -283,10 +298,10 @@ let rec parse_object ~start_offset raw indent rows =
           in
           if key = "" then error_row ~start_offset row "frontmatter key must not be empty"
           else
-            match reject_yaml_feature ~start_offset raw key with
+            match reject_yaml_feature_row ~start_offset row key with
             | Error _ as error -> error
             | Ok () ->
-            match reject_yaml_feature ~start_offset raw value_text with
+            match reject_yaml_feature_row ~start_offset row value_text with
             | Error _ as error -> error
             | Ok () ->
                 let parse_nested rest =
@@ -322,7 +337,7 @@ and parse_list ~start_offset raw indent rows =
         String.sub row.content 1 (String.length row.content - 1) |> trim
       in
       let item_result =
-        match reject_yaml_feature ~start_offset raw item_text with
+        match reject_yaml_feature_row ~start_offset row item_text with
         | Error _ as error -> error
         | Ok () ->
             if item_text = "" then
@@ -335,15 +350,19 @@ and parse_list ~start_offset raw indent rows =
                     |> Result.map (fun (fields, rest) -> (Ast.Yaml_object fields, rest))
               | _ -> Ok (Ast.Yaml_null, rest)
             else
-              match String.index_opt item_text ':' with
-              | Some index when index > 0 ->
+              match find_top_level_colon item_text with
+              | Some index
+                when index > 0
+                     && (index + 1 = String.length item_text
+                        || item_text.[index + 1] = ' '
+                        || item_text.[index + 1] = '\t') ->
                   let key_text = String.sub item_text 0 index |> trim in
                   let key = unquote key_text in
                   let value_text =
                     String.sub item_text (index + 1) (String.length item_text - index - 1)
                     |> trim
                   in
-                  Result.bind (reject_yaml_feature ~start_offset raw key_text) (fun () ->
+                  Result.bind (reject_yaml_feature_row ~start_offset row key_text) (fun () ->
                   Result.bind (parse_value ~start_offset raw value_text) (fun value ->
                          match rest with
                          | next :: _ when next.indent > indent ->

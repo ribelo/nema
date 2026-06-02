@@ -161,15 +161,12 @@ let read_meta conn =
 let check_meta path ~(embedding_config : Embedding_config.t) rows =
   match rows with
   | [
-   ( (schema_version, stored_provider, stored_model),
-     (stored_dimensions, stored_document_input_type, stored_query_input_type),
-     (stored_payload_version, stored_hash) );
+   ( (schema_version, _stored_provider, _stored_model),
+     (stored_dimensions, _stored_document_input_type, _stored_query_input_type),
+     (_stored_payload_version, _stored_hash) );
   ] ->
       let expected_schema_version = Int64.of_int Schema.schema_version in
       let expected_dimensions = Int64.of_int embedding_config.dimensions in
-      let expected_payload_version =
-        Int64.of_int embedding_config.payload_version
-      in
       if schema_version <> expected_schema_version then
         Error
           (schema_mismatch path
@@ -180,45 +177,6 @@ let check_meta path ~(embedding_config : Embedding_config.t) rows =
           (schema_mismatch path
              (Printf.sprintf "stored embedding_dimensions %Ld, expected %Ld"
                 stored_dimensions expected_dimensions))
-      else if not (String.equal stored_provider embedding_config.provider) then
-        Error
-          (schema_mismatch path
-             (Printf.sprintf "stored embedding_provider %S, expected %S"
-                stored_provider embedding_config.provider))
-      else if not (String.equal stored_model embedding_config.model) then
-        Error
-          (schema_mismatch path
-             (Printf.sprintf "stored embedding_model %S, expected %S"
-                stored_model embedding_config.model))
-      else if
-        not
-          (String.equal stored_document_input_type
-             embedding_config.document_input_type)
-      then
-        Error
-          (schema_mismatch path
-             (Printf.sprintf
-                "stored embedding_document_input_type %S, expected %S"
-                stored_document_input_type
-                embedding_config.document_input_type))
-      else if
-        not
-          (String.equal stored_query_input_type
-             embedding_config.query_input_type)
-      then
-        Error
-          (schema_mismatch path
-             (Printf.sprintf "stored embedding_query_input_type %S, expected %S"
-                stored_query_input_type embedding_config.query_input_type))
-      else if stored_payload_version <> expected_payload_version then
-        Error
-          (schema_mismatch path
-             (Printf.sprintf "stored embedding_payload_version %Ld, expected %Ld"
-                stored_payload_version expected_payload_version))
-      else if not (String.equal stored_hash embedding_config.hash) then
-        Error
-          (schema_mismatch path
-             "stored embedding_config_hash differs from current embedding config")
       else Ok ()
   | [] -> Error (schema_mismatch path "missing Meta row")
   | _ -> Error (schema_mismatch path "multiple Meta rows")

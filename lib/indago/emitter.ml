@@ -3,7 +3,16 @@ let rec emit_inlines inlines =
 
 and emit_inline (inline : Ast.inline) =
   match inline.Ast.value with
-  | Text text -> text
+  | Text text ->
+      let buffer = Buffer.create (String.length text) in
+      String.iter
+        (function
+          | '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '<' | '>' | '^' as ch ->
+              Buffer.add_char buffer '\\';
+              Buffer.add_char buffer ch
+          | ch -> Buffer.add_char buffer ch)
+        text;
+      Buffer.contents buffer
   | Emphasis children -> "*" ^ emit_inlines children ^ "*"
   | Strong children -> "**" ^ emit_inlines children ^ "**"
   | Code_span contents ->
@@ -75,12 +84,6 @@ and emit_inline (inline : Ast.inline) =
   | Highlight children -> "==" ^ emit_inlines children ^ "=="
   | Footnote_ref label -> "[^" ^ label ^ "]"
 
-let emit_code_kind = function
-  | Ast.Mermaid -> Some "mermaid"
-  | Math -> Some "math"
-  | Excalidraw -> Some "excalidraw"
-  | Generic -> None
-
 let rec emit_block block =
   match block.Ast.value with
   | Heading { level; content } ->
@@ -88,11 +91,11 @@ let rec emit_block block =
       if content = [] then hashes ^ "\n" else hashes ^ " " ^ emit_inlines content ^ "\n"
   | Paragraph inlines -> emit_inlines inlines ^ "\n"
   | Thematic_break -> "---\n"
-  | Code_block { fence; info; contents; kind } ->
+  | Code_block { fence; info; contents; kind = _ } ->
       let info =
         match info with
         | Some info -> info
-        | None -> Option.value ~default:"" (emit_code_kind kind)
+        | None -> ""
       in
       let contents =
         if contents = "" || contents.[String.length contents - 1] = '\n' then contents
@@ -158,7 +161,12 @@ let rec emit_block block =
       in
       emit_items 0 items ^ "\n"
   | Footnote_def { label; content } ->
-      "[^" ^ label ^ "]: " ^ emit_inlines content ^ "\n"
+      (match String.split_on_char '\n' (emit_inlines content) with
+      | [] -> "[^" ^ label ^ "]:\n"
+      | first :: rest ->
+          "[^" ^ label ^ "]: " ^ first
+          ^ (rest |> List.map (fun line -> "\n    " ^ line) |> String.concat "")
+          ^ "\n")
 
 and quote_text text =
   let lines = lines_without_final_blank text in

@@ -16,7 +16,7 @@ type index_def = {
   create_call : string;
 }
 
-let schema_version = 4
+let schema_version = 5
 
 let node_tables ~embedding_dimensions =
   [
@@ -49,6 +49,7 @@ let node_tables ~embedding_dimensions =
           ("note_id", "STRING");
           ("level", "INT8");
           ("heading", "STRING");
+          ("heading_fold", "STRING");
           ("heading_id", "STRING");
           ("byte_start", "INT64");
           ("byte_end", "INT64");

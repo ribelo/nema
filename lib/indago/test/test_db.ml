@@ -237,13 +237,9 @@ let test_open_vault_rejects_dimension_mismatch () =
         close_conn conn;
         Alcotest.fail "dimension mismatch unexpectedly opened");
     match Db.open_vault ~path ~embedding_config:(config_with_model "other-model") with
-    | Error (Db.Schema_mismatch message) ->
-        Alcotest.(check bool) "message mentions model" true
-          (string_contains_substring "embedding_model" message)
-    | Error error -> Alcotest.failf "unexpected error: %a" Db.pp_error error
-    | Ok conn ->
-        close_conn conn;
-        Alcotest.fail "model mismatch unexpectedly opened"
+    | Ok conn -> close_conn conn
+    | Error error ->
+        Alcotest.failf "model mismatch should not block DB open: %a" Db.pp_error error
 
 let test_open_vault_rejects_schema_version_mismatch () =
   if require_ladybug_available () then
@@ -373,10 +369,15 @@ let test_index_file_structural_smoke () =
 	         "MATCH (:Note {id: 'note'})-[r:Tagged]->(:Tag {name: 'tag'}) RETURN count(r) AS count");
 	    let duplicate_path = Filename.concat vault "duplicate.md" in
 	    write_file duplicate_path "---\nid: note\n---\nDuplicate\n";
-	    Alcotest.(check bool) "duplicate frontmatter id fails loudly" true
-	      (run_index_exits_with_error
-	         (Indexer.index_file conn ~vault_root:vault ~path:duplicate_path));
-	    close_conn conn
+		    Alcotest.(check bool) "duplicate frontmatter id fails loudly" true
+		      (run_index_exits_with_error
+		         (Indexer.index_file conn ~vault_root:vault ~path:duplicate_path));
+		    let outside_path = Filename.concat (Filename.get_temp_dir_name ()) "outside.md" in
+		    write_file outside_path "Outside\n";
+		    Alcotest.(check bool) "outside vault path fails loudly" true
+		      (run_index_exits_with_error
+		         (Indexer.index_file conn ~vault_root:vault ~path:outside_path));
+		    close_conn conn
 
 let test_index_file_empty_and_frontmatter_only_sections () =
   if require_ladybug_available () then
@@ -432,7 +433,7 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	    write_file (Filename.concat vault "folder/note.md") "# Folder Note\nBody\n";
 	    write_file (Filename.concat vault "Case.md") "# Case Note\nBody\n";
 	    write_file source_path
-	      "# Source\nSelf block ^self\n\nSee [[target]] [[Heading]] [[Frontmatter Display Title]] [[target#Heading]] [[target#^tb]] [[#Source]] [[#^self]] [[list#^li]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[scoped/Path Alias]] [[scoped/Path Title]] [[../etc/passwd]] [[/tmp/outside]]\n";
+		      "# Source\nSelf block ^self\n\nSee [[target]] [[Heading]] [[Frontmatter Display Title]] [[target#Heading]] [[target#^tb]] [[#Source]] [[#^self]] [[list#^li]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[scoped/Path Alias]] [[scoped/Path Title]] [[../etc/passwd]] [[/tmp/outside]] [[C:\\\\outside]] [[\\\\\\\\server\\\\share]]\n";
 	    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
 	    List.iter
 	      (fun path -> run_index_effect (Indexer.index_file conn ~vault_root:vault ~path))
@@ -495,9 +496,22 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	    Alcotest.(check int64) "relative escape ghost rejected" 0L
 	      (int_query conn
 	         "MATCH (n:Note {id: '../etc/passwd'}) RETURN count(n) AS count");
-	    Alcotest.(check int64) "absolute ghost rejected" 0L
-	      (int_query conn "MATCH (n:Note {id: '/tmp/outside'}) RETURN count(n) AS count");
-	    close_conn conn
+		    Alcotest.(check int64) "absolute ghost rejected" 0L
+		      (int_query conn "MATCH (n:Note {id: '/tmp/outside'}) RETURN count(n) AS count");
+		    Alcotest.(check int64) "windows drive ghost rejected" 0L
+		      (int_query conn "MATCH (n:Note {id: 'C:\\\\outside'}) RETURN count(n) AS count");
+		    Alcotest.(check int64) "windows UNC ghost rejected" 0L
+		      (int_query conn "MATCH (n:Note {id: '\\\\\\\\server\\\\share'}) RETURN count(n) AS count");
+		    write_file target_path
+		      "---\nid: target-id\ntitle: Frontmatter Display Title\n---\n# Heading\nRetitled body ^tb\n";
+		    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:target_path);
+		    Alcotest.(check int64) "incoming section edge survives target reindex" 1L
+		      (int_query conn
+		         "MATCH (:Note {id: 'source'})-[r:LinksToSection]->(:Section {note_id: 'target-id', heading: 'Heading'}) RETURN count(r) AS count");
+		    Alcotest.(check int64) "incoming block edge survives target reindex" 1L
+		      (int_query conn
+		         "MATCH (:Note {id: 'source'})-[r:LinksToBlock]->(:Block {note_id: 'target-id', block_id: 'tb'}) RETURN count(r) AS count");
+		    close_conn conn
 
 let test_note_metadata_and_alias_resolution () =
   if require_ladybug_available () then

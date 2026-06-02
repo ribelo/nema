@@ -149,6 +149,7 @@ let create_sections conn ~note_id sections =
         ("note_id", Db.Value.String note_id);
         ("level", Db.Value.Int (Int64.of_int s.level));
         ("heading", Db.Value.String s.heading);
+        ("heading_fold", Db.Value.String (Unicode_string.lowercase s.heading));
         ("heading_id", Db.Value.String s.heading_id);
         ("byte_start", Db.Value.Int (Int64.of_int s.byte_start));
         ("byte_end", Db.Value.Int (Int64.of_int s.byte_end));
@@ -160,7 +161,7 @@ let create_sections conn ~note_id sections =
   exec "bulk create Section"
     ~params:[ Db.Param.rows "rows" rows ]
     conn
-    "UNWIND $rows AS r MERGE (s:Section {id: r.id}) SET s.note_id = r.note_id, s.level = r.level, s.heading = r.heading, s.heading_id = r.heading_id, s.byte_start = r.byte_start, s.byte_end = r.byte_end, s.content_hash = r.content_hash, s.text = r.text"
+    "UNWIND $rows AS r MERGE (s:Section {id: r.id}) SET s.note_id = r.note_id, s.level = r.level, s.heading = r.heading, s.heading_fold = r.heading_fold, s.heading_id = r.heading_id, s.byte_start = r.byte_start, s.byte_end = r.byte_end, s.content_hash = r.content_hash, s.text = r.text"
 
 let create_has_sections conn ~note_id sections =
   List.fold_left
@@ -312,15 +313,70 @@ let first_section_id conn ~target_note ~heading =
       ~params:
         [
           Db.Param.string "target_note" target_note;
-          Db.Param.string "heading" heading;
+          Db.Param.string "heading_fold" (Unicode_string.lowercase heading);
         ]
       ~cypher:
-        "MATCH (s:Section {note_id: $target_note}) WHERE lower(s.heading) = lower($heading) RETURN s.id ORDER BY s.byte_start LIMIT 1"
+        "MATCH (s:Section {note_id: $target_note, heading_fold: $heading_fold}) RETURN s.id ORDER BY s.byte_start LIMIT 1"
       ~decode:Db.Decode.(string "s.id")
       ()
   in
   Db.Connection.query conn query |> db "resolve Section target"
   |> Result.map (function [ id ] -> Some id | [] -> None | _ -> None)
+
+let incoming_section_links conn ~target_note =
+  let query =
+    Db.Query.raw
+      ~params:[ Db.Param.string "target_note" target_note ]
+      ~cypher:
+        "MATCH (source:Note)-[:LinksToSection]->(s:Section {note_id: $target_note}) RETURN source.id, s.heading ORDER BY source.id, s.byte_start"
+      ~decode:Db.Decode.(tuple2 (string "source.id") (string "s.heading"))
+      ()
+  in
+  Db.Connection.query conn query |> db "read incoming Section fragment links"
+
+let incoming_block_links conn ~target_note =
+  let query =
+    Db.Query.raw
+      ~params:[ Db.Param.string "target_note" target_note ]
+      ~cypher:
+        "MATCH (source:Note)-[:LinksToBlock]->(b:Block {note_id: $target_note}) RETURN source.id, b.block_id ORDER BY source.id, b.byte_start"
+      ~decode:Db.Decode.(tuple2 (string "source.id") (string "b.block_id"))
+      ()
+  in
+  Db.Connection.query conn query |> db "read incoming Block fragment links"
+
+let recreate_incoming_section_links conn ~target_note links =
+  List.fold_left
+    (fun result (source, heading) ->
+      Result.bind result (fun () ->
+          match first_section_id conn ~target_note ~heading with
+          | Error _ as error -> error
+          | Ok None -> Ok ()
+          | Ok (Some section_id) ->
+              exec "recreate incoming LinksToSection"
+                ~params:
+                  [
+                    Db.Param.string "source" source;
+                    Db.Param.string "section_id" section_id;
+                  ]
+                conn
+                "MATCH (n:Note {id: $source}), (s:Section {id: $section_id}) MERGE (n)-[:LinksToSection]->(s)"))
+    (Ok ()) links
+
+let recreate_incoming_block_links conn ~target_note links =
+  List.fold_left
+    (fun result (source, block_id) ->
+      Result.bind result (fun () ->
+          exec "recreate incoming LinksToBlock"
+            ~params:
+              [
+                Db.Param.string "source" source;
+                Db.Param.string "target_note" target_note;
+                Db.Param.string "block_id" block_id;
+              ]
+            conn
+            "MATCH (n:Note {id: $source}), (b:Block {note_id: $target_note, block_id: $block_id}) MERGE (n)-[:LinksToBlock]->(b)"))
+    (Ok ()) links
 
 let create_section_link conn ~note_id ~target_note link =
   match link.Ast.heading with
@@ -369,12 +425,6 @@ let create_ghost_notes conn targets =
       ~params:[ Db.Param.rows "rows" rows ]
       conn
       "UNWIND $rows AS r MERGE (n:Note {id: r.id}) SET n.title = r.id, n.relative_path = '', n.filename = '', n.content_hash = '', n.state = 'unresolved'"
-
-let create_planned_note_stubs conn candidates =
-  candidates
-  |> List.map (fun (candidate : Indexer_link_resolver.note_candidate) -> candidate.Indexer_link_resolver.id)
-  |> uniq
-  |> create_ghost_notes conn
 
 let create_links conn ~note_id ~label target_ids =
   List.fold_left
@@ -507,6 +557,8 @@ let persist conn input =
       let result =
         let ( let* ) = Result.bind in
         let note = input.note in
+        let* incoming_sections = incoming_section_links conn ~target_note:note.id in
+        let* incoming_blocks = incoming_block_links conn ~target_note:note.id in
         let* () =
           delete_indexed_notes_for_relative_except conn
             ~relative:note.relative_path ~note_id:note.id
@@ -523,6 +575,13 @@ let persist conn input =
         let* () = create_parent_sections conn input.sections in
         let* () = create_blocks conn ~note_id:note.id ~source:input.source input.block_ids in
         let* () = create_has_blocks conn ~note_id:note.id input.block_ids in
+        let* () =
+          recreate_incoming_section_links conn ~target_note:note.id
+            incoming_sections
+        in
+        let* () =
+          recreate_incoming_block_links conn ~target_note:note.id incoming_blocks
+        in
         let* () = create_tags conn ~note_id:note.id ~source:"inline" (uniq input.inline_tags) in
         let* () =
           create_tags conn ~note_id:note.id ~source:"frontmatter"

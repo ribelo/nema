@@ -106,6 +106,14 @@ let test_footnote_definition_continuation () =
       ()
   | _ -> Alcotest.fail "expected multiline footnote definition"
 
+let test_footnote_definition_continuation_roundtrip () =
+  let source = "[^n]: first\n    second [[Note]]\n\nAfter\n" in
+  let document = parse_ok source in
+  let emitted = Emitter.emit document in
+  let reparsed = parse_ok emitted in
+  Alcotest.(check bool) "footnote continuation roundtrip" true
+    (Ast.equal_document document reparsed)
+
 let test_obsidian_embed_and_block_ids () =
   let document = parse_ok "Paragraph ![[Image#^asset]] ^para\n- item ^li\n" in
   match document.blocks with
@@ -155,6 +163,12 @@ let test_wikilink_alias_inline_ast_and_block_id () =
       Alcotest.(check string) "roundtrip alias"
         "[[note|**alias**]] ^alias-id\n" (Emitter.emit document)
   | _ -> Alcotest.fail "expected wikilink alias as inline AST and trailing block id"
+
+let test_wikilink_empty_target_with_alias_is_literal () =
+  let document = parse_ok "[[|alias]]\n" in
+  match document.blocks with
+  | [ { Ast.value = Paragraph [ { value = Text "[[|alias]]"; _ } ]; _ } ] -> ()
+  | _ -> Alcotest.fail "expected malformed empty-target wikilink to stay literal"
 
 let test_trailing_block_ids_inside_inline_containers () =
   let document =
@@ -457,6 +471,35 @@ let test_frontmatter_list_objects_and_escapes () =
       ()
   | _ -> Alcotest.fail "expected YAML list object and unescaped string"
 
+let test_frontmatter_list_colon_scalars_and_plain_punctuation () =
+  let document =
+    parse_ok "---\nlinks:\n  - https://example.com/a\nplain: R&D wow! A*\n---\nbody\n"
+  in
+  match document.frontmatter with
+  | Some
+      {
+        Ast.fields =
+          [
+            ("links", Yaml_list [ Yaml_string "https://example.com/a" ]);
+            ("plain", Yaml_string "R&D wow! A*");
+          ];
+        _;
+      } ->
+      ()
+  | _ -> Alcotest.fail "expected colon URL and ordinary punctuation as scalars"
+
+let test_frontmatter_yaml_feature_error_uses_row_position () =
+  match Parser.parse "---\nok: 1\nbad: &anchor value\n---\nbody\n" with
+  | Ok _ -> Alcotest.fail "expected unsupported YAML feature error"
+  | Error error -> check_position "feature row" (Parse_error.position error) 10 28
+
+let test_frontmatter_flow_object_rejects_empty_key () =
+  match Parser.parse "---\nflow: { : value }\n---\nbody\n" with
+  | Ok _ -> Alcotest.fail "expected empty flow key error"
+  | Error error ->
+      Alcotest.(check string) "message" "frontmatter key must not be empty"
+        (Parse_error.message error)
+
 let test_frontmatter_iso_date () =
   let document = parse_ok "---\ndate: 2026-05-27\n---\nbody\n" in
   match document.frontmatter with
@@ -548,6 +591,42 @@ let test_nested_emphasis_and_strong () =
       ()
   | _ -> Alcotest.fail "expected nested emphasis/strong AST"
 
+let test_inline_escapes_and_delimiter_flanking () =
+  let document =
+    parse_ok "\\*literal\\* and \\[link\\] and \\#tag and foo__bar__ and * not emphasis *\n"
+  in
+  match document.blocks with
+  | [
+   {
+     Ast.value = Paragraph inlines;
+     _;
+   };
+  ] ->
+      let text =
+        inlines
+        |> List.map (fun (inline : Ast.inline) ->
+             match inline with
+             | { Ast.value = Text text; _ } -> text
+             | _ -> Alcotest.fail "expected only text inlines")
+        |> String.concat ""
+      in
+      Alcotest.(check string) "literal text"
+        "*literal* and [link] and #tag and foo__bar__ and * not emphasis *"
+        text;
+      let reparsed_text =
+        match (parse_ok (Emitter.emit document)).blocks with
+        | [ { Ast.value = Paragraph inlines; _ } ] ->
+            inlines
+            |> List.map (fun (inline : Ast.inline) ->
+                 match inline with
+                 | { Ast.value = Text text; _ } -> text
+                 | _ -> Alcotest.fail "expected reparsed text inline")
+            |> String.concat ""
+        | _ -> Alcotest.fail "expected reparsed paragraph"
+      in
+      Alcotest.(check string) "escaped text roundtrip" text reparsed_text
+  | _ -> Alcotest.fail "expected escapes and non-flanking delimiters as literal text"
+
 let test_inline_delimiters_skip_opaque_constructs () =
   let document =
     parse_ok "**a `**` b** foo_bar_baz ==x `==` y== $x ` $ ` y$\n"
@@ -591,23 +670,42 @@ let test_math_span_delimiter_rules () =
   match document.blocks with
   | [
    {
-     Ast.value =
-       Paragraph
-         [
-           { value = Text "Cost is $5 and \\$escaped\\$ but "; _ };
-           { value = Math_span "x + y"; _ };
-           { value = Text " works and $ no math $ and $$blockish$$ stays"; _ };
-         ];
+     Ast.value = Paragraph inlines;
      _;
    };
   ] ->
-      ()
+      let math_count =
+        List.fold_left
+          (fun count (inline : Ast.inline) ->
+            match inline.Ast.value with Math_span _ -> count + 1 | _ -> count)
+          0 inlines
+      in
+      let text =
+        inlines
+        |> List.map (fun (inline : Ast.inline) ->
+             match inline with
+             | { Ast.value = Text text; _ } -> text
+             | { value = Math_span math; _ } -> "$" ^ math ^ "$"
+             | _ -> Alcotest.fail "unexpected non-text inline")
+        |> String.concat ""
+      in
+      Alcotest.(check int) "math span count" 1 math_count;
+      Alcotest.(check string) "math literal text"
+        "Cost is $5 and $escaped$ but $x + y$ works and $ no math $ and $$blockish$$ stays"
+        text
   | _ -> Alcotest.fail "expected math spans to reject escaped and whitespace delimiters"
 
 let test_first_line_thematic_break_not_frontmatter_error () =
   match (parse_ok "---\n").blocks with
   | [ { Ast.value = Thematic_break; _ } ] -> ()
   | _ -> Alcotest.fail "expected first-line thematic break"
+
+let test_unterminated_yaml_frontmatter_errors () =
+  match Parser.parse "---\ntitle: Missing close\nbody\n" with
+  | Ok _ -> Alcotest.fail "expected unterminated frontmatter error"
+  | Error error ->
+      Alcotest.(check string) "message" "frontmatter closing delimiter is missing"
+        (Parse_error.message error)
 
 let test_reference_links () =
   let document =
@@ -645,6 +743,13 @@ let test_reference_links () =
   } ->
       ()
   | _ -> Alcotest.fail "expected reference links and definitions"
+
+let test_paragraph_stops_before_reference_definition () =
+  let document = parse_ok "Paragraph\n[label]: https://example.com\n" in
+  match document.blocks with
+  | [ { Ast.value = Paragraph [ { value = Text "Paragraph"; _ } ]; _ } ] ->
+      Alcotest.(check int) "reference count" 1 (List.length document.references)
+  | _ -> Alcotest.fail "expected reference definition outside paragraph"
 
 let test_html_block_termination () =
   let document = parse_ok "<div>\nraw\n</div>\n# After\n<!-- note -->\nText\n" in
@@ -713,6 +818,15 @@ let test_code_precedence_and_opaque_extensions () =
   ] ->
       ()
   | _ -> Alcotest.fail "expected code precedence and opaque extension blocks"
+
+let test_inferred_excalidraw_code_block_roundtrip () =
+  let fence = String.make 3 (Char.chr 96) in
+  let source = fence ^ "\ncontains excalidraw marker\n" ^ fence ^ "\n" in
+  let document = parse_ok source in
+  let emitted = Emitter.emit document in
+  let reparsed = parse_ok emitted in
+  Alcotest.(check bool) "inferred excalidraw roundtrip" true
+    (Ast.equal_document document reparsed)
 
 let test_fenced_code_precedes_setext () =
   let document = parse_ok "```vault/note.md\n---\n# not a heading\n" in
@@ -1701,9 +1815,12 @@ let test_note_update_and_show () =
           ~body:None
       with
       | Error error -> Alcotest.fail (Note.show_error error)
-      | Ok updated ->
-          Alcotest.(check string) "resolved path" path updated;
-          let contents = read_file path in
+	      | Ok updated ->
+	          Alcotest.(check string) "resolved path" path updated;
+	          Alcotest.(check bool) "notes lock created" true
+	            (Sys.file_exists
+	               (Filename.concat (Vault.marker_dir vault.Vault.root) "notes-lock"));
+	          let contents = read_file path in
           Alcotest.(check bool) "body preserved" true
             (String.ends_with ~suffix:"Body bytes\n" contents);
           match Note.show ~vault ~ref:path with
@@ -1784,10 +1901,14 @@ let () =
             test_blocks_and_obsidian_inlines;
           Alcotest.test_case "footnote definition continuation" `Quick
             test_footnote_definition_continuation;
+          Alcotest.test_case "footnote continuation roundtrip" `Quick
+            test_footnote_definition_continuation_roundtrip;
           Alcotest.test_case "obsidian embeds and block ids" `Quick
             test_obsidian_embed_and_block_ids;
           Alcotest.test_case "wikilink alias inline AST and block id" `Quick
             test_wikilink_alias_inline_ast_and_block_id;
+          Alcotest.test_case "wikilink empty target alias literal" `Quick
+            test_wikilink_empty_target_with_alias_is_literal;
           Alcotest.test_case "trailing block ids inside inline containers" `Quick
             test_trailing_block_ids_inside_inline_containers;
           Alcotest.test_case "setext and ordered lists" `Quick
@@ -1815,6 +1936,12 @@ let () =
             test_frontmatter_nested_object;
           Alcotest.test_case "frontmatter list objects and escapes" `Quick
             test_frontmatter_list_objects_and_escapes;
+          Alcotest.test_case "frontmatter colon scalars and punctuation" `Quick
+            test_frontmatter_list_colon_scalars_and_plain_punctuation;
+          Alcotest.test_case "frontmatter feature error row position" `Quick
+            test_frontmatter_yaml_feature_error_uses_row_position;
+          Alcotest.test_case "frontmatter flow object empty key" `Quick
+            test_frontmatter_flow_object_rejects_empty_key;
           Alcotest.test_case "frontmatter ISO date" `Quick
             test_frontmatter_iso_date;
           Alcotest.test_case "frontmatter rejects malformed number" `Quick
@@ -1823,6 +1950,8 @@ let () =
             test_commonmark_extra_inlines;
           Alcotest.test_case "nested emphasis and strong" `Quick
             test_nested_emphasis_and_strong;
+          Alcotest.test_case "inline escapes and delimiter flanking" `Quick
+            test_inline_escapes_and_delimiter_flanking;
           Alcotest.test_case "inline delimiters skip opaque constructs" `Quick
             test_inline_delimiters_skip_opaque_constructs;
           Alcotest.test_case "trailing block id ignores trailing spaces" `Quick
@@ -1831,13 +1960,19 @@ let () =
             test_math_span_delimiter_rules;
           Alcotest.test_case "first-line thematic break" `Quick
             test_first_line_thematic_break_not_frontmatter_error;
+          Alcotest.test_case "unterminated YAML frontmatter errors" `Quick
+            test_unterminated_yaml_frontmatter_errors;
           Alcotest.test_case "reference links" `Quick test_reference_links;
+          Alcotest.test_case "paragraph stops before reference definition" `Quick
+            test_paragraph_stops_before_reference_definition;
           Alcotest.test_case "html block termination" `Quick
             test_html_block_termination;
           Alcotest.test_case "autolink and inline HTML at line start" `Quick
             test_autolink_and_inline_html_at_line_start;
           Alcotest.test_case "code precedence and opaque extensions" `Quick
             test_code_precedence_and_opaque_extensions;
+          Alcotest.test_case "inferred excalidraw code block roundtrip" `Quick
+            test_inferred_excalidraw_code_block_roundtrip;
           Alcotest.test_case "fenced code precedes setext" `Quick
             test_fenced_code_precedes_setext;
           Alcotest.test_case "variable length fenced code" `Quick

@@ -77,6 +77,15 @@ let relative_path ~root path =
   then String.sub path (String.length prefix) (String.length path - String.length prefix)
   else Filename.basename path
 
+let path_under_root ~root path =
+  let root = trim_slashes root in
+  let path = trim_slashes path in
+  String.equal path root
+  ||
+  let prefix = root ^ "/" in
+  String.length path >= String.length prefix
+  && String.sub path 0 (String.length prefix) = prefix
+
 let drop_markdown_extension path =
   if Filename.check_suffix path ".markdown" then
     String.sub path 0 (String.length path - String.length ".markdown")
@@ -90,8 +99,18 @@ let contains_parent_segment path =
   |> String.split_on_char '/'
   |> List.exists (String.equal "..")
 
+let windows_absolute_target target =
+  let target = String.map (function '\\' -> '/' | char -> char) target in
+  String.starts_with ~prefix:"//" target
+  || (String.length target >= 3
+     && (match target.[0] with 'A' .. 'Z' | 'a' .. 'z' -> true | _ -> false)
+     && target.[1] = ':'
+     && target.[2] = '/')
+
 let unsafe_wikilink_target target =
-  (not (Filename.is_relative target)) || contains_parent_segment target
+  (not (Filename.is_relative target))
+  || contains_parent_segment target
+  || windows_absolute_target target
 
 let yaml_string key fields =
   List.find_map
@@ -450,6 +469,28 @@ let ignore_missing_index_drop index_name = function
       Ok ()
   | Error _ as error -> error
 
+let ladybug_missing_index_error cause =
+  let text = Format.asprintf "%a" Eta_ladybug.pp_error cause |> String.lowercase_ascii in
+  List.exists
+    (fun needle -> String_util.contains_substring ~needle text)
+    [ "does not exist"; "not found"; "no such"; "unknown index"; "connection_query: unknown" ]
+
+let rebuild_fts_index conn =
+  Db.Connection.transaction conn (fun conn ->
+      match
+        Db.Connection.exec conn
+          "CALL DROP_FTS_INDEX('Section', 'fts_section_text')"
+      with
+      | Error cause when ladybug_missing_index_error cause ->
+          Output.Stderr.warn
+            (Format.asprintf
+               "drop Section FTS index skipped because the index does not exist: %a"
+               Eta_ladybug.pp_error cause);
+          Db.Connection.exec conn Schema.fts_index.create_call
+      | Error _ as error -> error
+      | Ok () -> Db.Connection.exec conn Schema.fts_index.create_call)
+  |> db "rebuild Section FTS index"
+
 let index_file_sync conn ~candidates ~vault_root ~path =
   match Indexer_freshness.read_snapshot path |> Result.map_error freshness_error with
   | Error _ as error -> error
@@ -538,9 +579,16 @@ let index_file_sync conn ~candidates ~vault_root ~path =
 let index_file conn ~vault_root ~path =
   Eta.Effect.sync (fun () ->
       with_vault_lock_sync ~vault_root (fun () ->
-      match query_note_candidates conn with
-      | Error _ as error -> error
-      | Ok candidates -> index_file_sync conn ~candidates ~vault_root ~path))
+      if not (path_under_root ~root:vault_root path) then
+        Error
+          (File_error
+             (Printf.sprintf
+                "index_file path is outside vault root: vault_root=%s path=%s"
+                vault_root path))
+      else
+        match query_note_candidates conn with
+        | Error _ as error -> error
+        | Ok candidates -> index_file_sync conn ~candidates ~vault_root ~path))
   |> Eta.Effect.bind Eta.Effect.from_result
 
 let existing_file_state conn relative =
@@ -583,21 +631,6 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
           List.filter_map (note_candidate_of_file ~vault_root:vault.root) files
         in
         let existing_result = query_note_candidates conn in
-        let planned_stubs_result =
-          match existing_result with
-          | Error _ as error -> error
-          | Ok existing ->
-              let existing_ids = Hashtbl.create (List.length existing) in
-              List.iter
-                (fun (candidate : Indexer_link_resolver.note_candidate) ->
-                  Hashtbl.replace existing_ids candidate.Indexer_link_resolver.id ())
-                existing;
-              planned_candidates
-              |> List.filter (fun (candidate : Indexer_link_resolver.note_candidate) ->
-                     not (Hashtbl.mem existing_ids candidate.Indexer_link_resolver.id))
-              |> Indexer_note_writer.create_planned_note_stubs conn
-              |> Result.map_error writer_error
-        in
         let candidates_result =
           existing_result
           |> Result.map (fun existing -> merge_note_candidates existing planned_candidates)
@@ -653,25 +686,16 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                 (Ok ()) !indexed_files
               |> Result.map (fun () -> summary)
         in
-        (match planned_stubs_result with
-        | Error _ as error -> error
-        | Ok () -> Result.bind index_result reconcile_result)
+        Result.bind index_result reconcile_result
         |> Result.map (fun summary -> (summary, deleted_files))
   in
   match summary with
   | Error _ as error -> error
   | Ok (summary, false) when summary.files_indexed = 0 -> Ok summary
   | Ok (summary, _) -> (
-      match
-        exec "drop Section FTS index" conn
-          "CALL DROP_FTS_INDEX('Section', 'fts_section_text')"
-        |> ignore_missing_index_drop "Section FTS index"
-      with
-      | Error _ as error -> error
-      | Ok () -> (
-          match exec "create Section FTS index" conn Schema.fts_index.create_call with
-          | Ok () -> Ok summary
-          | Error _ as error -> error))
+      match rebuild_fts_index conn with
+      | Ok () -> Ok summary
+      | Error _ as error -> error)
 
 let index_vault conn ~vault ~force =
   Eta.Effect.sync (fun () ->
