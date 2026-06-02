@@ -25,7 +25,7 @@ module Cypher = Cypher
 
 module Private : sig
   module Slug = Slug
-  module Indexer_frontmatter = Indexer_frontmatter
   module Indexer_sections = Indexer_sections
+  module Indexer_link_resolver = Indexer_link_resolver
   module Indexer_embedding_queue = Indexer_embedding_queue
 end

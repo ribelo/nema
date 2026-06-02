@@ -893,7 +893,7 @@ let test_cypher_helpers () =
 let test_link_candidate_resolution () =
   let candidate id relative_path title aliases =
     {
-      Indexer.id;
+      Private.Indexer_link_resolver.id;
       relative_path;
       filename = Filename.basename relative_path;
       title;
@@ -909,10 +909,10 @@ let test_link_candidate_resolution () =
   in
   Alcotest.(check (option string)) "shortest unique suffix beats full path length"
     (Some "beta/deep/zettel")
-    (Indexer.resolve_note_candidate candidates "deep/zettel");
+    (Private.Indexer_link_resolver.resolve_candidate candidates "deep/zettel");
   Alcotest.(check (option string)) "alias resolution uses same candidate chooser"
     (Some "gamma/deep/zettel")
-    (Indexer.resolve_note_candidate candidates "Shared Alias")
+    (Private.Indexer_link_resolver.resolve_candidate candidates "Shared Alias")
 
 let test_graph_query_helpers () =
   if require_ladybug_available () then

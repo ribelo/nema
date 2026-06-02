@@ -1232,25 +1232,24 @@ let test_indexer_frontmatter_json_preserves_raw () =
       ]
   in
   let document = parse_ok source in
-  let json =
-    Private.Indexer_frontmatter.json_string document.frontmatter |> Output.Json.parse
-  in
-  match json with
-  | Error message -> Alcotest.fail message
-  | Ok (Object fields) ->
-      Alcotest.(check string) "raw frontmatter preserved"
-        "# preserved comment\ntitle: \"Quoted\"\ntags: [one, two]\n"
-        (match json_field "raw" fields with
-        | String raw -> raw
-        | _ -> Alcotest.fail "raw must be a string");
-      (match json_field "fields" fields with
-      | Object yaml_fields ->
-          Alcotest.(check string) "parsed title still available" "Quoted"
-            (match json_field "title" yaml_fields with
-            | String title -> title
-            | _ -> Alcotest.fail "title must be a string")
-      | _ -> Alcotest.fail "fields must be an object")
-  | Ok _ -> Alcotest.fail "frontmatter JSON must be an object"
+  match Json_view.of_document document with
+  | Object document_fields -> (
+      match json_field "frontmatter" document_fields with
+      | Object fields ->
+          Alcotest.(check string) "raw frontmatter preserved"
+            "# preserved comment\ntitle: \"Quoted\"\ntags: [one, two]\n"
+            (match json_field "raw" fields with
+            | String raw -> raw
+            | _ -> Alcotest.fail "raw must be a string");
+          (match json_field "fields" fields with
+          | Object yaml_fields ->
+              Alcotest.(check string) "parsed title still available" "Quoted"
+                (match json_field "title" yaml_fields with
+                | String title -> title
+                | _ -> Alcotest.fail "title must be a string")
+          | _ -> Alcotest.fail "fields must be an object")
+      | _ -> Alcotest.fail "frontmatter JSON must be an object")
+  | _ -> Alcotest.fail "document JSON must be an object"
 
 let test_indexer_sections_unique_heading_ids () =
   let source = "# Same\nIntro\n## Same\nChild\n# Same\nAgain\n# !!!\nOther\n# !!!\n" in
@@ -1280,7 +1279,7 @@ let test_indexer_resolves_unicode_case_insensitively () =
   let candidates =
     [
       {
-        Indexer.id = "unicode";
+        Private.Indexer_link_resolver.id = "unicode";
         relative_path = "Notes/Überblick.md";
         filename = "Überblick.md";
         title = "Straße";
@@ -1289,11 +1288,11 @@ let test_indexer_resolves_unicode_case_insensitively () =
     ]
   in
   Alcotest.(check (option string)) "filename" (Some "unicode")
-    (Indexer.resolve_note_candidate candidates "überblick");
+    (Private.Indexer_link_resolver.resolve_candidate candidates "überblick");
   Alcotest.(check (option string)) "alias" (Some "unicode")
-    (Indexer.resolve_note_candidate candidates "résumé");
+    (Private.Indexer_link_resolver.resolve_candidate candidates "résumé");
   Alcotest.(check (option string)) "title" (Some "unicode")
-    (Indexer.resolve_note_candidate candidates "straße")
+    (Private.Indexer_link_resolver.resolve_candidate candidates "straße")
 
 let test_health_check_json () =
   let check =

@@ -372,7 +372,7 @@ let create_ghost_notes conn targets =
 
 let create_planned_note_stubs conn candidates =
   candidates
-  |> List.map (fun (candidate : Indexer_link_resolver.note_candidate) -> candidate.id)
+  |> List.map (fun (candidate : Indexer_link_resolver.note_candidate) -> candidate.Indexer_link_resolver.id)
   |> uniq
   |> create_ghost_notes conn
 

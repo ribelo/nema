@@ -101,8 +101,6 @@ let yaml_string key fields =
       else None)
     fields
 
-let inline_text = Indexer_ast_collect.inline_text
-
 let substring source start stop = String.sub source start (max 0 (stop - start))
 
 let uniq strings =
@@ -115,7 +113,17 @@ let json_for_db value = Output.Json.to_string value
 
 let frontmatter_fields = function
   | None -> "{}"
-  | Some _ as frontmatter -> Indexer_frontmatter.json frontmatter |> json_for_db
+  | Some (frontmatter : Ast.frontmatter) ->
+      Output.Json.Object
+        [
+          ("raw", String frontmatter.raw);
+          ( "fields",
+            Object
+              (List.map
+                 (fun (key, value) -> (key, Json_view.yaml value))
+                 frontmatter.fields) );
+        ]
+      |> json_for_db
 
 let yaml_string_list key fields =
   List.find_map
@@ -154,19 +162,6 @@ let inline_field_values fields =
          Output.Json.Object
            [ ("key", Output.Json.String key); ("value", Output.Json.String value) ])
   |> fun fields -> json_for_db (List fields)
-
-type indexed_section = Indexer_sections.indexed_section = {
-  section_id : string;
-  level : int;
-  heading : string;
-  heading_id : string;
-  byte_start : int;
-  byte_end : int;
-  text : string;
-  parent_id : string option;
-}
-
-let build_sections = Indexer_sections.build
 
 let exec operation ?params conn statement =
   Db.Connection.exec ?params conn statement |> db operation
@@ -258,14 +253,6 @@ let release_vault_lock_sync fd =
 let freshness_error = function
   | Indexer_freshness.File_error message -> File_error message
 
-type note_candidate = Indexer_link_resolver.note_candidate = {
-  id : string;
-  relative_path : string;
-  filename : string;
-  title : string;
-  aliases : string list;
-}
-
 type note_metadata = {
   note_id : string;
   relative_path : string;
@@ -281,7 +268,7 @@ let first_h1_title blocks =
   List.find_map
     (fun (block : Ast.block) ->
       match block.value with
-      | Heading { level = 1; content } -> Some (inline_text content)
+      | Heading { level = 1; content } -> Some (Indexer_ast_collect.inline_text content)
       | _ -> None)
     blocks
 
@@ -352,7 +339,7 @@ let note_candidate_of_file ~vault_root path =
         in
         Some
           {
-            id = metadata.note_id;
+            Indexer_link_resolver.id = metadata.note_id;
             relative_path = metadata.relative_path;
             filename = metadata.filename;
             title = metadata.h1_title;
@@ -365,8 +352,8 @@ let note_candidate_of_file ~vault_root path =
 
 let merge_note_candidates existing planned =
   let table = Hashtbl.create (List.length existing + List.length planned) in
-  List.iter (fun candidate -> Hashtbl.replace table candidate.id candidate) existing;
-  List.iter (fun candidate -> Hashtbl.replace table candidate.id candidate) planned;
+  List.iter (fun candidate -> Hashtbl.replace table candidate.Indexer_link_resolver.id candidate) existing;
+  List.iter (fun candidate -> Hashtbl.replace table candidate.Indexer_link_resolver.id candidate) planned;
   Hashtbl.fold (fun _ candidate acc -> candidate :: acc) table []
 
 let string_list_value = function
@@ -414,16 +401,13 @@ let query_note_candidates conn =
         (List.map
            (fun (((id, relative_path, filename), _display_title, aliases)) ->
              {
-               id;
+               Indexer_link_resolver.id;
                relative_path;
                filename;
                title = Option.value (Hashtbl.find_opt h1_titles id) ~default:"";
                aliases = string_list_value aliases;
              })
            rows)
-
-let resolve_note_candidate candidates target =
-  Indexer_link_resolver.resolve_candidate candidates target
 
 let warn_unsafe_wikilink ~note_id target =
   Output.Stderr.warn
@@ -487,7 +471,7 @@ let index_file_sync conn ~candidates ~vault_root ~path =
           let collected = Indexer_ast_collect.blocks document.blocks in
           let inline_fields = inline_field_values collected.inline_fields in
           let sections =
-            build_sections ~body_start:document.body_start ~note_id ~source
+            Indexer_sections.build ~body_start:document.body_start ~note_id ~source
               document.blocks
           in
           let candidate_index = Indexer_link_resolver.build candidates in
@@ -515,7 +499,7 @@ let index_file_sync conn ~candidates ~vault_root ~path =
           in
           let candidate_table =
             let t = Hashtbl.create (List.length candidates) in
-            List.iter (fun (c : note_candidate) -> Hashtbl.add t c.id ()) candidates;
+            List.iter (fun (c : Indexer_link_resolver.note_candidate) -> Hashtbl.add t c.Indexer_link_resolver.id ()) candidates;
             t
           in
           let ghost_ids =
@@ -605,12 +589,12 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
           | Ok existing ->
               let existing_ids = Hashtbl.create (List.length existing) in
               List.iter
-                (fun (candidate : note_candidate) ->
-                  Hashtbl.replace existing_ids candidate.id ())
+                (fun (candidate : Indexer_link_resolver.note_candidate) ->
+                  Hashtbl.replace existing_ids candidate.Indexer_link_resolver.id ())
                 existing;
               planned_candidates
-              |> List.filter (fun (candidate : note_candidate) ->
-                     not (Hashtbl.mem existing_ids candidate.id))
+              |> List.filter (fun (candidate : Indexer_link_resolver.note_candidate) ->
+                     not (Hashtbl.mem existing_ids candidate.Indexer_link_resolver.id))
               |> Indexer_note_writer.create_planned_note_stubs conn
               |> Result.map_error writer_error
         in
@@ -695,21 +679,7 @@ let index_vault conn ~vault ~force =
           index_vault_sync conn ~vault ~force))
   |> Eta.Effect.bind Eta.Effect.from_result
 
-type section = Indexer_embedding_queue.section = {
-  section_id : string;
-  note_id : string;
-  note_title : string;
-  section_text : string;
-  section_payload : string;
-  content_hash : string;
-  level : int;
-  heading : string;
-  byte_start : int;
-  embedding_model_id : Db.Value.t;
-  embedding_config_hash : Db.Value.t;
-}
-
-let sections conn =
+let sections conn : (Indexer_embedding_queue.section list, error) result =
   let query =
     Db.Query.raw
       ~cypher:
@@ -732,7 +702,7 @@ let sections conn =
          |> List.map
               (fun ((section_id, note_id, section_text), ((content_hash, embedding_model_id, embedding_config_hash), level, heading), (byte_start, note_title)) ->
                 {
-                  section_id;
+                  Indexer_embedding_queue.section_id;
                   note_id;
                   note_title;
                   section_text;
@@ -746,7 +716,7 @@ let sections conn =
                 })
          |> Indexer_embedding_queue.attach_payloads)
 
-let update_embedding conn provider section vector =
+let update_embedding conn provider (section : Indexer_embedding_queue.section) vector =
   if List.length vector <> provider.dimensions then
     Error
       (Embedding_error
@@ -787,7 +757,7 @@ let vector_of_db_value = function
   | Db.Value.String text -> vector_of_json text
   | _ -> None
 
-let cached_embedding conn provider section =
+let cached_embedding conn provider (section : Indexer_embedding_queue.section) =
   let query =
     Db.Query.raw
       ~params:
@@ -817,7 +787,7 @@ let cached_embedding conn provider section =
         (Embedding_error
            ("duplicate cached embedding for " ^ section.section_id))
 
-let write_embedding_cache conn provider section vector =
+let write_embedding_cache conn provider (section : Indexer_embedding_queue.section) vector =
   exec "write EmbeddingCache"
     ~params:
       [
@@ -924,10 +894,10 @@ let embed_pending conn ~vault_root provider ?(batch_size = 16) () =
              sections_failed = 0;
            }
          in
-         let fetch (batch : section list) =
+         let fetch (batch : Indexer_embedding_queue.section list) =
            let payloads =
              List.map
-               (fun section ->
+               (fun (section : Indexer_embedding_queue.section) ->
                  Indexer_embedding_queue.truncate_payload
                    ~section_id:section.section_id section.section_payload)
                batch

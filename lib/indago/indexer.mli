@@ -39,16 +39,6 @@ type embedding_provider = {
   embed : string list -> (float list list, error) Eta.Effect.t;
 }
 
-type note_candidate = {
-  id : string;
-  relative_path : string;
-  filename : string;
-  title : string;
-  aliases : string list;
-}
-
-val resolve_note_candidate : note_candidate list -> string -> string option
-
 val index_file : Db.Connection.t -> vault_root:string -> path:string -> (unit, error) Eta.Effect.t
 val index_vault : Db.Connection.t -> vault:Vault.t -> force:bool -> (summary, error) Eta.Effect.t
 val embed_pending :
