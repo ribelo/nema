@@ -258,242 +258,6 @@ let release_vault_lock_sync fd =
 let freshness_error = function
   | Indexer_freshness.File_error message -> File_error message
 
-let timestamp_of_mtime_ms = Indexer_freshness.timestamp_of_mtime_ms
-
-let existing_note_relative conn id =
-  let query =
-    Db.Query.raw
-      ~params:[ Db.Param.string "id" id ]
-      ~cypher:"MATCH (n:Note {id: $id}) RETURN n.relative_path"
-      ~decode:Db.Decode.(string "n.relative_path")
-      ()
-  in
-  Db.Connection.query conn query |> db "check duplicate Note id"
-
-let create_note conn ~id ~title ~relative ~filename ~hash ~mtime_ms ~aliases ~state =
-  match existing_note_relative conn id with
-  | Error _ as error -> error
-  | Ok (existing :: _) when existing <> "" && not (String.equal existing relative) ->
-      Error
-        (Duplicate_note_id
-           { id; existing_relative = existing; new_relative = relative })
-  | Ok _ ->
-      let alias_params, alias_set =
-        match aliases with
-        | [] -> ([], "n.aliases = NULL")
-        | aliases ->
-            ( [ Db.Param.list "aliases" (List.map (fun a -> Db.Value.String a) aliases) ],
-              "n.aliases = $aliases" )
-      in
-      exec "create Note"
-        ~params:
-          ([
-            Db.Param.string "id" id;
-            Db.Param.string "title" title;
-            Db.Param.string "relative_path" relative;
-            Db.Param.string "filename" filename;
-            Db.Param.string "zk_id" id;
-            Db.Param.string "content_hash" hash;
-            Db.Param.int "mtime_ms" mtime_ms;
-            Db.Param.string "modified" (timestamp_of_mtime_ms mtime_ms);
-            Db.Param.string "state" state;
-          ]
-          @ alias_params)
-        conn
-        ("MERGE (n:Note {id: $id}) SET n.title = $title, n.relative_path = $relative_path, n.filename = $filename, n.zk_id = $zk_id, n.content_hash = $content_hash, n.mtime_ms = $mtime_ms, n.modified = CAST($modified, \"TIMESTAMP\"), "
-        ^ alias_set ^ ", n.state = $state")
-
-let update_note_created conn ~id ~created =
-  match created with
-  | None ->
-      exec "clear Note created"
-        ~params:[ Db.Param.string "id" id ]
-        conn "MATCH (n:Note {id: $id}) SET n.created = NULL"
-  | Some created ->
-      exec "set Note created"
-        ~params:[ Db.Param.string "id" id; Db.Param.string "created" created ]
-        conn
-        "MATCH (n:Note {id: $id}) SET n.created = CAST($created, \"TIMESTAMP\")"
-
-let update_note_json conn ~id ~frontmatter ~inline_fields =
-  (* LadybugDB has no JSON Param variant, so frontmatter and inline_fields are
-     serialised once with Output.Json and CAST at the Cypher boundary.  Keep
-     JSON escaping centralized before this point. *)
-  exec "set Note JSON"
-    ~params:
-      [
-        Db.Param.string "id" id;
-        Db.Param.string "frontmatter" frontmatter;
-        Db.Param.string "inline_fields" inline_fields;
-      ]
-    conn
-    "MATCH (n:Note {id: $id}) SET n.frontmatter = CAST($frontmatter, \"JSON\"), n.inline_fields = CAST($inline_fields, \"JSON\")"
-
-let create_sections_bulk conn ~note_id sections =
-  let rows =
-    List.map (fun s ->
-      [
-        ("id", Db.Value.String s.section_id);
-        ("note_id", Db.Value.String note_id);
-        ("level", Db.Value.Int (Int64.of_int s.level));
-        ("heading", Db.Value.String s.heading);
-        ("heading_id", Db.Value.String s.heading_id);
-        ("byte_start", Db.Value.Int (Int64.of_int s.byte_start));
-        ("byte_end", Db.Value.Int (Int64.of_int s.byte_end));
-        ("content_hash", Db.Value.String (Digest.string s.text |> Digest.to_hex));
-        ("text", Db.Value.String s.text);
-      ])
-      sections
-  in
-  exec "bulk create Section"
-    ~params:[ Db.Param.rows "rows" rows ]
-    conn
-    "UNWIND $rows AS r MERGE (s:Section {id: r.id}) SET s.note_id = r.note_id, s.level = r.level, s.heading = r.heading, s.heading_id = r.heading_id, s.byte_start = r.byte_start, s.byte_end = r.byte_end, s.content_hash = r.content_hash, s.text = r.text"
-
-let create_has_sections_bulk conn ~note_id sections =
-  List.fold_left
-    (fun result s ->
-      Result.bind result (fun () ->
-          exec "create HasSection"
-            ~params:
-              [
-                Db.Param.string "note_id" note_id;
-                Db.Param.string "section_id" s.section_id;
-              ]
-            conn
-            "MATCH (n:Note {id: $note_id}), (s:Section {id: $section_id}) MERGE (n)-[:HasSection]->(s)"))
-    (Ok ()) sections
-
-let create_parent_sections_bulk conn sections =
-  List.fold_left
-    (fun result s ->
-      Result.bind result (fun () ->
-          match s.parent_id with
-          | None -> Ok ()
-          | Some parent_id ->
-              exec "create ParentSection"
-                ~params:
-                  [
-                    Db.Param.string "child_id" s.section_id;
-                    Db.Param.string "parent_id" parent_id;
-                  ]
-                conn
-                "MATCH (child:Section {id: $child_id}), (parent:Section {id: $parent_id}) MERGE (child)-[:ParentSection]->(parent)"))
-    (Ok ()) sections
-
-let create_blocks_bulk conn ~note_id ~source block_ids =
-  let seen = Hashtbl.create (List.length block_ids) in
-  match
-    List.find_opt
-      (fun (block_id, _) ->
-        if Hashtbl.mem seen block_id then true
-        else (
-          Hashtbl.add seen block_id ();
-          false))
-      block_ids
-  with
-  | Some (block_id, _) -> Error (Duplicate_block_id { note_id; block_id })
-  | None ->
-  let rows =
-    List.map (fun (block_id, position) ->
-      let id = note_id ^ "^" ^ block_id in
-      let byte_start = Position.start_offset position in
-      let byte_end = Position.end_offset position in
-      [
-        ("id", Db.Value.String id);
-        ("note_id", Db.Value.String note_id);
-        ("block_id", Db.Value.String block_id);
-        ("byte_start", Db.Value.Int (Int64.of_int byte_start));
-        ("byte_end", Db.Value.Int (Int64.of_int byte_end));
-        ("text", Db.Value.String (substring source byte_start byte_end));
-      ])
-      block_ids
-  in
-    if rows = [] then Ok ()
-    else
-      exec "bulk create Block"
-        ~params:[ Db.Param.rows "rows" rows ]
-        conn
-        "UNWIND $rows AS r MERGE (b:Block {id: r.id}) SET b.note_id = r.note_id, b.block_id = r.block_id, b.byte_start = r.byte_start, b.byte_end = r.byte_end, b.text = r.text"
-
-let create_has_blocks_bulk conn ~note_id block_ids =
-  List.fold_left
-    (fun result (block_id, _) ->
-      Result.bind result (fun () ->
-          exec "create HasBlock"
-            ~params:
-              [
-                Db.Param.string "note_id" note_id;
-                Db.Param.string "block_id" (note_id ^ "^" ^ block_id);
-              ]
-            conn
-            "MATCH (n:Note {id: $note_id}), (b:Block {id: $block_id}) MERGE (n)-[:HasBlock]->(b)"))
-    (Ok ()) block_ids
-
-let tag_parent tag =
-  match List.rev (String.split_on_char '/' tag) with
-  | [] | [ _ ] -> None
-  | _ :: parent_parts -> Some (String.concat "/" (List.rev parent_parts))
-
-let tag_ancestors tag =
-  let parts = String.split_on_char '/' tag in
-  let rec loop prefix acc = function
-    | [] | [ _ ] -> List.rev acc
-    | part :: rest ->
-        let name =
-          match prefix with
-          | "" -> part
-          | prefix -> prefix ^ "/" ^ part
-        in
-        loop name (name :: acc) rest
-  in
-  loop "" [] parts
-
-let create_tags_bulk conn ~note_id ~source tags =
-  List.fold_left
-    (fun result tag ->
-      Result.bind result (fun () ->
-          let ancestors = tag_ancestors tag in
-          let merge_ancestors =
-            List.fold_left
-              (fun result ancestor ->
-                Result.bind result (fun () ->
-                    let parent = tag_parent ancestor in
-                    let parent_params, parent_cypher =
-                      match parent with
-                      | None -> ([], "SET t.parent = NULL")
-                      | Some parent ->
-                          ( [ Db.Param.string "parent" parent ],
-                            "MERGE (:Tag {name: $parent}) SET t.parent = $parent" )
-                    in
-                    exec "merge parent Tag"
-                      ~params:(Db.Param.string "name" ancestor :: parent_params)
-                      conn ("MERGE (t:Tag {name: $name}) " ^ parent_cypher)))
-              (Ok ()) ancestors
-          in
-          Result.bind merge_ancestors (fun () ->
-          let parent = tag_parent tag in
-          let parent_params, parent_cypher =
-            match parent with
-            | None -> ([], "SET t.parent = NULL")
-            | Some parent ->
-                ( [ Db.Param.string "parent" parent ],
-                  "MERGE (:Tag {name: $parent}) SET t.parent = $parent" )
-          in
-          exec "merge Tag"
-            ~params:
-              ([
-                 Db.Param.string "name" tag;
-                 Db.Param.string "note_id" note_id;
-                 Db.Param.string "source" source;
-               ]
-              @ parent_params)
-            conn
-            ("MERGE (t:Tag {name: $name}) "
-            ^ parent_cypher
-            ^ " WITH t MATCH (n:Note {id: $note_id}) MERGE (n)-[:Tagged {source: $source}]->(t)"))))
-    (Ok ()) tags
-
 type note_candidate = Indexer_link_resolver.note_candidate = {
   id : string;
   relative_path : string;
@@ -661,206 +425,6 @@ let query_note_candidates conn =
 let resolve_note_candidate candidates target =
   Indexer_link_resolver.resolve_candidate candidates target
 
-let first_section_id conn ~target_note ~heading =
-  let query =
-    Db.Query.raw
-      ~params:
-        [
-          Db.Param.string "target_note" target_note;
-          Db.Param.string "heading" heading;
-        ]
-      ~cypher:
-        "MATCH (s:Section {note_id: $target_note}) WHERE lower(s.heading) = lower($heading) RETURN s.id ORDER BY s.byte_start LIMIT 1"
-      ~decode:Db.Decode.(string "s.id")
-      ()
-  in
-  Db.Connection.query conn query |> db "resolve Section target"
-  |> Result.map (function [ id ] -> Some id | [] -> None | _ -> None)
-
-let create_section_link conn ~note_id ~target_note link =
-  match link.Ast.heading with
-  | None -> Ok ()
-  | Some heading -> (
-      match first_section_id conn ~target_note ~heading with
-      | Error _ as error -> error
-      | Ok None -> Ok ()
-      | Ok (Some section_id) ->
-          exec "create LinksToSection"
-            ~params:
-              [
-                Db.Param.string "source" note_id;
-                Db.Param.string "section_id" section_id;
-              ]
-            conn
-            "MATCH (n:Note {id: $source}), (s:Section {id: $section_id}) MERGE (n)-[:LinksToSection]->(s)")
-
-let create_section_and_block_links conn ~note_id pairs =
-  List.fold_left
-    (fun result (link, target_note) ->
-      Result.bind result (fun () ->
-          let block_result =
-            match link.Ast.block with
-            | None -> Ok ()
-            | Some block_id ->
-                exec "create LinksToBlock"
-                  ~params:
-                    [
-                      Db.Param.string "source" note_id;
-                      Db.Param.string "target_note" target_note;
-                      Db.Param.string "block_id" block_id;
-                    ]
-                  conn
-                  "MATCH (n:Note {id: $source}), (b:Block {note_id: $target_note, block_id: $block_id}) MERGE (n)-[:LinksToBlock]->(b)"
-          in
-          Result.bind block_result (fun () ->
-              create_section_link conn ~note_id ~target_note link)))
-    (Ok ()) pairs
-
-let create_ghost_notes_bulk conn targets =
-  let rows =
-    List.map (fun target ->
-      [ ("id", Db.Value.String target) ])
-      targets
-  in
-  if rows = [] then Ok ()
-  else
-    exec "bulk create ghost Notes"
-      ~params:[ Db.Param.rows "rows" rows ]
-      conn
-      "UNWIND $rows AS r MERGE (n:Note {id: r.id}) SET n.title = r.id, n.relative_path = '', n.filename = '', n.content_hash = '', n.state = 'unresolved'"
-
-let create_planned_note_stubs conn candidates =
-  candidates
-  |> List.map (fun (candidate : note_candidate) -> candidate.id)
-  |> uniq
-  |> create_ghost_notes_bulk conn
-
-let create_links_bulk conn ~note_id ~label target_ids =
-  List.fold_left
-    (fun result target ->
-      Result.bind result (fun () ->
-          exec ("create " ^ label)
-            ~params:
-              [
-                Db.Param.string "source" note_id;
-                Db.Param.string "target" target;
-              ]
-            conn
-            ("MATCH (n:Note {id: $source}), (t:Note {id: $target}) MERGE (n)-[:"
-            ^ label ^ "]->(t)")))
-    (Ok ()) target_ids
-
-let promote_ghost_notes conn ~note_id ghost_ids =
-  let ghost_ids =
-    ghost_ids
-    |> List.filter (fun id -> id <> "" && not (String.equal id note_id))
-    |> uniq
-  in
-  if ghost_ids = [] then Ok ()
-  else
-    let params =
-      [
-        Db.Param.string "note_id" note_id;
-        Db.Param.list "ghost_ids"
-          (List.map (fun id -> Db.Value.String id) ghost_ids);
-      ]
-    in
-    let ( let* ) = Result.bind in
-    let* () =
-      exec "promote ghost LinksTo"
-        ~params conn
-        "MATCH (target:Note {id: $note_id}) MATCH (source:Note)-[r:LinksTo]->(ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) MERGE (source)-[:LinksTo]->(target) DELETE r"
-    in
-    let* () =
-      exec "promote ghost Embeds"
-        ~params conn
-        "MATCH (target:Note {id: $note_id}) MATCH (source:Note)-[r:Embeds]->(ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) MERGE (source)-[:Embeds]->(target) DELETE r"
-    in
-    exec "delete promoted ghost Notes"
-      ~params conn
-      "MATCH (ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) DETACH DELETE ghost"
-
-let cleanup_note conn ~note_id =
-  let statements =
-    [
-      ("cleanup Note Tagged", "MATCH (n:Note {id: $note_id})-[r:Tagged]->(:Tag) DELETE r");
-      ("cleanup Note LinksTo", "MATCH (n:Note {id: $note_id})-[r:LinksTo]->(:Note) DELETE r");
-      ("cleanup Note Embeds", "MATCH (n:Note {id: $note_id})-[r:Embeds]->(:Note) DELETE r");
-      ("cleanup Note LinksToSection", "MATCH (n:Note {id: $note_id})-[r:LinksToSection]->(:Section) DELETE r");
-      ("cleanup Note LinksToBlock", "MATCH (n:Note {id: $note_id})-[r:LinksToBlock]->(:Block) DELETE r");
-      ("cleanup Note HasSection", "MATCH (n:Note {id: $note_id})-[r:HasSection]->(:Section) DELETE r");
-      ("cleanup Note HasBlock", "MATCH (n:Note {id: $note_id})-[r:HasBlock]->(:Block) DELETE r");
-      ("cleanup Section ParentSection outgoing", "MATCH (s:Section {note_id: $note_id})-[r:ParentSection]->(:Section) DELETE r");
-      ("cleanup Section ParentSection incoming", "MATCH (:Section)-[r:ParentSection]->(s:Section {note_id: $note_id}) DELETE r");
-      ("cleanup Section LinksToSection incoming", "MATCH (:Note)-[r:LinksToSection]->(s:Section {note_id: $note_id}) DELETE r");
-      ("cleanup Sections", "MATCH (s:Section {note_id: $note_id}) DELETE s");
-      ("cleanup Block LinksToBlock incoming", "MATCH (:Note)-[r:LinksToBlock]->(b:Block {note_id: $note_id}) DELETE r");
-      ("cleanup Blocks", "MATCH (b:Block {note_id: $note_id}) DELETE b");
-    ]
-  in
-  List.fold_left
-    (fun result (operation, statement) ->
-      match result with
-      | Error _ as error -> error
-      | Ok () ->
-          exec operation
-            ~params:[ Db.Param.string "note_id" note_id ]
-            conn statement)
-    (Ok ()) statements
-
-let delete_indexed_notes_for_relative_except conn ~relative ~note_id =
-  let query =
-    Db.Query.raw
-      ~params:[ Db.Param.string "relative" relative; Db.Param.string "note_id" note_id ]
-      ~cypher:
-        "MATCH (n:Note {relative_path: $relative, state: 'indexed'}) WHERE n.id <> $note_id RETURN n.id"
-      ~decode:Db.Decode.(string "n.id")
-      ()
-  in
-  match Db.Connection.query conn query |> db "read stale Note ids for relative path" with
-  | Error _ as error -> error
-  | Ok ids ->
-      List.fold_left
-        (fun result id ->
-          Result.bind result (fun () ->
-              let ( let* ) = Result.bind in
-              let* () = cleanup_note conn ~note_id:id in
-              exec "delete stale Note for relative path"
-                ~params:[ Db.Param.string "note_id" id ]
-                conn "MATCH (n:Note {id: $note_id}) DELETE n"))
-        (Ok ()) ids
-
-let delete_indexed_note conn ~note_id =
-  let ( let* ) = Result.bind in
-  let* () = cleanup_note conn ~note_id in
-  exec "delete stale Note"
-    ~params:[ Db.Param.string "note_id" note_id ]
-    conn "MATCH (n:Note {id: $note_id}) DELETE n"
-
-let indexed_note_paths conn =
-  let query =
-    Db.Query.raw
-      ~cypher:
-        "MATCH (n:Note {state: 'indexed'}) RETURN n.id, n.relative_path"
-      ~decode:Db.Decode.(tuple2 (string "n.id") (string "n.relative_path"))
-      ()
-  in
-  Db.Connection.query conn query |> db "read indexed Note paths"
-
-let cleanup_deleted_files conn current_relatives =
-  let current = Hashtbl.create (List.length current_relatives) in
-  List.iter (fun relative -> Hashtbl.replace current relative ()) current_relatives;
-  match indexed_note_paths conn with
-  | Error _ as error -> error
-  | Ok rows ->
-      List.fold_left
-        (fun result (id, relative) ->
-          Result.bind result (fun deleted ->
-              if relative <> "" && not (Hashtbl.mem current relative) then
-                delete_indexed_note conn ~note_id:id |> Result.map (fun () -> true)
-              else Ok deleted))
-        (Ok false) rows
-
 let warn_unsafe_wikilink ~note_id target =
   Output.Stderr.warn
     (Printf.sprintf
@@ -878,13 +442,13 @@ let resolve_one_link_target ~note_id ~candidates link =
     | Some _ as resolved -> resolved
     | None -> Some target
 
-let to_ladybug_error = function
-  | Db_error { operation; cause } ->
-      Eta_ladybug.Invalid_value
-        (Format.asprintf "%s: %a" operation Eta_ladybug.pp_error cause)
-  | error ->
-      Eta_ladybug.Invalid_value
-        (Format.asprintf "index file: %a" pp_error error)
+let writer_error = function
+  | Indexer_note_writer.Db_error { operation; cause } ->
+      Db_error { operation; cause }
+  | Indexer_note_writer.Duplicate_note_id { id; existing_relative; new_relative } ->
+      Duplicate_note_id { id; existing_relative; new_relative }
+  | Indexer_note_writer.Duplicate_block_id { note_id; block_id } ->
+      Duplicate_block_id { note_id; block_id }
 
 let missing_index_error error =
   let text = Format.asprintf "%a" pp_error error |> String.lowercase_ascii in
@@ -957,43 +521,35 @@ let index_file_sync conn ~candidates ~vault_root ~path =
           let ghost_ids =
             List.filter (fun id -> not (Hashtbl.mem candidate_table id)) all_targets
           in
-          Db.Connection.transaction conn (fun conn ->
-              let result =
-                let ( let* ) = Result.bind in
-                let hash = Digest.string source |> Digest.to_hex in
-                let* () =
-                  delete_indexed_notes_for_relative_except conn ~relative ~note_id
-                in
-                let* () = cleanup_note conn ~note_id in
-                let* () =
-                  create_note conn ~id:note_id ~title ~relative
-                    ~filename:(Filename.basename path) ~hash ~mtime_ms
-                    ~aliases ~state:"indexed"
-                in
-                let* () =
-                  promote_ghost_notes conn ~note_id promotion_ghost_ids
-                in
-                let* () = update_note_created conn ~id:note_id ~created in
-                let* () = update_note_json conn ~id:note_id ~frontmatter ~inline_fields in
-                let* () = create_sections_bulk conn ~note_id sections in
-                let* () = create_has_sections_bulk conn ~note_id sections in
-                let* () = create_parent_sections_bulk conn sections in
-                let* () = create_blocks_bulk conn ~note_id ~source collected.block_ids in
-                let* () = create_has_blocks_bulk conn ~note_id collected.block_ids in
-                let* () = create_tags_bulk conn ~note_id ~source:"inline" (uniq collected.tags) in
-                let* () =
-                  create_tags_bulk conn ~note_id ~source:"frontmatter"
-                    (uniq frontmatter_tags)
-                in
-                let* () = create_ghost_notes_bulk conn ghost_ids in
-                let* () = create_links_bulk conn ~note_id ~label:"LinksTo" link_targets in
-                let* () = create_links_bulk conn ~note_id ~label:"Embeds" embed_targets in
-                let* () = create_section_and_block_links conn ~note_id links_with_target in
-                let* () = create_section_and_block_links conn ~note_id embeds_with_target in
-                Ok ()
-              in
-              Result.map_error to_ladybug_error result)
-          |> db "index file transaction")
+          let write : Indexer_note_writer.t =
+            {
+              note =
+                {
+                  id = note_id;
+                  title;
+                  relative_path = relative;
+                  filename = Filename.basename path;
+                  content_hash = Digest.string source |> Digest.to_hex;
+                  mtime_ms;
+                  aliases;
+                  created;
+                  frontmatter;
+                  inline_fields;
+                };
+              source;
+              sections;
+              block_ids = collected.block_ids;
+              inline_tags = collected.tags;
+              frontmatter_tags;
+              ghost_ids;
+              promotion_ghost_ids;
+              link_targets;
+              embed_targets;
+              links_with_target;
+              embeds_with_target;
+            }
+          in
+          Indexer_note_writer.persist conn write |> Result.map_error writer_error)
 
 let index_file conn ~vault_root ~path =
   Eta.Effect.sync (fun () ->
@@ -1034,10 +590,8 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
   in
   let summary =
     match
-      Db.Connection.transaction conn (fun conn ->
-          cleanup_deleted_files conn current_relatives
-          |> Result.map_error to_ladybug_error)
-      |> db "cleanup deleted files transaction"
+      Indexer_note_writer.cleanup_deleted_files conn current_relatives
+      |> Result.map_error writer_error
     with
     | Error error -> Error error
     | Ok deleted_files ->
@@ -1057,7 +611,8 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
               planned_candidates
               |> List.filter (fun (candidate : note_candidate) ->
                      not (Hashtbl.mem existing_ids candidate.id))
-              |> create_planned_note_stubs conn
+              |> Indexer_note_writer.create_planned_note_stubs conn
+              |> Result.map_error writer_error
         in
         let candidates_result =
           existing_result
