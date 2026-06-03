@@ -208,7 +208,7 @@ let read_lock_holder path =
 let lock_held_error path =
   Error
     (File_error
-       (Printf.sprintf "vault is locked by another indago process: %s (pid %s)"
+       (Printf.sprintf "vault is locked by another nema process: %s (pid %s)"
           path (read_lock_holder path)))
 
 let write_lock_holder fd =

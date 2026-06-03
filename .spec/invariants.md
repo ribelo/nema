@@ -1,6 +1,6 @@
-# Indago invariants
+# Nema invariants
 
-This file records the current design invariants for Indago, a personal
+This file records the current design invariants for Nema, a personal
 knowledge management CLI built around Obsidian-compatible markdown vaults,
 LadybugDB-backed graph + FTS + vector search, and the Eta framework.
 
@@ -11,40 +11,40 @@ review threads cite invariants by ID, never by line number.
 
 inv-fs9k — Markdown files on disk are the source of truth for vault content.
 inv-q3xt — LadybugDB is a derived index; it can be discarded and rebuilt from files without data loss.
-inv-7m2p — Indexing is explicit. Read-only `indago` CLI invocations such as
+inv-7m2p — Indexing is explicit. Read-only `nema` CLI invocations such as
 `search`, `vsearch`, `query`, and `graph` serve the current derived index
 without refreshing file mtimes or mutating vault state.
-inv-d8wn — Indago is a parser, indexer, and query tool. It writes to user files only via explicit user-invoked commands (`note new`, future refactor verbs); `index`, `search`, and `graph` never modify files in the vault. Indago owns no state outside its derived index and ephemeral CLI output.
+inv-d8wn — Nema is a parser, indexer, and query tool. It writes to user files only via explicit user-invoked commands (`note new`, future refactor verbs); `index`, `search`, and `graph` never modify files in the vault. Nema owns no state outside its derived index and ephemeral CLI output.
 
 ## Vault location and discovery
 
-inv-v4bz — A vault is a directory containing `.indago/` at its root.
-inv-vk7r — `.indago/` holds the LadybugDB database and indago-owned local state.
+inv-v4bz — A vault is a directory containing `.nema/` at its root.
+inv-vk7r — `.nema/` holds the LadybugDB database and nema-owned local state.
 inv-vp2m — Vault discovery walks up from cwd; the first ancestor containing
-`.indago/` is the active local vault.
+`.nema/` is the active local vault.
 inv-vg9c — When walk-up finds no marker, commands fall back to the global vault.
 inv-vh4s — `--vault PATH` overrides discovery and selects an explicit vault root.
 inv-vj1t — `--global` ignores discovery and selects the global vault.
-inv-vn5d — The global vault lives at `$XDG_DATA_HOME/indago/`
-(fallback `~/.local/share/indago/`).
-inv-vc8e — Per-vault configuration lives at `<vault>/.indago/config.toml`.
-inv-vu6f — Global configuration lives at `$XDG_CONFIG_HOME/indago/config.toml`
-(fallback `~/.config/indago/config.toml`).
-inv-vw3g — A repo-root `.indago/config.toml` may declare `vault_root = "<subdir>"`,
+inv-vn5d — The global vault lives at `$XDG_DATA_HOME/nema/`
+(fallback `~/.local/share/nema/`).
+inv-vc8e — Per-vault configuration lives at `<vault>/.nema/config.toml`.
+inv-vu6f — Global configuration lives at `$XDG_CONFIG_HOME/nema/config.toml`
+(fallback `~/.config/nema/config.toml`).
+inv-vw3g — A repo-root `.nema/config.toml` may declare `vault_root = "<subdir>"`,
 in which case the actual vault root is `<repo>/<subdir>` and walking up from
 inside `<subdir>` resolves to the same vault.
 
 inv-vx4h — Effective configuration is the per-vault config layered over the
-global config, key by key. Any key set in `<vault>/.indago/config.toml`
-overrides the same key in `$XDG_CONFIG_HOME/indago/config.toml`. Unset keys
-fall through to the global value, then to Indago's compiled-in defaults.
+global config, key by key. Any key set in `<vault>/.nema/config.toml`
+overrides the same key in `$XDG_CONFIG_HOME/nema/config.toml`. Unset keys
+fall through to the global value, then to Nema's compiled-in defaults.
 
 ## File scope
 
 inv-f1as — Vault scope is files matching `*.md` or `*.markdown` recursively
 under the vault root.
 
-inv-f2bt — The following paths are excluded from indexing: `.indago/`,
+inv-f2bt — The following paths are excluded from indexing: `.nema/`,
 `.git/`, `.obsidian/`, `node_modules/`, and any directory whose name starts
 with `.`.
 
@@ -57,7 +57,7 @@ structured stderr warning naming the path; indexing continues.
 inv-f5ew — Files larger than 10 MB are skipped with a structured stderr
 warning naming the path and size; indexing continues.
 
-inv-f6fx — Indago reads only files under the active vault root. Wikilinks
+inv-f6fx — Nema reads only files under the active vault root. Wikilinks
 that resolve outside the vault (via `..` segments or absolute paths) are
 rejected at resolution time and produce a structured stderr warning.
 
@@ -77,10 +77,10 @@ same body grammar. Literal `|`, `#`, or `]]` inside wikilink targets,
 fragments, or aliases are unsupported and must remain literal text rather
 than being interpreted through an escaping grammar.
 inv-p4dn — Pipe tables are unsupported in v1 and remain ordinary paragraph
-text. Indago does not infer a table AST or table-specific index records.
+text. Nema does not infer a table AST or table-specific index records.
 inv-p4do — HTML blocks are a small raw-block subset: comments, processing
 instructions, declarations, and paired raw tags recognized by the parser.
-Indago does not claim full CommonMark HTML block coverage.
+Nema does not claim full CommonMark HTML block coverage.
 inv-p4dp — Blockquotes require each quoted line to carry an explicit `>`
 marker. CommonMark lazy continuation and unquoted blank continuation are
 outside the v1 parser subset.
@@ -106,7 +106,7 @@ character counts.
 
 inv-g0aa — LadybugDB is schema-first; all node and relationship tables are
 declared via `CREATE NODE TABLE` / `CREATE REL TABLE` at vault initialization.
-Indago does not treat the database as schemaless.
+Nema does not treat the database as schemaless.
 
 inv-g0ab — Required LadybugDB extensions are loaded on every connection open:
 `json`, `fts`, `vector`. Missing extensions are a startup error, not a runtime
@@ -131,9 +131,9 @@ inv-g0ae — The `Section` table has columns: `id STRING PRIMARY KEY`,
 `embedding_config_hash STRING`, `text STRING`.
 
 inv-g0af — `Section.embedding` has a fixed dimensionality set at schema
-creation. If `embedding.dimensions` is later changed, Indago refuses to open
-the database and instructs the operator to delete `.indago/` and re-init.
-Indago does not migrate.
+creation. If `embedding.dimensions` is later changed, Nema refuses to open
+the database and instructs the operator to delete `.nema/` and re-init.
+Nema does not migrate.
 
 inv-g0ag — The `Block` table has columns: `id STRING PRIMARY KEY`,
 `note_id STRING`, `block_id STRING`, `byte_start INT64`, `byte_end INT64`,
@@ -160,9 +160,9 @@ original frontmatter remains in `Note.frontmatter` unchanged.
 
 inv-g0al — A `Meta` node table holds a single row with `schema_version INT64`,
 the indexed embedding config fields, and `embedding_config_hash STRING`. On
-connection open, Indago compares stored schema and embedding dimensions to its
+connection open, Nema compares stored schema and embedding dimensions to its
 compiled and configured values. Any mismatch fails loudly and instructs the
-operator to run `indago rebuild`. Indago does not migrate in place.
+operator to run `nema rebuild`. Nema does not migrate in place.
 
 inv-g0am — Every note has at least one Section row. A note's pre-heading
 body and headingless notes occupy a synthetic Section with `level = 0`,
@@ -175,7 +175,7 @@ inv-g3jr — A `Section` row exists for every heading-section in a `Note`.
 inv-g4ks — A `Block` row exists for every block carrying an explicit `^id`.
 inv-g5lt — A `Tag` row exists for every unique tag string used in the vault.
 inv-g6mu — The relationship tables enumerated in `inv-g0ai` are the complete
-set of edge types. Indago does not introduce ad-hoc edges outside that
+set of edge types. Nema does not introduce ad-hoc edges outside that
 list.
 inv-g7nv — Sections form a tree per `Note` via `parent_heading`; the tree's
 shape mirrors the heading levels in the source.
@@ -207,14 +207,14 @@ inv-c2na — The default embedding dimensionality is 2560 (the native
 dimensionality of `qwen/qwen3-embedding-4b`).
 
 inv-c3ob — `embedding.model` and `embedding.dimensions` are configurable per
-vault in `<vault>/.indago/config.toml`; both fall through to
-`$XDG_CONFIG_HOME/indago/config.toml`, then to the compiled-in defaults
+vault in `<vault>/.nema/config.toml`; both fall through to
+`$XDG_CONFIG_HOME/nema/config.toml`, then to the compiled-in defaults
 (`inv-c1mz`, `inv-c2na`).
 
 inv-c4pc — The configured `embedding.dimensions` is baked into the
 `Section.embedding` column type at vault initialization (`inv-g0af`).
-If `embedding.dimensions` changes after init, Indago refuses normal database
-operation and instructs the operator to run `indago rebuild`. Indago does not
+If `embedding.dimensions` changes after init, Nema refuses normal database
+operation and instructs the operator to run `nema rebuild`. Nema does not
 migrate in place.
 
 inv-c5qd — v1 supports a single embedding backend: `openrouter`. Provider
@@ -226,7 +226,7 @@ the current vectors. Different vaults may use different live and indexed
 embedding configs.
 
 inv-c6re — The OpenRouter API key is read exclusively from the
-`OPENROUTER_API_KEY` environment variable. Indago never reads it from a
+`OPENROUTER_API_KEY` environment variable. Nema never reads it from a
 config file. Missing key at any operation that requires it is a clear
 startup error naming the variable.
 
@@ -245,7 +245,7 @@ the ancestor headings joined by ` > ` (e.g. `H1 > H2 > H3`). For synthetic
 level-0 sections the breadcrumb is empty and the payload is
 `<note title>\n\n<section body>`.
 
-inv-cavi — Sections whose payload exceeds Indago's configured embedding payload
+inv-cavi — Sections whose payload exceeds Nema's configured embedding payload
 byte limit are truncated at a byte boundary; truncation emits a structured
 stderr warning naming the section ID and the truncated byte count.
 
@@ -279,29 +279,29 @@ on `Section.embedding`.
 inv-i8ck — FTS and vector indexes are kept in sync with their underlying
 columns; query operators never see a stale index. Whether this happens via
 incremental insertion or full rebuild is an implementation choice driven by
-LadybugDB capabilities, not a contract Indago exposes.
+LadybugDB capabilities, not a contract Nema exposes.
 
 inv-i9dl — Per-file indexing is one DB transaction: structural writes for
 the `Note` row, its Sections, Blocks, Tag edges, and link edges commit
 together or roll back together.
 
-inv-iaem — Indexing acquires an exclusive `flock` on `<vault>/.indago/lock`
+inv-iaem — Indexing acquires an exclusive `flock` on `<vault>/.nema/lock`
 for the duration of structural and embedding write phases. A second
-concurrent `indago index` aborts with a structured stderr error naming the
+concurrent `nema index` aborts with a structured stderr error naming the
 holding PID; it does not queue.
 
 inv-ibfn — Read-only commands (`search`, `vsearch`, `query`, `graph`,
 `cypher`, `note show`) do not acquire any lock and tolerate concurrent
 indexing or note edits.
 
-inv-ibga — `indago note new` does not acquire any lock. It creates files
+inv-ibga — `nema note new` does not acquire any lock. It creates files
 atomically with `O_CREAT | O_EXCL` and on `EEXIST` increments the `-N`
 suffix per `inv-n1go` and retries. Two concurrent `note new` invocations
 can never produce two files at the same path.
 
-inv-ibhb — `indago note update <ref>` acquires an exclusive `flock` on
-`<vault>/.indago/notes-lock` for the read-modify-write window. The lock is
-separate from `<vault>/.indago/lock` (which is held by `init` and `index`)
+inv-ibhb — `nema note update <ref>` acquires an exclusive `flock` on
+`<vault>/.nema/notes-lock` for the read-modify-write window. The lock is
+separate from `<vault>/.nema/lock` (which is held by `init` and `index`)
 so note edits do not block on indexing. The rewrite is atomic via
 `<path>.tmp` + `Unix.rename`. A second concurrent `note update` waits on
 the lock; it does not abort.
@@ -316,35 +316,35 @@ inv-icgp — Per-file parse errors are logged to stderr as structured records
 and indexing continues for remaining files. The whole batch never aborts on
 a single bad file.
 
-inv-irdb — `indago rebuild` is the normal operator-facing recovery path for
+inv-irdb — `nema rebuild` is the normal operator-facing recovery path for
 schema, embedding dimension, model, or embedding config changes. It recreates
-Indago-owned derived database/index state from markdown files and never edits
+Nema-owned derived database/index state from markdown files and never edits
 user notes.
 
 ## Search pipeline
 
-inv-s1bj — `indago search QUERY` returns BM25-ranked `Section` hits,
-`indago vsearch QUERY` returns vector-ranked `Section` hits, and
-`indago query QUERY` returns Reciprocal Rank Fusion of BM25 and vector
+inv-s1bj — `nema search QUERY` returns BM25-ranked `Section` hits,
+`nema vsearch QUERY` returns vector-ranked `Section` hits, and
+`nema query QUERY` returns Reciprocal Rank Fusion of BM25 and vector
 retrieval. All hits are paired with their parent `Note`.
 inv-s1bk — BM25 query text is treated as conservative literal token search:
 control characters are rejected, whitespace separates terms, and each term
 is quoted before it is passed to LadybugDB FTS. Phrase, prefix, boolean, and
 field-specific FTS syntax are not user-facing query language in v1.
-inv-s2ck — Indago never makes LLM calls. Synthesis, summarization, and answer
-generation are the caller's responsibility; Indago returns retrieval results
+inv-s2ck — Nema never makes LLM calls. Synthesis, summarization, and answer
+generation are the caller's responsibility; Nema returns retrieval results
 and graph data, nothing more.
-inv-s4em — `indago graph` exposes pure graph queries (links, backlinks, tagged,
+inv-s4em — `nema graph` exposes pure graph queries (links, backlinks, tagged,
 orphans, neighborhood); it does not call any embedding provider.
 inv-s5fn — Search results are deterministic given identical vault state,
 identical configuration, and deterministic ordered results from LadybugDB for
 the underlying BM25/vector operators.
-inv-s6gh — `indago vsearch` and `indago query` fail with a rebuild instruction
+inv-s6gh — `nema vsearch` and `nema query` fail with a rebuild instruction
 when the live embedding config hash differs from the indexed hash in `Meta`.
-`indago search` and `indago graph` remain available when only vector
+`nema search` and `nema graph` remain available when only vector
 compatibility is unhealthy.
 
-inv-s7hq — `indago cypher QUERY [--param NAME=VALUE]…` runs an arbitrary
+inv-s7hq — `nema cypher QUERY [--param NAME=VALUE]…` runs an arbitrary
 read-only Cypher query against the active vault DB. Mutating keywords
 (CREATE, MERGE, DELETE, SET, REMOVE, DROP, COPY) and mutating procedure
 calls (CALL followed by a procedure name starting with DROP_, CREATE_,
@@ -353,12 +353,12 @@ error before any DB access; read-only procedures such as
 CALL QUERY_FTS_INDEX or CALL QUERY_VECTOR_INDEX are accepted.
 Mutations exist only through markdown files on disk (`inv-fs9k`).
 
-inv-s8ir — `indago cypher` does not acquire the vault lock (`inv-ibfn`) and
-is safe to run alongside `indago index`. The schema it queries is the
+inv-s8ir — `nema cypher` does not acquire the vault lock (`inv-ibfn`) and
+is safe to run alongside `nema index`. The schema it queries is the
 versioned contract pinned by `inv-g0ac`, `inv-g0ae`, `inv-g0ag`, `inv-g0ah`,
 `inv-g0ai`, `inv-g0al`; agents detect drift via `Meta.schema_version`.
 
-inv-s9js — Each row returned by `indago cypher` is one JSONL record
+inv-s9js — Each row returned by `nema cypher` is one JSONL record
 (`inv-o4sa`); RETURN-clause column names become JSON object keys.
 
 inv-sakt — Search hits emitted by `search`, `vsearch`, and `query` carry a
@@ -371,14 +371,14 @@ missing field.
 
 ## Health
 
-inv-h1dc — `indago doctor` is read-only. It never creates, deletes, indexes,
+inv-h1dc — `nema doctor` is read-only. It never creates, deletes, indexes,
 embeds, rebuilds, or mutates vault state.
-inv-h2dc — `indago doctor` reports vault discovery, config layering, database
+inv-h2dc — `nema doctor` reports vault discovery, config layering, database
 presence, schema compatibility, embedding config compatibility, embedding
 coverage, FTS/vector index presence, and `OPENROUTER_API_KEY` presence.
-inv-h3dc — `indago doctor --json` emits machine-readable check records with
+inv-h3dc — `nema doctor --json` emits machine-readable check records with
 stable check IDs, status, severity, message, and remediation.
-inv-h4dc — `indago doctor` exits 0 when diagnosis completed by default, even
+inv-h4dc — `nema doctor` exits 0 when diagnosis completed by default, even
 if checks are unhealthy. `--strict` exits nonzero when critical checks are
 unhealthy.
 
@@ -387,7 +387,7 @@ unhealthy.
 inv-n1go — New note filenames follow the Zettelkasten pattern
 `YYYYMMDDHHMM-<slug>.md`, where the timestamp is the creation moment in local
 time and `<slug>` is a kebab-cased title. When the natural name already
-exists, `indago note new` appends the smallest positive integer `n ≥ 2` as
+exists, `nema note new` appends the smallest positive integer `n ≥ 2` as
 `YYYYMMDDHHMM-<slug>-<n>.md` until the path is free. Generated filenames
 (stems) are therefore unique within the vault by construction.
 
@@ -401,13 +401,13 @@ inv-n2hp — Every new note carries frontmatter `id` (the timestamp), `created`
 (ISO 8601), and `aliases: [<original title>]`.
 inv-n3iq — Every new note begins with an H1 line matching the original title.
 inv-n4jr — Templates are plain markdown files in
-`<vault>/.indago/templates/<name>.md` or `$XDG_CONFIG_HOME/indago/templates/<name>.md`.
+`<vault>/.nema/templates/<name>.md` or `$XDG_CONFIG_HOME/nema/templates/<name>.md`.
 inv-n5ks — Template substitution is restricted to `{{title}}`, `{{date:FMT}}`,
 `{{time:FMT}}`, and `{{uuid}}`; no control flow or expressions are interpreted.
-inv-n6lt — `indago note new` prints the new note's absolute path to stdout and
+inv-n6lt — `nema note new` prints the new note's absolute path to stdout and
 exits 0; `--edit` additionally opens `$EDITOR` on the file.
 
-inv-n8vw — `indago note new` accepts two mutually exclusive input modes per
+inv-n8vw — `nema note new` accepts two mutually exclusive input modes per
 invocation: a flag mode (positional `TITLE` plus repeatable
 `--frontmatter KEY=VALUE`) and a JSON mode (`--json <JSON>` or `--json -`
 for stdin). The JSON object has shape `{title, frontmatter, body}` where
@@ -415,7 +415,7 @@ for stdin). The JSON object has shape `{title, frontmatter, body}` where
 auto-generated id/created/aliases, and `body` is optional and replaces the
 default H1+template body when present.
 
-inv-n9wx — `indago note update <ref>` accepts two mutually exclusive input
+inv-n9wx — `nema note update <ref>` accepts two mutually exclusive input
 modes per invocation: flag mode (repeatable `--frontmatter KEY=VALUE`) and
 JSON mode (`--json <JSON>` or `--json -`). The update JSON shape is
 `{frontmatter, body}` (no `title` — retitling would change filename and is
@@ -423,7 +423,7 @@ out of scope for v1). `frontmatter` merges into existing fields key by key;
 `body` when present replaces the post-frontmatter content entirely. At
 least one of `--frontmatter` or `--json` is required.
 
-inv-naxy — `indago note show <ref>` emits one record per note. JSON output
+inv-naxy — `nema note show <ref>` emits one record per note. JSON output
 (piped or `--json`) is `{path, frontmatter, body}` where `body` is the raw
 markdown bytes after the frontmatter close marker (or all bytes when no
 frontmatter is present). The shape is the read-side counterpart of
@@ -455,19 +455,19 @@ reserved for results.
 inv-o6uc — Exit codes: `0` success, `64` user error (`EX_USAGE`), `70`
 internal error (`EX_SOFTWARE`). Other exit codes are reserved.
 
-inv-o7vd — Each CLI invocation is short-lived. Indago has no daemon,
+inv-o7vd — Each CLI invocation is short-lived. Nema has no daemon,
 watcher, or persistent process.
 
 ## External dependencies
 
-inv-x1tb — The LadybugDB binding lives in Eta; Indago consumes it as a library
+inv-x1tb — The LadybugDB binding lives in Eta; Nema consumes it as a library
 and never links the database driver directly. The binding is responsible for
 opening the database, loading the `json`, `fts`, and `vector` extensions, and
 failing fast if any extension is unavailable.
-inv-x2uc — The embedding provider lives in Eta; Indago consumes it through
+inv-x2uc — The embedding provider lives in Eta; Nema consumes it through
 a single provider-agnostic interface. v1 supports only the `openrouter`
 backend (`inv-c5qd`).
-inv-x4we — Indago does not bundle model weights, HTTP clients, or database
-drivers of its own. Indago may depend directly on Eta-provided HTTP,
+inv-x4we — Nema does not bundle model weights, HTTP clients, or database
+drivers of its own. Nema may depend directly on Eta-provided HTTP,
 embedding, and database libraries (`eta_http`, `eta_ai_*`, `eta_ladybug`) for
 runtime construction and integration.

@@ -1,0 +1,5 @@
+(executable
+ (name main)
+ (public_name nema)
+ (package nema)
+ (libraries nema cmdliner eta eta_ai eta_ai_openrouter eta_http eio_main))

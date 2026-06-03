@@ -654,7 +654,7 @@ and parse_list ~references acc line rest =
   parse_blocks ~references (block position (Ast.List items) :: acc) rest
 
 and parse_paragraph ~references acc first rest =
-  (* Pipe-table syntax intentionally remains paragraph text until Indago has a
+  (* Pipe-table syntax intentionally remains paragraph text until Nema has a
      table AST variant; indexing must not infer unsupported table structure. *)
   let rec collect paragraph_lines = function
     | next :: tail

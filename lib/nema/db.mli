@@ -1,4 +1,4 @@
-(** Indago's LadybugDB boundary.
+(** Nema's LadybugDB boundary.
 
     Product code imports this module instead of [Eta_ladybug] directly. *)
 

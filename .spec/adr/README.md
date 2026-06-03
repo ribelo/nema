@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-ADRs document changes to Indago's design that need explicit rationale beyond
+ADRs document changes to Nema's design that need explicit rationale beyond
 what an invariant captures. Use one when:
 
 - An invariant is being added, changed, or removed and the *why* matters.

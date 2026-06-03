@@ -1,4 +1,4 @@
-open Indago
+open Nema
 
 let parse_ok source =
   match Parser.parse source with
@@ -1411,10 +1411,10 @@ let test_indexer_resolves_unicode_case_insensitively () =
 let test_health_check_json () =
   let check =
     Health.make ~id:"inv-h1dc" ~severity:Health.Error ~status:Health.Fail
-      ~message:"missing index" ~remediation:"run indago rebuild" ()
+      ~message:"missing index" ~remediation:"run nema rebuild" ()
   in
   Alcotest.(check string) "health json"
-    "{\"id\":\"inv-h1dc\",\"severity\":\"error\",\"status\":\"fail\",\"message\":\"missing index\",\"remediation\":\"run indago rebuild\"}"
+    "{\"id\":\"inv-h1dc\",\"severity\":\"error\",\"status\":\"fail\",\"message\":\"missing index\",\"remediation\":\"run nema rebuild\"}"
     (Health.check_to_json check |> Output.Json.to_string)
 
 let mkdir_p path =
@@ -1433,17 +1433,17 @@ let write_file path contents =
 let temp_dir name =
   let base =
     Filename.concat (Filename.get_temp_dir_name ())
-      (Printf.sprintf "indago-%s-%d" name (Random.bits ()))
+      (Printf.sprintf "nema-%s-%d" name (Random.bits ()))
   in
   Unix.mkdir base 0o755;
   base
 
 let test_config_layering () =
   let root = temp_dir "config" in
-  let global_config = Filename.concat root "xdg/indago/config.toml" in
+  let global_config = Filename.concat root "xdg/nema/config.toml" in
   let vault = Filename.concat root "vault" in
   Unix.mkdir vault 0o755;
-  Unix.mkdir (Filename.concat vault ".indago") 0o755;
+  Unix.mkdir (Filename.concat vault ".nema") 0o755;
   write_file global_config
     (String.concat "\n"
        [
@@ -1456,7 +1456,7 @@ let test_config_layering () =
          "";
        ]);
   write_file
-    (Filename.concat vault ".indago/config.toml")
+    (Filename.concat vault ".nema/config.toml")
     (String.concat "\n" [ "[note]"; "default_folder = \"local#notes\""; "" ]);
   let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
   putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
@@ -1473,23 +1473,23 @@ let test_config_layering () =
 let test_config_rejects_bad_toml () =
   let root = temp_dir "bad-config" in
   let vault = Filename.concat root "vault" in
-  mkdir_p (Filename.concat vault ".indago");
-  write_file (Filename.concat vault ".indago/config.toml") "[note\ndefault_folder = \"x\"\n";
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml") "[note\ndefault_folder = \"x\"\n";
   match Config.load ~vault_root:vault with
   | Ok _ -> Alcotest.fail "expected malformed TOML to fail"
   | Error error ->
       let message = Config.show_error error in
       Alcotest.(check bool) "has parser location" true
-        (string_contains_substring ".indago/config.toml:" message)
+        (string_contains_substring ".nema/config.toml:" message)
 
 let test_config_rejects_unknown_and_wrong_type () =
   let root = temp_dir "strict-config" in
   let unknown = Filename.concat root "unknown" in
   let wrong = Filename.concat root "wrong" in
-  mkdir_p (Filename.concat unknown ".indago");
-  mkdir_p (Filename.concat wrong ".indago");
-  write_file (Filename.concat unknown ".indago/config.toml") "surprise = true\n";
-  write_file (Filename.concat wrong ".indago/config.toml")
+  mkdir_p (Filename.concat unknown ".nema");
+  mkdir_p (Filename.concat wrong ".nema");
+  write_file (Filename.concat unknown ".nema/config.toml") "surprise = true\n";
+  write_file (Filename.concat wrong ".nema/config.toml")
     (String.concat "\n" [ "[files]"; "max_file_size_bytes = \"large\""; "" ]);
   (match Config.load ~vault_root:unknown with
   | Ok _ -> Alcotest.fail "expected unknown config key to fail"
@@ -1509,11 +1509,11 @@ let test_config_embedding_provider () =
   let root = temp_dir "provider-config" in
   let valid = Filename.concat root "valid" in
   let invalid = Filename.concat root "invalid" in
-  mkdir_p (Filename.concat valid ".indago");
-  mkdir_p (Filename.concat invalid ".indago");
-  write_file (Filename.concat valid ".indago/config.toml")
+  mkdir_p (Filename.concat valid ".nema");
+  mkdir_p (Filename.concat invalid ".nema");
+  write_file (Filename.concat valid ".nema/config.toml")
     "[embedding]\nprovider = \"openrouter\"\n";
-  write_file (Filename.concat invalid ".indago/config.toml")
+  write_file (Filename.concat invalid ".nema/config.toml")
     "[embedding]\nprovider = \"local\"\n";
   (match Config.load ~vault_root:valid with
   | Error error -> Alcotest.fail (Config.show_error error)
@@ -1531,8 +1531,8 @@ let test_config_embedding_provider () =
 let test_config_search_backlinks_cap () =
   let root = temp_dir "config-backlinks" in
   let vault = Filename.concat root "vault" in
-  mkdir_p (Filename.concat vault ".indago");
-  write_file (Filename.concat vault ".indago/config.toml")
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml")
     (String.concat "\n" [ "[search]"; "backlinks_cap = 2"; "" ]);
   match Config.load ~vault_root:vault with
   | Error error -> Alcotest.fail (Config.show_error error)
@@ -1564,10 +1564,10 @@ let test_vault_discovery_and_repo_root_config () =
   let repo = Filename.concat root "repo" in
   let vault = Filename.concat repo "notes" in
   let nested = Filename.concat vault "a/b" in
-  mkdir_p (Filename.concat repo ".indago");
-  mkdir_p (Filename.concat vault ".indago");
+  mkdir_p (Filename.concat repo ".nema");
+  mkdir_p (Filename.concat vault ".nema");
   mkdir_p nested;
-  write_file (Filename.concat repo ".indago/config.toml") "vault_root = \"notes\"\n";
+  write_file (Filename.concat repo ".nema/config.toml") "vault_root = \"notes\"\n";
   (match Vault.discover_root ~cwd:repo with
   | Ok found -> Alcotest.(check string) "repo root marker" vault found
   | Error error -> Alcotest.fail (Vault.show_error error));
@@ -1578,7 +1578,7 @@ let test_vault_discovery_and_repo_root_config () =
 let test_vault_walker_scope () =
   let root = temp_dir "walk" in
   let vault_root = Filename.concat root "vault" in
-  mkdir_p (Filename.concat vault_root ".indago");
+  mkdir_p (Filename.concat vault_root ".nema");
   write_file (Filename.concat vault_root "a.md") "ok";
   write_file (Filename.concat vault_root "b.markdown") "ok";
   write_file (Filename.concat vault_root "c.txt") "skip";
@@ -1600,7 +1600,7 @@ let test_vault_walker_scope () =
       | 1 -> Char.chr 0x8F
       | 2 -> Char.chr 0xBF
       | _ -> Char.chr 0xBF));
-  write_file (Filename.concat vault_root ".indago/config.toml")
+  write_file (Filename.concat vault_root ".nema/config.toml")
     (String.concat "\n" [ "[files]"; "max_file_size_bytes = 4"; "" ]);
   match Vault.resolve (Explicit vault_root) with
   | Error error -> Alcotest.fail (Vault.show_error error)
@@ -1654,8 +1654,8 @@ let test_embedding_payload_truncates_on_utf8_boundary () =
 let test_note_create_default_and_collision () =
   let root = temp_dir "note-default" in
   let vault_root = Filename.concat root "vault" in
-  mkdir_p (Filename.concat vault_root ".indago");
-  write_file (Filename.concat vault_root ".indago/config.toml")
+  mkdir_p (Filename.concat vault_root ".nema");
+  write_file (Filename.concat vault_root ".nema/config.toml")
     (String.concat "\n" [ "[note]"; "default_folder = \"zettelkasten\""; "" ]);
   match Vault.resolve (Explicit vault_root) with
   | Error error -> Alcotest.fail (Vault.show_error error)
@@ -1690,8 +1690,8 @@ let test_note_create_default_and_collision () =
 let test_note_default_folder_rejects_traversal () =
   let root = temp_dir "note-folder-traversal" in
   let vault_root = Filename.concat root "vault" in
-  mkdir_p (Filename.concat vault_root ".indago");
-  write_file (Filename.concat vault_root ".indago/config.toml")
+  mkdir_p (Filename.concat vault_root ".nema");
+  write_file (Filename.concat vault_root ".nema/config.toml")
     (String.concat "\n" [ "[note]"; "default_folder = \"../outside\""; "" ]);
   match Vault.resolve (Explicit vault_root) with
   | Error error -> Alcotest.fail (Vault.show_error error)
@@ -1712,8 +1712,8 @@ let test_note_default_folder_rejects_traversal () =
 let test_note_template_substitution () =
   let root = temp_dir "note-template" in
   let vault_root = Filename.concat root "vault" in
-  mkdir_p (Filename.concat vault_root ".indago/templates");
-  write_file (Filename.concat vault_root ".indago/templates/zettel.md")
+  mkdir_p (Filename.concat vault_root ".nema/templates");
+  write_file (Filename.concat vault_root ".nema/templates/zettel.md")
     "Body {{title}} {{date:%Y-%m-%d}} {{time:%H:%M}} {{uuid}}\n";
   match Vault.resolve (Explicit vault_root) with
   | Error error -> Alcotest.fail (Vault.show_error error)
@@ -1736,8 +1736,8 @@ let test_note_template_substitution () =
 let note_vault name =
   let root = temp_dir name in
   let vault_root = Filename.concat root "vault" in
-  mkdir_p (Filename.concat vault_root ".indago");
-  write_file (Filename.concat vault_root ".indago/config.toml")
+  mkdir_p (Filename.concat vault_root ".nema");
+  write_file (Filename.concat vault_root ".nema/config.toml")
     (String.concat "\n" [ "[note]"; "default_folder = \"zettelkasten\""; "" ]);
   match Vault.resolve (Explicit vault_root) with
   | Error error -> Alcotest.fail (Vault.show_error error)
@@ -1891,7 +1891,7 @@ let test_note_resolve_ambiguous_and_missing_mode () =
         (string_contains_substring "requires" message)
 
 let () =
-  Alcotest.run "indago"
+  Alcotest.run "nema"
     [
       ( "parser",
         [

@@ -1,5 +1,5 @@
 module Json = struct
-  (* Indago keeps this small JSON type as an output boundary so parser, indexer,
+  (* Nema keeps this small JSON type as an output boundary so parser, indexer,
      and CLI code do not expose Yojson constructors as public API. *)
   type t =
     | Null

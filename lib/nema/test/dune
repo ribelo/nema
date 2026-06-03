@@ -1,0 +1,5 @@
+(tests
+ (names test_nema test_db test_embed)
+ (deps
+  (source_tree fixtures))
+ (libraries nema alcotest unix eta eio_main))

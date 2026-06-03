@@ -48,8 +48,8 @@ let embedding_meta conn =
   match Db.Connection.query conn query |> db "read Meta embedding config" with
   | Error _ as error -> error
   | Ok [ (dimensions, config_hash) ] -> Ok (Int64.to_int dimensions, config_hash)
-  | Ok [] -> Error (Schema_error "missing Meta row; delete .indago/ and re-init")
-  | Ok _ -> Error (Schema_error "multiple Meta rows; delete .indago/ and re-init")
+  | Ok [] -> Error (Schema_error "missing Meta row; delete .nema/ and re-init")
+  | Ok _ -> Error (Schema_error "multiple Meta rows; delete .nema/ and re-init")
 
 let query_separator = function
   | ' ' | '\t' | '\n' | '\r' -> true
@@ -124,7 +124,7 @@ let check_embedding_config conn ~(embedding_config : Embedding_config.t) =
       if not (String.equal stored_config_hash embedding_config.hash) then
         Error
           (Schema_error
-             "embedding config changed since this vault was indexed; run indago rebuild")
+             "embedding config changed since this vault was indexed; run nema rebuild")
       else
         let query =
           Db.Query.raw
@@ -148,7 +148,7 @@ let check_embedding_config conn ~(embedding_config : Embedding_config.t) =
         | Ok _ ->
             Error
               (Schema_error
-                "section embeddings are missing or stale; run indago rebuild")
+                "section embeddings are missing or stale; run nema rebuild")
 
 let embedded_section_count conn ~(embedding_config : Embedding_config.t) =
   let query =
@@ -189,7 +189,7 @@ let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
                   | Ok literal ->
                   (* DuckDB's hnsw extension requires a literal vector argument in
                      CALL QUERY_VECTOR_INDEX; it does not support $param placeholders.
-                     This is the one remaining string-concatenated Cypher in Indago.
+                     This is the one remaining string-concatenated Cypher in Nema.
                      If LadybugDB ever supports parameterized proc-call arguments,
                      switch to Db.Param.list here. *)
                   let cypher =

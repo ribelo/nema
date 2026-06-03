@@ -1,4 +1,4 @@
-open Indago
+open Nema
 
 let ladybug_ok label = function
   | Ok value -> value
@@ -35,7 +35,7 @@ let with_connection f =
           (fun () -> f conn))
 
 let temp_path name =
-  let root = Filename.concat (Filename.get_temp_dir_name ()) "indago-test" in
+  let root = Filename.concat (Filename.get_temp_dir_name ()) "nema-test" in
   (try Unix.mkdir root 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
   Filename.concat root
     (Printf.sprintf "%s-%d-%f.db" name (Unix.getpid ()) (Unix.gettimeofday ()))
@@ -152,7 +152,7 @@ let test_pool_smoke () =
       (fun () ->
         let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
         let blocking_pool =
-          Eta.Effect.Blocking.Pool.create ~name:"indago-ladybug-test"
+          Eta.Effect.Blocking.Pool.create ~name:"nema-ladybug-test"
             {
               max_threads = 2;
               max_queued = 8;
@@ -229,7 +229,7 @@ let test_open_vault_rejects_dimension_mismatch () =
     (match Db.open_vault ~path ~embedding_config:(config_with_dimensions 8) with
     | Error (Db.Schema_mismatch message) ->
         Alcotest.(check bool) "message mentions rebuild" true
-          (string_contains_substring "indago rebuild" message);
+          (string_contains_substring "nema rebuild" message);
         Alcotest.(check bool) "message mentions dimensions" true
           (string_contains_substring "embedding_dimensions" message)
     | Error error -> Alcotest.failf "unexpected error: %a" Db.pp_error error
@@ -318,7 +318,7 @@ let test_index_file_structural_smoke () =
   if require_ladybug_available () then
     let vault =
       Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "indago-index-%d-%f" (Unix.getpid ()) (Unix.gettimeofday ()))
+        (Printf.sprintf "nema-index-%d-%f" (Unix.getpid ()) (Unix.gettimeofday ()))
     in
     mkdir_p vault;
     let db_path = Filename.concat vault "db" in
@@ -383,7 +383,7 @@ let test_index_file_empty_and_frontmatter_only_sections () =
   if require_ladybug_available () then
     let vault =
       Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "indago-empty-sections-%d-%f" (Unix.getpid ())
+        (Printf.sprintf "nema-empty-sections-%d-%f" (Unix.getpid ())
            (Unix.gettimeofday ()))
     in
     mkdir_p vault;
@@ -411,7 +411,7 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
   if require_ladybug_available () then
     let vault =
       Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "indago-link-resolve-%d-%f" (Unix.getpid ())
+        (Printf.sprintf "nema-link-resolve-%d-%f" (Unix.getpid ())
            (Unix.gettimeofday ()))
     in
     mkdir_p vault;
@@ -517,7 +517,7 @@ let test_note_metadata_and_alias_resolution () =
   if require_ladybug_available () then
     let vault =
       Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "indago-metadata-%d-%f" (Unix.getpid ())
+        (Printf.sprintf "nema-metadata-%d-%f" (Unix.getpid ())
            (Unix.gettimeofday ()))
     in
     mkdir_p vault;
@@ -557,7 +557,7 @@ let test_ghost_notes_promote_to_real_metadata_target () =
   if require_ladybug_available () then
     let vault =
       Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "indago-ghost-promote-%d-%f" (Unix.getpid ())
+        (Printf.sprintf "nema-ghost-promote-%d-%f" (Unix.getpid ())
            (Unix.gettimeofday ()))
     in
     mkdir_p vault;
@@ -594,7 +594,7 @@ let test_index_vault_resolves_planned_later_targets () =
   if require_ladybug_available () then
     let vault =
       Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "indago-planned-target-%d-%f" (Unix.getpid ())
+        (Printf.sprintf "nema-planned-target-%d-%f" (Unix.getpid ())
            (Unix.gettimeofday ()))
     in
     mkdir_p vault;
@@ -625,7 +625,7 @@ let test_h1_title_resolution () =
   if require_ladybug_available () then
     let vault =
       Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "indago-h1-resolve-%d-%f" (Unix.getpid ())
+        (Printf.sprintf "nema-h1-resolve-%d-%f" (Unix.getpid ())
            (Unix.gettimeofday ()))
     in
     mkdir_p vault;
@@ -649,11 +649,11 @@ let test_index_vault_freshness_and_parse_error () =
   if require_ladybug_available () then
     let vault_root =
       Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "indago-vault-index-%d-%f" (Unix.getpid ())
+        (Printf.sprintf "nema-vault-index-%d-%f" (Unix.getpid ())
            (Unix.gettimeofday ()))
     in
-    mkdir_p (Filename.concat vault_root ".indago");
-    let db_path = Filename.concat (Filename.concat vault_root ".indago") "db" in
+    mkdir_p (Filename.concat vault_root ".nema");
+    let db_path = Filename.concat (Filename.concat vault_root ".nema") "db" in
     let good = Filename.concat vault_root "good.md" in
     let bad = Filename.concat vault_root "bad.md" in
     let good_source = "---\nid: frontmatter-id\n---\n# Good\nBody\n" in
@@ -686,7 +686,7 @@ let test_embed_pending_stub_provider () =
   if require_ladybug_available () then
     let vault =
       Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "indago-embed-%d-%f" (Unix.getpid ()) (Unix.gettimeofday ()))
+        (Printf.sprintf "nema-embed-%d-%f" (Unix.getpid ()) (Unix.gettimeofday ()))
     in
     mkdir_p vault;
     let db_path = Filename.concat vault "db" in
@@ -932,7 +932,7 @@ let test_graph_query_helpers () =
   if require_ladybug_available () then
     let vault =
       Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "indago-graph-%d-%f" (Unix.getpid ()) (Unix.gettimeofday ()))
+        (Printf.sprintf "nema-graph-%d-%f" (Unix.getpid ()) (Unix.gettimeofday ()))
     in
     mkdir_p vault;
     let db_path = Filename.concat vault "db" in
@@ -1025,7 +1025,7 @@ let test_graph_query_helpers () =
      with
     | Error (Search.Schema_error message) ->
         Alcotest.(check bool) "stale config message" true
-          (string_contains_substring "indago rebuild" message)
+          (string_contains_substring "nema rebuild" message)
     | Error error -> Alcotest.failf "unexpected stale config error: %a" Search.pp_error error
     | Ok _ -> Alcotest.fail "stale embedding config unexpectedly searched");
     (match Cypher.validate_read_only "MATCH (n:Note) CREATE (:Note {id: 'x'}) RETURN n.id" with
@@ -1152,7 +1152,7 @@ let test_schema_ddl_shape () =
     (string_contains_substring "CREATE_VECTOR_INDEX" joined)
 
 let () =
-  Alcotest.run "indago-db"
+  Alcotest.run "nema-db"
     [
       ( "db",
         [

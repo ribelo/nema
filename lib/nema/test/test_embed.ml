@@ -1,4 +1,4 @@
-open Indago
+open Nema
 
 let ladybug_ok label = function
   | Ok value -> value
@@ -81,7 +81,7 @@ let test_embed_pending_stub_provider () =
   if require_ladybug_available () then
     let vault =
       Filename.concat (Filename.get_temp_dir_name ())
-        (Printf.sprintf "indago-embed-%d-%f" (Unix.getpid ()) (Unix.gettimeofday ()))
+        (Printf.sprintf "nema-embed-%d-%f" (Unix.getpid ()) (Unix.gettimeofday ()))
     in
     mkdir_p vault;
     let db_path = Filename.concat vault "db" in
@@ -151,7 +151,7 @@ let test_embed_pending_stub_provider () =
     close_conn conn
 
 let () =
-  Alcotest.run "indago-embed"
+  Alcotest.run "nema-embed"
     [
       ( "embed",
         [

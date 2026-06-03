@@ -1,5 +1,5 @@
 open Cmdliner
-open Indago
+open Nema
 
 let exit_infos =
   let open Cmd.Exit in
@@ -22,7 +22,7 @@ let vault_path =
   Arg.(value & opt (some string) None & info [ "vault" ] ~docv:"PATH" ~doc)
 
 let global_vault =
-  let doc = "Use the global Indago vault instead of local discovery." in
+  let doc = "Use the global Nema vault instead of local discovery." in
   Arg.(value & flag & info [ "global" ] ~doc)
 
 let file =
@@ -71,7 +71,7 @@ let init_vault vault_path global_vault positional =
         let database = Scaffold.db_path marker in
         if Sys.file_exists database then (
           Output.Stderr.error
-            ("vault already initialized at " ^ marker ^ "; delete .indago/ to recreate");
+            ("vault already initialized at " ^ marker ^ "; delete .nema/ to recreate");
           Output.Exit.code Usage_error)
         else
           Scaffold.with_lock_file (Filename.concat marker "lock") (fun () ->
@@ -100,7 +100,7 @@ let init_vault vault_path global_vault positional =
     Output.Exit.code Internal_error
 
 let init_cmd =
-  let doc = "Initialize an Indago vault database." in
+  let doc = "Initialize an Nema vault database." in
   let term = Term.(const init_vault $ vault_path $ global_vault $ init_path) in
   Cmd.v (Cmd.info "init" ~doc ~exits:exit_infos) term
 
@@ -270,7 +270,7 @@ let index_vault vault_path global_vault force no_embed =
         Error
           (`Exit
             ( Output.Exit.code Usage_error,
-              "vault is not initialized at " ^ marker ^ "; run indago init first" ))
+              "vault is not initialized at " ^ marker ^ "; run nema init first" ))
       else
         (match
            Scaffold.with_lock_file (Filename.concat marker "lock") (fun () ->
@@ -515,7 +515,7 @@ let doctor_vault vault_path global_vault strict online json pretty =
         let message = Vault.show_error error in
         add_key_check () |> ignore;
         add ~id:"vault" ~status:`Unhealthy ~severity:`Critical ~message
-          ~remediation:"run from a vault, pass --vault PATH, or run indago init"
+          ~remediation:"run from a vault, pass --vault PATH, or run nema init"
     | Ok vault ->
         add ~id:"vault" ~status:`Healthy ~severity:`Info
           ~message:("vault root: " ^ vault.root) ~remediation:"";
@@ -528,13 +528,13 @@ let doctor_vault vault_path global_vault strict online json pretty =
           add ~id:"database" ~status:`Unhealthy ~severity:`Critical
             ~message:("database is missing: " ^ database)
             ~remediation:
-              "run indago init, or indago rebuild for an initialized vault"
+              "run nema init, or nema rebuild for an initialized vault"
         else
           match Db.open_vault ~path:database ~embedding_config:config with
           | Error (Db.Schema_mismatch message) ->
               let _key_present = add_key_check () in
               add ~id:"schema" ~status:`Unhealthy ~severity:`Critical ~message
-                ~remediation:"run indago rebuild"
+                ~remediation:"run nema rebuild"
           | Error error ->
               let _key_present = add_key_check () in
               add ~id:"database" ~status:`Unhealthy ~severity:`Critical
@@ -552,7 +552,7 @@ let doctor_vault vault_path global_vault strict online json pretty =
                   | Error error ->
                       add ~id:"embedding_config" ~status:`Unhealthy
                         ~severity:`Critical ~message:(Search.show_error error)
-                        ~remediation:"run indago rebuild");
+                        ~remediation:"run nema rebuild");
                   (match Health.section_embedding_coverage conn config with
                   | Ok (total, valid) ->
                       if total = valid then
@@ -567,7 +567,7 @@ let doctor_vault vault_path global_vault strict online json pretty =
                           ~message:
                             (Printf.sprintf
                                "%d/%d sections have current embeddings" valid total)
-                          ~remediation:"run indago rebuild"
+                          ~remediation:"run nema rebuild"
                   | Error _ ->
                       add ~id:"embedding_coverage" ~status:`Unhealthy
                         ~severity:`Warning
@@ -589,7 +589,7 @@ let doctor_vault vault_path global_vault strict online json pretty =
                   match Sys.getenv_opt "OPENROUTER_API_KEY" with
                   | None | Some "" -> ()
                   | Some key -> (
-                      match Scaffold.embed_query vault key "indago doctor" with
+                      match Scaffold.embed_query vault key "nema doctor" with
                       | Ok _ ->
                           add ~id:"openrouter_online" ~status:`Healthy ~severity:`Info
                             ~message:"OpenRouter embedding probe succeeded"
@@ -613,12 +613,12 @@ let index_cmd =
   Cmd.v (Cmd.info "index" ~doc ~exits:exit_infos) term
 
 let rebuild_cmd =
-  let doc = "Recreate Indago-owned derived index state." in
+  let doc = "Recreate Nema-owned derived index state." in
   let term = Term.(const rebuild_vault $ vault_path $ global_vault $ no_embed) in
   Cmd.v (Cmd.info "rebuild" ~doc ~exits:exit_infos) term
 
 let doctor_cmd =
-  let doc = "Report Indago vault health." in
+  let doc = "Report Nema vault health." in
   let term =
     Term.(
       const doctor_vault $ vault_path $ global_vault $ strict $ online $ json
@@ -652,7 +652,7 @@ let query_cmd =
   Cmd.v (Cmd.info "query" ~doc ~exits:exit_infos) term
 
 let cypher_source =
-  let doc = "Read-only Cypher query to run against the Indago graph schema." in
+  let doc = "Read-only Cypher query to run against the Nema graph schema." in
   Arg.(required & pos 0 (some string) None & info [] ~docv:"QUERY" ~doc)
 
 let cypher_param =
@@ -722,7 +722,7 @@ let graph_cmd =
 
 let cmd =
   let doc = "Markdown parser and query engine for linked notes." in
-  Cmd.group (Cmd.info "indago" ~version:Scaffold.version ~doc ~exits:exit_infos)
+  Cmd.group (Cmd.info "nema" ~version:Scaffold.version ~doc ~exits:exit_infos)
     [
       parse_cmd;
       init_cmd;

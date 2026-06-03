@@ -1,5 +1,5 @@
 {
-  description = "Indago — markdown parser and query engine for linked notes";
+  description = "Nema — markdown parser and query engine for linked notes";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -36,7 +36,7 @@
             else
               "${pkgs.ladybugdb.lib}/lib/liblbug.so.0.15.3";
           oxCamlSetup = pkgs.writeShellApplication {
-            name = "indago-oxcaml-init";
+            name = "nema-oxcaml-init";
             runtimeInputs = [
               pkgs.autoconf
               pkgs.git
@@ -125,7 +125,7 @@
                 export OPAMSWITCH="${oxCamlSwitch}"
                 eval "$(opam env --switch "${oxCamlSwitch}" --set-switch)"
               fi
-              echo "Indago dev shell"
+              echo "Nema dev shell"
             '';
           };
 
@@ -160,8 +160,8 @@
                 eval "$(opam env --switch "${oxCamlSwitch}" --set-switch)"
               fi
               if [ -t 1 ]; then
-                echo "Indago OxCaml shell (${oxCamlSwitch})"
-                echo "Run 'indago-oxcaml-init' once to create the ${oxCamlSwitch} opam switch."
+                echo "Nema OxCaml shell (${oxCamlSwitch})"
+                echo "Run 'nema-oxcaml-init' once to create the ${oxCamlSwitch} opam switch."
               fi
             '';
           };

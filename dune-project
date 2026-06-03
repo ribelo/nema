@@ -2,13 +2,13 @@
 
 (generate_opam_files true)
 
-(name indago)
+(name nema)
 
 (package
- (name indago)
+ (name nema)
  (synopsis "Markdown parser and query engine for linked notes")
  (description
-  "Indago parses Obsidian-style markdown (wikilinks, frontmatter, tags, block references) and provides search and traversal over the resulting knowledge graph. Latin for investigation, inquiry, tracking down.")
+  "Nema parses Obsidian-style markdown (wikilinks, frontmatter, tags, block references) and provides search and traversal over the resulting knowledge graph. Latin for investigation, inquiry, tracking down.")
  (depends
   (ocaml (>= 5.1))
   (dune (>= 3.0))

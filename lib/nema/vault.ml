@@ -19,7 +19,7 @@ let pp_error ppf = function
 
 let show_error error = Format.asprintf "%a" pp_error error
 
-let marker_dir root = Filename.concat root ".indago"
+let marker_dir root = Filename.concat root ".nema"
 
 let home () =
   match Sys.getenv_opt "HOME" with
@@ -31,7 +31,7 @@ let xdg_data_home () =
   | Some value when value <> "" -> value
   | _ -> Filename.concat (home ()) ".local/share"
 
-let global_root () = Filename.concat (xdg_data_home ()) "indago"
+let global_root () = Filename.concat (xdg_data_home ()) "nema"
 
 let is_dir path =
   try (Unix.stat path).st_kind = Unix.S_DIR with Unix.Unix_error _ -> false

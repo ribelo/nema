@@ -1,6 +1,6 @@
 (** Shared CLI wiring helpers. *)
 
-open Indago
+open Nema
 
 val version : string
 

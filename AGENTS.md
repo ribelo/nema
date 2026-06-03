@@ -1,20 +1,20 @@
-# Indago
+# Nema
 
 Markdown parser and query engine for linked notes. Latin for *investigation*.
 
 ## Project Structure & Module Organization
 
-Indago is an OCaml 5 library + CLI built with Dune. Public library code lives
-in `lib/indago/`; the CLI entry point lives in `bin/indago/`. Each exported
+Nema is an OCaml 5 library + CLI built with Dune. Public library code lives
+in `lib/nema/`; the CLI entry point lives in `bin/nema/`. Each exported
 module has a paired implementation and interface (`parser.ml` and
 `parser.mli`).
 
-Planned core modules in `lib/indago/`: `Position` (source spans), `Ast` (AST
+Planned core modules in `lib/nema/`: `Position` (source spans), `Ast` (AST
 types), `Frontmatter` (YAML extraction), `Parser` (markdown → AST),
 `Document` (top-level parsed file), `Vault` (filesystem walking),
 `Index` (LadybugDB indexer), `Query` (search + graph traversal).
 
-Tests live in `lib/indago/test/`. Research experiments live under
+Tests live in `lib/nema/test/`. Research experiments live under
 `scratch/`; keep them out of the published library unless deliberately
 promoted. Generated artifacts belong in `_build/` and local switches in
 `_opam/`.
@@ -25,13 +25,13 @@ Use the local `.reference/` directories before inventing patterns from
 scratch. Treat them as prior art, not dependencies.
 
 - [.reference/qmd](.reference/qmd) — Reference for search/query semantics:
-  BM25, vector search, collection management, CLI ergonomics. Indago borrows
+  BM25, vector search, collection management, CLI ergonomics. Nema borrows
   the *query model*, not the TypeScript implementation.
 - [.reference/markdown-oxide](.reference/markdown-oxide) — Reference for
   Obsidian-compatible markdown parsing: wikilinks, frontmatter, tags, block
   references, callouts, and embedded content. Rust implementation of the
   LSP; study its parser and AST types.
-- [.reference/eta](.reference/eta) — Eta is Indago's application framework.
+- [.reference/eta](.reference/eta) — Eta is Nema's application framework.
   Use it for: effect types, runtime, error handling, resource management,
   scheduling, and Eio integration. Also the local OCaml style reference
   for Dune/package structure, Alcotest usage, and idiomatic OxCaml.
@@ -63,7 +63,7 @@ code and run Dune before submitting changes.
 ## Testing Guidelines
 
 Tests use Alcotest. Add focused `let test_* ()` functions in
-`lib/indago/test/test_indago.ml`, then register them in the suite in
+`lib/nema/test/test_nema.ml`, then register them in the suite in
 that file.
 
 For parser tests: cover both valid and malformed markdown inputs. Test
@@ -104,7 +104,7 @@ Keep solutions boring, explicit, and easy to edit.
   what happened, why, and what an operator can do about it.
 - **OpenTelemetry traces and logs are the first debugging source.** When an
   error is reported or behavior is unclear, inspect OTel output before
-  inferring from terminal symptoms or code reading alone. Indago emits traces
+  inferring from terminal symptoms or code reading alone. Nema emits traces
   through Eta's `eta_otel`.
 - **Motel is the standard local OTel debugging tool.** Use `motel status`,
   `motel services`, `motel logs <service>`, `motel traces <service> <limit>`,
@@ -128,7 +128,7 @@ change.
 
 ## Eta Framework
 
-Indago is built on **Eta**. Use Eta for:
+Nema is built on **Eta**. Use Eta for:
 
 - Typed failures via `Effect` and `Exit`
 - Resource scoping and lifecycle via `Resource`
@@ -137,7 +137,7 @@ Indago is built on **Eta**. Use Eta for:
 - Runtime management via `Runtime`
 - Eio integration for I/O
 
-When Indago needs I/O, concurrency, or error handling, reach for Eta
+When Nema needs I/O, concurrency, or error handling, reach for Eta
 first. Do not reinvent what Eta provides.
 
 **Use Effect/Eta as the control plane, not the hot loop.**
@@ -162,7 +162,7 @@ invariant is wrong. Resolve by editing one of them in the same change.
 
 ## Agent-Specific Instructions
 
-Indago is a **parser and query library**, not an application. It does not
+Nema is a **parser and query library**, not an application. It does not
 edit notes, render UI, or manage file I/O beyond reading markdown content
 into memory. Preserve that boundary: the library parses markdown into an
 AST and provides query/traversal over it. Applications own the I/O,

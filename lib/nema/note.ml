@@ -572,7 +572,7 @@ let collect_markdown_files root =
     |> Array.fold_left
          (fun acc name ->
            let path = Filename.concat dir name in
-           if name = ".indago" then acc
+           if name = ".nema" then acc
            else if Sys.is_directory path then loop acc path
            else if has_md_suffix path then path :: acc
            else acc)

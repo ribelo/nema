@@ -1,4 +1,4 @@
-open Indago
+open Nema
 
 type vault_error = [ `Error of string | `Exit of int * string ]
 
@@ -27,7 +27,7 @@ let read_lock_holder path =
   with Sys_error _ -> "unknown"
 
 let is_lock_error message =
-  String.starts_with ~prefix:"vault is locked by another indago process" message
+  String.starts_with ~prefix:"vault is locked by another nema process" message
 
 let with_lock_file path f =
   let fd = Unix.openfile path [ Unix.O_CREAT; Unix.O_RDWR ] 0o644 in
@@ -39,7 +39,7 @@ let with_lock_file path f =
       | exception Unix.Unix_error (Unix.EAGAIN, _, _) ->
           Error
             (Printf.sprintf
-               "vault is locked by another indago process: %s (pid %s)" path
+               "vault is locked by another nema process: %s (pid %s)" path
                (read_lock_holder path))
       | exception Unix.Unix_error (_, _, message) -> Error message
       | () ->
@@ -75,7 +75,7 @@ let write_readme marker =
   if not (Sys.file_exists path) then
     Out_channel.with_open_bin path (fun channel ->
         output_string channel
-          "# Indago\n\nThis directory contains Indago's local database and lock file.\n")
+          "# Nema\n\nThis directory contains Nema's local database and lock file.\n")
 
 let vault_selection vault_path global_vault =
   if global_vault then Vault.Global
@@ -96,7 +96,7 @@ let open_vault_conn vault =
     Error
       (`Exit
         ( Output.Exit.code Usage_error,
-          "vault is not initialized at " ^ marker ^ "; run indago init first" ))
+          "vault is not initialized at " ^ marker ^ "; run nema init first" ))
   else
     match
       Db.open_vault ~path:database

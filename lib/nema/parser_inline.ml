@@ -273,7 +273,7 @@ let rec parse_inlines ?(references = []) ~base text =
           loop (index + 2) (index + 2) (item :: acc)
       | '!' when index + 2 < len && starts_with_at text (index + 1) "[[" -> (
           (* Obsidian wikilinks are closed by the first literal ]]. Escaped
-             closers inside aliases are not part of Indago's current syntax. *)
+             closers inside aliases are not part of Nema's current syntax. *)
           match find_from text (index + 3) "]]" with
           | None -> loop (index + 1) text_start acc
           | Some close ->

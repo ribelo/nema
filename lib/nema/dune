@@ -1,4 +1,4 @@
 (library
- (name indago)
- (public_name indago)
+ (name nema)
+ (public_name nema)
 (libraries unix eta eta_ai eta_ai_openrouter eta_http eta_ladybug toml uucp uutf yojson))

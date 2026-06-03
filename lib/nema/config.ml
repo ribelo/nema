@@ -73,10 +73,10 @@ let xdg_config_home () =
   | _ -> Filename.concat (home ()) ".config"
 
 let global_config_path () =
-  Filename.concat (Filename.concat (xdg_config_home ()) "indago") "config.toml"
+  Filename.concat (Filename.concat (xdg_config_home ()) "nema") "config.toml"
 
 let global_template_dir () =
-  Filename.concat (Filename.concat (xdg_config_home ()) "indago") "templates"
+  Filename.concat (Filename.concat (xdg_config_home ()) "nema") "templates"
 
 let parse_error source message location =
   Parse_error
@@ -241,7 +241,7 @@ let apply_partial partial : t =
 
 let load ~vault_root =
   let vault_config_path =
-    Filename.concat (Filename.concat vault_root ".indago") "config.toml"
+    Filename.concat (Filename.concat vault_root ".nema") "config.toml"
   in
   match (load_partial (global_config_path ()), load_partial vault_config_path) with
   | Error message, _ | _, Error message -> Error message

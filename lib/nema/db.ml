@@ -86,7 +86,7 @@ let ensure_schema_extensions conn =
 let schema_mismatch path message =
   Schema_mismatch
     (Printf.sprintf
-       "schema mismatch at %s: %s; run indago rebuild to recreate derived state"
+       "schema mismatch at %s: %s; run nema rebuild to recreate derived state"
        path message)
 
 let exec_bootstrap conn statement =

@@ -2,11 +2,11 @@
 
 - Status: accepted
 - Date: 2026-05-27
-- Touches: inv-o6uc (exit codes), indago-afj (Output and CLI ergonomics)
+- Touches: inv-o6uc (exit codes), nema-afj (Output and CLI ergonomics)
 
 ## Context
 
-Indago needs an argv parser. The full verb surface as currently planned:
+Nema needs an argv parser. The full verb surface as currently planned:
 `init`, `index`, `search`, `graph` (with sub-verbs), `note new`,
 `parse`, `doctor`, plus cross-cutting flags like `--vault PATH`, `--global`,
 `--json`, `--pretty`, `--input-type`. That's roughly ten verbs, several
@@ -20,24 +20,24 @@ rule still applies but with less weight.
 
 Two real choices: cmdliner (de facto standard, ~5,200 LOC excluding its
 standalone tool, gives manpages + completions + polished help formatting
-for free) or hand-rolled in `lib/indago/cli.ml` (~400-600 LOC for verb
+for free) or hand-rolled in `lib/nema/cli.ml` (~400-600 LOC for verb
 dispatch + flags + basic --help, no manpages, no completions).
 
 ## Decision
 
-Indago uses cmdliner for argv parsing and verb dispatch.
+Nema uses cmdliner for argv parsing and verb dispatch.
 
-The CLI scaffold lives in `bin/indago/main.ml` as a `Cmd.group` named
-`indago` dispatching to sub-commands. Cross-cutting flags (`--json`,
+The CLI scaffold lives in `bin/nema/main.ml` as a `Cmd.group` named
+`nema` dispatching to sub-commands. Cross-cutting flags (`--json`,
 `--pretty`, `--vault`, `--global`) are defined as cmdliner Terms shared
 across verbs. Each verb's body consumes parsed values, invokes library
-code in `lib/indago/`, and exits via `Output.Exit.exit_with`.
+code in `lib/nema/`, and exits via `Output.Exit.exit_with`.
 
 ## Consequences
 
 - One additional opam dependency. cmdliner is mature, widely used,
   actively maintained, and compatible with current OCaml.
-- `indago --help`, `indago parse --help`, manpages, and shell
+- `nema --help`, `nema parse --help`, manpages, and shell
   completions come for free as the verb surface grows.
 - We do not own the argv parser. Bug fixes for argv parsing happen
   upstream rather than in our codebase.
@@ -49,7 +49,7 @@ code in `lib/indago/`, and exits via `Output.Exit.exit_with`.
 
 ## Alternatives considered
 
-**Hand-rolled CLI parser** in `lib/indago/cli.ml`. ~400-600 LOC for verb
+**Hand-rolled CLI parser** in `lib/nema/cli.ml`. ~400-600 LOC for verb
 dispatch + flag parsing + basic `--help`. Zero deps. Rejected because
 the polish floor cmdliner provides (formatted help, manpages, bash/zsh
 completions, structured errors on unknown flags) is real ergonomic value

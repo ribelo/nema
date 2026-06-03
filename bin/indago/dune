@@ -1,5 +1,0 @@
-(executable
- (name main)
- (public_name indago)
- (package indago)
- (libraries indago cmdliner eta eta_ai eta_ai_openrouter eta_http eio_main))

@@ -1,4 +1,4 @@
-(** Indago — markdown parser and query engine for linked notes. *)
+(** Nema — markdown parser and query engine for linked notes. *)
 
 module Position = Position
 module Parse_error = Parse_error
