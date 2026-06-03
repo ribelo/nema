@@ -2,12 +2,12 @@ type error = Embedding_error of string
 
 let pp_error ppf (Embedding_error message) = Format.pp_print_string ppf message
 
-let vector_of_response (response : Eta_ai.embedding_response) =
+let vector_of_response (response : Eta_ai.Embedding.response) =
   match response.embeddings with
   | [ embedding ] -> (
       match embedding.embedding with
-      | Eta_ai.Embedding_float vector -> Ok (Array.of_list vector)
-      | Embedding_base64 _ ->
+      | Eta_ai.Embedding.Float vector -> Ok (Array.of_list vector)
+      | Eta_ai.Embedding.Base64 _ ->
           Error (Embedding_error "embedding provider returned base64 vector"))
   | [] -> Error (Embedding_error "embedding provider returned no vectors")
   | _ -> Error (Embedding_error "embedding provider returned multiple vectors")
@@ -16,7 +16,7 @@ let embed ~http ~api_key ?routing config query =
   let request =
     Embedding.request ~model:config.Config.embedding_model
       ~dimensions:config.embedding_dimensions
-      ~input:(Eta_ai.Embedding_text query)
+      ~input:(Eta_ai.Embedding.Text query)
   in
   let input_type = (Embedding_config.of_config config).query_input_type in
   Eta_ai_openrouter.Embeddings.run_with_routing http ~api_key ?routing

@@ -13,11 +13,5 @@ let error_to_string = function
       Printf.sprintf "%s does not support %s" provider feature
 
 let request ~model ~dimensions ~input =
-  let open Eta_ai in
-  {
-    embedding_model = model;
-    embedding_input = input;
-    encoding_format = Some "float";
-    dimensions = Some dimensions;
-    user = None;
-  }
+  let open Eta_ai.Embedding in
+  { model; input; encoding_format = Some "float"; dimensions = Some dimensions; user = None }

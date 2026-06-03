@@ -963,13 +963,13 @@ let embed_pending conn ~vault_root provider ?(batch_size = 16) () =
              |> finally (result_sync (fun () -> create_vector_index conn))))
   |> finally (result_sync (fun () -> release_vault_lock_sync lock_fd)))
 
-let vectors_of_response (response : Eta_ai.embedding_response) =
+let vectors_of_response (response : Eta_ai.Embedding.response) =
   let vectors =
-    response.Eta_ai.embeddings
+    response.embeddings
     |> List.map (fun embedding ->
-           match embedding.Eta_ai.embedding with
-           | Eta_ai.Embedding_float vector -> Ok vector
-           | Embedding_base64 _ ->
+           match (embedding : Eta_ai.Embedding.item).embedding with
+           | Eta_ai.Embedding.Float vector -> Ok vector
+           | Eta_ai.Embedding.Base64 _ ->
                Error (Embedding_error "embedding provider returned base64 vectors"))
   in
   List.fold_right
@@ -990,7 +990,7 @@ let openrouter_embedding_provider client ~api_key ~model_id ~dimensions =
       (fun payloads ->
         let request =
           Embedding.request ~model:model_id ~dimensions
-            ~input:(Eta_ai.Embedding_texts payloads)
+            ~input:(Eta_ai.Embedding.Texts payloads)
         in
         Eta_ai_openrouter.Embeddings.run_with_routing client ~api_key
           ~input_type:embedding_config.document_input_type request
