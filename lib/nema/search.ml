@@ -15,6 +15,7 @@ type hit = {
   heading_breadcrumb : string;
   byte_start : int;
   byte_end : int;
+  text : string;
   backlinks : (string * string) list;
 }
 
@@ -278,9 +279,9 @@ let section_ancestor_headings conn ~section_id =
     Db.Query.raw
       ~params:[ Db.Param.string "section_id" section_id ]
       ~cypher:
-        "MATCH (s:Section {id: $section_id})-[:ParentSection*]->(parent:Section) WHERE parent.heading <> '' RETURN parent.level, parent.byte_start, parent.heading ORDER BY parent.level ASC, parent.byte_start ASC"
+        "MATCH (s:Section {id: $section_id})-[:ParentSection*]->(parent:Section) WHERE parent.heading <> '' RETURN parent.level + 0 AS level, parent.byte_start + 0 AS byte_start, parent.heading ORDER BY level ASC, byte_start ASC"
       ~decode:
-        Db.Decode.(tuple3 (int "parent.level") (int "parent.byte_start") (string "parent.heading"))
+        Db.Decode.(tuple3 (int "level") (int "byte_start") (string "parent.heading"))
       ()
   in
   Db.Connection.query conn query
@@ -293,7 +294,7 @@ let section_ancestor_headings conn ~section_id =
 
 let hydrate_hit conn ~backlinks_cap ~section_id =
   let cypher =
-    "MATCH (s:Section {id: $section_id})<-[:HasSection]-(n:Note) RETURN s.id, n.id, n.title, n.relative_path, s.heading, s.byte_start, s.byte_end"
+    "MATCH (s:Section {id: $section_id})<-[:HasSection]-(n:Note) RETURN s.id, n.id, n.title, n.relative_path, s.heading, s.byte_start + 0 AS byte_start, s.byte_end + 0 AS byte_end, s.text"
   in
   Db.Connection.query conn
     (Db.Query.raw ~cypher
@@ -302,14 +303,19 @@ let hydrate_hit conn ~backlinks_cap ~section_id =
          Db.Decode.(
            tuple3
              (tuple3 (string "s.id") (string "n.id") (string "n.title"))
-             (tuple3 (string "n.relative_path") (string "s.heading") (int "s.byte_start"))
-             (int "s.byte_end"))
+             (tuple3 (string "n.relative_path") (string "s.heading") (int "byte_start"))
+             (tuple2 (int "byte_end") (string "s.text")))
        ())
   |> db "hydrate search hit"
   |> function
   | Error _ as error -> error
   | Ok [] -> Ok None
-  | Ok [ ((section_id, note_id, note_title), (note_path, heading, byte_start), byte_end) ] ->
+  | Ok
+      [
+        ( (section_id, note_id, note_title),
+          (note_path, heading, byte_start),
+          (byte_end, text) );
+      ] ->
       (match
          ( backlinks conn ~note_id ~cap:backlinks_cap,
            section_ancestor_headings conn ~section_id )
@@ -327,6 +333,7 @@ let hydrate_hit conn ~backlinks_cap ~section_id =
                  heading_breadcrumb = heading_breadcrumb ancestors heading;
                  byte_start = Int64.to_int byte_start;
                  byte_end = Int64.to_int byte_end;
+                 text;
                  backlinks;
                }))
   | Ok _ -> Error (Schema_error ("duplicate Section id: " ^ section_id))

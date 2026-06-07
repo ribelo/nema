@@ -2,4 +2,20 @@
  (name main)
  (public_name nema)
  (package nema)
+ (link_flags
+  (-cclib -Wl,--disable-new-dtags -cclib -Wl,-rpath,$ORIGIN/../lib/nema))
  (libraries nema cmdliner eta eta_ai eta_ai_openrouter eta_http eio_main))
+
+; Ladybug's C stub dlopen()s liblbug.so by basename. Copy the shared object
+; from the system package into Nema's lib dir and add a relative ($ORIGIN)
+; DT_RPATH above so the installed binary resolves it without shell loader
+; configuration.
+(rule
+ (targets liblbug.so liblbug.dylib)
+ (action
+  (bash "cp -L /run/current-system/sw/lib/liblbug.so liblbug.so && cp -L /run/current-system/sw/lib/liblbug.so liblbug.dylib")))
+
+(install
+ (section lib)
+ (package nema)
+ (files liblbug.so liblbug.dylib))

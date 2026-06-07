@@ -304,6 +304,12 @@ let parse_new_json text =
           if List.mem_assoc "title" fields then Error (Invalid_value "title must be a string")
           else Error (Invalid_value "title is required")
       | Some title -> (
+          let kind =
+            match List.assoc_opt "kind" fields with
+            | None -> Error (Invalid_value "kind is required")
+            | Some (Output.Json.String kind) -> Ok kind
+            | Some _ -> Error (Invalid_value "kind must be a string")
+          in
           let frontmatter =
             match List.assoc_opt "frontmatter" fields with
             | None -> Ok []
@@ -317,9 +323,10 @@ let parse_new_json text =
             | Some (Output.Json.String b) -> Ok (Some b)
             | Some _ -> Error (Invalid_value "body must be a string")
           in
-          match (frontmatter, body) with
-          | Ok frontmatter, Ok body -> Ok (title, frontmatter, body)
-          | Error _ as error, _ | _, (Error _ as error) -> error))
+          match (kind, frontmatter, body) with
+          | Ok kind, Ok frontmatter, Ok body -> Ok (kind, title, frontmatter, body)
+          | Error _ as error, _, _ | _, (Error _ as error), _ | _, _, (Error _ as error) ->
+              error))
   | Ok _ -> Error (Invalid_value "JSON input must be an object")
 
 let parse_update_json text =
@@ -436,18 +443,137 @@ let read_template vault name =
     with Sys_error message -> Error (Io_error message)
   else Error (Invalid_value ("template not found: " ^ name))
 
-let note_dir vault =
-  let folder = vault.Vault.config.note_folder in
-  let has_parent_segment =
-    folder |> String.split_on_char Filename.dir_sep.[0]
-    |> List.exists (String.equal "..")
+let note_kind vault kind =
+  match Config.find_note_kind vault.Vault.config kind with
+  | Some kind -> Ok kind
+  | None -> Error (Invalid_value ("unknown note kind: " ^ kind))
+
+let universal_frontmatter_keys =
+  [ "kind"; "id"; "title"; "created"; "aliases"; "tags"; "tag" ]
+
+let frontmatter_scalar_text = function
+  | String value | Bare value | Number value -> Some value
+  | Bool true -> Some "true"
+  | Bool false -> Some "false"
+  | Null | List _ | Object _ -> None
+
+let contains_parent_segment path =
+  path
+  |> String.map (function '\\' -> '/' | char -> char)
+  |> String.split_on_char '/'
+  |> List.exists (String.equal "..")
+
+let windows_absolute_target target =
+  let target = String.map (function '\\' -> '/' | char -> char) target in
+  String.starts_with ~prefix:"//" target
+  || (String.length target >= 3
+     && (match target.[0] with 'A' .. 'Z' | 'a' .. 'z' -> true | _ -> false)
+     && target.[1] = ':'
+     && target.[2] = '/')
+
+let unsafe_wikilink_target target =
+  (not (Filename.is_relative target))
+  || contains_parent_segment target
+  || windows_absolute_target target
+
+let exact_wikilink text =
+  match Parser.parse (text ^ "\n") with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Wikilink link; _ } ]; _ } ]; _ } ->
+      Ok link
+  | Ok _ | Error _ -> Error "must be an exact wikilink string"
+
+let validate_relation_link field value =
+  match frontmatter_scalar_text value with
+  | None -> Error (field ^ " must be a wikilink string")
+  | Some text -> (
+      match exact_wikilink text with
+      | Error message -> Error (field ^ " " ^ message)
+      | Ok link when link.Ast.heading <> None || link.block <> None ->
+          Error (field ^ " must target a note, not a section or block")
+      | Ok link when unsafe_wikilink_target link.target ->
+          Error (field ^ " must stay inside the vault")
+      | Ok _ -> Ok ())
+
+let validate_field_value field_name (rule : Config.note_field) value =
+  match rule.field_type with
+  | Config.Field_string -> (
+      match value with
+      | String _ | Bare _ -> Ok ()
+      | _ -> Error (field_name ^ " must be a string"))
+  | Config.Field_number -> (
+      match value with
+      | Number _ -> Ok ()
+      | _ -> Error (field_name ^ " must be a number"))
+  | Config.Field_bool -> (
+      match value with
+      | Bool _ -> Ok ()
+      | _ -> Error (field_name ^ " must be a bool"))
+  | Config.Field_enum values -> (
+      match frontmatter_scalar_text value with
+      | Some value when List.exists (String.equal value) values -> Ok ()
+      | Some value ->
+          Error
+            (Printf.sprintf "%s must be one of [%s], got %S" field_name
+               (String.concat ", " values) value)
+      | None -> Error (field_name ^ " must be a scalar enum value"))
+  | Config.Field_link -> validate_relation_link field_name value
+  | Config.Field_link_list -> (
+      match value with
+      | List values ->
+          values
+          |> List.mapi (fun index value ->
+                 validate_relation_link
+                   (Printf.sprintf "%s[%d]" field_name index)
+                   value)
+          |> List.fold_left
+               (fun result item ->
+                 match (result, item) with
+                 | Error _ as error, _ | _, (Error _ as error) -> error
+                 | Ok (), Ok () -> Ok ())
+               (Ok ())
+      | _ -> Error (field_name ^ " must be a list of wikilink strings"))
+
+let validate_frontmatter_for_kind (kind_config : Config.note_kind) frontmatter =
+  let field_rule name = List.assoc_opt name kind_config.fields in
+  let rec require_fields = function
+    | [] -> Ok ()
+    | field :: rest ->
+        if String.equal field "kind" || List.mem_assoc field frontmatter then
+          require_fields rest
+        else
+          Error
+            (Invalid_value
+               (Printf.sprintf "required field %S is missing for kind %S" field
+                  kind_config.name))
   in
-  if folder = "" then Ok vault.root
-  else if Filename.is_relative folder
-          && not (String.contains folder '\000' || has_parent_segment)
-  then
-    Ok (Filename.concat vault.root folder)
-  else Error (Invalid_value "note.default_folder must be relative to the vault root")
+  let validate_one (name, value) =
+    if List.exists (String.equal name) universal_frontmatter_keys then Ok ()
+    else
+      match field_rule name with
+      | None when kind_config.extra_fields -> Ok ()
+      | None ->
+          Error
+            (Invalid_value
+               (Printf.sprintf "field %S is not declared for kind %S" name
+                  kind_config.name))
+      | Some rule -> (
+          match validate_field_value name rule value with
+          | Ok () -> Ok ()
+          | Error message -> Error (Invalid_value message))
+  in
+  let rec validate_fields = function
+    | [] -> Ok ()
+    | field :: rest -> (
+        match validate_one field with
+        | Error _ as error -> error
+        | Ok () -> validate_fields rest)
+  in
+  match require_fields kind_config.required with
+  | Error _ as error -> error
+  | Ok () -> validate_fields frontmatter
+
+let note_dir vault (kind : Config.note_kind) =
+  Ok (Filename.concat vault.Vault.root kind.folder)
 
 let open_available_path dir base =
   let rec loop suffix =
@@ -464,12 +590,13 @@ let open_available_path dir base =
   in
   loop 1
 
-let render ~tm ~uuid ~title ?body ?(frontmatter = []) template =
+let render ~tm ~uuid ~kind ~title ?body ?(frontmatter = []) template =
   let id = timestamp tm in
   let fields =
     merge_fields
       [
         ("id", Bare id);
+        ("kind", Bare kind);
         ("created", Bare (iso8601 tm));
         ("aliases", List [ String title ]);
       ]
@@ -484,8 +611,11 @@ let render ~tm ~uuid ~title ?body ?(frontmatter = []) template =
   in
   render_frontmatter fields ^ Option.value body ~default:default_body
 
-let create_sync ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~title ~template ~edit () =
+let create_sync ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~kind
+    ~title ~edit () =
   if String.trim title = "" then Error (Invalid_value "note title must not be empty")
+  else if List.mem_assoc "kind" frontmatter then
+    Error (Invalid_value "frontmatter.kind is set from --kind and cannot be supplied")
   else if not (marker_exists vault) then
     Error (Vault_marker_missing (Vault.marker_dir vault.root))
   else
@@ -496,11 +626,20 @@ let create_sync ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~title ~temp
       | Some uuid -> Ok uuid
       | None -> uuid4 ()
     in
-    match (uuid, note_dir vault) with
+    match (uuid, note_kind vault kind) with
     | Error _ as error, _ | _, (Error _ as error) -> error
-    | Ok uuid, Ok dir -> (
+    | Ok uuid, Ok kind_config -> (
+        match validate_frontmatter_for_kind kind_config frontmatter with
+        | Error _ as error -> error
+        | Ok () -> (
+        let dir = note_dir vault kind_config in
+        match dir with
+        | Error _ as error -> error
+        | Ok dir -> (
         let template_result =
-          match template with None -> Ok None | Some name -> read_template vault name |> Result.map Option.some
+          match kind_config.template with
+          | None -> Ok None
+          | Some name -> read_template vault name |> Result.map Option.some
         in
         match template_result with
         | Error _ as error -> error
@@ -512,7 +651,10 @@ let create_sync ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~title ~temp
                 | Ok value -> value
                 | Error error -> raise (Sys_error (show_error error))
               in
-              let contents = render ~tm ~uuid ~title ?body ~frontmatter template in
+              let contents =
+                render ~tm ~uuid ~kind:kind_config.name ~title ?body ~frontmatter
+                  template
+              in
               let channel = Unix.out_channel_of_descr fd in
               (try
                  output_string channel contents;
@@ -531,11 +673,11 @@ let create_sync ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~title ~temp
                 if status <> 0 then Error (Editor_failed status)
                 else Ok path
               else Ok path
-            with Sys_error message -> Error (Io_error message)))
+            with Sys_error message -> Error (Io_error message)))))
 
-let create ?now ?uuid ?editor ?frontmatter ?body ~vault ~title ~template ~edit () =
+let create ?now ?uuid ?editor ?frontmatter ?body ~vault ~kind ~title ~edit () =
   Eta.Effect.sync (fun () ->
-      create_sync ?now ?uuid ?editor ?frontmatter ?body ~vault ~title ~template
+      create_sync ?now ?uuid ?editor ?frontmatter ?body ~vault ~kind ~title
         ~edit ())
   |> Eta.Effect.bind Eta.Effect.from_result
 

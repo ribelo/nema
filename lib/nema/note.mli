@@ -29,7 +29,9 @@ type show = {
 }
 
 val parse_frontmatter_flag : string -> (string * frontmatter_value, error) result
-val parse_new_json : string -> (string * (string * frontmatter_value) list * string option, error) result
+val parse_new_json :
+  string ->
+  (string * string * (string * frontmatter_value) list * string option, error) result
 val parse_update_json : string -> ((string * frontmatter_value) list * string option, error) result
 
 val create :
@@ -39,8 +41,8 @@ val create :
   ?frontmatter:(string * frontmatter_value) list ->
   ?body:string ->
   vault:Vault.t ->
+  kind:string ->
   title:string ->
-  template:string option ->
   edit:bool ->
   unit ->
   (string, error) Eta.Effect.t

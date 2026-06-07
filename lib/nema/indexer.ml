@@ -174,6 +174,135 @@ let frontmatter_tags fields =
   |> List.map strip_hash
   |> List.filter (fun tag -> tag <> "")
 
+let universal_frontmatter_keys =
+  [ "kind"; "id"; "title"; "created"; "aliases"; "tags"; "tag" ]
+
+let frontmatter_scalar_text = function
+  | Ast.Yaml_string value | Yaml_date value | Yaml_number value -> Some value
+  | Yaml_bool true -> Some "true"
+  | Yaml_bool false -> Some "false"
+  | Yaml_null | Yaml_list _ | Yaml_object _ -> None
+
+let exact_wikilink text =
+  match Parser.parse (text ^ "\n") with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Wikilink link; _ } ]; _ } ]; _ } ->
+      Ok link
+  | Ok _ | Error _ -> Error "must be an exact wikilink string"
+
+let validate_relation_link field value =
+  match frontmatter_scalar_text value with
+  | None -> Error (field ^ " must be a wikilink string")
+  | Some text -> (
+      match exact_wikilink text with
+      | Error message -> Error (field ^ " " ^ message)
+      | Ok link when link.Ast.heading <> None || link.block <> None ->
+          Error (field ^ " must target a note, not a section or block")
+      | Ok _ -> Ok ())
+
+let validate_field_value field_name (rule : Config.note_field) value =
+  match rule.field_type with
+  | Config.Field_string -> (
+      match value with
+      | Ast.Yaml_string _ | Yaml_date _ -> Ok ()
+      | _ -> Error (field_name ^ " must be a string"))
+  | Config.Field_number -> (
+      match value with
+      | Ast.Yaml_number _ -> Ok ()
+      | _ -> Error (field_name ^ " must be a number"))
+  | Config.Field_bool -> (
+      match value with
+      | Ast.Yaml_bool _ -> Ok ()
+      | _ -> Error (field_name ^ " must be a bool"))
+  | Config.Field_enum values -> (
+      match frontmatter_scalar_text value with
+      | Some value when List.exists (String.equal value) values -> Ok ()
+      | Some value ->
+          Error
+            (Printf.sprintf "%s must be one of [%s], got %S" field_name
+               (String.concat ", " values) value)
+      | None -> Error (field_name ^ " must be a scalar enum value"))
+  | Config.Field_link -> validate_relation_link field_name value
+  | Config.Field_link_list -> (
+      match value with
+      | Ast.Yaml_list values ->
+          values
+          |> List.mapi (fun index value ->
+                 validate_relation_link
+                   (Printf.sprintf "%s[%d]" field_name index)
+                   value)
+          |> List.fold_left
+               (fun result item ->
+                 match (result, item) with
+                 | Error _ as error, _ | _, (Error _ as error) -> error
+                 | Ok (), Ok () -> Ok ())
+               (Ok ())
+      | _ -> Error (field_name ^ " must be a list of wikilink strings"))
+
+let frontmatter_error path message =
+  File_error
+    (Printf.sprintf "frontmatter validation failed for %s: %s" path message)
+
+let resolve_frontmatter_kind ~path ~(config : Config.t) fields =
+  let resolve kind =
+    match Config.find_note_kind config kind with
+    | None -> Error (frontmatter_error path (Printf.sprintf "unknown kind %S" kind))
+    | Some kind_config -> Ok (kind, kind_config)
+  in
+  match yaml_string "kind" fields with
+  | Some kind -> resolve kind
+  | None -> (
+      match config.kindless_kind with
+      | None -> Error (frontmatter_error path "missing kind")
+      | Some kind -> resolve kind)
+
+let validate_frontmatter ~path ~(config : Config.t) frontmatter =
+  let fields =
+    match frontmatter with
+    | None -> []
+    | Some (frontmatter : Ast.frontmatter) -> frontmatter.fields
+  in
+  match resolve_frontmatter_kind ~path ~config fields with
+  | Error _ as error -> error
+  | Ok (kind, kind_config) ->
+      let field_rule name = List.assoc_opt name kind_config.fields in
+      let rec require_fields = function
+        | [] -> Ok ()
+        | field :: rest ->
+            if String.equal field "kind" || List.mem_assoc field fields then
+              require_fields rest
+            else
+              Error
+                (frontmatter_error path
+                   (Printf.sprintf "required field %S is missing" field))
+      in
+      let validate_one (name, value) =
+        if List.exists (String.equal name) universal_frontmatter_keys then Ok ()
+        else
+          match field_rule name with
+          | None when kind_config.extra_fields -> Ok ()
+          | None ->
+              Error
+                (frontmatter_error path
+                   (Printf.sprintf "field %S is not declared for kind %S" name kind))
+          | Some rule -> (
+              match validate_field_value name rule value with
+              | Ok () -> Ok ()
+              | Error message -> Error (frontmatter_error path message))
+      in
+      let rec validate_fields = function
+        | [] -> Ok ()
+        | field :: rest -> (
+            match validate_one field with
+            | Error _ as error -> error
+            | Ok () -> validate_fields rest)
+      in
+      match require_fields kind_config.required with
+      | Error _ as error -> error
+      | Ok () -> (
+          match validate_fields fields with
+          | Error _ as error -> error
+          | Ok () -> Ok (kind, kind_config))
+
 let inline_field_values fields =
   fields
   |> List.rev
@@ -181,6 +310,70 @@ let inline_field_values fields =
          Output.Json.Object
            [ ("key", Output.Json.String key); ("value", Output.Json.String value) ])
   |> fun fields -> json_for_db (List fields)
+
+let yaml_value_type = function
+  | Ast.Yaml_null -> "null"
+  | Yaml_bool _ -> "bool"
+  | Yaml_number _ -> "number"
+  | Yaml_date _ | Yaml_string _ -> "string"
+  | Yaml_list _ -> "list"
+  | Yaml_object _ -> "object"
+
+let yaml_string_value = function
+  | Ast.Yaml_date value | Yaml_string value -> Some value
+  | _ -> None
+
+let yaml_number_value = function
+  | Ast.Yaml_number value -> float_of_string_opt value
+  | _ -> None
+
+let yaml_bool_value = function
+  | Ast.Yaml_bool value -> Some value
+  | _ -> None
+
+let note_field_row ~note_id ~key ~path ~ordinal value =
+  {
+    Indexer_note_writer.id = note_id ^ "$" ^ path;
+    key;
+    path;
+    ordinal = Int64.of_int ordinal;
+    value_type = yaml_value_type value;
+    string_value = yaml_string_value value;
+    number_value = yaml_number_value value;
+    bool_value = yaml_bool_value value;
+    json_value = Json_view.yaml value |> json_for_db;
+  }
+
+let build_note_fields ~note_id fields =
+  let rec flatten acc ~key ~path ~ordinal value =
+    match value with
+    | Ast.Yaml_list [] | Yaml_object [] ->
+        note_field_row ~note_id ~key ~path ~ordinal value :: acc
+    | Yaml_list values ->
+        values
+        |> List.mapi (fun index value -> (index, value))
+        |> List.fold_left
+             (fun acc (index, value) ->
+               flatten acc ~key
+                 ~path:(Printf.sprintf "%s[%d]" path index)
+                 ~ordinal:index value)
+             acc
+    | Yaml_object fields ->
+        fields
+        |> List.fold_left
+             (fun acc (child_key, value) ->
+               flatten acc ~key
+                 ~path:(path ^ "." ^ child_key)
+                 ~ordinal value)
+             acc
+    | Yaml_null | Yaml_bool _ | Yaml_number _ | Yaml_date _ | Yaml_string _ ->
+        note_field_row ~note_id ~key ~path ~ordinal value :: acc
+  in
+  fields
+  |> List.fold_left
+       (fun acc (key, value) -> flatten acc ~key ~path:key ~ordinal:0 value)
+       []
+  |> List.rev
 
 let exec operation ?params conn statement =
   Db.Connection.exec ?params conn statement |> db operation
@@ -274,6 +467,7 @@ let freshness_error = function
 
 type note_metadata = {
   note_id : string;
+  kind : string;
   relative_path : string;
   filename : string;
   display_title : string;
@@ -299,6 +493,11 @@ let extract_note_metadata ~relative_path ~filename (document : Document.t) =
         | Some id -> id
         | None -> drop_markdown_extension relative_path)
     | None -> drop_markdown_extension relative_path
+  in
+  let kind =
+    match document.frontmatter with
+    | Some frontmatter -> Option.value (yaml_string "kind" frontmatter.fields) ~default:""
+    | None -> ""
   in
   let h1_title = Option.value (first_h1_title document.blocks) ~default:"" in
   let display_title =
@@ -332,6 +531,7 @@ let extract_note_metadata ~relative_path ~filename (document : Document.t) =
   in
   {
     note_id;
+    kind;
     relative_path;
     filename;
     display_title;
@@ -445,6 +645,64 @@ let resolve_one_link_target ~note_id ~candidates link =
     | Some _ as resolved -> resolved
     | None -> Some target
 
+let relation_items field value =
+  match value with
+  | Ast.Yaml_list values ->
+      values
+      |> List.mapi (fun index value ->
+             (Printf.sprintf "%s[%d]" field index, index, value))
+  | value -> [ (field, 0, value) ]
+
+let relation_link_target ~note_id ~candidates path value =
+  match frontmatter_scalar_text value with
+  | None -> Error (path ^ " must be a wikilink string")
+  | Some text -> (
+      match exact_wikilink text with
+      | Error message -> Error (path ^ " " ^ message)
+      | Ok link ->
+          if link.Ast.heading <> None || link.block <> None then
+            Error (path ^ " must target a note, not a section or block")
+          else
+            let target = drop_markdown_extension link.target in
+            if target = "" then Ok note_id
+            else if unsafe_wikilink_target target then
+              Error (path ^ " target resolves outside the vault")
+            else
+              match Indexer_link_resolver.resolve candidates target with
+              | Some resolved -> Ok resolved
+              | None -> Ok target)
+
+let build_note_relations ~note_id ~kind_config ~candidates fields =
+  let rec loop acc = function
+    | [] -> Ok (List.rev acc)
+    | (field, rule) :: rest -> (
+        match (rule.Config.field_type, rule.relation, List.assoc_opt field fields) with
+        | (Config.Field_link | Config.Field_link_list), Some relation, Some value ->
+            let items = relation_items field value in
+            let item_result =
+              List.fold_left
+                (fun result (path, ordinal, value) ->
+                  Result.bind result (fun acc ->
+                      relation_link_target ~note_id ~candidates path value
+                      |> Result.map (fun target ->
+                             {
+                               Indexer_note_writer.field;
+                               path;
+                               relation;
+                               field_id = note_id ^ "$" ^ path;
+                               ordinal = Int64.of_int ordinal;
+                               target;
+                             }
+                             :: acc)))
+                (Ok []) items
+            in
+            (match item_result with
+            | Error message -> Error message
+            | Ok relations -> loop (List.rev_append relations acc) rest)
+        | _ -> loop acc rest)
+  in
+  loop [] kind_config.Config.fields
+
 let writer_error = function
   | Indexer_note_writer.Db_error { operation; cause } ->
       Db_error { operation; cause }
@@ -476,22 +734,22 @@ let ladybug_missing_index_error cause =
     [ "does not exist"; "not found"; "no such"; "unknown index"; "connection_query: unknown" ]
 
 let rebuild_fts_index conn =
-  Db.Connection.transaction conn (fun conn ->
-      match
-        Db.Connection.exec conn
-          "CALL DROP_FTS_INDEX('Section', 'fts_section_text')"
-      with
-      | Error cause when ladybug_missing_index_error cause ->
-          Output.Stderr.warn
-            (Format.asprintf
-               "drop Section FTS index skipped because the index does not exist: %a"
-               Eta_ladybug.pp_error cause);
-          Db.Connection.exec conn Schema.fts_index.create_call
-      | Error _ as error -> error
-      | Ok () -> Db.Connection.exec conn Schema.fts_index.create_call)
+  let drop =
+    Db.Connection.exec conn "CALL DROP_FTS_INDEX('Section', 'fts_section_text')"
+  in
+  (match drop with
+  | Error cause when ladybug_missing_index_error cause ->
+      Output.Stderr.warn
+        (Format.asprintf
+           "drop Section FTS index skipped because the index does not exist: %a"
+           Eta_ladybug.pp_error cause);
+      Db.Connection.exec conn Schema.fts_index.create_call
+  | Error _ as error -> error
+  | Ok () -> Db.Connection.exec conn Schema.fts_index.create_call)
   |> db "rebuild Section FTS index"
 
-let index_file_sync conn ~candidates ~vault_root ~path =
+let index_file_sync conn ~candidates ~(vault : Vault.t) ~path =
+  let vault_root = vault.root in
   match Indexer_freshness.read_snapshot path |> Result.map_error freshness_error with
   | Error _ as error -> error
   | Ok { source; mtime_ms } -> (
@@ -505,6 +763,9 @@ let index_file_sync conn ~candidates ~vault_root ~path =
           in
           let note_id = metadata.note_id in
           let title = metadata.display_title in
+          let validation =
+            validate_frontmatter ~path ~config:vault.config document.frontmatter
+          in
           let frontmatter = frontmatter_fields document.frontmatter in
           let created = metadata.created in
           let aliases = metadata.aliases in
@@ -516,6 +777,19 @@ let index_file_sync conn ~candidates ~vault_root ~path =
               document.blocks
           in
           let candidate_index = Indexer_link_resolver.build candidates in
+          let relation_result =
+            match (validation, document.frontmatter) with
+            | Error _ as error, _ -> error
+            | Ok (_kind, kind_config), Some frontmatter ->
+                build_note_relations ~note_id ~kind_config
+                  ~candidates:candidate_index frontmatter.fields
+                |> Result.map_error (fun message ->
+                       File_error
+                         (Printf.sprintf
+                            "frontmatter validation failed for %s: %s" path
+                            message))
+            | Ok _, None -> Ok []
+          in
           let resolve_pairs xs =
             List.filter_map (fun link ->
                 Option.map (fun target -> (link, target))
@@ -526,7 +800,11 @@ let index_file_sync conn ~candidates ~vault_root ~path =
           let embeds_with_target = resolve_pairs collected.embeds in
           let link_targets = List.map snd links_with_target in
           let embed_targets = List.map snd embeds_with_target in
-          let all_targets = link_targets @ embed_targets |> uniq in
+          match (validation, relation_result) with
+          | Error _ as error, _ | _, (Error _ as error) -> error
+          | Ok (kind, _kind_config), Ok relations ->
+          let relation_targets = List.map (fun r -> r.Indexer_note_writer.target) relations in
+          let all_targets = link_targets @ embed_targets @ relation_targets |> uniq in
           let promotion_ghost_ids =
             [
               drop_markdown_extension relative;
@@ -551,6 +829,7 @@ let index_file_sync conn ~candidates ~vault_root ~path =
               note =
                 {
                   id = note_id;
+                  kind;
                   title;
                   relative_path = relative;
                   filename = Filename.basename path;
@@ -563,6 +842,12 @@ let index_file_sync conn ~candidates ~vault_root ~path =
                 };
               source;
               sections;
+              fields =
+                (match document.frontmatter with
+                | None -> []
+                | Some frontmatter ->
+                    build_note_fields ~note_id frontmatter.fields);
+              relations;
               block_ids = collected.block_ids;
               inline_tags = collected.tags;
               frontmatter_tags;
@@ -576,19 +861,19 @@ let index_file_sync conn ~candidates ~vault_root ~path =
           in
           Indexer_note_writer.persist conn write |> Result.map_error writer_error)
 
-let index_file conn ~vault_root ~path =
+let index_file conn ~(vault : Vault.t) ~path =
   Eta.Effect.sync (fun () ->
-      with_vault_lock_sync ~vault_root (fun () ->
-      if not (path_under_root ~root:vault_root path) then
+      with_vault_lock_sync ~vault_root:vault.root (fun () ->
+      if not (path_under_root ~root:vault.root path) then
         Error
           (File_error
              (Printf.sprintf
                 "index_file path is outside vault root: vault_root=%s path=%s"
-                vault_root path))
+                vault.root path))
       else
         match query_note_candidates conn with
         | Error _ as error -> error
-        | Ok candidates -> index_file_sync conn ~candidates ~vault_root ~path))
+        | Ok candidates -> index_file_sync conn ~candidates ~vault ~path))
   |> Eta.Effect.bind Eta.Effect.from_result
 
 let existing_file_state conn relative =
@@ -663,7 +948,7 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                       (Format.asprintf "index failed for %s: %a" path pp_error error);
                     Ok { summary with files_failed = summary.files_failed + 1 }
                 | Ok candidates -> (
-                    match index_file_sync conn ~candidates ~vault_root:vault.root ~path with
+                    match index_file_sync conn ~candidates ~vault ~path with
                     | Ok () ->
                         indexed_files := path :: !indexed_files;
                         Ok { summary with files_indexed = summary.files_indexed + 1 }
@@ -682,7 +967,7 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                 (fun result path ->
                   Result.bind result (fun () ->
                       index_file_sync conn ~candidates:final_candidates
-                        ~vault_root:vault.root ~path))
+                        ~vault ~path))
                 (Ok ()) !indexed_files
               |> Result.map (fun () -> summary)
         in

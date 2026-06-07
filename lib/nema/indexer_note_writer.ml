@@ -15,6 +15,7 @@ type error =
 
 type note = {
   id : string;
+  kind : string;
   title : string;
   relative_path : string;
   filename : string;
@@ -26,10 +27,33 @@ type note = {
   inline_fields : string;
 }
 
+type note_field = {
+  id : string;
+  key : string;
+  path : string;
+  ordinal : int64;
+  value_type : string;
+  string_value : string option;
+  number_value : float option;
+  bool_value : bool option;
+  json_value : string;
+}
+
+type note_relation = {
+  field : string;
+  path : string;
+  relation : string;
+  field_id : string;
+  ordinal : int64;
+  target : string;
+}
+
 type t = {
   note : note;
   source : string;
   sections : Indexer_sections.indexed_section list;
+  fields : note_field list;
+  relations : note_relation list;
   block_ids : (string * Position.t) list;
   inline_tags : string list;
   frontmatter_tags : string list;
@@ -83,7 +107,7 @@ let existing_note_relative conn id =
   in
   Db.Connection.query conn query |> db "check duplicate Note id"
 
-let create_note conn note ~state =
+let create_note conn (note : note) ~state =
   match existing_note_relative conn note.id with
   | Error _ as error -> error
   | Ok (existing :: _) when existing <> "" && not (String.equal existing note.relative_path) ->
@@ -102,6 +126,7 @@ let create_note conn note ~state =
         ~params:
           ([
             Db.Param.string "id" note.id;
+            Db.Param.string "kind" note.kind;
             Db.Param.string "title" note.title;
             Db.Param.string "relative_path" note.relative_path;
             Db.Param.string "filename" note.filename;
@@ -113,10 +138,10 @@ let create_note conn note ~state =
           ]
           @ alias_params)
         conn
-        ("MERGE (n:Note {id: $id}) SET n.title = $title, n.relative_path = $relative_path, n.filename = $filename, n.zk_id = $zk_id, n.content_hash = $content_hash, n.mtime_ms = $mtime_ms, n.modified = CAST($modified, \"TIMESTAMP\"), "
+        ("MERGE (n:Note {id: $id}) SET n.kind = $kind, n.title = $title, n.relative_path = $relative_path, n.filename = $filename, n.zk_id = $zk_id, n.content_hash = $content_hash, n.mtime_ms = $mtime_ms, n.modified = CAST($modified, \"TIMESTAMP\"), "
         ^ alias_set ^ ", n.state = $state")
 
-let update_note_created conn note =
+let update_note_created conn (note : note) =
   match note.created with
   | None ->
       exec "clear Note created"
@@ -128,7 +153,7 @@ let update_note_created conn note =
         conn
         "MATCH (n:Note {id: $id}) SET n.created = CAST($created, \"TIMESTAMP\")"
 
-let update_note_json conn note =
+let update_note_json conn (note : note) =
   (* LadybugDB has no JSON Param variant, so frontmatter and inline_fields are
      serialised once with Output.Json and CAST at this Cypher boundary. *)
   exec "set Note JSON"
@@ -140,6 +165,85 @@ let update_note_json conn note =
       ]
     conn
     "MATCH (n:Note {id: $id}) SET n.frontmatter = CAST($frontmatter, \"JSON\"), n.inline_fields = CAST($inline_fields, \"JSON\")"
+
+let nullable_string = function
+  | None -> Db.Value.Null
+  | Some value -> Db.Value.String value
+
+let nullable_float = function
+  | None -> Db.Value.Null
+  | Some value -> Db.Value.Float value
+
+let nullable_bool = function
+  | None -> Db.Value.Null
+  | Some value -> Db.Value.Bool value
+
+let nullable_string_param name = function
+  | None -> Db.Param.null name
+  | Some value -> Db.Param.string name value
+
+let nullable_float_param name = function
+  | None -> Db.Param.null name
+  | Some value -> Db.Param.float name value
+
+let nullable_bool_param name = function
+  | None -> Db.Param.null name
+  | Some value -> Db.Param.bool name value
+
+let create_fields conn ~note_id fields =
+  List.fold_left
+    (fun result field ->
+      Result.bind result (fun () ->
+          exec "create NoteField"
+            ~params:
+              [
+                Db.Param.string "id" field.id;
+                Db.Param.string "note_id" note_id;
+                Db.Param.string "key" field.key;
+                Db.Param.string "path" field.path;
+                Db.Param.int "ordinal" field.ordinal;
+                Db.Param.string "value_type" field.value_type;
+                nullable_string_param "string_value" field.string_value;
+                nullable_float_param "number_value" field.number_value;
+                nullable_bool_param "bool_value" field.bool_value;
+                Db.Param.string "json_value" field.json_value;
+              ]
+            conn
+            "MERGE (f:NoteField {id: $id}) SET f.note_id = $note_id, f.key = $key, f.path = $path, f.ordinal = $ordinal, f.value_type = $value_type, f.string_value = $string_value, f.number_value = $number_value, f.bool_value = $bool_value, f.json_value = CAST($json_value, \"JSON\")"))
+    (Ok ()) fields
+
+let create_has_fields conn ~note_id fields =
+  List.fold_left
+    (fun result field ->
+      Result.bind result (fun () ->
+          exec "create HasField"
+            ~params:
+              [
+                Db.Param.string "note_id" note_id;
+                Db.Param.string "field_id" field.id;
+              ]
+            conn
+            "MATCH (n:Note {id: $note_id}), (f:NoteField {id: $field_id}) MERGE (n)-[:HasField]->(f)"))
+    (Ok ()) fields
+
+let create_relations conn ~note_id relations =
+  List.fold_left
+    (fun result relation ->
+      Result.bind result (fun () ->
+          exec "create NoteRelation"
+            ~params:
+              [
+                Db.Param.string "source" note_id;
+                Db.Param.string "target" relation.target;
+                Db.Param.string "field" relation.field;
+                Db.Param.string "path" relation.path;
+                Db.Param.string "relation" relation.relation;
+                Db.Param.string "field_id" relation.field_id;
+                Db.Param.int "ordinal" relation.ordinal;
+              ]
+            conn
+            "MATCH (n:Note {id: $source}), (t:Note {id: $target}) MERGE (n)-[r:NoteRelation {source: 'frontmatter', field: $field, path: $path, relation: $relation, field_id: $field_id, ordinal: $ordinal}]->(t)"))
+    (Ok ()) relations
 
 let create_sections conn ~note_id sections =
   let rows =
@@ -424,7 +528,7 @@ let create_ghost_notes conn targets =
     exec "bulk create ghost Notes"
       ~params:[ Db.Param.rows "rows" rows ]
       conn
-      "UNWIND $rows AS r MERGE (n:Note {id: r.id}) SET n.title = r.id, n.relative_path = '', n.filename = '', n.content_hash = '', n.state = 'unresolved'"
+      "UNWIND $rows AS r MERGE (n:Note {id: r.id}) SET n.kind = '', n.title = r.id, n.relative_path = '', n.filename = '', n.content_hash = '', n.state = 'unresolved'"
 
 let create_links conn ~note_id ~label target_ids =
   List.fold_left
@@ -475,6 +579,8 @@ let cleanup_note conn ~note_id =
   let statements =
     [
       ("cleanup Note Tagged", "MATCH (n:Note {id: $note_id})-[r:Tagged]->(:Tag) DELETE r");
+      ("cleanup Note HasField", "MATCH (n:Note {id: $note_id})-[r:HasField]->(:NoteField) DELETE r");
+      ("cleanup NoteRelation outgoing", "MATCH (n:Note {id: $note_id})-[r:NoteRelation]->(:Note) DELETE r");
       ("cleanup Note LinksTo", "MATCH (n:Note {id: $note_id})-[r:LinksTo]->(:Note) DELETE r");
       ("cleanup Note Embeds", "MATCH (n:Note {id: $note_id})-[r:Embeds]->(:Note) DELETE r");
       ("cleanup Note LinksToSection", "MATCH (n:Note {id: $note_id})-[r:LinksToSection]->(:Section) DELETE r");
@@ -487,6 +593,7 @@ let cleanup_note conn ~note_id =
       ("cleanup Sections", "MATCH (s:Section {note_id: $note_id}) DELETE s");
       ("cleanup Block LinksToBlock incoming", "MATCH (:Note)-[r:LinksToBlock]->(b:Block {note_id: $note_id}) DELETE r");
       ("cleanup Blocks", "MATCH (b:Block {note_id: $note_id}) DELETE b");
+      ("cleanup NoteFields", "MATCH (f:NoteField {note_id: $note_id}) DELETE f");
     ]
   in
   List.fold_left
@@ -518,7 +625,7 @@ let delete_indexed_notes_for_relative_except conn ~relative ~note_id =
               let* () = cleanup_note conn ~note_id:id in
               exec "delete stale Note for relative path"
                 ~params:[ Db.Param.string "note_id" id ]
-                conn "MATCH (n:Note {id: $note_id}) DELETE n"))
+                conn "MATCH (n:Note {id: $note_id}) DETACH DELETE n"))
         (Ok ()) ids
 
 let delete_indexed_note conn ~note_id =
@@ -526,7 +633,7 @@ let delete_indexed_note conn ~note_id =
   let* () = cleanup_note conn ~note_id in
   exec "delete stale Note"
     ~params:[ Db.Param.string "note_id" note_id ]
-    conn "MATCH (n:Note {id: $note_id}) DELETE n"
+    conn "MATCH (n:Note {id: $note_id}) DETACH DELETE n"
 
 let indexed_note_paths conn =
   let query =
@@ -570,6 +677,8 @@ let persist conn input =
         in
         let* () = update_note_created conn note in
         let* () = update_note_json conn note in
+        let* () = create_fields conn ~note_id:note.id input.fields in
+        let* () = create_has_fields conn ~note_id:note.id input.fields in
         let* () = create_sections conn ~note_id:note.id input.sections in
         let* () = create_has_sections conn ~note_id:note.id input.sections in
         let* () = create_parent_sections conn input.sections in
@@ -588,6 +697,7 @@ let persist conn input =
             (uniq input.frontmatter_tags)
         in
         let* () = create_ghost_notes conn input.ghost_ids in
+        let* () = create_relations conn ~note_id:note.id input.relations in
         let* () = create_links conn ~note_id:note.id ~label:"LinksTo" input.link_targets in
         let* () = create_links conn ~note_id:note.id ~label:"Embeds" input.embed_targets in
         let* () = create_section_and_block_links conn ~note_id:note.id input.links_with_target in

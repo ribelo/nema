@@ -60,6 +60,8 @@ let links conn ~note_id =
         "MATCH (:Note {id: $note_id})-[:LinksTo]->(target:Note) RETURN target.id AS id, 'links_to' AS edge_kind" );
       ( "read Embeds edges",
         "MATCH (:Note {id: $note_id})-[:Embeds]->(target:Note) RETURN target.id AS id, 'embeds' AS edge_kind" );
+      ( "read NoteRelation edges",
+        "MATCH (:Note {id: $note_id})-[r:NoteRelation]->(target:Note) RETURN target.id AS id, r.relation AS edge_kind" );
       ( "read LinksToSection edges",
         "MATCH (:Note {id: $note_id})-[:LinksToSection]->(target:Section) RETURN target.note_id AS id, 'links_to_section' AS edge_kind" );
       ( "read LinksToBlock edges",
@@ -76,6 +78,8 @@ let backlinks conn ~note_id =
         "MATCH (source:Note)-[:LinksTo]->(:Note {id: $note_id}) RETURN source.id AS id, 'links_to' AS edge_kind" );
       ( "read Embeds backlinks",
         "MATCH (source:Note)-[:Embeds]->(:Note {id: $note_id}) RETURN source.id AS id, 'embeds' AS edge_kind" );
+      ( "read NoteRelation backlinks",
+        "MATCH (source:Note)-[r:NoteRelation]->(:Note {id: $note_id}) RETURN source.id AS id, r.relation AS edge_kind" );
       ( "read LinksToSection backlinks",
         "MATCH (source:Note)-[:LinksToSection]->(:Section {note_id: $note_id}) RETURN source.id AS id, 'links_to_section' AS edge_kind" );
       ( "read LinksToBlock backlinks",
@@ -109,6 +113,8 @@ let edge_note_ids conn =
       ("read incoming LinksTo note ids", "MATCH (:Note)-[:LinksTo]->(n:Note) RETURN n.id AS id");
       ("read outgoing Embeds note ids", "MATCH (n:Note)-[:Embeds]->(:Note) RETURN n.id AS id");
       ("read incoming Embeds note ids", "MATCH (:Note)-[:Embeds]->(n:Note) RETURN n.id AS id");
+      ("read outgoing NoteRelation note ids", "MATCH (n:Note)-[:NoteRelation]->(:Note) RETURN n.id AS id");
+      ("read incoming NoteRelation note ids", "MATCH (:Note)-[:NoteRelation]->(n:Note) RETURN n.id AS id");
       ("read outgoing LinksToSection note ids", "MATCH (n:Note)-[:LinksToSection]->(:Section) RETURN n.id AS id");
       ("read incoming LinksToSection note ids", "MATCH (:Note)-[:LinksToSection]->(s:Section) RETURN s.note_id AS id");
       ("read outgoing LinksToBlock note ids", "MATCH (n:Note)-[:LinksToBlock]->(:Block) RETURN n.id AS id");

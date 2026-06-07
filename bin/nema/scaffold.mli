@@ -15,6 +15,7 @@ val with_lock_file :
 
 val remove_database_artifacts : string -> unit
 val write_readme : string -> unit
+val write_default_config : string -> unit
 
 val vault_selection : string option -> bool -> Vault.selection
 val resolve_init_root : string option -> bool -> string option -> (string, string) result

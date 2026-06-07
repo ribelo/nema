@@ -94,9 +94,9 @@ let exec_bootstrap conn statement =
   | Ok () -> Ok ()
   | Error cause -> Error (Bootstrap_failed { statement; cause })
 
-let insert_meta conn ~(embedding_config : Embedding_config.t) =
+let insert_meta conn ~(embedding_config : Embedding_config.t) ~index_rules_hash =
   let statement =
-    "CREATE (:Meta {schema_version: $schema_version, embedding_provider: $embedding_provider, embedding_model: $embedding_model, embedding_dimensions: $embedding_dimensions, embedding_document_input_type: $embedding_document_input_type, embedding_query_input_type: $embedding_query_input_type, embedding_payload_version: $embedding_payload_version, embedding_config_hash: $embedding_config_hash})"
+    "CREATE (:Meta {schema_version: $schema_version, embedding_provider: $embedding_provider, embedding_model: $embedding_model, embedding_dimensions: $embedding_dimensions, embedding_document_input_type: $embedding_document_input_type, embedding_query_input_type: $embedding_query_input_type, embedding_payload_version: $embedding_payload_version, embedding_config_hash: $embedding_config_hash, index_rules_hash: $index_rules_hash})"
   in
   match
     Connection.exec
@@ -114,15 +114,16 @@ let insert_meta conn ~(embedding_config : Embedding_config.t) =
           Param.int "embedding_payload_version"
             (Int64.of_int embedding_config.payload_version);
           Param.string "embedding_config_hash" embedding_config.hash;
+          Param.string "index_rules_hash" index_rules_hash;
         ]
       conn statement
   with
   | Ok () -> Ok ()
   | Error cause -> Error (Bootstrap_failed { statement; cause })
 
-let bootstrap conn ~embedding_config =
+let bootstrap conn ~embedding_config ~index_rules_hash =
   let rec run = function
-    | [] -> insert_meta conn ~embedding_config
+    | [] -> insert_meta conn ~embedding_config ~index_rules_hash
     | statement :: rest -> (
         match exec_bootstrap conn statement with
         | Ok () -> run rest
@@ -130,20 +131,20 @@ let bootstrap conn ~embedding_config =
   in
   run (Schema.ddl ~embedding_dimensions:embedding_config.dimensions)
 
-let open_fresh ~path ~embedding_config =
+let open_fresh ~path ~embedding_config ~index_rules_hash =
   match connect_database "open fresh vault" path with
   | Error _ as error -> error
   | Ok conn -> (
       match ensure_schema_extensions conn with
       | Error _ as error -> error
-      | Ok () -> bootstrap conn ~embedding_config)
+      | Ok () -> bootstrap conn ~embedding_config ~index_rules_hash)
       |> Result.map (fun () -> conn)
 
 let read_meta conn =
   let query =
     Query.raw
       ~cypher:
-        "MATCH (m:Meta) RETURN m.schema_version, m.embedding_provider, m.embedding_model, m.embedding_dimensions, m.embedding_document_input_type, m.embedding_query_input_type, m.embedding_payload_version, m.embedding_config_hash"
+        "MATCH (m:Meta) RETURN m.schema_version, m.embedding_provider, m.embedding_model, m.embedding_dimensions, m.embedding_document_input_type, m.embedding_query_input_type, m.embedding_payload_version, m.embedding_config_hash, m.index_rules_hash"
       ~decode:
         Decode.(
           tuple3
@@ -152,18 +153,18 @@ let read_meta conn =
             (tuple3 (int "m.embedding_dimensions")
                (string "m.embedding_document_input_type")
                (string "m.embedding_query_input_type"))
-            (tuple2 (int "m.embedding_payload_version")
-               (string "m.embedding_config_hash")))
+            (tuple3 (int "m.embedding_payload_version")
+               (string "m.embedding_config_hash") (string "m.index_rules_hash")))
       ()
   in
   Connection.query conn query
 
-let check_meta path ~(embedding_config : Embedding_config.t) rows =
+let check_meta path ~(embedding_config : Embedding_config.t) ~index_rules_hash rows =
   match rows with
   | [
    ( (schema_version, _stored_provider, _stored_model),
      (stored_dimensions, _stored_document_input_type, _stored_query_input_type),
-     (_stored_payload_version, _stored_hash) );
+     (_stored_payload_version, _stored_hash, stored_index_rules_hash) );
   ] ->
       let expected_schema_version = Int64.of_int Schema.schema_version in
       let expected_dimensions = Int64.of_int embedding_config.dimensions in
@@ -177,6 +178,10 @@ let check_meta path ~(embedding_config : Embedding_config.t) rows =
           (schema_mismatch path
              (Printf.sprintf "stored embedding_dimensions %Ld, expected %Ld"
                 stored_dimensions expected_dimensions))
+      else if stored_index_rules_hash <> index_rules_hash then
+        Error
+          (schema_mismatch path
+             "stored index_rules_hash differs from the current note kind rules")
       else Ok ()
   | [] -> Error (schema_mismatch path "missing Meta row")
   | _ -> Error (schema_mismatch path "multiple Meta rows")
@@ -238,7 +243,7 @@ let vector_literal values =
   in
   loop [] values
 
-let open_vault ~path ~embedding_config =
+let open_vault ~path ~embedding_config ~index_rules_hash =
   match connect_database "open vault" path with
   | Error _ as error -> error
   | Ok conn -> (
@@ -247,5 +252,5 @@ let open_vault ~path ~embedding_config =
       | Ok () -> (
           match read_meta conn with
           | Error cause -> Error (Ladybug { operation = "read Meta row"; cause })
-          | Ok rows -> check_meta path ~embedding_config rows))
+          | Ok rows -> check_meta path ~embedding_config ~index_rules_hash rows))
       |> Result.map (fun () -> conn)

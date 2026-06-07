@@ -47,6 +47,16 @@ let config_with_model model =
   Embedding_config.of_config
     { Config.default with embedding_model = model; embedding_dimensions = 4 }
 
+let index_rules_hash = Config.index_rules_hash Config.default
+
+let open_fresh ~path ~embedding_config =
+  Db.open_fresh ~path ~embedding_config ~index_rules_hash
+
+let open_vault ~path ~embedding_config =
+  Db.open_vault ~path ~embedding_config ~index_rules_hash
+
+let vault_record root = ({ Vault.root; config = Config.default } : Vault.t)
+
 let close_conn conn =
   ignore (Db.Connection.close conn);
   Gc.full_major ()
@@ -63,6 +73,11 @@ let mkdir_p path =
 let write_file path contents =
   mkdir_p (Filename.dirname path);
   Out_channel.with_open_bin path (fun channel -> output_string channel contents)
+
+let note body = "---\nkind: note\n---\n" ^ body
+
+let note_with_frontmatter fields body =
+  "---\nkind: note\n" ^ fields ^ "---\n" ^ body
 
 let count_substring needle haystack =
   let needle_length = String.length needle in
@@ -199,34 +214,40 @@ let test_open_fresh_and_reopen () =
   if require_ladybug_available () then
     let path = temp_path "fresh" in
     let config = config_with_dimensions 4 in
-    let conn = Db.open_fresh ~path ~embedding_config:config |> ladybug_ok "open fresh" in
+    let conn = open_fresh ~path ~embedding_config:config |> ladybug_ok "open fresh" in
     close_conn conn;
-    let conn = Db.open_vault ~path ~embedding_config:config |> ladybug_ok "open vault" in
+    let conn = open_vault ~path ~embedding_config:config |> ladybug_ok "open vault" in
     let rows =
       Db.Connection.query conn
         (Db.Query.raw
            ~cypher:
-             "MATCH (m:Meta) RETURN m.schema_version, m.embedding_dimensions, m.embedding_config_hash"
+             "MATCH (m:Meta) RETURN m.schema_version, m.embedding_dimensions, m.embedding_config_hash, m.index_rules_hash"
            ~decode:
              Db.Decode.(
-               tuple3 (int "m.schema_version") (int "m.embedding_dimensions")
-                 (string "m.embedding_config_hash"))
+               tuple2
+                 (tuple3 (int "m.schema_version") (int "m.embedding_dimensions")
+                    (string "m.embedding_config_hash"))
+                 (string "m.index_rules_hash"))
            ())
       |> eta_ok "read meta"
     in
     close_conn conn;
-    Alcotest.(check (list (triple int64 int64 string)))
-      "meta" [ (Int64.of_int Schema.schema_version, 4L, config.hash) ] rows
+    Alcotest.(check (list (pair (triple int64 int64 string) string)))
+      "meta"
+      [
+        ((Int64.of_int Schema.schema_version, 4L, config.hash), index_rules_hash);
+      ]
+      rows
 
 let test_open_vault_rejects_dimension_mismatch () =
   if require_ladybug_available () then
     let path = temp_path "dimension-mismatch" in
     let conn =
-      Db.open_fresh ~path ~embedding_config:(config_with_dimensions 4)
+      open_fresh ~path ~embedding_config:(config_with_dimensions 4)
       |> ladybug_ok "open fresh"
     in
     close_conn conn;
-    (match Db.open_vault ~path ~embedding_config:(config_with_dimensions 8) with
+    (match open_vault ~path ~embedding_config:(config_with_dimensions 8) with
     | Error (Db.Schema_mismatch message) ->
         Alcotest.(check bool) "message mentions rebuild" true
           (string_contains_substring "nema rebuild" message);
@@ -236,7 +257,7 @@ let test_open_vault_rejects_dimension_mismatch () =
     | Ok conn ->
         close_conn conn;
         Alcotest.fail "dimension mismatch unexpectedly opened");
-    match Db.open_vault ~path ~embedding_config:(config_with_model "other-model") with
+    match open_vault ~path ~embedding_config:(config_with_model "other-model") with
     | Ok conn -> close_conn conn
     | Error error ->
         Alcotest.failf "model mismatch should not block DB open: %a" Db.pp_error error
@@ -245,15 +266,15 @@ let test_open_vault_rejects_schema_version_mismatch () =
   if require_ladybug_available () then
     let path = temp_path "schema-mismatch" in
     let conn =
-      Db.open_fresh ~path ~embedding_config:(config_with_dimensions 4)
+      open_fresh ~path ~embedding_config:(config_with_dimensions 4)
       |> ladybug_ok "open fresh"
     in
     Db.Connection.exec conn "MATCH (m:Meta) DELETE m" |> eta_ok "delete meta";
     Db.Connection.exec conn
-      "CREATE (:Meta {schema_version: 999, embedding_provider: 'openrouter', embedding_model: 'stub', embedding_dimensions: 4, embedding_document_input_type: 'search_document', embedding_query_input_type: 'search_query', embedding_payload_version: 1, embedding_config_hash: 'hash'})"
+      "CREATE (:Meta {schema_version: 999, embedding_provider: 'openrouter', embedding_model: 'stub', embedding_dimensions: 4, embedding_document_input_type: 'search_document', embedding_query_input_type: 'search_query', embedding_payload_version: 1, embedding_config_hash: 'hash', index_rules_hash: 'rules'})"
     |> eta_ok "insert mismatched meta";
     close_conn conn;
-    match Db.open_vault ~path ~embedding_config:(config_with_dimensions 4) with
+    match open_vault ~path ~embedding_config:(config_with_dimensions 4) with
     | Error (Db.Schema_mismatch message) ->
         Alcotest.(check bool) "message mentions schema_version" true
           (string_contains_substring "schema_version" message)
@@ -266,12 +287,12 @@ let test_open_vault_rejects_missing_meta () =
   if require_ladybug_available () then
     let path = temp_path "missing-meta" in
     let conn =
-      Db.open_fresh ~path ~embedding_config:(config_with_dimensions 4)
+      open_fresh ~path ~embedding_config:(config_with_dimensions 4)
       |> ladybug_ok "open fresh"
     in
     Db.Connection.exec conn "MATCH (m:Meta) DELETE m" |> eta_ok "delete meta";
     close_conn conn;
-    match Db.open_vault ~path ~embedding_config:(config_with_dimensions 4) with
+    match open_vault ~path ~embedding_config:(config_with_dimensions 4) with
     | Error (Db.Schema_mismatch message) ->
         Alcotest.(check bool) "message mentions missing Meta" true
           (string_contains_substring "missing Meta row" message)
@@ -324,9 +345,10 @@ let test_index_file_structural_smoke () =
     let db_path = Filename.concat vault "db" in
 	    let note_path = Filename.concat vault "note.md" in
 	    write_file note_path
-	      "---\ntitle: Indexed Note\n---\n# Heading\nParagraph #tag [[Target]] [[note#Heading]] [[note#^block]] ![[Embed]] ^block\n";
-	    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
-	    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+	      (note_with_frontmatter "title: Indexed Note\n"
+	         "# Heading\nParagraph #tag [[Target]] [[note#Heading]] [[note#^block]] ![[Embed]] ^block\n");
+	    let conn = open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
+	    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
 	    Alcotest.(check int64) "note count" 3L
 	      (int_query conn "MATCH (n:Note) RETURN count(n) AS count");
 	    Alcotest.(check int64) "indexed note" 1L
@@ -352,14 +374,14 @@ let test_index_file_structural_smoke () =
 	    Alcotest.(check int64) "block target edge" 1L
 	      (int_query conn
 	         "MATCH (:Note {id: 'note'})-[r:LinksToBlock]->(:Block {id: 'note^block'}) RETURN count(r) AS count");
-	    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+	    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
 	    Alcotest.(check int64) "idempotent indexed note" 1L
 	      (int_query conn "MATCH (n:Note {id: 'note'}) RETURN count(n) AS count");
 	    Alcotest.(check int64) "idempotent has section" 1L
 	      (int_query conn
 	         "MATCH (:Note {id: 'note'})-[r:HasSection]->(:Section {id: 'note#0'}) RETURN count(r) AS count");
-	    write_file note_path "Plain replacement\n";
-	    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+	    write_file note_path (note "Plain replacement\n");
+	    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
 	    Alcotest.(check int64) "stale heading removed" 0L
 	      (int_query conn "MATCH (s:Section {id: 'note#1'}) RETURN count(s) AS count");
 	    Alcotest.(check int64) "stale block removed" 0L
@@ -368,15 +390,15 @@ let test_index_file_structural_smoke () =
 	      (int_query conn
 	         "MATCH (:Note {id: 'note'})-[r:Tagged]->(:Tag {name: 'tag'}) RETURN count(r) AS count");
 	    let duplicate_path = Filename.concat vault "duplicate.md" in
-	    write_file duplicate_path "---\nid: note\n---\nDuplicate\n";
+	    write_file duplicate_path (note_with_frontmatter "id: note\n" "Duplicate\n");
 		    Alcotest.(check bool) "duplicate frontmatter id fails loudly" true
 		      (run_index_exits_with_error
-		         (Indexer.index_file conn ~vault_root:vault ~path:duplicate_path));
+		         (Indexer.index_file conn ~vault:(vault_record vault) ~path:duplicate_path));
 		    let outside_path = Filename.concat (Filename.get_temp_dir_name ()) "outside.md" in
 		    write_file outside_path "Outside\n";
 		    Alcotest.(check bool) "outside vault path fails loudly" true
 		      (run_index_exits_with_error
-		         (Indexer.index_file conn ~vault_root:vault ~path:outside_path));
+		         (Indexer.index_file conn ~vault:(vault_record vault) ~path:outside_path));
 		    close_conn conn
 
 let test_index_file_empty_and_frontmatter_only_sections () =
@@ -390,15 +412,15 @@ let test_index_file_empty_and_frontmatter_only_sections () =
     let db_path = Filename.concat vault "db" in
     let empty_path = Filename.concat vault "empty.md" in
     let frontmatter_path = Filename.concat vault "frontmatter-only.md" in
-    write_file empty_path "";
-    write_file frontmatter_path "---\ntitle: Metadata\n---\n";
+    write_file empty_path (note "");
+    write_file frontmatter_path (note_with_frontmatter "title: Metadata\n" "");
     let conn =
-      Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
       |> ladybug_ok "open fresh"
     in
-    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:empty_path);
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:empty_path);
     run_index_effect
-      (Indexer.index_file conn ~vault_root:vault ~path:frontmatter_path);
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:frontmatter_path);
     Alcotest.(check int64) "empty file section" 1L
       (int_query conn
          "MATCH (s:Section {id: 'empty#0', level: 0, text: ''}) RETURN count(s) AS count");
@@ -422,21 +444,22 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	    mkdir_p (Filename.concat vault "longer");
 	    mkdir_p (Filename.concat vault "scoped");
 	    write_file target_path
-	      "---\nid: target-id\ntitle: Frontmatter Display Title\n---\n# Heading\nTarget body ^tb\n## Heading\nDuplicate heading\n";
-	    write_file (Filename.concat vault "list.md") "- item ^li\n";
-	    write_file (Filename.concat vault "Alias.md") "# Filename Wins\nBody\n";
+	      (note_with_frontmatter "id: target-id\ntitle: Frontmatter Display Title\n"
+	         "# Heading\nTarget body ^tb\n## Heading\nDuplicate heading\n");
+	    write_file (Filename.concat vault "list.md") (note "- item ^li\n");
+	    write_file (Filename.concat vault "Alias.md") (note "# Filename Wins\nBody\n");
 	    write_file (Filename.concat vault "aliased.md")
-	      "---\naliases: [alias]\n---\n# Alias Note\nBody\n";
+	      (note_with_frontmatter "aliases: [alias]\n" "# Alias Note\nBody\n");
 	    write_file (Filename.concat vault "scoped/path.md")
-	      "---\naliases: [Path Alias]\n---\n# Path Title\nBody\n";
-	    write_file (Filename.concat vault "longer/note.md") "# Long Note\nBody\n";
-	    write_file (Filename.concat vault "folder/note.md") "# Folder Note\nBody\n";
-	    write_file (Filename.concat vault "Case.md") "# Case Note\nBody\n";
+	      (note_with_frontmatter "aliases: [Path Alias]\n" "# Path Title\nBody\n");
+	    write_file (Filename.concat vault "longer/note.md") (note "# Long Note\nBody\n");
+	    write_file (Filename.concat vault "folder/note.md") (note "# Folder Note\nBody\n");
+	    write_file (Filename.concat vault "Case.md") (note "# Case Note\nBody\n");
 	    write_file source_path
-		      "# Source\nSelf block ^self\n\nSee [[target]] [[Heading]] [[Frontmatter Display Title]] [[target#Heading]] [[target#^tb]] [[#Source]] [[#^self]] [[list#^li]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[scoped/Path Alias]] [[scoped/Path Title]] [[../etc/passwd]] [[/tmp/outside]] [[C:\\\\outside]] [[\\\\\\\\server\\\\share]]\n";
-	    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
+		      (note "# Source\nSelf block ^self\n\nSee [[target]] [[Heading]] [[Frontmatter Display Title]] [[target#Heading]] [[target#^tb]] [[#Source]] [[#^self]] [[list#^li]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[scoped/Path Alias]] [[scoped/Path Title]] [[../etc/passwd]] [[/tmp/outside]] [[C:\\\\outside]] [[\\\\\\\\server\\\\share]]\n");
+	    let conn = open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
 	    List.iter
-	      (fun path -> run_index_effect (Indexer.index_file conn ~vault_root:vault ~path))
+	      (fun path -> run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path))
 	      [
 	        target_path;
 	        Filename.concat vault "list.md";
@@ -503,8 +526,9 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 		    Alcotest.(check int64) "windows UNC ghost rejected" 0L
 		      (int_query conn "MATCH (n:Note {id: '\\\\\\\\server\\\\share'}) RETURN count(n) AS count");
 		    write_file target_path
-		      "---\nid: target-id\ntitle: Frontmatter Display Title\n---\n# Heading\nRetitled body ^tb\n";
-		    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:target_path);
+		      (note_with_frontmatter "id: target-id\ntitle: Frontmatter Display Title\n"
+		         "# Heading\nRetitled body ^tb\n");
+		    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
 		    Alcotest.(check int64) "incoming section edge survives target reindex" 1L
 		      (int_query conn
 		         "MATCH (:Note {id: 'source'})-[r:LinksToSection]->(:Section {note_id: 'target-id', heading: 'Heading'}) RETURN count(r) AS count");
@@ -525,10 +549,12 @@ let test_note_metadata_and_alias_resolution () =
     let target_path = Filename.concat vault "meta.md" in
     let source_path = Filename.concat vault "source.md" in
     write_file target_path
-      "---\nid: meta-id\ntitle: Metadata Note\ncreated: 2026-05-29T10:11:12\naliases: [Alias One, Alias Two]\ntags: [project/work]\n---\n# Metadata Note\nfield:: value #area/one\nfield:: second\n";
-    write_file source_path "# Source\n[[Alias One]] [[Metadata Note]]\n";
-    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
-    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:target_path);
+      (note_with_frontmatter
+         "id: meta-id\ntitle: Metadata Note\ncreated: 2026-05-29T10:11:12\naliases: [Alias One, Alias Two]\ntags: [project/work]\n"
+         "# Metadata Note\nfield:: value #area/one\nfield:: second\n");
+    write_file source_path (note "# Source\n[[Alias One]] [[Metadata Note]]\n");
+    let conn = open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
     Alcotest.(check int64) "alias persisted" 1L
       (int_query conn
          "MATCH (n:Note {id: 'meta-id'}) WHERE list_contains(n.aliases, 'Alias One') RETURN count(n) AS count");
@@ -547,10 +573,47 @@ let test_note_metadata_and_alias_resolution () =
     Alcotest.(check int64) "inline tag parent persisted" 1L
       (int_query conn
          "MATCH (:Note {id: 'meta-id'})-[r:Tagged {source: 'inline'}]->(:Tag {name: 'area/one', parent: 'area'}) RETURN count(r) AS count");
-    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:source_path);
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:source_path);
     Alcotest.(check int64) "alias link resolved" 1L
       (int_query conn
          "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'meta-id'}) RETURN count(r) AS count");
+    close_conn conn
+
+let test_frontmatter_kind_fields_and_relations () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-frontmatter-rel-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let dep_path = Filename.concat vault "dep.md" in
+    let epic_path = Filename.concat vault "epic.md" in
+    let task_path = Filename.concat vault "task.md" in
+    write_file dep_path (note "# Dependency\n");
+    write_file epic_path "---\nkind: epic\n---\n# Epic\n";
+    write_file task_path
+      "---\nkind: task\nstatus: open\ndepends_on: [\"[[Dependency]]\"]\nepic: \"[[Epic]]\"\n---\n# Task\n";
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    List.iter
+      (fun path -> run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path))
+      [ dep_path; epic_path; task_path ];
+    Alcotest.(check int64) "task kind stored" 1L
+      (int_query conn
+         "MATCH (n:Note {id: 'task', kind: 'task'}) RETURN count(n) AS count");
+    Alcotest.(check int64) "status field stored" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'task'})-[:HasField]->(:NoteField {key: 'status', path: 'status', string_value: 'open'}) RETURN count(*) AS count");
+    Alcotest.(check int64) "depends_on relation" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'task'})-[r:NoteRelation {relation: 'depends_on', field: 'depends_on', path: 'depends_on[0]'}]->(:Note {id: 'dep'}) RETURN count(r) AS count");
+    Alcotest.(check int64) "epic relation" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'task'})-[r:NoteRelation {relation: 'part_of', field: 'epic', path: 'epic'}]->(:Note {id: 'epic'}) RETURN count(r) AS count");
     close_conn conn
 
 let test_ghost_notes_promote_to_real_metadata_target () =
@@ -564,18 +627,18 @@ let test_ghost_notes_promote_to_real_metadata_target () =
     let db_path = Filename.concat vault "db" in
     let source_path = Filename.concat vault "source.md" in
     let target_path = Filename.concat vault "target.md" in
-    write_file source_path "# Source\n[[Alias One]] [[Metadata Note]] [[target]]\n";
+    write_file source_path (note "# Source\n[[Alias One]] [[Metadata Note]] [[target]]\n");
     write_file target_path
-      "---\nid: meta-id\ntitle: Metadata Note\naliases: [Alias One]\n---\n# Body\n";
+      (note_with_frontmatter "id: meta-id\ntitle: Metadata Note\naliases: [Alias One]\n" "# Body\n");
     let conn =
-      Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
       |> ladybug_ok "open fresh"
     in
-    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:source_path);
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:source_path);
     Alcotest.(check int64) "ghost alias exists before target" 1L
       (int_query conn
          "MATCH (n:Note {id: 'Alias One', state: 'unresolved'}) RETURN count(n) AS count");
-    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:target_path);
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
     Alcotest.(check int64) "alias ghost removed" 0L
       (int_query conn
          "MATCH (n:Note {id: 'Alias One', state: 'unresolved'}) RETURN count(n) AS count");
@@ -600,11 +663,11 @@ let test_index_vault_resolves_planned_later_targets () =
     mkdir_p vault;
     let db_path = Filename.concat vault "db" in
     write_file (Filename.concat vault "a.md")
-      "# Source\n[[b]] [[b#Heading]] [[b#^block]]\n";
+      (note "# Source\n[[b]] [[b#Heading]] [[b#^block]]\n");
     write_file (Filename.concat vault "b.md")
-      "---\ntitle: Display Only\n---\n# Heading\nBody ^block\n";
+      (note_with_frontmatter "title: Display Only\n" "# Heading\nBody ^block\n");
     let conn =
-      Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
       |> ladybug_ok "open fresh"
     in
     let vault_record = { Vault.root = vault; config = Config.default } in
@@ -632,11 +695,11 @@ let test_h1_title_resolution () =
     let db_path = Filename.concat vault "db" in
     let target_path = Filename.concat vault "h1.md" in
     let source_path = Filename.concat vault "source.md" in
-    write_file target_path "# H1 Target\nBody\n";
-    write_file source_path "# Source\n[[H1 Target]]\n";
-    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
-    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:target_path);
-    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:source_path);
+    write_file target_path (note "# H1 Target\nBody\n");
+    write_file source_path (note "# Source\n[[H1 Target]]\n");
+    let conn = open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:source_path);
     Alcotest.(check string) "title from h1" "H1 Target"
       (string_query conn
          "MATCH (n:Note {id: 'h1'}) RETURN n.title AS value");
@@ -656,10 +719,10 @@ let test_index_vault_freshness_and_parse_error () =
     let db_path = Filename.concat (Filename.concat vault_root ".nema") "db" in
     let good = Filename.concat vault_root "good.md" in
     let bad = Filename.concat vault_root "bad.md" in
-    let good_source = "---\nid: frontmatter-id\n---\n# Good\nBody\n" in
+    let good_source = note_with_frontmatter "id: frontmatter-id\n" "# Good\nBody\n" in
     write_file good good_source;
     write_file bad "---\nbad line\n---\n";
-    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
+    let conn = open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
     let vault = ({ root = vault_root; config = Config.default } : Vault.t) in
     let first = run_index_effect (Indexer.index_vault conn ~vault ~force:false) in
     Alcotest.(check int) "first scanned" 2 first.files_scanned;
@@ -691,9 +754,9 @@ let test_embed_pending_stub_provider () =
     mkdir_p vault;
     let db_path = Filename.concat vault "db" in
     let note_path = Filename.concat vault "note.md" in
-    write_file note_path "# Heading\nBody\n";
-	    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
-	    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+    write_file note_path (note "# Heading\nBody\n");
+	    let conn = open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
+	    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
 	    let calls = ref 0 in
 	    let seen_payloads = ref [] in
 	    let provider : Indexer.embedding_provider =
@@ -728,8 +791,8 @@ let test_embed_pending_stub_provider () =
 		    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
 			    Alcotest.(check int) "sections skipped" 1 summary.sections_skipped;
 		    Alcotest.(check int) "provider not recalled" 1 !calls;
-		    write_file note_path "# Heading\nChanged body\n";
-		    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+		    write_file note_path (note "# Heading\nChanged body\n");
+		    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
 		    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
 		    Alcotest.(check int) "changed section embedded" 1 summary.sections_embedded;
 		    Alcotest.(check int) "provider recalled after text change" 2 !calls;
@@ -795,20 +858,20 @@ let test_heading_breadcrumb () =
 let index_search_fixture conn vault =
   let files =
     [
-      ("b.md", "# Beta\nBanana carrot ^bb\n");
-      ("c.md", "# C\nEmbedded\n");
-      ("d.md", "# Delta\n[[b]]\n");
-      ("z.md", "# Zulu\n[[b]]\n");
+      ("b.md", note "# Beta\nBanana carrot ^bb\n");
+      ("c.md", note "# C\nEmbedded\n");
+      ("d.md", note "# Delta\n[[b]]\n");
+      ("z.md", note "# Zulu\n[[b]]\n");
       ( "a.md",
-        "# Alpha\nApple banana #fruit [[b]] [[b#Beta]] [[b#^bb]] ![[c]]\n" );
-      ("orphan.md", "# Orphan\nLonely\n");
+        note "# Alpha\nApple banana #fruit [[b]] [[b#Beta]] [[b#^bb]] ![[c]]\n" );
+      ("orphan.md", note "# Orphan\nLonely\n");
     ]
   in
   List.iter
     (fun (name, contents) ->
       let path = Filename.concat vault name in
       write_file path contents;
-      run_index_effect (Indexer.index_file conn ~vault_root:vault ~path))
+      run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path))
     files
 
 let embed_search_fixture conn ~vault_root =
@@ -936,7 +999,7 @@ let test_graph_query_helpers () =
     in
     mkdir_p vault;
     let db_path = Filename.concat vault "db" in
-    let conn = Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
+    let conn = open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
     ignore (index_search_fixture conn vault);
     let links =
       Graph_query.links conn ~note_id:"a"
@@ -962,6 +1025,8 @@ let test_graph_query_helpers () =
     | Error error -> Alcotest.failf "hydrate backlinks failed: %a" Search.pp_error error
     | Ok None -> Alcotest.fail "missing b section"
     | Ok (Some hit) ->
+        Alcotest.(check string) "search hit text" "# Beta\nBanana carrot ^bb\n"
+          hit.text;
         Alcotest.(check (list (pair string string))) "search backlinks capped sorted"
           [ ("a", "Alpha"); ("d", "Delta") ] hit.backlinks);
     (match Search.hydrate_hit conn ~backlinks_cap:5 ~section_id:"orphan#1" with
@@ -1111,9 +1176,9 @@ let test_schema_ddl_shape () =
     (Schema.schema_version > 0);
   let ddl = Schema.ddl ~embedding_dimensions:4 in
   let joined = String.concat "\n" ddl in
-  Alcotest.(check int) "node table count" 6
+  Alcotest.(check int) "node table count" 7
     (count_substring "CREATE NODE TABLE" joined);
-  Alcotest.(check int) "rel table count" 8
+  Alcotest.(check int) "rel table count" 10
     (count_substring "CREATE REL TABLE" joined);
   List.iter
     (fun name ->
@@ -1121,7 +1186,7 @@ let test_schema_ddl_shape () =
         (List.exists
            (fun (table : Schema.node_table) -> String.equal table.name name)
            (Schema.node_tables ~embedding_dimensions:4)))
-	    [ "Note"; "Section"; "Block"; "Tag"; "Meta"; "EmbeddingCache" ];
+	    [ "Note"; "NoteField"; "Section"; "Block"; "Tag"; "Meta"; "EmbeddingCache" ];
   List.iter
     (fun name ->
       Alcotest.(check bool) (name ^ " rel") true
@@ -1134,6 +1199,8 @@ let test_schema_ddl_shape () =
       "LinksToSection";
       "LinksToBlock";
       "Tagged";
+      "HasField";
+      "NoteRelation";
       "HasSection";
       "HasBlock";
       "ParentSection";
@@ -1176,6 +1243,8 @@ let () =
 	            test_wikilinks_resolve_frontmatter_id_targets;
           Alcotest.test_case "note metadata and alias resolution" `Slow
             test_note_metadata_and_alias_resolution;
+          Alcotest.test_case "frontmatter fields and relations" `Slow
+            test_frontmatter_kind_fields_and_relations;
           Alcotest.test_case "ghost notes promote to real metadata target" `Slow
             test_ghost_notes_promote_to_real_metadata_target;
           Alcotest.test_case "index vault resolves planned later targets" `Slow

@@ -19,6 +19,13 @@ let require_ladybug_available () =
 let config_with_dimensions dimensions =
   Embedding_config.of_config { Config.default with embedding_dimensions = dimensions }
 
+let index_rules_hash = Config.index_rules_hash Config.default
+
+let open_fresh ~path ~embedding_config =
+  Db.open_fresh ~path ~embedding_config ~index_rules_hash
+
+let vault_record root = ({ Vault.root = root; config = Config.default } : Vault.t)
+
 let close_conn conn = ignore (Db.Connection.close conn)
 
 let mkdir_p path =
@@ -86,12 +93,12 @@ let test_embed_pending_stub_provider () =
     mkdir_p vault;
     let db_path = Filename.concat vault "db" in
     let note_path = Filename.concat vault "note.md" in
-    write_file note_path "# Heading\nBody\n";
+    write_file note_path "---\nkind: note\n---\n# Heading\nBody\n";
     let conn =
-      Db.open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
       |> ladybug_ok "open fresh"
     in
-    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
     let calls = ref 0 in
     let seen_payloads = ref [] in
     let provider : Indexer.embedding_provider =
@@ -124,15 +131,15 @@ let test_embed_pending_stub_provider () =
     let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
     Alcotest.(check int) "sections skipped" 1 summary.sections_skipped;
     Alcotest.(check int) "provider not recalled" 1 !calls;
-    write_file note_path "# Heading\nChanged body\n";
-    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+    write_file note_path "---\nkind: note\n---\n# Heading\nChanged body\n";
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
     let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
     Alcotest.(check int) "changed section embedded" 1 summary.sections_embedded;
     Alcotest.(check int) "provider recalled after text change" 2 !calls;
     Alcotest.(check int64) "embedding cache rows" 2L
       (int_query conn
          "MATCH (c:EmbeddingCache) RETURN count(c) AS count");
-    run_index_effect (Indexer.index_file conn ~vault_root:vault ~path:note_path);
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
     exec_ok conn "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')";
     let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
     Alcotest.(check int) "cache hit section embedded" 1 summary.sections_embedded;

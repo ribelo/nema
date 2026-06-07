@@ -30,11 +30,6 @@
               pkgs.zlib
             ]
           );
-          ladybugLibraryPath =
-            if pkgs.stdenv.isDarwin then
-              "${pkgs.ladybugdb.lib}/lib/liblbug.dylib"
-            else
-              "${pkgs.ladybugdb.lib}/lib/liblbug.so.0.15.3";
           oxCamlSetup = pkgs.writeShellApplication {
             name = "nema-oxcaml-init";
             runtimeInputs = [
@@ -62,8 +57,6 @@
               export OPAMROOT="''${OPAMROOT:-${oxCamlOpamRoot}}"
               export OPAMYES=1
               export PKG_CONFIG_PATH="${nativePkgConfigPath}:''${PKG_CONFIG_PATH:-}"
-              export ETA_LADYBUG_LIBRARY="${ladybugLibraryPath}"
-
               if [ ! -d "$OPAMROOT" ]; then
                 opam init --bare --disable-sandboxing --no-setup --yes
               fi
@@ -120,7 +113,6 @@
             shellHook = ''
               export OPAMROOT="''${OPAMROOT:-${oxCamlOpamRoot}}"
               export PKG_CONFIG_PATH="${nativePkgConfigPath}:''${PKG_CONFIG_PATH:-}"
-              export ETA_LADYBUG_LIBRARY="${ladybugLibraryPath}"
               if [ -d "$OPAMROOT/${oxCamlSwitch}" ]; then
                 export OPAMSWITCH="${oxCamlSwitch}"
                 eval "$(opam env --switch "${oxCamlSwitch}" --set-switch)"
@@ -154,7 +146,6 @@
             shellHook = ''
               export OPAMROOT="''${OPAMROOT:-${oxCamlOpamRoot}}"
               export PKG_CONFIG_PATH="${nativePkgConfigPath}:''${PKG_CONFIG_PATH:-}"
-              export ETA_LADYBUG_LIBRARY="${ladybugLibraryPath}"
               if [ -d "$OPAMROOT/${oxCamlSwitch}" ]; then
                 export OPAMSWITCH="${oxCamlSwitch}"
                 eval "$(opam env --switch "${oxCamlSwitch}" --set-switch)"

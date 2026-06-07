@@ -77,17 +77,27 @@ let write_readme marker =
         output_string channel
           "# Nema\n\nThis directory contains Nema's local database and lock file.\n")
 
+let write_default_config marker =
+  let path = Filename.concat marker "config.toml" in
+  if not (Sys.file_exists path) then
+    Out_channel.with_open_bin path (fun channel ->
+        output_string channel Config.default_config_toml)
+
 let vault_selection vault_path global_vault =
   if global_vault then Vault.Global
   else match vault_path with Some path -> Explicit path | None -> Auto (Sys.getcwd ())
 
 let resolve_init_root vault_path global_vault positional =
   match (global_vault, vault_path, positional) with
-  | true, None, None -> Ok (Vault.global_root ())
+  | true, None, None -> (
+      match Vault.resolve Global with
+      | Ok vault -> Ok vault.Vault.root
+      | Error error -> Error (Vault.show_error error))
   | true, _, _ -> Error "--global cannot be combined with --vault or PATH"
   | false, Some _, Some _ -> Error "--vault cannot be combined with PATH"
   | false, Some path, None | false, None, Some path -> Ok (normalize_path path)
-  | false, None, None -> Ok (Sys.getcwd ())
+  | false, None, None ->
+      Error "vault root is required; pass PATH, --vault PATH, or --global"
 
 let open_vault_conn vault =
   let marker = Vault.marker_dir vault.Vault.root in
@@ -101,6 +111,7 @@ let open_vault_conn vault =
     match
       Db.open_vault ~path:database
         ~embedding_config:(Embedding_config.of_config vault.config)
+        ~index_rules_hash:(Config.index_rules_hash vault.config)
     with
     | Error (Db.Schema_mismatch message) ->
         Error (`Exit (Output.Exit.code Usage_error, message))

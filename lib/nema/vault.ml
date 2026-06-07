@@ -11,27 +11,20 @@ type selection =
 type error =
   | Config_error of Config.error
   | No_local_vault_marker
+  | Global_vault_not_configured
 
 let pp_error ppf = function
   | Config_error error -> Config.pp_error ppf error
   | No_local_vault_marker ->
       Format.pp_print_string ppf "no local vault marker found"
+  | Global_vault_not_configured ->
+      Format.fprintf ppf
+        "global vault is not configured; set vault_root in %s"
+        (Config.global_config_path ())
 
 let show_error error = Format.asprintf "%a" pp_error error
 
 let marker_dir root = Filename.concat root ".nema"
-
-let home () =
-  match Sys.getenv_opt "HOME" with
-  | Some value -> value
-  | None -> "."
-
-let xdg_data_home () =
-  match Sys.getenv_opt "XDG_DATA_HOME" with
-  | Some value when value <> "" -> value
-  | _ -> Filename.concat (home ()) ".local/share"
-
-let global_root () = Filename.concat (xdg_data_home ()) "nema"
 
 let is_dir path =
   try (Unix.stat path).st_kind = Unix.S_DIR with Unix.Unix_error _ -> false
@@ -43,38 +36,94 @@ let parent path =
 let normalize path =
   if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path else path
 
-let config_vault_root root =
-  let path = Filename.concat (marker_dir root) "config.toml" in
-  match Config.load_file path with
+let resolve_config_vault_root ~context_root config =
+  match config.Config.vault_root with
+  | None -> Ok context_root
+  | Some relative when Filename.is_relative relative ->
+      Ok (Filename.concat context_root relative)
+  | Some absolute -> Ok absolute
+
+let context_config root =
+  Filename.concat (marker_dir root) "config.toml"
+
+let rec find_context dir =
+  if is_dir (marker_dir dir) then Ok dir
+  else
+    match parent dir with
+    | None -> Error No_local_vault_marker
+    | Some dir -> find_context dir
+
+let config_vault_root context_root =
+  match Config.load_file (context_config context_root) with
+  | Error error -> Error (Config_error error)
+  | Ok config -> resolve_config_vault_root ~context_root config
+
+let resolve_global () =
+  match Config.load_global () with
   | Error error -> Error (Config_error error)
   | Ok config -> (
       match config.vault_root with
-      | None -> Ok root
+      | None -> Error Global_vault_not_configured
       | Some relative when Filename.is_relative relative ->
-          Ok (Filename.concat root relative)
-      | Some absolute -> Ok absolute)
+          Ok
+            {
+              root =
+                Filename.concat
+                  (Filename.dirname (Config.global_config_path ()))
+                  relative;
+              config;
+            }
+      | Some absolute -> Ok { root = absolute; config })
+
+let resolve_global_root () =
+  match resolve_global () with
+  | Ok vault -> Ok vault.root
+  | Error _ as error -> error
 
 let rec walk_up dir =
-  if is_dir (marker_dir dir) then config_vault_root dir
-  else match parent dir with None -> Error No_local_vault_marker | Some dir -> walk_up dir
+  match find_context dir with
+  | Error No_local_vault_marker -> resolve_global_root ()
+  | Error _ as error -> error
+  | Ok context_root -> config_vault_root context_root
 
 let discover_root ~cwd =
-  match walk_up (normalize cwd) with
-  | Ok root -> Ok root
-  | Error _ -> Ok (global_root ())
+  walk_up (normalize cwd)
+
+let resolve_auto cwd =
+  match find_context (normalize cwd) with
+  | Error No_local_vault_marker -> resolve_global ()
+  | Error _ as error -> error
+  | Ok context_root -> (
+      match Config.load_file (context_config context_root) with
+      | Error error -> Error (Config_error error)
+      | Ok config -> (
+          match resolve_config_vault_root ~context_root config with
+          | Error _ as error -> error
+          | Ok root -> Ok { root; config }))
 
 let resolve_root = function
   | Auto cwd -> discover_root ~cwd
   | Explicit path -> Ok (normalize path)
-  | Global -> Ok (global_root ())
+  | Global -> resolve_global_root ()
+
+let config_path = function
+  | Auto cwd -> (
+      match find_context (normalize cwd) with
+      | Error No_local_vault_marker -> Ok (Config.global_config_path ())
+      | Error _ as error -> error
+      | Ok context_root -> Ok (context_config context_root))
+  | Explicit path -> Ok (context_config (normalize path))
+  | Global -> Ok (Config.global_config_path ())
 
 let resolve selection =
-  match resolve_root selection with
-  | Error _ as error -> error
-  | Ok root -> (
-      match Config.load ~vault_root:root with
+  match selection with
+  | Auto cwd -> resolve_auto cwd
+  | Explicit path ->
+      let root = normalize path in
+      (match Config.load ~vault_root:root with
       | Error error -> Error (Config_error error)
       | Ok config -> Ok { root; config })
+  | Global -> resolve_global ()
 
 let excluded_dir name =
   name = "node_modules"

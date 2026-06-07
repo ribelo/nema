@@ -14,6 +14,7 @@ end
 
 module Tty : sig
   val stdout_is_tty : unit -> bool
+  val stderr_is_tty : unit -> bool
 end
 
 module Mode : sig
@@ -25,6 +26,7 @@ end
 module Stderr : sig
   val warn : string -> unit
   val error : string -> unit
+  val with_tty_check : (unit -> bool) -> (unit -> 'a) -> 'a
 end
 
 module Exit : sig

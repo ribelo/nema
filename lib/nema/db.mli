@@ -29,7 +29,10 @@ val pp_error : Format.formatter -> error -> unit
 val show_error : error -> string
 val ensure_extensions : Connection.t -> Extension.official list -> (unit, error) result
 val open_fresh :
-  path:string -> embedding_config:Embedding_config.t -> (Connection.t, error) result
+  path:string ->
+  embedding_config:Embedding_config.t ->
+  index_rules_hash:string ->
+  (Connection.t, error) result
 
 val value_to_json : Value.t -> Output.Json.t
 
@@ -37,4 +40,7 @@ val quote_float : float -> (string, string) result
 val vector_literal : float list -> (string, string) result
 
 val open_vault :
-  path:string -> embedding_config:Embedding_config.t -> (Connection.t, error) result
+  path:string ->
+  embedding_config:Embedding_config.t ->
+  index_rules_hash:string ->
+  (Connection.t, error) result

@@ -1246,15 +1246,25 @@ let test_output_mode_tty_and_forced_flags () =
   Alcotest.(check bool) "pretty forces pretty" true
     (Output.Mode.resolve ~json:None ~pretty:(Some true) () = Output.Mode.Pretty)
 
-let test_output_stderr_json () =
-  let output = capture_stderr (fun () -> Output.Stderr.error "boom") in
+let test_output_stderr_modes () =
+  let output =
+    capture_stderr (fun () ->
+        Output.Stderr.with_tty_check (fun () -> false) (fun () ->
+            Output.Stderr.error "boom"))
+  in
   Alcotest.(check bool) "error level" true
     (String.starts_with ~prefix:"{\"level\":\"error\"" output);
   Alcotest.(check bool) "message" true
     (string_contains_substring "\"message\":\"boom\"" output);
   Alcotest.(check bool) "timestamp" true
     (string_contains_substring "\"timestamp\":" output);
-  Alcotest.(check bool) "line" true (String.ends_with ~suffix:"}\n" output)
+  Alcotest.(check bool) "line" true (String.ends_with ~suffix:"}\n" output);
+  let plain =
+    capture_stderr (fun () ->
+        Output.Stderr.with_tty_check (fun () -> true) (fun () ->
+            Output.Stderr.error "boom"))
+  in
+  Alcotest.(check string) "plain error" "nema: boom\n" plain
 
 let test_output_exit_codes () =
   Alcotest.(check int) "ok" 0 (Output.Exit.code Ok);
@@ -1438,7 +1448,12 @@ let temp_dir name =
   Unix.mkdir base 0o755;
   base
 
-let test_config_layering () =
+let kind_folder kind config =
+  match Config.find_note_kind config kind with
+  | Some kind -> kind.Config.folder
+  | None -> Alcotest.fail ("missing kind: " ^ kind)
+
+let test_config_context_isolation () =
   let root = temp_dir "config" in
   let global_config = Filename.concat root "xdg/nema/config.toml" in
   let vault = Filename.concat root "vault" in
@@ -1447,8 +1462,9 @@ let test_config_layering () =
   write_file global_config
     (String.concat "\n"
        [
-         "[note]";
-         "default_folder = \"global-notes\"";
+         "[note.kinds.note]";
+         "folder = \"global-notes\"";
+         "extra_fields = true";
          "[files]";
          "max_file_size_bytes = 12";
          "[embedding]";
@@ -1457,24 +1473,73 @@ let test_config_layering () =
        ]);
   write_file
     (Filename.concat vault ".nema/config.toml")
-    (String.concat "\n" [ "[note]"; "default_folder = \"local#notes\""; "" ]);
+    (String.concat "\n"
+       [ "[note.kinds.note]"; "folder = \"local-notes\""; "extra_fields = true"; "" ]);
   let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
   putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
   match Config.load ~vault_root:vault with
   | Error error -> Alcotest.fail (Config.show_error error)
   | Ok config ->
-      Alcotest.(check string) "local note folder" "local#notes" config.note_folder;
-      Alcotest.(check int) "global file limit" 12 config.max_file_size_bytes;
-      Alcotest.(check int) "global embedding dimensions" 128
+      Alcotest.(check string) "local note folder" "local-notes"
+        (kind_folder "note" config);
+      Alcotest.(check int) "default file limit" (10 * 1024 * 1024)
+        config.max_file_size_bytes;
+      Alcotest.(check int) "default embedding dimensions" 2560
         config.embedding_dimensions;
       Alcotest.(check string) "default embedding model" "qwen/qwen3-embedding-4b"
         config.embedding_model
+
+let test_global_vault_resolution () =
+  let root = temp_dir "global-vault" in
+  let global_config = Filename.concat root "xdg/nema/config.toml" in
+  let vault = Filename.concat root "obsidian" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file global_config
+    ("vault_root = \"" ^ vault
+   ^ "\"\n[note.kinds.note]\nfolder = \"inbox\"\nextra_fields = true\n[files]\nmax_file_size_bytes = 12\n");
+  let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
+  putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
+  match Vault.resolve Global with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok resolved ->
+      Alcotest.(check string) "global vault root" vault resolved.root;
+      Alcotest.(check string) "global note folder" "inbox"
+        (kind_folder "note" resolved.config);
+      Alcotest.(check int) "global file limit" 12
+        resolved.config.max_file_size_bytes
+
+let test_global_vault_requires_configured_root () =
+  let root = temp_dir "global-missing" in
+  let global_config = Filename.concat root "xdg/nema/config.toml" in
+  write_file global_config Config.default_config_toml;
+  let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
+  putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
+  match Vault.resolve Global with
+  | Ok _ -> Alcotest.fail "global vault unexpectedly resolved without vault_root"
+  | Error error ->
+      let message = Vault.show_error error in
+      Alcotest.(check bool) "mentions missing global vault" true
+        (string_contains_substring "global vault is not configured" message)
+
+let test_vault_discovery_falls_back_to_global_config () =
+  let root = temp_dir "global-fallback" in
+  let global_config = Filename.concat root "xdg/nema/config.toml" in
+  let vault = Filename.concat root "obsidian" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file global_config
+    (String.concat "\n" [ "vault_root = \"" ^ vault ^ "\""; "" ]);
+  let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
+  putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
+  match Vault.discover_root ~cwd:root with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok found -> Alcotest.(check string) "global fallback root" vault found
 
 let test_config_rejects_bad_toml () =
   let root = temp_dir "bad-config" in
   let vault = Filename.concat root "vault" in
   mkdir_p (Filename.concat vault ".nema");
-  write_file (Filename.concat vault ".nema/config.toml") "[note\ndefault_folder = \"x\"\n";
+  write_file (Filename.concat vault ".nema/config.toml")
+    "[note.kinds.note\nfolder = \"x\"\n";
   match Config.load ~vault_root:vault with
   | Ok _ -> Alcotest.fail "expected malformed TOML to fail"
   | Error error ->
@@ -1504,6 +1569,49 @@ let test_config_rejects_unknown_and_wrong_type () =
 	      Alcotest.(check bool) "wrong type" true
 	        (string_contains_substring
 	           "config key files.max_file_size_bytes must be an integer" message)
+
+let test_config_kindless_kind () =
+  let root = temp_dir "kindless-config" in
+  let valid = Filename.concat root "valid" in
+  let invalid = Filename.concat root "invalid" in
+  mkdir_p (Filename.concat valid ".nema");
+  mkdir_p (Filename.concat invalid ".nema");
+  write_file (Filename.concat valid ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "[note]";
+         "kindless_kind = \"note\"";
+         "[note.kinds.note]";
+         "folder = \"inbox\"";
+         "extra_fields = true";
+         "";
+       ]);
+  write_file (Filename.concat invalid ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "[note]";
+         "kindless_kind = \"missing\"";
+         "[note.kinds.note]";
+         "folder = \"inbox\"";
+         "extra_fields = true";
+         "";
+       ]);
+  (match Config.load ~vault_root:valid with
+  | Error error -> Alcotest.fail (Config.show_error error)
+  | Ok config ->
+      Alcotest.(check (option string)) "kindless kind" (Some "note")
+        config.kindless_kind;
+      Alcotest.(check bool) "rules hash changes" true
+        (not
+           (String.equal (Config.index_rules_hash Config.default)
+              (Config.index_rules_hash config))));
+  match Config.load ~vault_root:invalid with
+  | Ok _ -> Alcotest.fail "unknown kindless kind unexpectedly accepted"
+  | Error error ->
+      Alcotest.(check bool) "unknown kindless kind" true
+        (string_contains_substring
+           "note.kindless_kind must name a configured note kind"
+           (Config.show_error error))
 
 let test_config_embedding_provider () =
   let root = temp_dir "provider-config" in
@@ -1656,7 +1764,13 @@ let test_note_create_default_and_collision () =
   let vault_root = Filename.concat root "vault" in
   mkdir_p (Filename.concat vault_root ".nema");
   write_file (Filename.concat vault_root ".nema/config.toml")
-    (String.concat "\n" [ "[note]"; "default_folder = \"zettelkasten\""; "" ]);
+    (String.concat "\n"
+       [
+         "[note.kinds.note]";
+         "folder = \"zettelkasten\"";
+         "extra_fields = true";
+         "";
+       ]);
   match Vault.resolve (Explicit vault_root) with
   | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok vault -> (
@@ -1664,7 +1778,7 @@ let test_note_create_default_and_collision () =
       match
         run_note_effect
           (Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000"
-             ~vault ~title:"My Title" ~template:None ~edit:false ())
+             ~vault ~kind:"note" ~title:"My Title" ~edit:false ())
       with
       | Error error -> Alcotest.fail error
       | Ok first -> (
@@ -1674,25 +1788,40 @@ let test_note_create_default_and_collision () =
           Alcotest.(check bool) "canonical frontmatter" true
             (String.starts_with
                ~prefix:
-                 "---\nid: 202605271234\ncreated: 2026-05-27T12:34:00\naliases: [\"My Title\"]\n---\n# My Title\n"
+                 "---\nid: 202605271234\nkind: note\ncreated: 2026-05-27T12:34:00\naliases: [\"My Title\"]\n---\n# My Title\n"
                contents);
           match
             run_note_effect
               (Note.create ~now
                  ~uuid:"00000000-0000-4000-8000-000000000000" ~vault
-                 ~title:"My Title" ~template:None ~edit:false ())
+                 ~kind:"note" ~title:"My Title" ~edit:false ())
           with
           | Error error -> Alcotest.fail error
           | Ok second ->
               Alcotest.(check string) "collision basename"
                 "202605271234-my-title-2.md" (Filename.basename second)))
 
-let test_note_default_folder_rejects_traversal () =
-  let root = temp_dir "note-folder-traversal" in
+let test_note_kind_folder_rejects_traversal () =
+  let root = temp_dir "note-kind-folder-traversal" in
   let vault_root = Filename.concat root "vault" in
   mkdir_p (Filename.concat vault_root ".nema");
   write_file (Filename.concat vault_root ".nema/config.toml")
-    (String.concat "\n" [ "[note]"; "default_folder = \"../outside\""; "" ]);
+    (String.concat "\n"
+       [ "[note.kinds.note]"; "folder = \"../outside\""; "extra_fields = true"; "" ]);
+  match Vault.resolve (Explicit vault_root) with
+  | Ok _ -> Alcotest.fail "traversing note kind folder unexpectedly accepted"
+  | Error error ->
+      let message = Vault.show_error error in
+      Alcotest.(check bool) "relative error" true
+        (string_contains_substring
+           "note.kinds.note.folder must be a vault-relative folder" message)
+
+let test_note_create_requires_configured_folder () =
+  let root = temp_dir "note-no-folder" in
+  let vault_root = Filename.concat root "vault" in
+  let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
+  putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
+  mkdir_p (Filename.concat vault_root ".nema");
   match Vault.resolve (Explicit vault_root) with
   | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok vault -> (
@@ -1700,19 +1829,85 @@ let test_note_default_folder_rejects_traversal () =
       match
         run_note_effect
           (Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000"
-             ~vault ~title:"Outside" ~template:None ~edit:false ())
+             ~vault ~kind:"missing" ~title:"Missing Kind" ~edit:false ())
       with
-      | Ok _ -> Alcotest.fail "traversing note.default_folder unexpectedly accepted"
+      | Ok _ -> Alcotest.fail "note created with unknown kind"
       | Error error ->
-          let message = error in
-          Alcotest.(check bool) "relative error" true
+          Alcotest.(check bool) "unknown kind error" true
+            (string_contains_substring "unknown note kind: missing" error))
+
+let test_note_create_routes_by_kind () =
+  let root = temp_dir "note-kind-route" in
+  let vault_root = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault_root ".nema");
+  match Vault.resolve (Explicit vault_root) with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok vault -> (
+      let now = local_time 2026 5 27 12 34 0 in
+      match
+        run_note_effect
+          (Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000"
+             ~vault ~kind:"task" ~title:"Needs Folder"
+             ~frontmatter:[ ("status", Note.String "open") ] ~edit:false ())
+      with
+      | Error error -> Alcotest.fail error
+      | Ok path ->
+          Alcotest.(check string) "kind folder" "tasks"
+            (Filename.basename (Filename.dirname path)))
+
+let test_note_create_validates_kind_fields () =
+  let root = temp_dir "note-kind-fields" in
+  let vault_root = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault_root ".nema");
+  match Vault.resolve (Explicit vault_root) with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok vault ->
+      let now = local_time 2026 5 27 12 34 0 in
+      let create ?(frontmatter = []) () =
+        run_note_effect
+          (Note.create ~now
+             ~uuid:"00000000-0000-4000-8000-000000000000" ~vault
+             ~kind:"task" ~title:"Validate Fields" ~frontmatter ~edit:false ())
+      in
+      (match create () with
+      | Ok _ -> Alcotest.fail "task created without required status"
+      | Error error ->
+          Alcotest.(check bool) "required status" true
             (string_contains_substring
-               "note.default_folder must be relative to the vault root" message))
+               "required field \"status\" is missing" error));
+      (match
+         create
+           ~frontmatter:
+             [ ("status", Note.String "open"); ("surprise", Note.String "x") ]
+           ()
+       with
+      | Ok _ -> Alcotest.fail "task created with undeclared field"
+      | Error error ->
+          Alcotest.(check bool) "undeclared field" true
+            (string_contains_substring
+               "field \"surprise\" is not declared for kind \"task\""
+               error));
+      (match create ~frontmatter:[ ("status", Note.String "working") ] () with
+      | Ok _ -> Alcotest.fail "task created with invalid enum"
+      | Error error ->
+          Alcotest.(check bool) "enum error" true
+            (string_contains_substring "status must be one of" error));
+      Alcotest.(check bool) "no task file written" false
+        (Sys.file_exists (Filename.concat vault_root "tasks"))
 
 let test_note_template_substitution () =
   let root = temp_dir "note-template" in
   let vault_root = Filename.concat root "vault" in
   mkdir_p (Filename.concat vault_root ".nema/templates");
+  write_file (Filename.concat vault_root ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "[note.kinds.note]";
+         "folder = \"zettelkasten\"";
+         "template = \"zettel\"";
+         "extra_fields = true";
+         "";
+       ]);
   write_file (Filename.concat vault_root ".nema/templates/zettel.md")
     "Body {{title}} {{date:%Y-%m-%d}} {{time:%H:%M}} {{uuid}}\n";
   match Vault.resolve (Explicit vault_root) with
@@ -1722,8 +1917,7 @@ let test_note_template_substitution () =
       match
         run_note_effect
           (Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111"
-             ~vault ~title:"Templated Note" ~template:(Some "zettel")
-             ~edit:false ())
+             ~vault ~kind:"note" ~title:"Templated Note" ~edit:false ())
       with
       | Error error -> Alcotest.fail error
       | Ok path ->
@@ -1738,7 +1932,13 @@ let note_vault name =
   let vault_root = Filename.concat root "vault" in
   mkdir_p (Filename.concat vault_root ".nema");
   write_file (Filename.concat vault_root ".nema/config.toml")
-    (String.concat "\n" [ "[note]"; "default_folder = \"zettelkasten\""; "" ]);
+    (String.concat "\n"
+       [
+         "[note.kinds.note]";
+         "folder = \"zettelkasten\"";
+         "extra_fields = true";
+         "";
+       ]);
   match Vault.resolve (Explicit vault_root) with
   | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok vault -> vault
@@ -1758,7 +1958,7 @@ let test_note_create_frontmatter_flags () =
   match
     run_note_effect
       (Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111"
-         ~vault ~title:"Fix Parser" ~frontmatter:fields ~template:None
+         ~vault ~kind:"note" ~title:"Fix Parser" ~frontmatter:fields
          ~edit:false ())
   with
   | Error error -> Alcotest.fail error
@@ -1776,10 +1976,10 @@ let test_note_create_frontmatter_flags () =
 let test_note_create_json_body () =
   let vault = note_vault "note-json-new" in
   let now = local_time 2026 5 27 12 34 0 in
-  let title, fields, body =
+  let kind, title, fields, body =
     match
       Note.parse_new_json
-        "{\"title\":\"Fix Parser\",\"frontmatter\":{\"type\":\"task\",\"priority\":1},\"body\":\"## Description\\nBody\\n\"}"
+        "{\"kind\":\"note\",\"title\":\"Fix Parser\",\"frontmatter\":{\"type\":\"task\",\"priority\":1},\"body\":\"## Description\\nBody\\n\"}"
     with
     | Error error -> Alcotest.fail (Note.show_error error)
     | Ok value -> value
@@ -1787,7 +1987,7 @@ let test_note_create_json_body () =
   match
     run_note_effect
       (Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111"
-         ~vault ~title ~frontmatter:fields ?body ~template:None ~edit:false ())
+         ~vault ~kind ~title ~frontmatter:fields ?body ~edit:false ())
   with
   | Error error -> Alcotest.fail error
   | Ok path ->
@@ -1803,9 +2003,9 @@ let test_note_update_and_show () =
   match
     run_note_effect
       (Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111"
-         ~vault ~title:"Fix Parser"
+         ~vault ~kind:"note" ~title:"Fix Parser"
          ~frontmatter:[ ("status", String "open") ] ~body:"Body bytes\n"
-         ~template:None ~edit:false ())
+         ~edit:false ())
   with
   | Error error -> Alcotest.fail error
   | Ok path -> (
@@ -2005,7 +2205,7 @@ let () =
             test_output_json_compact_and_pretty;
           Alcotest.test_case "mode flags" `Quick
             test_output_mode_tty_and_forced_flags;
-          Alcotest.test_case "stderr json" `Quick test_output_stderr_json;
+          Alcotest.test_case "stderr modes" `Quick test_output_stderr_modes;
           Alcotest.test_case "exit codes" `Quick test_output_exit_codes;
         ] );
       ( "json view",
@@ -2028,11 +2228,20 @@ let () =
         ] );
       ( "vault",
         [
-          Alcotest.test_case "config layering" `Quick test_config_layering;
+          Alcotest.test_case "config context isolation" `Quick
+            test_config_context_isolation;
+          Alcotest.test_case "global vault resolution" `Quick
+            test_global_vault_resolution;
+          Alcotest.test_case "global vault requires configured root" `Quick
+            test_global_vault_requires_configured_root;
+          Alcotest.test_case "discovery falls back to global config" `Quick
+            test_vault_discovery_falls_back_to_global_config;
           Alcotest.test_case "rejects malformed TOML" `Quick
             test_config_rejects_bad_toml;
 	          Alcotest.test_case "rejects unknown and wrong type config" `Quick
 	            test_config_rejects_unknown_and_wrong_type;
+          Alcotest.test_case "kindless kind config" `Quick
+            test_config_kindless_kind;
           Alcotest.test_case "embedding provider config" `Quick
             test_config_embedding_provider;
           Alcotest.test_case "embedding config hash" `Quick
@@ -2049,8 +2258,14 @@ let () =
           Alcotest.test_case "slug policies" `Quick test_slug_policies;
           Alcotest.test_case "create default and collision" `Quick
             test_note_create_default_and_collision;
-          Alcotest.test_case "default folder rejects traversal" `Quick
-            test_note_default_folder_rejects_traversal;
+          Alcotest.test_case "kind folder rejects traversal" `Quick
+            test_note_kind_folder_rejects_traversal;
+          Alcotest.test_case "create rejects unknown kind" `Quick
+            test_note_create_requires_configured_folder;
+          Alcotest.test_case "kind routes folder" `Quick
+            test_note_create_routes_by_kind;
+          Alcotest.test_case "create validates kind fields" `Quick
+            test_note_create_validates_kind_fields;
           Alcotest.test_case "template substitution" `Quick
             test_note_template_substitution;
           Alcotest.test_case "create frontmatter flags" `Quick

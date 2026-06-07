@@ -11,33 +11,52 @@ review threads cite invariants by ID, never by line number.
 
 inv-fs9k — Markdown files on disk are the source of truth for vault content.
 inv-q3xt — LadybugDB is a derived index; it can be discarded and rebuilt from files without data loss.
-inv-7m2p — Indexing is explicit. Read-only `nema` CLI invocations such as
-`search`, `vsearch`, `query`, and `graph` serve the current derived index
-without refreshing file mtimes or mutating vault state.
+inv-7m2p — Index mutation happens only through explicit write/index commands.
+Read-only `nema` CLI invocations such as `search`, `vsearch`, `query`, and
+`graph` serve the current derived index without refreshing file mtimes or
+mutating vault state. Note-writing commands index the notes they write before
+reporting success.
 inv-d8wn — Nema is a parser, indexer, and query tool. It writes to user files only via explicit user-invoked commands (`note new`, future refactor verbs); `index`, `search`, and `graph` never modify files in the vault. Nema owns no state outside its derived index and ephemeral CLI output.
 
 ## Vault location and discovery
 
-inv-v4bz — A vault is a directory containing `.nema/` at its root.
-inv-vk7r — `.nema/` holds the LadybugDB database and nema-owned local state.
-inv-vp2m — Vault discovery walks up from cwd; the first ancestor containing
-`.nema/` is the active local vault.
-inv-vg9c — When walk-up finds no marker, commands fall back to the global vault.
-inv-vh4s — `--vault PATH` overrides discovery and selects an explicit vault root.
-inv-vj1t — `--global` ignores discovery and selects the global vault.
-inv-vn5d — The global vault lives at `$XDG_DATA_HOME/nema/`
-(fallback `~/.local/share/nema/`).
+inv-v4bz — A vault is a note root containing `.nema/` at its root.
+inv-vk7r — `<vault>/.nema/` holds only derived Nema state for that vault:
+the LadybugDB database, locks, templates, and per-vault config.
+inv-vk8s — There is no global database and no implicit global vault under
+`$XDG_DATA_HOME/nema`. Every database belongs to exactly one configured
+vault and lives at `<vault>/.nema/db`.
+inv-vp2m — Local context discovery walks up from cwd; the first ancestor
+containing `.nema/config.toml` or `.nema/` is the active local context. If
+no local context exists, commands use the globally configured vault.
+inv-vh4s — `--vault PATH` overrides discovery and selects PATH as an explicit
+vault root. `--vault` and `--global` are mutually exclusive.
+inv-vj1t — `--global` ignores local discovery and selects the single vault
+configured by global config. It never selects an XDG data directory as a
+database location.
+inv-vn5d — The global vault is the real notes vault declared by
+`vault_root` in `$XDG_CONFIG_HOME/nema/config.toml` (fallback
+`~/.config/nema/config.toml`). If that key is absent, global commands fail
+with an actionable configuration error.
+inv-vn6rq — Vault initialization is explicit. `nema init` without `PATH`,
+`--vault PATH`, or a configured `--global` vault is a usage error, because
+cwd is usually a project checkout, shell scratch directory, or nested path
+rather than an intentional note vault root.
 inv-vc8e — Per-vault configuration lives at `<vault>/.nema/config.toml`.
 inv-vu6f — Global configuration lives at `$XDG_CONFIG_HOME/nema/config.toml`
-(fallback `~/.config/nema/config.toml`).
-inv-vw3g — A repo-root `.nema/config.toml` may declare `vault_root = "<subdir>"`,
-in which case the actual vault root is `<repo>/<subdir>` and walking up from
-inside `<subdir>` resolves to the same vault.
+(fallback `~/.config/nema/config.toml`). It may declare exactly one global
+vault via `vault_root` plus defaults for commands run with `--global`.
+inv-vw3g — A local context config may declare `vault_root = "<path>"`. If set,
+the active local vault is that path resolved relative to the context directory
+unless it is absolute. The active database is always
+`<vault_root>/.nema/db`, not the context directory unless they are the same
+path.
 
-inv-vx4h — Effective configuration is the per-vault config layered over the
-global config, key by key. Any key set in `<vault>/.nema/config.toml`
-overrides the same key in `$XDG_CONFIG_HOME/nema/config.toml`. Unset keys
-fall through to the global value, then to Nema's compiled-in defaults.
+inv-vx4h — Effective configuration is selected from one context at a time:
+nearest local context, global config fallback, explicit `--vault PATH`, or
+forced `--global`. Per-vault config overrides compiled-in defaults for that
+context. Global config supplies the fallback and `--global` vault and its
+defaults; it is not layered into local commands.
 
 ## File scope
 
@@ -113,9 +132,10 @@ inv-g0ab — Required LadybugDB extensions are loaded on every connection open:
 fallback.
 
 inv-g0ac — The `Note` table has columns: `id STRING PRIMARY KEY`,
-`title STRING`, `relative_path STRING`, `filename STRING`, `zk_id STRING`,
-`created TIMESTAMP`, `modified TIMESTAMP`, `mtime_ms INT64`, `content_hash STRING`,
-`state STRING`, `aliases STRING[]`, `frontmatter JSON`, `inline_fields JSON`.
+`kind STRING`, `title STRING`, `relative_path STRING`, `filename STRING`,
+`zk_id STRING`, `created TIMESTAMP`, `modified TIMESTAMP`,
+`mtime_ms INT64`, `content_hash STRING`, `state STRING`,
+`aliases STRING[]`, `frontmatter JSON`, `inline_fields JSON`.
 `Note.relative_path` uses forward slashes and is taken from the vault root
 without a leading separator. Absolute paths are computed at runtime as
 `vault_root / relative_path`.
@@ -125,10 +145,10 @@ vault-relative path without the `.md` extension. Re-keying a note's `id`
 requires a re-index of every edge that references it.
 
 inv-g0ae — The `Section` table has columns: `id STRING PRIMARY KEY`,
-`note_id STRING`, `level INT8`, `heading STRING`, `heading_id STRING`,
-`byte_start INT64`, `byte_end INT64`, `content_hash STRING`,
-`embedding FLOAT[<EMBEDDING_DIM>]`, `embedding_model_id STRING`,
-`embedding_config_hash STRING`, `text STRING`.
+`note_id STRING`, `level INT8`, `heading STRING`, `heading_fold STRING`,
+`heading_id STRING`, `byte_start INT64`, `byte_end INT64`,
+`content_hash STRING`, `embedding FLOAT[<EMBEDDING_DIM>]`,
+`embedding_model_id STRING`, `embedding_config_hash STRING`, `text STRING`.
 
 inv-g0af — `Section.embedding` has a fixed dimensionality set at schema
 creation. If `embedding.dimensions` is later changed, Nema refuses to open
@@ -143,46 +163,97 @@ inv-g0ah — The `Tag` table has columns: `name STRING PRIMARY KEY`,
 `parent STRING`. Nested tags (`project/work`) populate `parent` with the
 immediate ancestor.
 
-inv-g0ai — Relationship tables and their endpoints are: `LinksTo` (Note→Note),
+inv-g0ai — The `NoteField` table has columns: `id STRING PRIMARY KEY`,
+`note_id STRING`, `key STRING`, `path STRING`, `ordinal INT64`,
+`value_type STRING`, `string_value STRING`, `number_value FLOAT`,
+`bool_value BOOL`, `json_value JSON`. It is a typed, flattened projection
+of frontmatter for querying and relation extraction; the markdown file remains
+the source of truth.
+
+inv-g0aj — Relationship tables and their endpoints are: `LinksTo` (Note→Note),
 `Embeds` (Note→Note), `LinksToSection` (Note→Section),
 `LinksToBlock` (Note→Block), `Tagged` (Note→Tag, with `source STRING`
-distinguishing 'frontmatter' / 'inline'), `HasSection` (Note→Section),
-`HasBlock` (Note→Block), `ParentSection` (Section→Section).
+distinguishing 'frontmatter' / 'inline'), `HasField` (Note→NoteField),
+`NoteRelation` (Note→Note, with `source STRING`, `field STRING`,
+`path STRING`, `relation STRING`, `field_id STRING`, `ordinal INT64`),
+`HasSection` (Note→Section), `HasBlock` (Note→Block),
+`ParentSection` (Section→Section).
 
-inv-g0aj — Frontmatter and Dataview inline fields are persisted as the JSON
-columns `Note.frontmatter` and `Note.inline_fields` respectively. The
-distinction is preserved so query intent ('declared metadata' vs 'inline
-annotation') remains expressible.
+inv-g0ak — Frontmatter and Dataview inline fields are persisted as the JSON
+columns `Note.frontmatter` and `Note.inline_fields` respectively. Frontmatter
+also populates `NoteField` rows and configured relation fields populate
+`NoteRelation` edges. The distinction is preserved so query intent
+('declared metadata' vs 'inline annotation') remains expressible.
 
-inv-g0ak — Universal frontmatter keys (`id`, `title`, `created`, `aliases`)
-are extracted at index time into their typed `Note` columns. The full
-original frontmatter remains in `Note.frontmatter` unchanged.
+inv-g0an — Universal frontmatter keys (`kind`, `id`, `title`, `created`,
+`aliases`, `tags`, `tag`) are extracted at index time into typed columns
+or standard tag edges where applicable. The full original frontmatter remains
+in `Note.frontmatter` unchanged.
 
 inv-g0al — A `Meta` node table holds a single row with `schema_version INT64`,
-the indexed embedding config fields, and `embedding_config_hash STRING`. On
-connection open, Nema compares stored schema and embedding dimensions to its
-compiled and configured values. Any mismatch fails loudly and instructs the
-operator to run `nema rebuild`. Nema does not migrate in place.
+the indexed embedding config fields, `embedding_config_hash STRING`, and
+`index_rules_hash STRING`. On connection open, Nema compares stored schema,
+embedding dimensions, embedding config, and index rules to its compiled and
+configured values. Any mismatch fails loudly and instructs the operator to run
+`nema rebuild`. Nema does not migrate in place.
 
 inv-g0am — Every note has at least one Section row. A note's pre-heading
 body and headingless notes occupy a synthetic Section with `level = 0`,
 `heading = ""`, `heading_id = ""`.
 
-inv-g1hp — Node tables are `Note`, `Tag`, `Section`, and `Block`.
+inv-g1hp — Node tables are `Note`, `NoteField`, `Section`, `Block`,
+`Tag`, `Meta`, and `EmbeddingCache`.
 inv-g2iq — A `Note` row exists for every parsed markdown file in the vault,
 plus ghost rows for unresolved wikilink targets.
 inv-g3jr — A `Section` row exists for every heading-section in a `Note`.
 inv-g4ks — A `Block` row exists for every block carrying an explicit `^id`.
 inv-g5lt — A `Tag` row exists for every unique tag string used in the vault.
-inv-g6mu — The relationship tables enumerated in `inv-g0ai` are the complete
+inv-g6mu — The relationship tables enumerated in `inv-g0aj` are the complete
 set of edge types. Nema does not introduce ad-hoc edges outside that
 list.
 inv-g7nv — Sections form a tree per `Note` via `parent_heading`; the tree's
 shape mirrors the heading levels in the source.
-inv-g8ow — `links_to` and `embeds` always have a defined target node, including
-ghost `Note` nodes for unresolved targets.
+inv-g8ow — `LinksTo`, `Embeds`, and `NoteRelation` always have a defined
+target node, including ghost `Note` nodes for unresolved targets.
 inv-g9px — A ghost `Note` carries `state = unresolved`; on file appearance the
 same row is promoted in place to `state = indexed` and gains content fields.
+
+## Kind rules and frontmatter
+
+inv-k0aa — Every indexed markdown note must either declare explicit
+frontmatter `kind` or be covered by explicit `note.kindless_kind` policy
+(`inv-k0af`). Missing `kind` without that policy, an unknown kind, or a kind
+whose frontmatter violates the selected vault config is an indexing error for
+that file. Nema does not infer a default kind from path, title, tags, or
+command context.
+
+inv-k0af — A selected config may explicitly declare `note.kindless_kind` to
+classify existing markdown files that have no frontmatter `kind` without
+rewriting those files. The value must name a configured kind, participates in
+`Meta.index_rules_hash`, and applies only at indexing/query time. `note new`
+still requires explicit kind selection.
+
+inv-k0ab — Note kinds are configured only in TOML under
+`[note.kinds.<kind>]`. Kind names are arbitrary non-empty strings. Product
+code does not special-case kind names such as `note`, `task`, or `epic`;
+their behavior comes from configuration.
+
+inv-k0ac — A kind rule declares its vault-relative `folder`, optional
+`template`, `required` frontmatter fields, `extra_fields` policy, and named
+`fields`. A configured field has a type (`string`, `number`, `bool`,
+`enum`, `link`, or `link_list`) and may declare a `relation` name.
+
+inv-k0ad — Configured relation fields are the only source of `NoteRelation`
+edges. `link` fields create one edge; `link_list` fields create one edge per
+list item. Relation targets use normal wikilink note resolution and must point
+to notes, not sections or blocks.
+
+inv-k0ae — The default config declares three ordinary configured kinds:
+`note` in `notes/` with extra fields enabled, `epic` in `epics/` with
+extra fields disabled, and `task` in `tasks/` with required `status`,
+enum status values `open`, `blocked`, `done`, `dropped`, a
+`depends_on` link-list relation, and an `epic` link relation named
+`part_of`. These defaults are config, not hard-coded runtime branches.
 
 ## Link resolution
 
@@ -206,10 +277,12 @@ through OpenRouter.
 inv-c2na — The default embedding dimensionality is 2560 (the native
 dimensionality of `qwen/qwen3-embedding-4b`).
 
-inv-c3ob — `embedding.model` and `embedding.dimensions` are configurable per
-vault in `<vault>/.nema/config.toml`; both fall through to
-`$XDG_CONFIG_HOME/nema/config.toml`, then to the compiled-in defaults
-(`inv-c1mz`, `inv-c2na`).
+inv-c3ob — `embedding.model` and `embedding.dimensions` are configurable in
+the selected context. Local commands read the selected vault's
+`<vault>/.nema/config.toml`; `--global` commands read
+`$XDG_CONFIG_HOME/nema/config.toml` for the globally configured vault. Unset
+embedding keys fall through to Nema's compiled-in defaults (`inv-c1mz`,
+`inv-c2na`).
 
 inv-c4pc — The configured `embedding.dimensions` is baked into the
 `Section.embedding` column type at vault initialization (`inv-g0af`).
@@ -306,11 +379,12 @@ so note edits do not block on indexing. The rewrite is atomic via
 `<path>.tmp` + `Unix.rename`. A second concurrent `note update` waits on
 the lock; it does not abort.
 
-inv-ibic — `note new` and `note update` do not coordinate with `index`
-through locking. They coexist via filesystem atomicity: `index` reading a
-file mid-write either sees the pre-rename inode (old content) or the
-post-rename inode (new content), never partial bytes. Stale content is
-recaptured on the next index pass via mtime comparison (`inv-i6ai`).
+inv-ibic — `note new` and `note update` complete the filesystem write first,
+then index the written file into the same vault database before reporting
+success. The per-file index step uses the normal vault index lock
+(`inv-iaem`). A write whose indexing step fails is reported as a failed
+command with the written path and indexing error; Nema does not silently
+leave newly written notes unindexed.
 
 inv-icgp — Per-file parse errors are logged to stderr as structured records
 and indexing continues for remaining files. The whole batch never aborts on
@@ -323,10 +397,19 @@ user notes.
 
 ## Search pipeline
 
+inv-s0ai — Search commands resolve exactly one vault database per invocation.
+Without `--global` or `--vault PATH`, they use the nearest local context and
+its configured vault root; if no local context exists, they use the globally
+configured vault. With `--global`, they use the globally configured vault.
+With `--vault PATH`, they use PATH. If the selected context has no configured
+or initialized vault database, the command fails loudly.
+
 inv-s1bj — `nema search QUERY` returns BM25-ranked `Section` hits,
 `nema vsearch QUERY` returns vector-ranked `Section` hits, and
 `nema query QUERY` returns Reciprocal Rank Fusion of BM25 and vector
-retrieval. All hits are paired with their parent `Note`.
+retrieval. All hits are paired with their parent `Note` and include the
+matched indexed section text as `text`, plus note identity, path, heading,
+breadcrumb, and source byte offsets for navigation.
 inv-s1bk — BM25 query text is treated as conservative literal token search:
 control characters are rejected, whitespace separates terms, and each term
 is quoted before it is passed to LadybugDB FTS. Phrase, prefix, boolean, and
@@ -356,7 +439,8 @@ Mutations exist only through markdown files on disk (`inv-fs9k`).
 inv-s8ir — `nema cypher` does not acquire the vault lock (`inv-ibfn`) and
 is safe to run alongside `nema index`. The schema it queries is the
 versioned contract pinned by `inv-g0ac`, `inv-g0ae`, `inv-g0ag`, `inv-g0ah`,
-`inv-g0ai`, `inv-g0al`; agents detect drift via `Meta.schema_version`.
+`inv-g0ai`, `inv-g0aj`, `inv-g0al`; agents detect drift via
+`Meta.schema_version`.
 
 inv-s9js — Each row returned by `nema cypher` is one JSONL record
 (`inv-o4sa`); RETURN-clause column names become JSON object keys.
@@ -373,9 +457,10 @@ missing field.
 
 inv-h1dc — `nema doctor` is read-only. It never creates, deletes, indexes,
 embeds, rebuilds, or mutates vault state.
-inv-h2dc — `nema doctor` reports vault discovery, config layering, database
-presence, schema compatibility, embedding config compatibility, embedding
-coverage, FTS/vector index presence, and `OPENROUTER_API_KEY` presence.
+inv-h2dc — `nema doctor` reports target resolution, selected config path,
+selected vault root, database presence, schema compatibility, embedding config
+compatibility, embedding coverage, FTS/vector index presence, and
+`OPENROUTER_API_KEY` presence.
 inv-h3dc — `nema doctor --json` emits machine-readable check records with
 stable check IDs, status, severity, message, and remediation.
 inv-h4dc — `nema doctor` exits 0 when diagnosis completed by default, even
@@ -390,6 +475,20 @@ time and `<slug>` is a kebab-cased title. When the natural name already
 exists, `nema note new` appends the smallest positive integer `n ≥ 2` as
 `YYYYMMDDHHMM-<slug>-<n>.md` until the path is free. Generated filenames
 (stems) are therefore unique within the vault by construction.
+inv-n1gn — `nema note new` resolves exactly one target vault per invocation.
+Without `--global` or `--vault PATH`, it uses the nearest local context and
+its configured vault root; if no local context exists, it writes to the
+globally configured vault. With `--global`, it writes to the globally
+configured vault. With `--vault PATH`, it writes to PATH. `--global` and
+`--vault` are mutually exclusive.
+inv-n1hp — New notes are created only through an explicitly selected configured
+kind. In flag mode, `nema note new` requires `--kind KIND`; in JSON mode, the
+JSON object requires top-level `kind`. The kind must exist in the selected
+vault config and determines the destination folder, template, required fields,
+extra-field policy, and configured field validation.
+inv-n1hq — `nema note new` never writes relative to cwd unless cwd is part of
+the selected vault and the configured kind folder resolves there. Cwd is only
+an input to local context discovery, not a note destination.
 
 inv-n7tu — Note CLI verbs that operate on an existing note (`note show`,
 `note update`) accept a `<ref>` argument that resolves in priority order:
@@ -397,8 +496,10 @@ inv-n7tu — Note CLI verbs that operate on an existing note (`note show`,
 filename stem matched against `.md` files under the active vault root.
 Stem resolution is unambiguous by `inv-n1go`. A `<ref>` that resolves to
 zero or more than one file is a usage error.
-inv-n2hp — Every new note carries frontmatter `id` (the timestamp), `created`
-(ISO 8601), and `aliases: [<original title>]`.
+inv-n2hp — Every new note carries frontmatter `id` (the timestamp), `kind`,
+`created` (ISO 8601), and `aliases: [<original title>]`. User-supplied
+frontmatter may not include `kind`; it is set only from the explicit kind
+selection.
 inv-n3iq — Every new note begins with an H1 line matching the original title.
 inv-n4jr — Templates are plain markdown files in
 `<vault>/.nema/templates/<name>.md` or `$XDG_CONFIG_HOME/nema/templates/<name>.md`.
@@ -408,12 +509,13 @@ inv-n6lt — `nema note new` prints the new note's absolute path to stdout and
 exits 0; `--edit` additionally opens `$EDITOR` on the file.
 
 inv-n8vw — `nema note new` accepts two mutually exclusive input modes per
-invocation: a flag mode (positional `TITLE` plus repeatable
-`--frontmatter KEY=VALUE`) and a JSON mode (`--json <JSON>` or `--json -`
-for stdin). The JSON object has shape `{title, frontmatter, body}` where
-`title` is required, `frontmatter` is optional and merged with
-auto-generated id/created/aliases, and `body` is optional and replaces the
-default H1+template body when present.
+invocation: a flag mode (positional `TITLE`, required `--kind KIND`, plus
+repeatable `--frontmatter KEY=VALUE`) and a JSON mode (`--json <JSON>` or
+`--json -` for stdin). The JSON object has shape
+`{kind, title, frontmatter, body}` where `kind` and `title` are required,
+`frontmatter` is optional and merged with auto-generated id/kind/created/
+aliases, and `body` is optional and replaces the default H1+template body
+when present.
 
 inv-n9wx — `nema note update <ref>` accepts two mutually exclusive input
 modes per invocation: flag mode (repeatable `--frontmatter KEY=VALUE`) and

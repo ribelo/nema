@@ -16,7 +16,7 @@ type index_def = {
   create_call : string;
 }
 
-let schema_version = 5
+let schema_version = 6
 
 let node_tables ~embedding_dimensions =
   [
@@ -26,6 +26,7 @@ let node_tables ~embedding_dimensions =
       columns =
         [
           ("id", "STRING");
+          ("kind", "STRING");
           ("title", "STRING");
           ("relative_path", "STRING");
           ("filename", "STRING");
@@ -38,6 +39,23 @@ let node_tables ~embedding_dimensions =
           ("aliases", "STRING[]");
           ("frontmatter", "JSON");
           ("inline_fields", "JSON");
+        ];
+    };
+    {
+      name = "NoteField";
+      primary_key = Some "id";
+      columns =
+        [
+          ("id", "STRING");
+          ("note_id", "STRING");
+          ("key", "STRING");
+          ("path", "STRING");
+          ("ordinal", "INT64");
+          ("value_type", "STRING");
+          ("string_value", "STRING");
+          ("number_value", "FLOAT");
+          ("bool_value", "BOOL");
+          ("json_value", "JSON");
         ];
     };
     {
@@ -91,6 +109,7 @@ let node_tables ~embedding_dimensions =
           ("embedding_query_input_type", "STRING");
           ("embedding_payload_version", "INT64");
           ("embedding_config_hash", "STRING");
+          ("index_rules_hash", "STRING");
         ];
     };
     {
@@ -127,6 +146,26 @@ let rel_tables =
       from_table = "Note";
       to_table = "Tag";
       properties = [ ("source", "STRING") ];
+    };
+    {
+      name = "HasField";
+      from_table = "Note";
+      to_table = "NoteField";
+      properties = [];
+    };
+    {
+      name = "NoteRelation";
+      from_table = "Note";
+      to_table = "Note";
+      properties =
+        [
+          ("source", "STRING");
+          ("field", "STRING");
+          ("path", "STRING");
+          ("relation", "STRING");
+          ("field_id", "STRING");
+          ("ordinal", "INT64");
+        ];
     };
     {
       name = "HasSection";

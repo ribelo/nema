@@ -49,6 +49,7 @@ end
 
 module Tty = struct
   let stdout_is_tty () = Unix.isatty Unix.stdout
+  let stderr_is_tty () = Unix.isatty Unix.stderr
 end
 
 module Mode = struct
@@ -67,6 +68,8 @@ module Mode = struct
 end
 
 module Stderr = struct
+  let is_tty = ref Tty.stderr_is_tty
+
   let timestamp () =
     let open Unix in
     let tm = gettimeofday () in
@@ -77,19 +80,31 @@ module Stderr = struct
       (time.tm_year + 1900) (time.tm_mon + 1) time.tm_mday
       time.tm_hour time.tm_min time.tm_sec millis
 
+  let json level message =
+    Json.Object
+      [
+        ("level", String level);
+        ("message", String message);
+        ("timestamp", String (timestamp ()));
+      ]
+    |> Json.to_string
+
+  let plain level message =
+    let prefix = if String.equal level "error" then "nema: " else "nema: warning: " in
+    prefix ^ message
+
   let emit level message =
-    let record =
-      Json.Object
-        [
-          ("level", String level);
-          ("message", String message);
-          ("timestamp", String (timestamp ()));
-        ]
-    in
-    prerr_endline (Json.to_string record)
+    if !is_tty () then prerr_endline (plain level message)
+    else prerr_endline (json level message)
 
   let warn message = emit "warn" message
   let error message = emit "error" message
+
+  let with_tty_check check fn =
+    let old = !is_tty in
+    Fun.protect ~finally:(fun () -> is_tty := old) (fun () ->
+        is_tty := check;
+        fn ())
 end
 
 module Exit = struct

@@ -17,6 +17,10 @@ let pretty =
   let doc = "Emit pretty-printed JSON." in
   Arg.(value & flag & info [ "pretty" ] ~doc)
 
+let help_default = Term.(ret (const (`Help (`Pager, None))))
+let command_help_default cmd_name =
+  Term.ret (Term.const (`Help (`Pager, Some cmd_name)))
+
 let vault_path =
   let doc = "Use PATH as the vault root instead of discovering one from the current directory." in
   Arg.(value & opt (some string) None & info [ "vault" ] ~docv:"PATH" ~doc)
@@ -54,7 +58,7 @@ let parse_cmd =
   Cmd.v (Cmd.info "parse" ~doc ~exits:exit_infos) term
 
 let init_path =
-  let doc = "Vault root to initialize. Defaults to the current directory." in
+  let doc = "Vault root to initialize." in
   Arg.(value & pos 0 (some string) None & info [] ~docv:"PATH" ~doc)
 
 let init_vault vault_path global_vault positional =
@@ -68,19 +72,25 @@ let init_vault vault_path global_vault positional =
         Scaffold.mkdir_p root;
         let marker = Vault.marker_dir root in
         Scaffold.mkdir_p marker;
+        Scaffold.write_default_config marker;
         let database = Scaffold.db_path marker in
         if Sys.file_exists database then (
           Output.Stderr.error
             ("vault already initialized at " ^ marker ^ "; delete .nema/ to recreate");
           Output.Exit.code Usage_error)
         else
+          let config =
+            if global_vault then Config.load_global ()
+            else Config.load ~vault_root:root
+          in
           Scaffold.with_lock_file (Filename.concat marker "lock") (fun () ->
-              match Config.load ~vault_root:root with
+              match config with
               | Error error -> Error (Config.show_error error)
               | Ok config -> (
                   match
                     Db.open_fresh ~path:database
                       ~embedding_config:(Embedding_config.of_config config)
+                      ~index_rules_hash:(Config.index_rules_hash config)
                   with
                   | Error error -> Error (Db.show_error error)
                   | Ok conn ->
@@ -104,13 +114,13 @@ let init_cmd =
   let term = Term.(const init_vault $ vault_path $ global_vault $ init_path) in
   Cmd.v (Cmd.info "init" ~doc ~exits:exit_infos) term
 
-let template =
-  let doc = "Append template NAME from the vault or global template directory." in
-  Arg.(value & opt (some string) None & info [ "template" ] ~docv:"NAME" ~doc)
-
 let edit =
   let doc = "Open the new note with the EDITOR environment variable after creating it." in
   Arg.(value & flag & info [ "edit" ] ~doc)
+
+let note_kind =
+  let doc = "Create the note using configured kind KIND." in
+  Arg.(value & opt (some string) None & info [ "kind" ] ~docv:"KIND" ~doc)
 
 let optional_title =
   let doc = "Title for the new note." in
@@ -128,37 +138,49 @@ let json_input =
   let doc = "Read command input from JSON. Use '-' to read stdin." in
   Arg.(value & opt (some string) None & info [ "json" ] ~docv:"JSON" ~doc)
 
-let note_new vault_path global_vault template edit frontmatter_flags json_input title =
+let note_new vault_path global_vault kind edit frontmatter_flags json_input title =
   let input =
     match json_input with
-    | Some _ when title <> None || frontmatter_flags <> [] ->
-        Error "--json cannot be combined with TITLE or --frontmatter"
+    | Some _ when title <> None || frontmatter_flags <> [] || kind <> None ->
+        Error "--json cannot be combined with TITLE, --kind, or --frontmatter"
     | Some json -> (
         match Scaffold.read_json_argument json with
         | Error _ as error -> error
         | Ok text -> Note.parse_new_json text |> Result.map_error Note.show_error)
     | None -> (
-        match title with
-        | None -> Error "TITLE is required unless --json is used"
-        | Some title -> (
+        match (kind, title) with
+        | None, _ -> Error "--kind is required unless --json is used"
+        | _, None -> Error "TITLE is required unless --json is used"
+        | Some kind, Some title -> (
             match Scaffold.parse_frontmatter_flags frontmatter_flags with
             | Error _ as error -> error
-            | Ok frontmatter -> Ok (title, frontmatter, None)))
+            | Ok frontmatter -> Ok (kind, title, frontmatter, None)))
   in
   match input with
   | Error message ->
       Output.Stderr.error message;
       Output.Exit.code Usage_error
-  | Ok (title, frontmatter, body) ->
-      Scaffold.with_vault vault_path global_vault (fun vault ->
+  | Ok (kind, title, frontmatter, body) ->
+      Scaffold.with_vault_conn vault_path global_vault (fun vault conn ->
           match
             Scaffold.run_effect Note.pp_error
-              (Note.create ~vault ~title ~frontmatter ?body ~template ~edit ())
+              (Note.create ~vault ~kind ~title ~frontmatter ?body ~edit ())
           with
           | Error error -> Error (`Error error)
           | Ok path ->
-              print_endline path;
-              Ok (Output.Exit.code Ok))
+              (match
+                 Scaffold.run_effect Indexer.pp_error
+                   (Indexer.index_file conn ~vault ~path)
+               with
+              | Error error ->
+                  Error
+                    (`Error
+                      (Printf.sprintf
+                         "created note but failed to index it: path=%s error=%s"
+                         path error))
+              | Ok () ->
+                  print_endline path;
+                  Ok (Output.Exit.code Ok)))
 
 let note_show vault_path global_vault json pretty ref =
   Scaffold.with_vault vault_path global_vault (fun vault ->
@@ -191,19 +213,30 @@ let note_update vault_path global_vault frontmatter_flags json_input ref =
       Output.Stderr.error message;
       Output.Exit.code Usage_error
   | Ok (frontmatter, body) ->
-      Scaffold.with_vault vault_path global_vault (fun vault ->
+      Scaffold.with_vault_conn vault_path global_vault (fun vault conn ->
           match Note.update ~vault ~ref ~frontmatter ~body with
           | Error error -> Error (`Error (Note.show_error error))
           | Ok path ->
-              print_endline path;
-              Ok (Output.Exit.code Ok))
+              (match
+                 Scaffold.run_effect Indexer.pp_error
+                   (Indexer.index_file conn ~vault ~path)
+               with
+              | Error error ->
+                  Error
+                    (`Error
+                      (Printf.sprintf
+                         "updated note but failed to index it: path=%s error=%s"
+                         path error))
+              | Ok () ->
+                  print_endline path;
+                  Ok (Output.Exit.code Ok)))
 
 let note_new_cmd =
-  let doc = "Create a new Zettelkasten note." in
+  let doc = "Create a new note." in
   let term =
     Term.(
-      const note_new $ vault_path $ global_vault $ template $ edit
-      $ frontmatter_flag $ json_input $ optional_title)
+      const note_new $ vault_path $ global_vault $ note_kind $ edit $ frontmatter_flag
+      $ json_input $ optional_title)
   in
   Cmd.v (Cmd.info "new" ~doc ~exits:exit_infos) term
 
@@ -226,6 +259,7 @@ let note_update_cmd =
 let note_cmd =
   let doc = "Create and manage notes." in
   Cmd.group (Cmd.info "note" ~doc ~exits:exit_infos)
+    ~default:(command_help_default "note")
     [ note_new_cmd; note_show_cmd; note_update_cmd ]
 
 let force =
@@ -277,6 +311,7 @@ let index_vault vault_path global_vault force no_embed =
                match
                  Db.open_vault ~path:database
                    ~embedding_config:(Embedding_config.of_config vault.Vault.config)
+                   ~index_rules_hash:(Config.index_rules_hash vault.Vault.config)
                with
                | Error (Db.Schema_mismatch message) ->
                    Ok (Error (`Exit (Output.Exit.code Usage_error, message)))
@@ -307,6 +342,7 @@ let rebuild_vault vault_path global_vault no_embed =
                match
                  Db.open_fresh ~path:database
                    ~embedding_config:(Embedding_config.of_config vault.Vault.config)
+                   ~index_rules_hash:(Config.index_rules_hash vault.Vault.config)
                with
                | Error error -> Ok (Error (`Error (Db.show_error error)))
                | Ok conn ->
@@ -510,13 +546,20 @@ let doctor_vault vault_path global_vault strict online json pretty =
         false
   in
   begin
-    match Vault.resolve (Scaffold.vault_selection vault_path global_vault) with
+    let selection = Scaffold.vault_selection vault_path global_vault in
+    match Vault.resolve selection with
     | Error error ->
         let message = Vault.show_error error in
         add_key_check () |> ignore;
         add ~id:"vault" ~status:`Unhealthy ~severity:`Critical ~message
-          ~remediation:"run from a vault, pass --vault PATH, or run nema init"
+          ~remediation:
+            "run from a configured vault context, pass --vault PATH, or configure --global"
     | Ok vault ->
+        (match Vault.config_path selection with
+        | Error _ -> ()
+        | Ok path ->
+            add ~id:"config_path" ~status:`Healthy ~severity:`Info
+              ~message:("config path: " ^ path) ~remediation:"");
         add ~id:"vault" ~status:`Healthy ~severity:`Info
           ~message:("vault root: " ^ vault.root) ~remediation:"";
         let config = Embedding_config.of_config vault.config in
@@ -530,7 +573,10 @@ let doctor_vault vault_path global_vault strict online json pretty =
             ~remediation:
               "run nema init, or nema rebuild for an initialized vault"
         else
-          match Db.open_vault ~path:database ~embedding_config:config with
+          match
+            Db.open_vault ~path:database ~embedding_config:config
+              ~index_rules_hash:(Config.index_rules_hash vault.config)
+          with
           | Error (Db.Schema_mismatch message) ->
               let _key_present = add_key_check () in
               add ~id:"schema" ~status:`Unhealthy ~severity:`Critical ~message
@@ -712,6 +758,7 @@ let graph_neighborhood_cmd =
 let graph_cmd =
   let doc = "Query the indexed note graph." in
   Cmd.group (Cmd.info "graph" ~doc ~exits:exit_infos)
+    ~default:(command_help_default "graph")
     [
       graph_links_cmd;
       graph_backlinks_cmd;
@@ -723,6 +770,7 @@ let graph_cmd =
 let cmd =
   let doc = "Markdown parser and query engine for linked notes." in
   Cmd.group (Cmd.info "nema" ~version:Scaffold.version ~doc ~exits:exit_infos)
+    ~default:help_default
     [
       parse_cmd;
       init_cmd;

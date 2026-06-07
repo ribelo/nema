@@ -15,6 +15,7 @@ type error =
 
 type note = {
   id : string;
+  kind : string;
   title : string;
   relative_path : string;
   filename : string;
@@ -26,10 +27,33 @@ type note = {
   inline_fields : string;
 }
 
+type note_field = {
+  id : string;
+  key : string;
+  path : string;
+  ordinal : int64;
+  value_type : string;
+  string_value : string option;
+  number_value : float option;
+  bool_value : bool option;
+  json_value : string;
+}
+
+type note_relation = {
+  field : string;
+  path : string;
+  relation : string;
+  field_id : string;
+  ordinal : int64;
+  target : string;
+}
+
 type t = {
   note : note;
   source : string;
   sections : Indexer_sections.indexed_section list;
+  fields : note_field list;
+  relations : note_relation list;
   block_ids : (string * Position.t) list;
   inline_tags : string list;
   frontmatter_tags : string list;

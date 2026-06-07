@@ -43,6 +43,7 @@ let search_hit_json score (hit : Search.hit) =
       ("heading_breadcrumb", String hit.heading_breadcrumb);
       ("byte_start", Int hit.byte_start);
       ("byte_end", Int hit.byte_end);
+      ("text", String hit.text);
       ( "backlinks",
         List
           (List.map

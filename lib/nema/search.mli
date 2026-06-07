@@ -15,6 +15,7 @@ type hit = {
   heading_breadcrumb : string;
   byte_start : int;
   byte_end : int;
+  text : string;
   backlinks : (string * string) list;
 }
 
