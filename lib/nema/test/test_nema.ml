@@ -506,6 +506,24 @@ let test_frontmatter_iso_date () =
   | Some { Ast.fields = [ ("date", Yaml_date "2026-05-27") ]; _ } -> ()
   | _ -> Alcotest.fail "expected ISO date frontmatter scalar"
 
+let test_frontmatter_accepts_trailing_comma_in_flow_list () =
+  (* YAML permits a trailing comma in flow lists; Nema's comma splitter must
+     not reject [a,] as containing an empty item. *)
+  let document = parse_ok "---\nlist: [a,]\n---\nbody\n" in
+  match document.frontmatter with
+  | Some { Ast.fields = [ ("list", Ast.Yaml_list [ Ast.Yaml_string "a" ]) ]; _ } ->
+      ()
+  | _ -> Alcotest.fail "expected trailing comma flow list to parse"
+
+let test_frontmatter_accepts_trailing_comma_in_flow_object () =
+  (* YAML permits a trailing comma in flow objects; Nema's comma splitter must
+     not reject {a: 1,} as containing an empty field. *)
+  let document = parse_ok "---\nobj: {a: 1,}\n---\nbody\n" in
+  match document.frontmatter with
+  | Some { Ast.fields = [ ("obj", Ast.Yaml_object [ ("a", Ast.Yaml_number "1") ]) ]; _ } ->
+      ()
+  | _ -> Alcotest.fail "expected trailing comma flow object to parse"
+
 let test_frontmatter_rejects_malformed_number () =
   match Parser.parse "---\nversion: 1.2.3\n---\nbody\n" with
   | Ok _ -> Alcotest.fail "expected malformed number rejection"
@@ -526,6 +544,158 @@ let test_frontmatter_accepts_minus_dot_prefixed_number () =
   match document.frontmatter with
   | Some { Ast.fields = [ ("value", Ast.Yaml_number "-.5") ]; _ } -> ()
   | _ -> Alcotest.fail "expected -.5 to parse as a number"
+
+let test_frontmatter_accepts_scientific_notation () =
+  (* YAML allows scientific notation like .5e2; is_number must accept them
+     and Json_view must render them as Float without crashing. *)
+  let document = parse_ok "---\nvalue: .5e2\n---\nbody\n" in
+  match document.frontmatter with
+  | Some { Ast.fields = [ ("value", Ast.Yaml_number ".5e2") ]; _ } ->
+      (match Json_view.yaml (Ast.Yaml_number ".5e2") with
+      | Output.Json.Float 50.0 -> ()
+      | other -> Alcotest.failf "expected Float 50.0, got %s" (Output.Json.to_string other))
+  | _ -> Alcotest.fail "expected .5e2 to parse as a number"
+
+let test_json_view_yaml_number_scientific_notation () =
+  (* Json_view.number must recognize scientific notation as a float, not fall
+     back to string just because there is no decimal point. *)
+  match Json_view.yaml (Ast.Yaml_number "1e10") with
+  | Output.Json.Float value ->
+      Alcotest.(check (float 1e-6)) "scientific notation float" 1e10 value
+  | other ->
+      Alcotest.failf "expected Float for 1e10, got %s"
+        (Output.Json.to_string other)
+
+let test_json_view_yaml_number_positive_sign () =
+  (* Json_view.number must accept an explicit plus sign as an integer. *)
+  match Json_view.yaml (Ast.Yaml_number "+5") with
+  | Output.Json.Int value -> Alcotest.(check int) "positive int" 5 value
+  | other ->
+      Alcotest.failf "expected Int for +5, got %s" (Output.Json.to_string other)
+
+let test_emitter_math_span_escapes_dollar () =
+  (* Math span contents containing a literal '$' must be escaped on emission so
+     the re-parser does not close the span early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value = Ast.Math_span "x $ y";
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Math_span "x $ y"; _ } ]; _ } ]; _ } ->
+      ()
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      Alcotest.failf "reparsed as %d inlines" (List.length inlines)
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_emitter_markdown_link_destination_escapes_paren () =
+  (* Markdown link destinations containing ')' must be escaped on emission so
+     the re-parser does not close the destination early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value =
+                      Ast.Markdown_link
+                        {
+                          label = [ { position = Position.unsafe_make ~start_offset:0 ~end_offset:0; value = Ast.Text "label" } ];
+                          destination = "url(x)y";
+                          title = None;
+                        };
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Markdown_link { destination = "url(x)y"; _ }; _ } ]; _ } ]; _ } ->
+      ()
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Markdown_link { destination; _ }; _ } ]; _ } ]; _ } ->
+      Alcotest.failf "roundtrip changed destination to %S" destination
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let rec inline_texts inlines =
+  List.map
+    (fun (i : Ast.inline) ->
+      match i.Ast.value with Text t -> t | _ -> Alcotest.fail "expected Text")
+    inlines
+
+let test_emitter_image_alt_escapes_bracket () =
+  (* Image alt text containing ']' must be escaped on emission so the
+     re-parser does not close the alt label early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value =
+                      Ast.Image
+                        {
+                          alt = [ { position = Position.unsafe_make ~start_offset:0 ~end_offset:0; value = Ast.Text "a]b" } ];
+                          destination = "img.png";
+                          title = None;
+                        };
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Image { alt; _ }; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "alt text roundtrips" "a]b"
+        (String.concat "" (inline_texts alt))
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      Alcotest.failf "reparsed as %d inlines" (List.length inlines)
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
 
 let test_commonmark_extra_inlines () =
   let document =
@@ -1402,6 +1572,20 @@ let test_indexer_sections_unique_heading_ids () =
          section.heading_id)
        sections)
 
+let test_indexer_sections_heading_id_excludes_block_id () =
+  (* Section heading IDs must be derived from heading text only, not from a
+     trailing block ID that is attached to the heading block. *)
+  let source = "# Heading ^block-id\n" in
+  let document = parse_ok source in
+  let sections =
+    Private.Indexer_sections.build ~note_id:"note" ~source document.blocks
+  in
+  match sections with
+  | [ _synthetic; section ] ->
+      Alcotest.(check string) "heading id ignores block id" "heading"
+        section.heading_id
+  | _ -> Alcotest.fail "expected synthetic and heading sections"
+
 let test_indexer_sections_preserve_whitespace_only_text () =
   let source = "  \n\t\n" in
   let document = parse_ok source in
@@ -1455,17 +1639,86 @@ let write_file path contents =
   Out_channel.with_open_bin path (fun channel -> output_string channel contents)
 
 let temp_dir name =
-  let base =
-    Filename.concat (Filename.get_temp_dir_name ())
-      (Printf.sprintf "nema-%s-%d" name (Random.bits ()))
+  let rec attempt n =
+    let base =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-%s-%d-%d" name (Random.bits ()) n)
+    in
+    try
+      Unix.mkdir base 0o755;
+      base
+    with Unix.Unix_error (Unix.EEXIST, _, _) -> attempt (n + 1)
   in
-  Unix.mkdir base 0o755;
-  base
+  attempt 0
 
 let kind_folder kind config =
   match Config.find_note_kind config kind with
   | Some kind -> kind.Config.folder
   | None -> Alcotest.fail ("missing kind: " ^ kind)
+
+let test_config_rejects_negative_max_file_size () =
+  (* max_file_size_bytes must be non-negative; a negative value makes the
+     indexer reject every file silently without a clear config error. *)
+  let root = temp_dir "config-negative" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml")
+    (String.concat "\n" [ "[files]"; "max_file_size_bytes = -1"; "" ]);
+  match Config.load ~vault_root:vault with
+  | Ok _ -> Alcotest.fail "expected negative max_file_size_bytes to be rejected"
+  | Error error ->
+      let message = Config.show_error error in
+      Alcotest.(check bool) "mentions non-negative" true
+        (string_contains_substring "non-negative" message
+        || string_contains_substring "negative" message)
+
+let test_config_rejects_vault_root_traversal () =
+  (* vault_root must stay inside the context root; a relative path containing
+     '..' would place derived state outside the intended filesystem boundary. *)
+  let root = temp_dir "config-vault-traversal" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml")
+    (String.concat "\n" [ "vault_root = \"../outside\""; "" ]);
+  match Config.load ~vault_root:vault with
+  | Ok _ -> Alcotest.fail "expected vault_root traversal to be rejected"
+  | Error error ->
+      let message = Config.show_error error in
+      Alcotest.(check bool) "mentions traversal" true
+        (string_contains_substring "vault" message
+        && string_contains_substring "relative" message)
+
+let test_config_rejects_negative_embedding_dimensions () =
+  (* embedding.dimensions must be positive; zero or negative dimensions are
+     meaningless for vector stores and would cause downstream failures. *)
+  let root = temp_dir "config-emb-dim" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml")
+    (String.concat "\n" [ "[embedding]"; "dimensions = -128"; "" ]);
+  match Config.load ~vault_root:vault with
+  | Ok _ -> Alcotest.fail "expected negative embedding.dimensions to be rejected"
+  | Error error ->
+      let message = Config.show_error error in
+      Alcotest.(check bool) "mentions non-negative or positive" true
+        (string_contains_substring "non-negative" message
+        || string_contains_substring "positive" message)
+
+let test_config_rejects_zero_embedding_dimensions () =
+  (* embedding.dimensions must be strictly positive; zero dimensions produce
+     empty vectors that break similarity queries. *)
+  let root = temp_dir "config-emb-zero" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml")
+    (String.concat "\n" [ "[embedding]"; "dimensions = 0"; "" ]);
+  match Config.load ~vault_root:vault with
+  | Ok _ -> Alcotest.fail "expected zero embedding.dimensions to be rejected"
+  | Error error ->
+      let message = Config.show_error error in
+      Alcotest.(check bool) "mentions positive" true
+        (string_contains_substring "positive" message
+        || string_contains_substring "non-negative" message)
 
 let test_config_context_isolation () =
   let root = temp_dir "config" in
@@ -2408,6 +2661,113 @@ let test_code_block_with_fence_in_contents_roundtrip () =
   | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
   | Ok _ -> Alcotest.fail "unexpected reparsed shape"
 
+let test_emitter_code_span_backtick_roundtrip () =
+  (* A code span whose contents are a single backtick must roundtrip correctly;
+     the emitter must use enough backticks and padding so the inner backtick is
+     not mistaken for the fence. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value = Ast.Code_span "`";
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Code_span contents; _ } ]; _ } ]; _ } when String.equal contents "`" ->
+      ()
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Code_span contents; _ } ]; _ } ]; _ } ->
+      Alcotest.failf "roundtrip changed contents to %S" contents
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      Alcotest.failf "reparsed as %d inlines" (List.length inlines)
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_emitter_wikilink_alias_escapes_pipe () =
+  (* Wikilink aliases containing '|' must be escaped on emission so the
+     re-parser does not split the alias early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value =
+                      Ast.Wikilink
+                        { target = "Note"; alias = Some [ { position = Position.unsafe_make ~start_offset:0 ~end_offset:0; value = Ast.Text "a|b" } ]; heading = None; block = None };
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Wikilink { alias = Some [ { value = Text "a|b"; _ } ]; _ }; _ } ]; _ } ]; _ } ->
+      ()
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Wikilink link; _ } ]; _ } ]; _ } ->
+      Alcotest.failf "reparsed alias to %d inlines"
+        (match link.Ast.alias with Some xs -> List.length xs | None -> 0)
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      Alcotest.failf "reparsed as %d inlines" (List.length inlines)
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_math_block_with_fence_in_contents_roundtrip () =
+  (* A math block whose contents contain '$$' must roundtrip correctly; the
+     emitter should use a longer fence to avoid premature closing. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Ast.Math_block "x = $$ 1 $$\n";
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Math_block "x = $$ 1 $$\n"; _ } ]; _ } ->
+      ()
+  | Ok { blocks = [ { Ast.value = Math_block contents; _ } ]; _ } ->
+      Alcotest.failf "roundtrip changed contents to %S" contents
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
 let test_rrf_duplicate_rank () =
   (* RRF must assign ranks based on deduplicated position, not original
      position. With duplicates in the input, the second unique item should
@@ -2486,6 +2846,329 @@ let test_inline_link_escaped_quote_in_title () =
   ] ->
       ()
   | _ -> Alcotest.fail "expected inline link with escaped quote in title"
+
+let test_note_create_directory_collision_tries_suffix () =
+  (* If a directory exists with the same stem as the generated note filename,
+     Note.create should try suffixes rather than crashing on EISDIR. *)
+  let vault = note_vault "note-dir-collision" in
+  let zettel = Filename.concat vault.Vault.root "zettelkasten" in
+  mkdir_p zettel;
+  let collision = Filename.concat zettel "202605271234-my-title.md" in
+  Unix.mkdir collision 0o755;
+  let now = local_time 2026 5 27 12 34 0 in
+  match
+    run_note_effect
+      (Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000"
+         ~vault ~kind:"note" ~title:"My Title" ~edit:false ())
+  with
+  | Ok path ->
+      Alcotest.(check bool) "used suffix" true
+        (String.ends_with ~suffix:"-2.md" path)
+  | Error error -> Alcotest.failf "directory collision raised error: %s" error
+
+let test_emitter_highlight_escapes_equals () =
+  (* Highlight contents containing '==' must be escaped on emission so the
+     re-parser does not close the highlight early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value = Ast.Highlight [ { position = Position.unsafe_make ~start_offset:0 ~end_offset:0; value = Ast.Text "a ==b== c" } ];
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Highlight contents; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "highlight text roundtrips" "a ==b== c"
+        (String.concat "" (inline_texts contents))
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      Alcotest.failf "reparsed as %d inlines" (List.length inlines)
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_emitter_html_inline_escapes_bracket () =
+  (* Inline HTML containing '[' must be escaped on emission so the re-parser
+     does not treat it as the start of a markdown link or image. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value = Ast.Html_inline "<span[attr]>";
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Html_inline "<span[attr]>"; _ } ]; _ } ]; _ } ->
+      ()
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      Alcotest.failf "reparsed as %d inlines" (List.length inlines)
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_emitter_strong_escapes_asterisk () =
+  (* Strong contents containing '**' must be escaped on emission so the
+     re-parser does not close the strong span early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value = Ast.Strong [ { position = Position.unsafe_make ~start_offset:0 ~end_offset:0; value = Ast.Text "a **b** c" } ];
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Strong contents; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "strong text roundtrips" "a **b** c"
+        (String.concat "" (inline_texts contents))
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      Alcotest.failf "reparsed as %d inlines" (List.length inlines)
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_emitter_markdown_link_label_escapes_bracket () =
+  (* Markdown link labels containing ']' must be escaped on emission so the
+     re-parser does not close the label early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value =
+                      Ast.Markdown_link
+                        {
+                          label = [ { position = Position.unsafe_make ~start_offset:0 ~end_offset:0; value = Ast.Text "a]b" } ];
+                          destination = "url";
+                          title = None;
+                        };
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Markdown_link { label; _ }; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "link label roundtrips" "a]b"
+        (String.concat "" (inline_texts label))
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      Alcotest.failf "reparsed as %d inlines" (List.length inlines)
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_emitter_dataview_value_escapes_colons () =
+  (* Dataview field values containing '::' must be escaped on emission so the
+     re-parser does not treat them as a nested dataview separator. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value = Ast.Dataview_field { key = "field"; value = [ { position = Position.unsafe_make ~start_offset:0 ~end_offset:0; value = Ast.Text "a :: b" } ] };
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Dataview_field { key = "field"; value }; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "dataview value roundtrips" "a :: b"
+        (String.concat "" (inline_texts value))
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      Alcotest.failf "reparsed as %d inlines" (List.length inlines)
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_emitter_callout_title_escapes_bracket () =
+  (* Callout titles containing ']' must be escaped on emission so the re-parser
+     does not close the callout marker early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Ast.Callout
+                {
+                  kind = "note";
+                  title = [ { position = Position.unsafe_make ~start_offset:0 ~end_offset:0; value = Ast.Text "a]b" } ];
+                  contents = [];
+                };
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Callout { title; _ }; _ } ]; _ } ->
+      Alcotest.(check string) "callout title roundtrips" "a]b"
+        (String.concat "" (inline_texts title))
+  | Ok { blocks = blocks; _ } ->
+      Alcotest.failf "reparsed as %d blocks" (List.length blocks)
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+
+let test_emitter_footnote_ref_escapes_bracket () =
+  (* Footnote labels containing ']' must be escaped on emission so the
+     re-parser does not close the footnote ref early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value = Ast.Footnote_ref "a]b";
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Footnote_ref "a]b"; _ } ]; _ } ]; _ } ->
+      ()
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      Alcotest.failf "reparsed as %d inlines" (List.length inlines)
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_emitter_autolink_escapes_gt () =
+  (* Autolink URLs containing '>' must be escaped so the re-parser does not
+     close the autolink early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value = Ast.Autolink "url>x";
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Autolink "url>x"; _ } ]; _ } ]; _ } ->
+      ()
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      Alcotest.failf "reparsed as %d inlines" (List.length inlines)
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_cypher_validate_read_only_allows_create_in_rel_type () =
+  (* CREATE as a relationship type in a MATCH pattern is not a mutating
+     statement and must not be rejected by validate_read_only. *)
+  match Cypher.validate_read_only "MATCH ()-[:CREATE]->() RETURN 1 AS value" with
+  | Ok () -> ()
+  | Error e -> Alcotest.failf "error: %s" (Cypher.show_error e)
+
+let test_cypher_validate_read_only_nested_comment () =
+  (* Nested block comments must be handled correctly; the first '*/' inside an
+     inner comment must not prematurely end the outer comment, leaving the rest
+     of the outer comment to be scanned as real code. *)
+  match Cypher.validate_read_only "/* outer /* inner */ CREATE still comment */ RETURN 1" with
+  | Ok () -> ()
+  | Error e -> Alcotest.failf "error: %s" (Cypher.show_error e)
 
 let test_note_resolve_ambiguous_and_missing_mode () =
   let vault = note_vault "note-errors" in
@@ -2568,6 +3251,12 @@ let () =
             test_frontmatter_accepts_dot_prefixed_number;
           Alcotest.test_case "frontmatter accepts minus dot prefixed number" `Quick
             test_frontmatter_accepts_minus_dot_prefixed_number;
+          Alcotest.test_case "frontmatter accepts scientific notation" `Quick
+            test_frontmatter_accepts_scientific_notation;
+          Alcotest.test_case "frontmatter accepts trailing comma in flow list" `Quick
+            test_frontmatter_accepts_trailing_comma_in_flow_list;
+          Alcotest.test_case "frontmatter accepts trailing comma in flow object" `Quick
+            test_frontmatter_accepts_trailing_comma_in_flow_object;
           Alcotest.test_case "commonmark extra inlines" `Quick
             test_commonmark_extra_inlines;
           Alcotest.test_case "nested emphasis and strong" `Quick
@@ -2651,10 +3340,38 @@ let () =
             test_frontmatter_tab_indented_list;
           Alcotest.test_case "code block with fence in contents roundtrip" `Quick
             test_code_block_with_fence_in_contents_roundtrip;
+          Alcotest.test_case "emitter code span backtick roundtrip" `Quick
+            test_emitter_code_span_backtick_roundtrip;
+          Alcotest.test_case "math block with fence in contents roundtrip" `Quick
+            test_math_block_with_fence_in_contents_roundtrip;
           Alcotest.test_case "reference definition escaped quote in title" `Quick
             test_reference_definition_escaped_quote_in_title;
           Alcotest.test_case "inline link escaped quote in title" `Quick
             test_inline_link_escaped_quote_in_title;
+          Alcotest.test_case "emitter math span escapes dollar" `Quick
+            test_emitter_math_span_escapes_dollar;
+          Alcotest.test_case "emitter markdown link destination escapes paren" `Quick
+            test_emitter_markdown_link_destination_escapes_paren;
+          Alcotest.test_case "emitter image alt escapes bracket" `Quick
+            test_emitter_image_alt_escapes_bracket;
+          Alcotest.test_case "emitter autolink escapes gt" `Quick
+            test_emitter_autolink_escapes_gt;
+          Alcotest.test_case "emitter highlight escapes equals" `Quick
+            test_emitter_highlight_escapes_equals;
+          Alcotest.test_case "emitter footnote ref escapes bracket" `Quick
+            test_emitter_footnote_ref_escapes_bracket;
+          Alcotest.test_case "emitter callout title escapes bracket" `Quick
+            test_emitter_callout_title_escapes_bracket;
+          Alcotest.test_case "emitter strong escapes asterisk" `Quick
+            test_emitter_strong_escapes_asterisk;
+          Alcotest.test_case "emitter markdown link label escapes bracket" `Quick
+            test_emitter_markdown_link_label_escapes_bracket;
+          Alcotest.test_case "emitter dataview value escapes colons" `Quick
+            test_emitter_dataview_value_escapes_colons;
+          Alcotest.test_case "emitter wikilink alias escapes pipe" `Quick
+            test_emitter_wikilink_alias_escapes_pipe;
+          Alcotest.test_case "emitter html inline escapes bracket" `Quick
+            test_emitter_html_inline_escapes_bracket;
           Alcotest.test_case "fixture roundtrip" `Quick test_fixture_roundtrip;
           Alcotest.test_case "fixture positions are bounded" `Quick
             test_fixture_positions_are_bounded;
@@ -2677,10 +3394,16 @@ let () =
             test_indexer_sections_unique_heading_ids;
           Alcotest.test_case "indexer preserves whitespace-only synthetic section"
             `Quick test_indexer_sections_preserve_whitespace_only_text;
+          Alcotest.test_case "indexer heading id excludes block id" `Quick
+            test_indexer_sections_heading_id_excludes_block_id;
           Alcotest.test_case "indexer resolves Unicode case-insensitively"
             `Quick test_indexer_resolves_unicode_case_insensitively;
           Alcotest.test_case "embedding truncates on UTF-8 boundary" `Quick
             test_embedding_payload_truncates_on_utf8_boundary;
+          Alcotest.test_case "yaml number scientific notation" `Quick
+            test_json_view_yaml_number_scientific_notation;
+          Alcotest.test_case "yaml number positive sign" `Quick
+            test_json_view_yaml_number_positive_sign;
         ] );
       ( "search",
         [
@@ -2691,6 +3414,10 @@ let () =
         [
           Alcotest.test_case "validate read only backtick identifier" `Quick
             test_cypher_validate_read_only_backtick_identifier;
+          Alcotest.test_case "validate read only allows create in rel type" `Quick
+            test_cypher_validate_read_only_allows_create_in_rel_type;
+          Alcotest.test_case "validate read only nested comment" `Quick
+            test_cypher_validate_read_only_nested_comment;
         ] );
       ( "health",
         [
@@ -2718,6 +3445,14 @@ let () =
             test_embedding_config_hash;
           Alcotest.test_case "search backlinks cap config" `Quick
             test_config_search_backlinks_cap;
+          Alcotest.test_case "rejects negative max file size" `Quick
+            test_config_rejects_negative_max_file_size;
+          Alcotest.test_case "rejects vault root traversal" `Quick
+            test_config_rejects_vault_root_traversal;
+          Alcotest.test_case "rejects negative embedding dimensions" `Quick
+            test_config_rejects_negative_embedding_dimensions;
+          Alcotest.test_case "rejects zero embedding dimensions" `Quick
+            test_config_rejects_zero_embedding_dimensions;
           Alcotest.test_case "discovery and repo-root config" `Quick
             test_vault_discovery_and_repo_root_config;
           Alcotest.test_case "walker scope" `Quick test_vault_walker_scope;
@@ -2728,6 +3463,8 @@ let () =
           Alcotest.test_case "slug policies" `Quick test_slug_policies;
           Alcotest.test_case "create default and collision" `Quick
             test_note_create_default_and_collision;
+          Alcotest.test_case "create directory collision tries suffix" `Quick
+            test_note_create_directory_collision_tries_suffix;
           Alcotest.test_case "kind folder rejects traversal" `Quick
             test_note_kind_folder_rejects_traversal;
           Alcotest.test_case "create rejects unknown kind" `Quick
