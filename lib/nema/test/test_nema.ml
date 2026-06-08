@@ -2013,6 +2013,26 @@ let test_note_slug () =
   Alcotest.(check string) "slug" "hello-ai-agents-2026"
     (Note.slug "Hello, AI Agents! 2026")
 
+let test_note_parse_frontmatter_flag_scientific_notation () =
+  (* Scientific notation without a decimal point like 1e10 must be classified as
+     Number, not Bare, because it is a valid YAML float. *)
+  match Note.parse_frontmatter_flag "value=1e10" with
+  | Ok (_, Note.Number "1e10") -> ()
+  | Ok (_, other) ->
+      Alcotest.failf "expected Number 1e10, got %s"
+        (Note.to_json other |> Output.Json.to_string)
+  | Error error -> Alcotest.failf "parse failed: %s" (Note.show_error error)
+
+let test_note_parse_frontmatter_flag_hex_literal () =
+  (* Hexadecimal literals like 0x1A are not standard YAML numbers and must be
+     classified as Bare, not Number. *)
+  match Note.parse_frontmatter_flag "value=0x1A" with
+  | Ok (_, Note.Bare "0x1A") -> ()
+  | Ok (_, other) ->
+      Alcotest.failf "expected Bare 0x1A, got %s"
+        (Note.to_json other |> Output.Json.to_string)
+  | Error error -> Alcotest.failf "parse failed: %s" (Note.show_error error)
+
 let test_slug_policies () =
   Alcotest.(check string) "filename fallback" "note" (Private.Slug.filename "!!!");
   Alcotest.(check string) "empty heading slug" "" (Private.Slug.heading "!!!");
@@ -2067,6 +2087,36 @@ let test_note_create_default_and_collision () =
           | Ok second ->
               Alcotest.(check string) "collision basename"
                 "202605271234-my-title-2.md" (Filename.basename second)))
+
+let test_note_create_rejects_newline_in_title () =
+  (* Note titles containing newlines must be rejected because they would produce
+     an invalid ATX heading that splits across lines, losing the title text. *)
+  let root = temp_dir "note-newline-title" in
+  let vault_root = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault_root ".nema");
+  write_file (Filename.concat vault_root ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "[note.kinds.note]";
+         "folder = \"zettelkasten\"";
+         "extra_fields = true";
+         "";
+       ]);
+  match Vault.resolve (Explicit vault_root) with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok vault -> (
+      let now = local_time 2026 5 27 12 34 0 in
+      match
+        run_note_effect
+          (Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000"
+             ~vault ~kind:"note" ~title:"Line1\nLine2" ~edit:false ())
+      with
+      | Error _ -> ()
+      | Ok path ->
+          let contents = In_channel.with_open_bin path In_channel.input_all in
+          Alcotest.failf
+            "expected newline in title to be rejected; created file with contents:\n%s"
+            contents)
 
 let test_note_kind_folder_rejects_traversal () =
   let root = temp_dir "note-kind-folder-traversal" in
@@ -2780,6 +2830,18 @@ let test_rrf_duplicate_rank () =
       Alcotest.(check (float 1e-6)) "b score" (1.0 /. 62.0) score_b
   | _ -> Alcotest.fail "expected two results"
 
+let test_search_rrf_rejects_negative_k () =
+  (* RRF's k hyperparameter must be positive; a negative k causes division by
+     zero (when k = -rank) or negative scores, which is mathematically
+     nonsensical for ranking fusion. *)
+  let result = Search.rrf ~bm25:[("a", 1.0)] ~vector:[] ~top_k:1 ~k:(-1) () in
+  match result with
+  | [ ("a", score) ] when Float.is_infinite score ->
+      Alcotest.fail "expected rrf to reject negative k, got infinity score"
+  | [ ("a", _) ] ->
+      Alcotest.fail "expected rrf to reject negative k"
+  | _ -> Alcotest.fail "unexpected rrf result for negative k"
+
 let test_cypher_validate_read_only_backtick_identifier () =
   (* Backtick-escaped identifiers containing mutating keywords must not be
      rejected because the keyword is part of an identifier, not a statement. *)
@@ -3418,6 +3480,8 @@ let () =
         [
           Alcotest.test_case "rrf duplicate rank" `Quick
             test_rrf_duplicate_rank;
+          Alcotest.test_case "rrf rejects negative k" `Quick
+            test_search_rrf_rejects_negative_k;
         ] );
       ( "cypher",
         [
@@ -3469,11 +3533,17 @@ let () =
       ( "note",
         [
           Alcotest.test_case "slug" `Quick test_note_slug;
+          Alcotest.test_case "parse frontmatter flag scientific notation" `Quick
+            test_note_parse_frontmatter_flag_scientific_notation;
+          Alcotest.test_case "parse frontmatter flag hex literal" `Quick
+            test_note_parse_frontmatter_flag_hex_literal;
           Alcotest.test_case "slug policies" `Quick test_slug_policies;
           Alcotest.test_case "create default and collision" `Quick
             test_note_create_default_and_collision;
           Alcotest.test_case "create directory collision tries suffix" `Quick
             test_note_create_directory_collision_tries_suffix;
+          Alcotest.test_case "create rejects newline in title" `Quick
+            test_note_create_rejects_newline_in_title;
           Alcotest.test_case "kind folder rejects traversal" `Quick
             test_note_kind_folder_rejects_traversal;
           Alcotest.test_case "create rejects unknown kind" `Quick
