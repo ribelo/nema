@@ -2833,14 +2833,11 @@ let test_rrf_duplicate_rank () =
 let test_search_rrf_rejects_negative_k () =
   (* RRF's k hyperparameter must be positive; a negative k causes division by
      zero (when k = -rank) or negative scores, which is mathematically
-     nonsensical for ranking fusion. *)
-  let result = Search.rrf ~bm25:[("a", 1.0)] ~vector:[] ~top_k:1 ~k:(-1) () in
-  match result with
-  | [ ("a", score) ] when Float.is_infinite score ->
-      Alcotest.fail "expected rrf to reject negative k, got infinity score"
-  | [ ("a", _) ] ->
-      Alcotest.fail "expected rrf to reject negative k"
-  | _ -> Alcotest.fail "unexpected rrf result for negative k"
+     nonsensical for ranking fusion. It is a programmer error, so rrf raises
+     rather than returning a meaningless score. *)
+  Alcotest.check_raises "negative k is rejected"
+    (Invalid_argument "Search.rrf: k must be positive") (fun () ->
+      ignore (Search.rrf ~bm25:[ ("a", 1.0) ] ~vector:[] ~top_k:1 ~k:(-1) ()))
 
 let test_cypher_validate_read_only_backtick_identifier () =
   (* Backtick-escaped identifiers containing mutating keywords must not be

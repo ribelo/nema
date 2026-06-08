@@ -279,13 +279,7 @@ let parse_frontmatter_flag text =
             | "true" -> Bool true
             | "false" -> Bool false
             | "null" | "~" | "" -> Null
-            | _ -> (
-                match int_of_string_opt value with
-                | Some _ -> Number value
-                | None -> (
-                    match float_of_string_opt value with
-                    | Some _ when String.contains value '.' -> Number value
-                    | _ -> Bare value))
+            | _ -> if Frontmatter.is_number value then Number value else Bare value
         in
         Ok (key, value)
 
@@ -614,6 +608,8 @@ let render ~tm ~uuid ~kind ~title ?body ?(frontmatter = []) template =
 let create_sync ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~kind
     ~title ~edit () =
   if String.trim title = "" then Error (Invalid_value "note title must not be empty")
+  else if String.exists (function '\n' | '\r' -> true | _ -> false) title then
+    Error (Invalid_value "note title must not contain newlines")
   else if List.mem_assoc "kind" frontmatter then
     Error (Invalid_value "frontmatter.kind is set from --kind and cannot be supplied")
   else if not (marker_exists vault) then
