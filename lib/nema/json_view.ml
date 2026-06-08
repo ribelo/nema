@@ -26,14 +26,23 @@ let rec yaml = function
   | Yaml_object fields -> Object (List.map (fun (key, value) -> (key, yaml value)) fields)
 
 and number value =
-  if String.contains value '.' then
+  let has_float_marker =
+    String.exists (function '.' | 'e' | 'E' -> true | _ -> false) value
+  in
+  if has_float_marker then
     match float_of_string_opt value with
     | Some number -> Json.Float number
-    | None -> invalid_arg ("invalid YAML number in AST: " ^ value)
+    | None -> (
+        match int_of_string_opt value with
+        | Some number -> Int number
+        | None -> String value)
   else
     match int_of_string_opt value with
     | Some number -> Int number
-    | None -> invalid_arg ("invalid YAML number in AST: " ^ value)
+    | None -> (
+        match float_of_string_opt value with
+        | Some number -> Float number
+        | None -> String value)
 
 let of_frontmatter (frontmatter : Ast.frontmatter) =
   Json.Object

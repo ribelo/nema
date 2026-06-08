@@ -14,6 +14,36 @@ let find_from source start needle =
   in
   loop start
 
+(* Find the first occurrence of [ch] in [text] at or after [start] that is not
+   backslash-escaped. Used by inline constructs whose closing delimiter is a
+   single character that the emitter escapes for round-trip safety. *)
+let find_unescaped text start ch =
+  let len = String.length text in
+  let rec loop index =
+    if index >= len then None
+    else if text.[index] = '\\' && index + 1 < len then loop (index + 2)
+    else if text.[index] = ch then Some index
+    else loop (index + 1)
+  in
+  loop start
+
+(* Remove one level of backslash escaping from a captured scalar. *)
+let unescape_scalar text =
+  let len = String.length text in
+  if not (String.contains text '\\') then text
+  else
+    let buffer = Buffer.create len in
+    let rec loop index =
+      if index >= len then Buffer.contents buffer
+      else if text.[index] = '\\' && index + 1 < len then (
+        Buffer.add_char buffer text.[index + 1];
+        loop (index + 2))
+      else (
+        Buffer.add_char buffer text.[index];
+        loop (index + 1))
+    in
+    loop 0
+
 let text_inline ~base text = inline (pos base (base + String.length text)) (Ast.Text text)
 
 let normalize_code_span contents =
@@ -353,9 +383,11 @@ let rec parse_inlines ?(references = []) ~base text =
                 loop (close + 2) (close + 2)
                   (parse_wikilink_node ~bang:false ~base:(base + index) body :: acc))
       | '[' when index + 2 < len && text.[index + 1] = '^' -> (
-          match String.index_from_opt text (index + 2) ']' with
+          match find_unescaped text (index + 2) ']' with
           | Some close when close > index + 2 ->
-              let label = String.sub text (index + 2) (close - index - 2) in
+              let label =
+                String.sub text (index + 2) (close - index - 2) |> unescape_scalar
+              in
               let acc = emit_text text_start index acc in
               let item = inline (pos (base + index) (base + close + 1)) (Footnote_ref label) in
               loop (close + 1) (close + 1) (item :: acc)
@@ -441,10 +473,11 @@ let rec parse_inlines ?(references = []) ~base text =
                       loop (ref_close + 1) (ref_close + 1) (item :: acc)))
           | Some _ -> loop (index + 1) text_start acc)
       | '<' -> (
-          match String.index_from_opt text (index + 1) '>' with
+          match find_unescaped text (index + 1) '>' with
           | None -> loop (index + 1) text_start acc
           | Some close ->
-              let contents = String.sub text (index + 1) (close - index - 1) in
+              let raw = String.sub text (index + 1) (close - index - 1) in
+              let contents = unescape_scalar raw in
               let acc = emit_text text_start index acc in
               let value =
                 if is_autolink contents then Ast.Autolink contents

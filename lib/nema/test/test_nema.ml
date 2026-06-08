@@ -3122,7 +3122,8 @@ let test_emitter_footnote_ref_escapes_bracket () =
 
 let test_emitter_autolink_escapes_gt () =
   (* Autolink URLs containing '>' must be escaped so the re-parser does not
-     close the autolink early. *)
+     close the autolink early. (Autolink classification still requires a URI
+     scheme, so the URL carries one.) *)
   let document =
     {
       Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
@@ -3139,7 +3140,7 @@ let test_emitter_autolink_escapes_gt () =
                 [
                   {
                     position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
-                    value = Ast.Autolink "url>x";
+                    value = Ast.Autolink "https://example.com/a>b";
                   };
                 ];
           };
@@ -3148,7 +3149,7 @@ let test_emitter_autolink_escapes_gt () =
   in
   let emitted = Emitter.emit document in
   match Parser.parse emitted with
-  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Autolink "url>x"; _ } ]; _ } ]; _ } ->
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Autolink "https://example.com/a>b"; _ } ]; _ } ]; _ } ->
       ()
   | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
       Alcotest.failf "reparsed as %d inlines" (List.length inlines)
@@ -3163,12 +3164,20 @@ let test_cypher_validate_read_only_allows_create_in_rel_type () =
   | Error e -> Alcotest.failf "error: %s" (Cypher.show_error e)
 
 let test_cypher_validate_read_only_nested_comment () =
-  (* Nested block comments must be handled correctly; the first '*/' inside an
-     inner comment must not prematurely end the outer comment, leaving the rest
-     of the outer comment to be scanned as real code. *)
-  match Cypher.validate_read_only "/* outer /* inner */ CREATE still comment */ RETURN 1" with
-  | Ok () -> ()
-  | Error e -> Alcotest.failf "error: %s" (Cypher.show_error e)
+  (* Cypher block comments do not nest: LadybugDB/Kuzu's lexer
+     ('/*' ( ~[*] | '*' ~'/' )* '*/') ends the comment at the FIRST '*/'. So in
+     this query the engine sees "CREATE still comment */ RETURN 1" as live code.
+     The read-only guard must therefore REJECT it; treating the comments as
+     nested would let a mutating statement bypass validation. *)
+  match
+    Cypher.validate_read_only
+      "/* outer /* inner */ CREATE still comment */ RETURN 1"
+  with
+  | Error (Cypher.Mutating_keyword "CREATE") -> ()
+  | Error e -> Alcotest.failf "unexpected error: %s" (Cypher.show_error e)
+  | Ok () ->
+      Alcotest.fail
+        "expected CREATE exposed by the first '*/' to be rejected (comments do not nest)"
 
 let test_note_resolve_ambiguous_and_missing_mode () =
   let vault = note_vault "note-errors" in

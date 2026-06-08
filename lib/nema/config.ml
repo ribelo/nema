@@ -520,6 +520,12 @@ let load_partial path =
     try In_channel.with_open_bin path In_channel.input_all |> parse ~source:path
     with Sys_error message -> Error (Io_error message)
 
+let has_parent_segment path =
+  path
+  |> String.map (function '\\' -> '/' | char -> char)
+  |> String.split_on_char '/'
+  |> List.exists (String.equal "..")
+
 let apply_partial partial =
   match final_note_kinds partial.note_kinds with
   | Error _ as error -> error
@@ -541,26 +547,55 @@ let apply_partial partial =
                  message = "must name a configured note kind";
                })
       | kindless_kind ->
-          Ok
-            ({
-              vault_root = partial.vault_root;
-              note_kinds;
-              kindless_kind;
-              max_file_size_bytes =
-                Option.value partial.max_file_size_bytes
-                  ~default:default.max_file_size_bytes;
-              embedding_provider =
-                Option.value partial.embedding_provider
-                  ~default:default.embedding_provider;
-              embedding_model =
-                Option.value partial.embedding_model ~default:default.embedding_model;
-              embedding_dimensions =
-                Option.value partial.embedding_dimensions
-                  ~default:default.embedding_dimensions;
-              search_backlinks_cap =
-                Option.value partial.search_backlinks_cap
-                  ~default:default.search_backlinks_cap;
-            } : t))
+          let max_file_size_bytes =
+            Option.value partial.max_file_size_bytes
+              ~default:default.max_file_size_bytes
+          in
+          let embedding_dimensions =
+            Option.value partial.embedding_dimensions
+              ~default:default.embedding_dimensions
+          in
+          if max_file_size_bytes < 0 then
+            Error
+              (Invalid_value
+                 {
+                   key = "files.max_file_size_bytes";
+                   message = "must be non-negative";
+                 })
+          else if embedding_dimensions <= 0 then
+            Error
+              (Invalid_value
+                 { key = "embedding.dimensions"; message = "must be positive" })
+          else if
+            (match partial.vault_root with
+            | Some root -> Filename.is_relative root && has_parent_segment root
+            | None -> false)
+          then
+            Error
+              (Invalid_value
+                 {
+                   key = "vault_root";
+                   message =
+                     "must not be a relative path that escapes the vault root \
+                      (contains '..')";
+                 })
+          else
+            Ok
+              ({
+                vault_root = partial.vault_root;
+                note_kinds;
+                kindless_kind;
+                max_file_size_bytes;
+                embedding_provider =
+                  Option.value partial.embedding_provider
+                    ~default:default.embedding_provider;
+                embedding_model =
+                  Option.value partial.embedding_model ~default:default.embedding_model;
+                embedding_dimensions;
+                search_backlinks_cap =
+                  Option.value partial.search_backlinks_cap
+                    ~default:default.search_backlinks_cap;
+              } : t))
 
 let load_file path = Result.bind (load_partial path) apply_partial
 

@@ -1,15 +1,32 @@
 let rec emit_inlines inlines =
   inlines |> List.map emit_inline |> String.concat ""
 
+and escape_scalar specials text =
+  let buffer = Buffer.create (String.length text) in
+  String.iter
+    (fun ch ->
+      if ch = '\\' || List.mem ch specials then Buffer.add_char buffer '\\';
+      Buffer.add_char buffer ch)
+    text;
+  Buffer.contents buffer
+
 and emit_inline (inline : Ast.inline) =
   match inline.Ast.value with
   | Text text ->
-      let buffer = Buffer.create (String.length text) in
-      String.iter
-        (function
-          | '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '<' | '>' | '^' | '$' | '=' as ch ->
+      let len = String.length text in
+      let buffer = Buffer.create len in
+      String.iteri
+        (fun i ch ->
+          match ch with
+          | '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '<' | '>' | '^' | '$' | '=' ->
               Buffer.add_char buffer '\\';
               Buffer.add_char buffer ch
+          | ':'
+            when (i + 1 < len && text.[i + 1] = ':') || (i > 0 && text.[i - 1] = ':') ->
+              (* Escape '::' runs so re-parsing does not read a Dataview field
+                 separator out of ordinary text. *)
+              Buffer.add_char buffer '\\';
+              Buffer.add_char buffer ':'
           | ch -> Buffer.add_char buffer ch)
         text;
       Buffer.contents buffer
@@ -47,7 +64,7 @@ and emit_inline (inline : Ast.inline) =
         | Some title -> " \"" ^ title ^ "\""
       in
       "![" ^ emit_inlines alt ^ "](" ^ destination ^ title ^ ")"
-  | Autolink link -> "<" ^ link ^ ">"
+  | Autolink link -> "<" ^ escape_scalar [ '>' ] link ^ ">"
   | Html_inline html -> html
   | Soft_break -> "\n"
   | Hard_break -> "  \n"
@@ -82,7 +99,7 @@ and emit_inline (inline : Ast.inline) =
   | Dataview_field { key; value } -> key ^ ":: " ^ emit_inlines value
   | Math_span contents -> "$" ^ contents ^ "$"
   | Highlight children -> "==" ^ emit_inlines children ^ "=="
-  | Footnote_ref label -> "[^" ^ label ^ "]"
+  | Footnote_ref label -> "[^" ^ escape_scalar [ ']' ] label ^ "]"
 
 let rec emit_block block =
   match block.Ast.value with

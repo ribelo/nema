@@ -32,7 +32,10 @@ let keyword_at text index keyword =
   && String.equal
        (String.sub text index len |> String.uppercase_ascii)
        keyword
-  && (index = 0 || (not (is_word text.[index - 1])) && text.[index - 1] <> '.')
+  && (index = 0
+     || ((not (is_word text.[index - 1]))
+        && text.[index - 1] <> '.'
+        && text.[index - 1] <> ':'))
   && (index + len = String.length text || not (is_word text.[index + len]))
 
 let find_keyword ?(start = 0) text keyword =
