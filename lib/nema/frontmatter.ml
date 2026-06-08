@@ -24,7 +24,7 @@ let is_number text =
       match text.[i] with
       | '0' .. '9' -> loop (i + 1) true seen_dot
       | '-' | '+' when i = 0 -> loop (i + 1) seen_digit seen_dot
-      | '.' when seen_digit && not seen_dot -> loop (i + 1) seen_digit true
+      | '.' when not seen_dot -> loop (i + 1) seen_digit true
       | _ -> false
   in
   loop 0 false false
@@ -58,7 +58,7 @@ let unquote text =
         let buffer = Buffer.create (len - 2) in
         let rec loop index =
           if index >= len - 1 then Buffer.contents buffer
-          else if text.[index] = '\\' && index + 1 < len - 1 then (
+          else if text.[index] = '\\' && index + 1 < len then (
             let ch =
               match text.[index + 1] with
               | '"' -> '"'
@@ -242,7 +242,8 @@ type row = {
 
 let row_of_line ~line_start line =
   let rec count index =
-    if index < String.length line && line.[index] = ' ' then count (index + 1)
+    if index < String.length line && (line.[index] = ' ' || line.[index] = '\t')
+    then count (index + 1)
     else index
   in
   let indent = count 0 in
@@ -287,18 +288,19 @@ let rec parse_object ~start_offset raw indent rows =
   | row :: rest when String.starts_with ~prefix:"-" row.content ->
       Ok ([], rows)
   | row :: rest -> (
-      match String.index_opt row.content ':' with
+      match find_top_level_colon row.content with
       | None -> error_row ~start_offset row "frontmatter line must contain ':'"
       | Some 0 -> error_row ~start_offset row "frontmatter key must not be empty"
       | Some index ->
-          let key = String.sub row.content 0 index |> trim in
+          let key_text = String.sub row.content 0 index |> trim in
+          let key = unquote key_text in
           let value_text =
             String.sub row.content (index + 1) (String.length row.content - index - 1)
             |> trim
           in
           if key = "" then error_row ~start_offset row "frontmatter key must not be empty"
           else
-            match reject_yaml_feature_row ~start_offset row key with
+            match reject_yaml_feature_row ~start_offset row key_text with
             | Error _ as error -> error
             | Ok () ->
             match reject_yaml_feature_row ~start_offset row value_text with

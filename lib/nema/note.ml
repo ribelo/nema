@@ -702,7 +702,13 @@ let write_file_atomic path contents =
       (try if Sys.file_exists tmp then Unix.unlink tmp with _ -> ());
       Error (Io_error message)
 
-let has_md_suffix path = Filename.check_suffix path ".md"
+let markdown_extensions = [ ".md"; ".markdown" ]
+let has_md_suffix path = List.exists (Filename.check_suffix path) markdown_extensions
+
+let chop_md_suffix name =
+  match List.find_opt (Filename.check_suffix name) markdown_extensions with
+  | Some ext -> Filename.chop_suffix name ext
+  | None -> name
 
 let resolve_existing_path ref =
   let path = if Filename.is_relative ref then Filename.concat (Sys.getcwd ()) ref else ref in
@@ -726,13 +732,13 @@ let resolve_ref ~vault ~ref =
   match resolve_existing_path ref with
   | Some path -> Ok path
   | None ->
-      let stem = if has_md_suffix ref then Filename.chop_suffix ref ".md" else ref in
+      let stem = if has_md_suffix ref then chop_md_suffix ref else ref in
       let matches =
         collect_markdown_files vault.Vault.root
         |> List.filter (fun path ->
                let name = Filename.basename path in
                let candidate =
-                 if has_md_suffix name then Filename.chop_suffix name ".md" else name
+                 if has_md_suffix name then chop_md_suffix name else name
                in
                candidate = stem)
       in
@@ -742,12 +748,16 @@ let resolve_ref ~vault ~ref =
       | _ -> Error (Ambiguous_note_ref ref)
 
 let split_frontmatter source =
+  let strip_cr line =
+    let len = String.length line in
+    if len > 0 && line.[len - 1] = '\r' then String.sub line 0 (len - 1) else line
+  in
   let lines = String.split_on_char '\n' source in
   match lines with
-  | first :: rest when String.trim first = "---" ->
+  | first :: rest when strip_cr first = "---" ->
       let rec loop raw = function
         | [] -> Error (Invalid_value "unterminated frontmatter")
-        | line :: tail when String.trim line = "---" ->
+        | line :: tail when strip_cr line = "---" ->
             let raw_text = String.concat "\n" (List.rev raw) in
             let body = String.concat "\n" tail in
             Ok (Some raw_text, body)

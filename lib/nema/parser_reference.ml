@@ -14,34 +14,64 @@ let lookup definitions label =
            Some (definition.destination, definition.title)
          else None)
 
-let unquote_title text =
-  let text = String.trim text in
+(* Parse the title following a link destination. [text] must start with a title
+   delimiter (double quote, single quote, or open paren). Returns the unescaped
+   title content, handling backslash escapes and (for parenthesised titles)
+   nested parens. *)
+let parse_title text =
   let len = String.length text in
-  if len >= 2 then
-    match (text.[0], text.[len - 1]) with
-    | '"', '"' | '\'', '\'' -> Some (String.sub text 1 (len - 2))
-    | '(', ')' -> Some (String.sub text 1 (len - 2))
-    | _ -> None
-  else None
+  let opener = text.[0] in
+  let closer = match opener with '(' -> ')' | other -> other in
+  let buffer = Buffer.create len in
+  let rec loop index depth =
+    if index >= len then None
+    else if text.[index] = '\\' && index + 1 < len then (
+      Buffer.add_char buffer text.[index + 1];
+      loop (index + 2) depth)
+    else if opener = '(' && text.[index] = '(' then (
+      Buffer.add_char buffer '(';
+      loop (index + 1) (depth + 1))
+    else if opener = '(' && text.[index] = ')' && depth > 0 then (
+      Buffer.add_char buffer ')';
+      loop (index + 1) (depth - 1))
+    else if text.[index] = closer then Some (Buffer.contents buffer)
+    else (
+      Buffer.add_char buffer text.[index];
+      loop (index + 1) depth)
+  in
+  loop 1 0
 
 let parse_target text =
   let text = String.trim text in
   let len = String.length text in
-  let title_start =
-    if len >= 2 then
-      match text.[len - 1] with
-      | '"' -> String.rindex_from_opt text (len - 2) '"'
-      | '\'' -> String.rindex_from_opt text (len - 2) '\''
-      | ')' -> String.rindex_from_opt text (len - 2) '('
-      | _ -> None
-    else None
-  in
-  match title_start with
-  | Some index when index > 0 && text.[index - 1] = ' ' ->
-      let destination = String.sub text 0 (index - 1) |> String.trim in
-      let title = String.sub text index (len - index) in
-      (destination, unquote_title title)
-  | _ -> (text, None)
+  if len = 0 then ("", None)
+  else
+    let dest_end =
+      if text.[0] = '<' then
+        match String.index_opt text '>' with
+        | Some close -> close + 1
+        | None -> len
+      else
+        let rec scan index =
+          if index >= len then len
+          else
+            match text.[index] with
+            | ' ' | '\t' -> index
+            | '\\' when index + 1 < len -> scan (index + 2)
+            | _ -> scan (index + 1)
+        in
+        scan 0
+    in
+    let destination = String.sub text 0 dest_end in
+    let rest = String.sub text dest_end (len - dest_end) |> String.trim in
+    if rest = "" then (destination, None)
+    else
+      match rest.[0] with
+      | '"' | '\'' | '(' -> (
+          match parse_title rest with
+          | Some title -> (destination, Some title)
+          | None -> (String.trim text, None))
+      | _ -> (String.trim text, None)
 
 let strip_angle_destination destination =
   let len = String.length destination in

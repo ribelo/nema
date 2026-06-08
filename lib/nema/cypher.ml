@@ -62,7 +62,7 @@ let find_keyword_outside_literals ?(start = 0) text keyword =
       | Some _ when text.[index] = '\\' && index + 1 < String.length text ->
           loop (index + 2) quote
       | Some _ -> loop (index + 1) quote
-      | None when text.[index] = '\'' || text.[index] = '"' ->
+      | None when text.[index] = '\'' || text.[index] = '"' || text.[index] = '`' ->
           loop (index + 1) (Some text.[index])
       | None when index + 1 < String.length text && text.[index] = '/' && text.[index + 1] = '/' -> (
           match String.index_from_opt text (index + 2) '\n' with

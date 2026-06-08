@@ -513,6 +513,20 @@ let test_frontmatter_rejects_malformed_number () =
       Alcotest.(check string)
         "malformed number" "frontmatter number is malformed" (Parse_error.message error)
 
+let test_frontmatter_accepts_dot_prefixed_number () =
+  (* YAML allows numbers like .5 (no leading zero); is_number must accept them. *)
+  let document = parse_ok "---\nvalue: .5\n---\nbody\n" in
+  match document.frontmatter with
+  | Some { Ast.fields = [ ("value", Ast.Yaml_number ".5") ]; _ } -> ()
+  | _ -> Alcotest.fail "expected .5 to parse as a number"
+
+let test_frontmatter_accepts_minus_dot_prefixed_number () =
+  (* YAML allows numbers like -.5; is_number must accept them. *)
+  let document = parse_ok "---\nvalue: -.5\n---\nbody\n" in
+  match document.frontmatter with
+  | Some { Ast.fields = [ ("value", Ast.Yaml_number "-.5") ]; _ } -> ()
+  | _ -> Alcotest.fail "expected -.5 to parse as a number"
+
 let test_commonmark_extra_inlines () =
   let document =
     parse_ok
@@ -2069,6 +2083,410 @@ let test_note_update_preserves_unrelated_frontmatter_lines () =
         "---\nid: raw\ncustom: [one, two]\nstatus: in_progress\n---\nBody\n"
         (read_file path)
 
+let test_highlight_nested_delimiters_not_skipped () =
+  let document = parse_ok "==a ==b== c==\n" in
+  match document.blocks with
+  | [ { Ast.value = Paragraph inlines; _ } ] ->
+      let count_highlight =
+        List.fold_left
+          (fun acc (inline : Ast.inline) ->
+            match inline.Ast.value with Ast.Highlight _ -> acc + 1 | _ -> acc)
+          0 inlines
+      in
+      (* The outer == should consume the entire "a ==b== c" as content;
+         if inner == is not skipped, we get 3 highlights instead of 1. *)
+      Alcotest.(check int) "highlight count" 1 count_highlight
+  | _ -> Alcotest.fail "expected one paragraph"
+
+let test_emitter_escapes_dollar_and_equals () =
+  (* Text nodes containing $x$ or ==x== must be escaped on emission so that
+     re-parsing preserves them as plain Text rather than Math_span or Highlight. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value = Text "Price is $5 and ratio ==x==";
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      let all_text =
+        List.for_all
+          (fun (inline : Ast.inline) ->
+            match inline.Ast.value with Text _ -> true | _ -> false)
+          inlines
+      in
+      Alcotest.(check bool) "roundtrip preserves plain text" true all_text
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+
+let test_frontmatter_unquote_escapes_before_closing_quote () =
+  (* The unquote function must handle backslash escapes that appear immediately
+     before the closing double-quote, e.g. \" -> ". *)
+  let document = parse_ok "---\nkey: \"foo\\\"\n---\nbody\n" in
+  match document.frontmatter with
+  | Some { Ast.fields = [ ("key", Ast.Yaml_string "foo\"") ]; _ } -> ()
+  | _ -> Alcotest.fail "expected escaped quote before closing delimiter to unescape"
+
+let test_footnote_definition_empty_label () =
+  (* A footnote definition with an empty label [^]: is malformed and should be
+     parsed as a paragraph, not a footnote definition. *)
+  let document = parse_ok "[^]: content\n" in
+  match document.blocks with
+  | [ { Ast.value = Paragraph [ { value = Text "[^]: content"; _ } ]; _ } ] -> ()
+  | _ -> Alcotest.fail "expected empty-label footnote to be parsed as paragraph"
+
+let test_reference_definition_parenthesized_title_with_url_paren () =
+  (* Parenthesized titles in reference definitions must still parse correctly
+     when the destination URL itself contains parentheses. *)
+  let document =
+    parse_ok
+      "[label]: https://example.com/a(b)c (title)\n"
+  in
+  Alcotest.(check int) "reference count" 1 (List.length document.references);
+  match document.references with
+  | [ { Ast.destination = "https://example.com/a(b)c"; title = Some "title"; _ } ] ->
+      ()
+  | [ ref ] ->
+      Alcotest.failf "destination=%S title=%a"
+        ref.Ast.destination
+        (Fmt.option Fmt.string) ref.Ast.title
+  | _ -> Alcotest.fail "expected one reference"
+
+let test_emitter_escapes_bang_bracket () =
+  (* Text containing an image-shaped "![alt](url)" must be escaped so it does
+     not become an Image on re-parse; it must round-trip to a single Text node. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value = Text "Look ![alt](url)";
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
+      let text =
+        List.map
+          (fun (inline : Ast.inline) ->
+            match inline.Ast.value with
+            | Text text -> text
+            | _ -> Alcotest.failf "expected only Text nodes, got a non-text inline")
+          inlines
+        |> String.concat ""
+      in
+      Alcotest.(check string) "round-trips without forming an image"
+        "Look ![alt](url)" text
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+
+let test_list_item_thematic_break_continuation () =
+  (* A thematic break inside a list item should be parsed as a block,
+     not appended to the item's inline content. *)
+  let document = parse_ok "- item\n  ---\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       List
+         [
+           {
+             content = [ { value = Text "item"; _ } ];
+             blocks = [ { value = Thematic_break; _ } ];
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected thematic break as list item block continuation"
+
+let test_paragraph_does_not_consume_footnote_definition () =
+  (* A footnote definition line that follows a paragraph must start its own
+     block, not be swallowed into the preceding paragraph. *)
+  let document = parse_ok "Para\n[^1]: not a footnote\n" in
+  match document.blocks with
+  | [
+   { Ast.value = Paragraph [ { value = Text "Para"; _ } ]; _ };
+   { value = Footnote_def { label = "1"; _ }; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected paragraph and separate footnote definition"
+
+let test_paragraph_does_not_consume_html_block_start () =
+  (* An HTML block start line that follows a paragraph must start its own
+     block, not be swallowed into the preceding paragraph. *)
+  let document = parse_ok "Para\n<div>\ncontent\n</div>\n" in
+  match document.blocks with
+  | [
+   { Ast.value = Paragraph [ { value = Text "Para"; _ } ]; _ };
+   { value = Html_block _; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected paragraph and separate HTML block"
+
+let test_emphasis_delimiter_skips_math_span () =
+  (* Emphasis delimiters must skip over opaque math spans rather than
+     matching the * inside them. *)
+  let document = parse_ok "*text $math *with* asterisk$ more*\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Emphasis [ { value = Text "text "; _ }; { value = Math_span _; _ }; { value = Text " more"; _ } ]; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected emphasis wrapping math span, not splitting on inner *"
+
+let test_heading_inside_list_item_without_blank () =
+  (* An ATX heading indented to the list item content column should be parsed
+     as a nested block, not appended as literal text to the item content. *)
+  let document = parse_ok "- item\n  # heading\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       List
+         [
+           {
+             content = [ { value = Text "item"; _ } ];
+             blocks = [ { value = Heading { level = 1; content = [ { value = Text "heading"; _ } ] }; _ } ];
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected heading as list item block continuation"
+
+let test_wikilink_rejects_empty_heading () =
+  (* A wikilink with an empty heading fragment like [[Note#]] is malformed;
+     it should be treated as literal text rather than a wikilink. *)
+  let document = parse_ok "[[Note#]]\n" in
+  match document.blocks with
+  | [ { Ast.value = Paragraph [ { value = Text "[[Note#]]"; _ } ]; _ } ] -> ()
+  | _ -> Alcotest.fail "expected empty-heading wikilink to stay literal"
+
+let test_reference_definition_nested_paren_title () =
+  (* Reference definitions must support nested parentheses inside parenthesized
+     titles, e.g. (title (nested)). *)
+  let document = parse_ok "[label]: https://example.com (title (nested))\n" in
+  match document.references with
+  | [ { Ast.destination = "https://example.com"; title = Some "title (nested)"; _ } ] ->
+      ()
+  | [ ref ] ->
+      Alcotest.failf "destination=%S title=%a"
+        ref.Ast.destination
+        (Fmt.option Fmt.string) ref.Ast.title
+  | _ -> Alcotest.fail "expected one reference with nested paren title"
+
+let test_frontmatter_block_quoted_key_unquoted () =
+  (* Block-style frontmatter keys that are quoted must have their quotes
+     stripped, just like flow-style keys. *)
+  let document = parse_ok "---\n\"a:b\": value\n---\nbody\n" in
+  match document.frontmatter with
+  | Some { Ast.fields = [ ("a:b", Ast.Yaml_string "value") ]; _ } -> ()
+  | Some { Ast.fields = [ (key, _) ]; _ } ->
+      Alcotest.failf "key was %S instead of a:b" key
+  | _ -> Alcotest.fail "expected unquoted colon-containing key"
+
+let test_wikilink_target_with_hash_roundtrip () =
+  (* A wikilink with a heading fragment must round-trip faithfully. Per inv-p4dm
+     a literal '#' inside a target is unsupported: the '#' separates the target
+     from the heading, so it is modeled as target + heading, not an escaped
+     target string. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value = Ast.Wikilink { target = "Note"; heading = Some "Part"; block = None; alias = None };
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Wikilink { target = "Note"; heading = Some "Part"; _ }; _ } ]; _ } ]; _ } ->
+      ()
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Wikilink link; _ } ]; _ } ]; _ } ->
+      Alcotest.failf "roundtrip changed link to target=%S heading=%a" link.Ast.target
+        (Fmt.option Fmt.string) link.Ast.heading
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_frontmatter_tab_indented_list () =
+  (* Tab-indented YAML list items must be parsed with the same semantics as
+     space-indented items; currently only spaces are counted as indentation. *)
+  let document = parse_ok "---\nlist:\n\t- one\n\t- two\n---\nbody\n" in
+  match document.frontmatter with
+  | Some { Ast.fields = [ ("list", Ast.Yaml_list [ Ast.Yaml_string "one"; Ast.Yaml_string "two" ]) ]; _ } ->
+      ()
+  | _ -> Alcotest.fail "expected tab-indented list to parse like space-indented"
+
+let test_code_block_with_fence_in_contents_roundtrip () =
+  (* A fenced code block whose contents contain the fence marker must roundtrip
+     correctly; the emitter should use a longer fence to avoid premature closing. *)
+  let fence = "```" in
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Ast.Code_block
+                { fence; info = None; contents = "```\n"; kind = Ast.Generic };
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Code_block { contents = "```\n"; _ }; _ } ]; _ } ->
+      ()
+  | Ok { blocks = [ { Ast.value = Code_block { contents; _ }; _ } ]; _ } ->
+      Alcotest.failf "roundtrip changed contents to %S" contents
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_rrf_duplicate_rank () =
+  (* RRF must assign ranks based on deduplicated position, not original
+     position. With duplicates in the input, the second unique item should
+     receive rank 2, not rank 3. *)
+  let bm25 = [ ("a", 1.0); ("a", 0.9); ("b", 0.8) ] in
+  let result = Search.rrf ~bm25 ~vector:[] ~top_k:10 () in
+  match result with
+  | [ ("a", score_a); ("b", score_b) ] ->
+      Alcotest.(check (float 1e-6)) "a score" (1.0 /. 61.0) score_a;
+      Alcotest.(check (float 1e-6)) "b score" (1.0 /. 62.0) score_b
+  | _ -> Alcotest.fail "expected two results"
+
+let test_cypher_validate_read_only_backtick_identifier () =
+  (* Backtick-escaped identifiers containing mutating keywords must not be
+     rejected because the keyword is part of an identifier, not a statement. *)
+  match Cypher.validate_read_only "RETURN `CREATE` AS x" with
+  | Ok () -> ()
+  | Error e -> Alcotest.failf "error: %s" (Cypher.show_error e)
+
+let test_note_show_rejects_indented_frontmatter () =
+  (* Note.show must not treat indented --- as a frontmatter delimiter, because
+     the parser requires --- at column 0. *)
+  let vault = note_vault "note-indented-fm" in
+  let dir = Filename.concat vault.Vault.root "zettelkasten" in
+  mkdir_p dir;
+  let path = Filename.concat dir "indented.md" in
+  write_file path "  ---\n  title: Test\n  ---\nbody\n";
+  match Note.show ~vault ~ref:"indented" with
+  | Ok { frontmatter = []; _ } -> ()
+  | Ok { frontmatter; _ } ->
+      Alcotest.failf "expected no frontmatter, got %d fields"
+        (List.length frontmatter)
+  | Error error -> Alcotest.fail (Note.show_error error)
+
+let test_note_resolve_ref_markdown_extension () =
+  (* Note.resolve_ref must find .markdown files when matching by stem, just as
+     Vault.walk_files treats them as markdown. *)
+  let vault = note_vault "note-markdown-ext" in
+  let dir = Filename.concat vault.Vault.root "zettelkasten" in
+  mkdir_p dir;
+  write_file (Filename.concat dir "note.markdown") "Body\n";
+  match Note.resolve_ref ~vault ~ref:"note" with
+  | Ok path ->
+      Alcotest.(check string) "path" (Filename.concat dir "note.markdown") path
+  | Error error -> Alcotest.fail (Note.show_error error)
+
+let test_reference_definition_escaped_quote_in_title () =
+  (* Reference definitions with escaped quotes inside parenthesised titles must
+     parse the title boundaries correctly and unescape the content. *)
+  let document = parse_ok "[label]: url \"say \\\"hello\\\"\"\n" in
+  match document.references with
+  | [ { Ast.destination = "url"; title = Some "say \"hello\""; _ } ] -> ()
+  | [ { destination; title; _ } ] ->
+      Alcotest.failf "destination=%S title=%a" destination
+        (Fmt.option Fmt.string) title
+  | _ -> Alcotest.fail "expected one reference"
+
+let test_inline_link_escaped_quote_in_title () =
+  (* Inline markdown links with escaped quotes inside titles must preserve the
+     title through parsing. *)
+  let document = parse_ok "[label](url \"say \\\"hello\\\"\")\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           {
+             value =
+               Markdown_link { destination = "url"; title = Some "say \"hello\""; _ };
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected inline link with escaped quote in title"
+
 let test_note_resolve_ambiguous_and_missing_mode () =
   let vault = note_vault "note-errors" in
   let left = Filename.concat vault.Vault.root "a" in
@@ -2146,6 +2564,10 @@ let () =
             test_frontmatter_iso_date;
           Alcotest.test_case "frontmatter rejects malformed number" `Quick
             test_frontmatter_rejects_malformed_number;
+          Alcotest.test_case "frontmatter accepts dot prefixed number" `Quick
+            test_frontmatter_accepts_dot_prefixed_number;
+          Alcotest.test_case "frontmatter accepts minus dot prefixed number" `Quick
+            test_frontmatter_accepts_minus_dot_prefixed_number;
           Alcotest.test_case "commonmark extra inlines" `Quick
             test_commonmark_extra_inlines;
           Alcotest.test_case "nested emphasis and strong" `Quick
@@ -2195,6 +2617,44 @@ let () =
             test_frontmatter_flow_commas_and_block_scalars;
           Alcotest.test_case "frontmatter rejects malformed flow and keys" `Quick
             test_frontmatter_rejects_malformed_flow_and_keys;
+          Alcotest.test_case "highlight nested delimiters not skipped" `Quick
+            test_highlight_nested_delimiters_not_skipped;
+          Alcotest.test_case "emitter escapes dollar and equals" `Quick
+            test_emitter_escapes_dollar_and_equals;
+          Alcotest.test_case "frontmatter unquote escapes before closing quote" `Quick
+            test_frontmatter_unquote_escapes_before_closing_quote;
+          Alcotest.test_case "footnote definition empty label" `Quick
+            test_footnote_definition_empty_label;
+          Alcotest.test_case "reference definition parenthesized title with url paren" `Quick
+            test_reference_definition_parenthesized_title_with_url_paren;
+          Alcotest.test_case "emitter escapes bang bracket" `Quick
+            test_emitter_escapes_bang_bracket;
+          Alcotest.test_case "list item thematic break continuation" `Quick
+            test_list_item_thematic_break_continuation;
+          Alcotest.test_case "paragraph does not consume footnote definition" `Quick
+            test_paragraph_does_not_consume_footnote_definition;
+          Alcotest.test_case "paragraph does not consume HTML block start" `Quick
+            test_paragraph_does_not_consume_html_block_start;
+          Alcotest.test_case "emphasis delimiter skips math span" `Quick
+            test_emphasis_delimiter_skips_math_span;
+          Alcotest.test_case "heading inside list item without blank" `Quick
+            test_heading_inside_list_item_without_blank;
+          Alcotest.test_case "wikilink rejects empty heading" `Quick
+            test_wikilink_rejects_empty_heading;
+          Alcotest.test_case "reference definition nested paren title" `Quick
+            test_reference_definition_nested_paren_title;
+          Alcotest.test_case "frontmatter block quoted key unquoted" `Quick
+            test_frontmatter_block_quoted_key_unquoted;
+          Alcotest.test_case "wikilink target with hash roundtrip" `Quick
+            test_wikilink_target_with_hash_roundtrip;
+          Alcotest.test_case "frontmatter tab indented list" `Quick
+            test_frontmatter_tab_indented_list;
+          Alcotest.test_case "code block with fence in contents roundtrip" `Quick
+            test_code_block_with_fence_in_contents_roundtrip;
+          Alcotest.test_case "reference definition escaped quote in title" `Quick
+            test_reference_definition_escaped_quote_in_title;
+          Alcotest.test_case "inline link escaped quote in title" `Quick
+            test_inline_link_escaped_quote_in_title;
           Alcotest.test_case "fixture roundtrip" `Quick test_fixture_roundtrip;
           Alcotest.test_case "fixture positions are bounded" `Quick
             test_fixture_positions_are_bounded;
@@ -2221,6 +2681,16 @@ let () =
             `Quick test_indexer_resolves_unicode_case_insensitively;
           Alcotest.test_case "embedding truncates on UTF-8 boundary" `Quick
             test_embedding_payload_truncates_on_utf8_boundary;
+        ] );
+      ( "search",
+        [
+          Alcotest.test_case "rrf duplicate rank" `Quick
+            test_rrf_duplicate_rank;
+        ] );
+      ( "cypher",
+        [
+          Alcotest.test_case "validate read only backtick identifier" `Quick
+            test_cypher_validate_read_only_backtick_identifier;
         ] );
       ( "health",
         [
@@ -2279,5 +2749,9 @@ let () =
             test_note_update_preserves_unrelated_frontmatter_lines;
           Alcotest.test_case "resolve errors and missing mode" `Quick
             test_note_resolve_ambiguous_and_missing_mode;
+          Alcotest.test_case "show rejects indented frontmatter" `Quick
+            test_note_show_rejects_indented_frontmatter;
+          Alcotest.test_case "resolve ref markdown extension" `Quick
+            test_note_resolve_ref_markdown_extension;
         ] );
     ]

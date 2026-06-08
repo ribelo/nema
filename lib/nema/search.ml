@@ -228,19 +228,18 @@ let rrf ~bm25 ~vector ~top_k ?(k = 60) () =
     let table = Hashtbl.create 32 in
     let add ranked =
       let seen = Hashtbl.create (List.length ranked) in
-      let rec loop index = function
+      let rec loop rank = function
         | [] -> ()
         | (section_id, _) :: rest ->
-            if Hashtbl.mem seen section_id then loop (index + 1) rest
+            if Hashtbl.mem seen section_id then loop rank rest
             else (
               Hashtbl.add seen section_id ();
-          let rank = index + 1 in
           let previous = Option.value (Hashtbl.find_opt table section_id) ~default:0.0 in
               Hashtbl.replace table section_id
                 (previous +. (1.0 /. float_of_int (k + rank)));
-              loop (index + 1) rest)
+              loop (rank + 1) rest)
       in
-      loop 0 ranked
+      loop 1 ranked
     in
     add bm25;
     add vector;

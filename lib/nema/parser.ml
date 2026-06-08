@@ -160,6 +160,21 @@ let html_block_closer opening =
 
 let is_html_block_start text = html_block_closer text <> None
 
+let is_html_block_start_line line =
+  let text = line_text_without_newline line.text in
+  String.starts_with ~prefix:"<" (String.trim text) && is_html_block_start text
+
+let is_footnote_definition_line line =
+  let text = line_text_without_newline line.text in
+  String.length text > 2
+  && text.[0] = '['
+  && text.[1] = '^'
+  &&
+  match String.index_opt text ']' with
+  | Some close ->
+      close > 2 && close + 1 < String.length text && text.[close + 1] = ':'
+  | None -> false
+
 let fence_closes ~opening closing =
   String.length closing >= String.length opening
   && String.length closing > 0
@@ -424,7 +439,7 @@ and parse_html_block ~references acc line rest =
 and parse_footnote_or_paragraph ~references acc line rest =
   let text = line_text_without_newline line.text in
   match String.index_opt text ']' with
-  | Some close when close + 1 < String.length text && text.[close + 1] = ':' ->
+  | Some close when close > 2 && close + 1 < String.length text && text.[close + 1] = ':' ->
       let label = String.sub text 2 (close - 2) in
       let content_start = close + 2 in
       let first_content =
@@ -507,6 +522,8 @@ and parse_list ~references acc line rest =
     let line_indent = leading_spaces line.text in
     String.starts_with ~prefix:">" (String.trim text)
     || fence_marker text <> None
+    || is_thematic stripped
+    || atx_heading stripped <> None
     || line_indent >= indent + 4
   in
   let collect_block_continuation indent first rest =
@@ -664,6 +681,8 @@ and parse_paragraph ~references acc first rest =
            && setext_marker next = None
            && fence_marker next.text = None
            && reference_definition next = None
+           && (not (is_footnote_definition_line next))
+           && (not (is_html_block_start_line next))
            && (not (String.starts_with ~prefix:">" (String.trim (line_text_without_newline next.text))))
            && list_marker next.text = None ->
         collect (next :: paragraph_lines) tail

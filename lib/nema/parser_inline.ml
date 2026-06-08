@@ -77,12 +77,46 @@ let find_code_span_close text open_index =
   in
   loop (open_index + width)
 
+let escaped_at text index =
+  let rec count backslashes i =
+    if i >= 0 && text.[i] = '\\' then count (backslashes + 1) (i - 1)
+    else backslashes
+  in
+  count 0 (index - 1) mod 2 = 1
+
+let valid_math_open text index =
+  index + 1 < String.length text
+  && not (escaped_at text index)
+  && (index = 0 || text.[index - 1] <> '$')
+  && text.[index + 1] <> '$'
+  && not
+       (match text.[index + 1] with
+       | ' ' | '\t' | '\n' | '\r' | '0' .. '9' -> true
+       | _ -> false)
+
+let valid_math_close text index =
+  index > 0
+  && not (escaped_at text index)
+  && (index = 0 || text.[index - 1] <> '$')
+  && (index + 1 >= String.length text || text.[index + 1] <> '$')
+  && not (match text.[index - 1] with ' ' | '\t' | '\n' | '\r' -> true | _ -> false)
+
 let syntax_skip text index =
   match text.[index] with
   | '`' -> (
       match find_code_span_close text index with
       | None -> index + 1
       | Some (close, width) -> close + width)
+  | '$' when valid_math_open text index ->
+      (* Math spans are opaque; scan directly for the closing [$] so the inline
+         scanners step over delimiters that live inside math. *)
+      let len = String.length text in
+      let rec scan i =
+        if i >= len then index + 1
+        else if text.[i] = '$' && valid_math_close text i then i + 1
+        else scan (i + 1)
+      in
+      scan (index + 1)
   | '!' when index + 2 < String.length text && starts_with_at text (index + 1) "[[" -> (
       match find_from text (index + 3) "]]" with
       | None -> index + 1
@@ -104,13 +138,6 @@ let syntax_skip text index =
       | _ -> index + 1)
   | _ -> index + 1
 
-let escaped_at text index =
-  let rec count backslashes i =
-    if i >= 0 && text.[i] = '\\' then count (backslashes + 1) (i - 1)
-    else backslashes
-  in
-  count 0 (index - 1) mod 2 = 1
-
 let find_delimiter text start delimiter =
   let len = String.length text and delimiter_len = String.length delimiter in
   let rec loop index =
@@ -120,23 +147,6 @@ let find_delimiter text start delimiter =
     else loop (syntax_skip text index)
   in
   loop start
-
-let valid_math_open text index =
-  index + 1 < String.length text
-  && not (escaped_at text index)
-  && (index = 0 || text.[index - 1] <> '$')
-  && text.[index + 1] <> '$'
-  && not
-       (match text.[index + 1] with
-       | ' ' | '\t' | '\n' | '\r' | '0' .. '9' -> true
-       | _ -> false)
-
-let valid_math_close text index =
-  index > 0
-  && not (escaped_at text index)
-  && (index = 0 || text.[index - 1] <> '$')
-  && (index + 1 >= String.length text || text.[index + 1] <> '$')
-  && not (match text.[index - 1] with ' ' | '\t' | '\n' | '\r' -> true | _ -> false)
 
 let find_math_close text start =
   let rec loop index =
@@ -172,6 +182,24 @@ let is_escapable = function
   | ']' | '^' | '_' | '`' | '{' | '|' | '}' | '~' ->
       true
   | _ -> false
+
+(* Find the closing [==] for a highlight opened just before [start]. A nested
+   [==] that can only open (whitespace before it) is treated as an inner pair
+   and skipped, so the outer highlight wraps it as content rather than closing
+   early -- matching CommonMark-style nesting for paired delimiters. *)
+let rec find_highlight_close text start =
+  let len = String.length text in
+  let rec loop index =
+    if index + 2 > len then None
+    else if starts_with_at text index "==" && not (escaped_at text index) then
+      if can_close_delimiter text index then Some index
+      else
+        match find_highlight_close text (index + 2) with
+        | None -> loop (index + 2)
+        | Some inner_close -> loop (inner_close + 2)
+    else loop (syntax_skip text index)
+  in
+  loop start
 
 let parse_wikilink_parts body =
   let target_part, alias = split_once body '|' in
@@ -279,7 +307,10 @@ let rec parse_inlines ?(references = []) ~base text =
           | Some close ->
               let body = String.sub text (index + 3) (close - index - 3) in
               let target, heading, block, alias_text = parse_wikilink_parts body in
-              if target = "" && heading = None && block = None && alias_text <> None then
+              if
+                (target = "" && heading = None && block = None && alias_text <> None)
+                || heading = Some "" || block = Some ""
+              then
                 loop (index + 1) text_start acc
               else
                 let acc = emit_text text_start index acc in
@@ -312,7 +343,10 @@ let rec parse_inlines ?(references = []) ~base text =
           | Some close ->
               let body = String.sub text (index + 2) (close - index - 2) in
               let target, heading, block, alias_text = parse_wikilink_parts body in
-              if target = "" && heading = None && block = None && alias_text <> None then
+              if
+                (target = "" && heading = None && block = None && alias_text <> None)
+                || heading = Some "" || block = Some ""
+              then
                 loop (index + 1) text_start acc
               else
                 let acc = emit_text text_start index acc in
@@ -320,12 +354,12 @@ let rec parse_inlines ?(references = []) ~base text =
                   (parse_wikilink_node ~bang:false ~base:(base + index) body :: acc))
       | '[' when index + 2 < len && text.[index + 1] = '^' -> (
           match String.index_from_opt text (index + 2) ']' with
-          | None -> loop (index + 1) text_start acc
-          | Some close ->
+          | Some close when close > index + 2 ->
               let label = String.sub text (index + 2) (close - index - 2) in
               let acc = emit_text text_start index acc in
               let item = inline (pos (base + index) (base + close + 1)) (Footnote_ref label) in
-              loop (close + 1) (close + 1) (item :: acc))
+              loop (close + 1) (close + 1) (item :: acc)
+          | _ -> loop (index + 1) text_start acc)
       | '[' when (
           match find_closing_label text index with
           | Some close when close > index + 3 ->
@@ -497,9 +531,16 @@ let rec parse_inlines ?(references = []) ~base text =
               ~make:(fun ~inner ~inner_base ->
                 Emphasis (parse_inlines ~references ~base:inner_base inner)))
       | '=' when index + 1 < len && text.[index + 1] = '=' -> (
-          emit_delimited index text_start acc ~width:2 ~delimiter:"=="
-            ~make:(fun ~inner ~inner_base ~close:_ ->
-              Highlight (parse_inlines ~references ~base:inner_base inner)))
+          match find_highlight_close text (index + 2) with
+          | None -> loop (index + 1) text_start acc
+          | Some close ->
+              let inner = String.sub text (index + 2) (close - index - 2) in
+              let acc = emit_text text_start index acc in
+              let item =
+                inline (pos (base + index) (base + close + 2))
+                  (Highlight (parse_inlines ~references ~base:(base + index + 2) inner))
+              in
+              loop (close + 2) (close + 2) (item :: acc))
       | '$' when valid_math_open text index -> (
           match find_math_close text (index + 1) with
           | None -> loop (index + 1) text_start acc

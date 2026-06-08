@@ -7,7 +7,7 @@ and emit_inline (inline : Ast.inline) =
       let buffer = Buffer.create (String.length text) in
       String.iter
         (function
-          | '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '<' | '>' | '^' as ch ->
+          | '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '<' | '>' | '^' | '$' | '=' as ch ->
               Buffer.add_char buffer '\\';
               Buffer.add_char buffer ch
           | ch -> Buffer.add_char buffer ch)
@@ -96,6 +96,18 @@ let rec emit_block block =
         match info with
         | Some info -> info
         | None -> ""
+      in
+      let fence_char = if String.length fence > 0 then fence.[0] else '`' in
+      let longest_run =
+        let rec loop index current best =
+          if index >= String.length contents then max current best
+          else if contents.[index] = fence_char then loop (index + 1) (current + 1) best
+          else loop (index + 1) 0 (max current best)
+        in
+        loop 0 0 0
+      in
+      let fence =
+        String.make (max (String.length fence) (max 3 (longest_run + 1))) fence_char
       in
       let contents =
         if contents = "" || contents.[String.length contents - 1] = '\n' then contents

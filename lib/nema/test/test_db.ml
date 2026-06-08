@@ -822,8 +822,8 @@ let test_search_rrf () =
     (List.map fst deduped);
   (match List.assoc_opt "b" deduped with
   | Some score ->
-      Alcotest.(check (float 0.000001)) "duplicate rows still consume rank"
-        (1.0 /. 63.0) score
+      Alcotest.(check (float 0.000001)) "duplicate rows collapse to one rank"
+        (1.0 /. 62.0) score
   | None -> Alcotest.fail "expected b in deduped RRF results");
   Alcotest.(check (list string)) "empty rrf" []
     (Search.rrf ~bm25:[] ~vector:[] ~top_k:10 () |> List.map fst)
