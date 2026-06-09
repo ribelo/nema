@@ -967,6 +967,24 @@ let test_autolink_and_inline_html_at_line_start () =
       ()
   | _ -> Alcotest.fail "expected line-start autolink and inline HTML paragraphs"
 
+let test_inline_html_preserves_gt_in_quoted_attribute () =
+  (* Inline HTML with '>' inside a quoted attribute must not be split at that
+     '>'; the parser must consume until the unquoted closing '>'. *)
+  let document = parse_ok "<span title=\"a>b\">text</span>\n" in
+  match document.blocks with
+  | [ { Ast.value = Paragraph [ { value = Html_inline "<span title=\"a>b\">"; _ }; { value = Text "text"; _ }; { value = Html_inline "</span>"; _ } ]; _ } ] ->
+      ()
+  | [ { Ast.value = Paragraph inlines; _ } ] ->
+      let desc =
+        inlines |> List.map (fun (i : Ast.inline) ->
+          match i.Ast.value with
+          | Html_inline h -> Printf.sprintf "Html(%S)" h
+          | Text t -> Printf.sprintf "Text(%S)" t
+          | _ -> "other") |> String.concat ", "
+      in
+      Alcotest.failf "parsed as %s" desc
+  | _ -> Alcotest.fail "unexpected reparsed shape"
+
 let test_code_precedence_and_opaque_extensions () =
   let fence = String.make 3 (Char.chr 96) in
   let source =
@@ -2040,6 +2058,21 @@ let test_slug_policies () =
     (Private.Slug.heading "Hello AI");
   Alcotest.(check string) "Unicode heading slug" "zażółć-gęślą"
     (Private.Slug.heading "Zażółć gęślą")
+
+let test_vault_walker_skips_dotfiles () =
+  (* walk_files must exclude files starting with '.' (dotfiles) at the vault
+     root, consistent with how dot-directories are already excluded. *)
+  let root = temp_dir "walk-dotfile" in
+  let vault_root = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault_root ".nema");
+  write_file (Filename.concat vault_root "visible.md") "ok";
+  write_file (Filename.concat vault_root ".hidden.md") "should be skipped";
+  write_file (Filename.concat vault_root ".nema/config.toml") "";
+  match Vault.resolve (Explicit vault_root) with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok vault ->
+      let names = Vault.walk_files vault |> List.map Filename.basename in
+      Alcotest.(check (list string)) "dotfiles excluded" [ "visible.md" ] names
 
 let test_embedding_payload_truncates_on_utf8_boundary () =
   Alcotest.(check string) "partial UTF-8 codepoint removed" "a"
@@ -3530,6 +3563,8 @@ let () =
             test_html_block_termination;
           Alcotest.test_case "autolink and inline HTML at line start" `Quick
             test_autolink_and_inline_html_at_line_start;
+          Alcotest.test_case "inline HTML preserves gt in quoted attribute" `Quick
+            test_inline_html_preserves_gt_in_quoted_attribute;
           Alcotest.test_case "code precedence and opaque extensions" `Quick
             test_code_precedence_and_opaque_extensions;
           Alcotest.test_case "inferred excalidraw code block roundtrip" `Quick
@@ -3713,6 +3748,8 @@ let () =
             test_config_rejects_zero_embedding_dimensions;
           Alcotest.test_case "discovery and repo-root config" `Quick
             test_vault_discovery_and_repo_root_config;
+          Alcotest.test_case "walker skips dotfiles" `Quick
+            test_vault_walker_skips_dotfiles;
           Alcotest.test_case "walker scope" `Quick test_vault_walker_scope;
         ] );
       ( "note",
