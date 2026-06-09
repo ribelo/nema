@@ -198,7 +198,9 @@ let walk_files vault =
                    acc
                | Some Unix.S_DIR when excluded_dir name -> acc
                | Some Unix.S_DIR -> loop path acc
-               | Some Unix.S_REG when markdown_file name -> (
+               | Some Unix.S_REG
+                 when markdown_file name
+                      && not (String.length name > 0 && name.[0] = '.') -> (
                    match file_size path with
                    | Some size when size > vault.config.max_file_size_bytes ->
                        Output.Stderr.warn

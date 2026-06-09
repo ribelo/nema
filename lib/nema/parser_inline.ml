@@ -44,6 +44,24 @@ let unescape_scalar text =
     in
     loop 0
 
+(* Find the closing '>' of an inline HTML tag starting after '<', treating
+   single- and double-quoted attribute values as opaque so a '>' inside a
+   quoted attribute does not close the tag. *)
+let find_html_close text start =
+  let len = String.length text in
+  let rec loop index quote =
+    if index >= len then None
+    else
+      match quote with
+      | Some q -> loop (index + 1) (if text.[index] = q then None else quote)
+      | None -> (
+          match text.[index] with
+          | '"' | '\'' -> loop (index + 1) (Some text.[index])
+          | '>' -> Some index
+          | _ -> loop (index + 1) None)
+  in
+  loop start None
+
 let text_inline ~base text = inline (pos base (base + String.length text)) (Ast.Text text)
 
 let normalize_code_span contents =
@@ -473,18 +491,34 @@ let rec parse_inlines ?(references = []) ~base text =
                       loop (ref_close + 1) (ref_close + 1) (item :: acc)))
           | Some _ -> loop (index + 1) text_start acc)
       | '<' -> (
-          match find_unescaped text (index + 1) '>' with
-          | None -> loop (index + 1) text_start acc
-          | Some close ->
-              let raw = String.sub text (index + 1) (close - index - 1) in
-              let contents = unescape_scalar raw in
+          (* CommonMark tries the autolink rule first: it closes at the first
+             unescaped '>' and the body must be a valid URI (which may itself
+             contain quotes). Only if that fails do we parse an HTML tag, whose
+             scan treats quoted attribute values as opaque. *)
+          let autolink =
+            match find_unescaped text (index + 1) '>' with
+            | Some close ->
+                let contents =
+                  unescape_scalar (String.sub text (index + 1) (close - index - 1))
+                in
+                if is_autolink contents then Some (close, contents) else None
+            | None -> None
+          in
+          match autolink with
+          | Some (close, contents) ->
               let acc = emit_text text_start index acc in
-              let value =
-                if is_autolink contents then Ast.Autolink contents
-                else Ast.Html_inline (String.sub text index (close - index + 1))
-              in
-              let item = inline (pos (base + index) (base + close + 1)) value in
-              loop (close + 1) (close + 1) (item :: acc))
+              let item = inline (pos (base + index) (base + close + 1)) (Ast.Autolink contents) in
+              loop (close + 1) (close + 1) (item :: acc)
+          | None -> (
+              match find_html_close text (index + 1) with
+              | None -> loop (index + 1) text_start acc
+              | Some close ->
+                  let acc = emit_text text_start index acc in
+                  let item =
+                    inline (pos (base + index) (base + close + 1))
+                      (Ast.Html_inline (String.sub text index (close - index + 1)))
+                  in
+                  loop (close + 1) (close + 1) (item :: acc)))
       | '\n' ->
           let hard = index >= 2 && text.[index - 1] = ' ' && text.[index - 2] = ' ' in
           let acc =

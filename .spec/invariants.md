@@ -64,8 +64,8 @@ inv-f1as — Vault scope is files matching `*.md` or `*.markdown` recursively
 under the vault root.
 
 inv-f2bt — The following paths are excluded from indexing: `.nema/`,
-`.git/`, `.obsidian/`, `node_modules/`, and any directory whose name starts
-with `.`.
+`.git/`, `.obsidian/`, `node_modules/`, and any file or directory whose name
+starts with `.`.
 
 inv-f3cu — Symlinks within the vault are not followed during walk; they are
 logged once to stderr and skipped.
