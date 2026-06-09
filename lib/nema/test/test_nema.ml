@@ -2386,6 +2386,52 @@ let test_note_update_preserves_unrelated_frontmatter_lines () =
         "---\nid: raw\ncustom: [one, two]\nstatus: in_progress\n---\nBody\n"
         (read_file path)
 
+let test_note_update_preserves_quoted_string_types () =
+  (* bare_safe_existing must not convert quoted strings that match YAML
+     reserved words (true/false/null/numbers) to bare scalars; doing so
+     changes the type on roundtrip (String "true" → Bool true). *)
+  let vault = note_vault "note-update-types" in
+  let dir = Filename.concat vault.Vault.root "zettelkasten" in
+  mkdir_p dir;
+  let path = Filename.concat dir "types.md" in
+  write_file path
+    "---\nid: types\nbool_key: \"true\"\nnum_key: \"123\"\nnull_key: \"null\"\n---\nBody\n";
+  match
+    Note.update ~vault ~ref:"types"
+      ~frontmatter:[ ("other", Note.Bool true) ]
+      ~body:None
+  with
+  | Error error -> Alcotest.fail (Note.show_error error)
+  | Ok _ -> (
+      match Note.show ~vault ~ref:"types" with
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok record ->
+          let () =
+            match List.assoc_opt "bool_key" record.Note.frontmatter with
+            | Some (Note.String "true") -> ()
+            | Some other ->
+                Alcotest.failf "bool_key became %s"
+                  (Note.to_json other |> Output.Json.to_string)
+            | None -> Alcotest.fail "bool_key missing"
+          in
+          let () =
+            match List.assoc_opt "num_key" record.Note.frontmatter with
+            | Some (Note.String "123") -> ()
+            | Some other ->
+                Alcotest.failf "num_key became %s"
+                  (Note.to_json other |> Output.Json.to_string)
+            | None -> Alcotest.fail "num_key missing"
+          in
+          let () =
+            match List.assoc_opt "null_key" record.Note.frontmatter with
+            | Some (Note.String "null") -> ()
+            | Some other ->
+                Alcotest.failf "null_key became %s"
+                  (Note.to_json other |> Output.Json.to_string)
+            | None -> Alcotest.fail "null_key missing"
+          in
+          ())
+
 let test_highlight_nested_delimiters_not_skipped () =
   let document = parse_ok "==a ==b== c==\n" in
   match document.blocks with
@@ -2838,6 +2884,116 @@ let test_search_rrf_rejects_negative_k () =
   Alcotest.check_raises "negative k is rejected"
     (Invalid_argument "Search.rrf: k must be positive") (fun () ->
       ignore (Search.rrf ~bm25:[ ("a", 1.0) ] ~vector:[] ~top_k:1 ~k:(-1) ()))
+
+let test_emitter_link_title_escapes_quote () =
+  (* Markdown link titles containing double quotes must be escaped on emission
+     so the re-parser does not close the title early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value =
+                      Ast.Markdown_link
+                        {
+                          label = [ { position = Position.unsafe_make ~start_offset:0 ~end_offset:0; value = Ast.Text "link" } ];
+                          destination = "url";
+                          title = Some "Say \"hello\"";
+                        };
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Markdown_link { title = Some "Say \"hello\""; _ }; _ } ]; _ } ]; _ } ->
+      ()
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Markdown_link { title; _ }; _ } ]; _ } ]; _ } ->
+      Alcotest.failf "roundtrip changed title to %a" (Fmt.option Fmt.string) title
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_emitter_image_title_escapes_quote () =
+  (* Image titles containing double quotes must be escaped on emission so the
+     re-parser does not close the title early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value =
+                      Ast.Image
+                        {
+                          alt = [ { position = Position.unsafe_make ~start_offset:0 ~end_offset:0; value = Ast.Text "img" } ];
+                          destination = "url";
+                          title = Some "Say \"hello\"";
+                        };
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Image { title = Some "Say \"hello\""; _ }; _ } ]; _ } ]; _ } ->
+      ()
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Image { title; _ }; _ } ]; _ } ]; _ } ->
+      Alcotest.failf "image title changed to %a" (Fmt.option Fmt.string) title
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_emitter_reference_title_escapes_quote () =
+  (* Reference definition titles containing double quotes must be escaped on
+     emission so the re-parser does not close the title early. *)
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      blocks = [];
+      references =
+        [
+          {
+            Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            label = "ref";
+            destination = "url";
+            title = Some "Say \"hello\"";
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { references = [ { title = Some "Say \"hello\""; _ } ]; _ } -> ()
+  | Ok { references = [ { title; _ } ]; _ } ->
+      Alcotest.failf "ref title changed to %a" (Fmt.option Fmt.string) title
+  | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
+  | _ -> Alcotest.fail "unexpected reparsed shape"
 
 let test_cypher_validate_read_only_backtick_identifier () =
   (* Backtick-escaped identifiers containing mutating keywords must not be
@@ -3440,6 +3596,12 @@ let () =
             test_emitter_wikilink_alias_escapes_pipe;
           Alcotest.test_case "emitter html inline escapes bracket" `Quick
             test_emitter_html_inline_escapes_bracket;
+          Alcotest.test_case "emitter link title escapes quote" `Quick
+            test_emitter_link_title_escapes_quote;
+          Alcotest.test_case "emitter image title escapes quote" `Quick
+            test_emitter_image_title_escapes_quote;
+          Alcotest.test_case "emitter reference title escapes quote" `Quick
+            test_emitter_reference_title_escapes_quote;
           Alcotest.test_case "fixture roundtrip" `Quick test_fixture_roundtrip;
           Alcotest.test_case "fixture positions are bounded" `Quick
             test_fixture_positions_are_bounded;
@@ -3560,6 +3722,8 @@ let () =
             test_note_update_json_body_and_no_frontmatter;
           Alcotest.test_case "update preserves unrelated frontmatter" `Quick
             test_note_update_preserves_unrelated_frontmatter_lines;
+          Alcotest.test_case "update preserves quoted string types" `Quick
+            test_note_update_preserves_quoted_string_types;
           Alcotest.test_case "resolve errors and missing mode" `Quick
             test_note_resolve_ambiguous_and_missing_mode;
           Alcotest.test_case "show rejects indented frontmatter" `Quick
