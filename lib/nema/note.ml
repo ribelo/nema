@@ -144,6 +144,13 @@ let safe_bare_yaml text =
                 true
             | _ -> false)
           text)
+  (* A bare scalar that the frontmatter parser would read back as a non-string
+     (a reserved word, number, or date) must stay quoted to preserve its type. *)
+  && (match String.lowercase_ascii text with
+     | "true" | "false" | "null" | "~" -> false
+     | _ -> true)
+  && (not (Frontmatter.is_number text))
+  && not (Frontmatter.is_iso_date text)
 
 let record_to_json (record : show) =
   Output.Json.Object
@@ -216,6 +223,9 @@ let rec yaml_at indent = function
            fields)
 
 let yaml_field (key, value) =
+  (* A key that is not safe as a bare YAML scalar (e.g. it contains ':') must be
+     quoted so the round trip through the frontmatter parser preserves it. *)
+  let key = if safe_bare_yaml key then key else yaml_string key in
   let rendered = yaml_at 2 value in
   if String.contains rendered '\n' then key ^ ":\n" ^ rendered
   else key ^ ": " ^ yaml_at 0 value

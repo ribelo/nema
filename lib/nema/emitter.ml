@@ -54,14 +54,14 @@ and emit_inline (inline : Ast.inline) =
       let title =
         match title with
         | None -> ""
-        | Some title -> " \"" ^ title ^ "\""
+        | Some title -> " \"" ^ escape_scalar [ '"' ] title ^ "\""
       in
       "[" ^ emit_inlines label ^ "](" ^ destination ^ title ^ ")"
   | Image { alt; destination; title } ->
       let title =
         match title with
         | None -> ""
-        | Some title -> " \"" ^ title ^ "\""
+        | Some title -> " \"" ^ escape_scalar [ '"' ] title ^ "\""
       in
       "![" ^ emit_inlines alt ^ "](" ^ destination ^ title ^ ")"
   | Autolink link -> "<" ^ escape_scalar [ '>' ] link ^ ">"
@@ -221,7 +221,7 @@ let emit document =
            let title =
              match definition.title with
              | None -> ""
-             | Some title -> " \"" ^ title ^ "\""
+             | Some title -> " \"" ^ escape_scalar [ '"' ] title ^ "\""
            in
            "[" ^ definition.label ^ "]: " ^ definition.destination ^ title ^ "\n")
     |> String.concat ""
