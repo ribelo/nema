@@ -2432,6 +2432,32 @@ let test_note_update_preserves_quoted_string_types () =
           in
           ())
 
+let test_note_render_escapes_key_colon () =
+  (* render_frontmatter must quote keys containing colons so they roundtrip
+     correctly; emitting 'a:b: value' makes the parser treat 'a' as the key. *)
+  let vault = note_vault "note-key-colon" in
+  let now = local_time 2026 5 27 12 34 0 in
+  match
+    run_note_effect
+      (Note.create ~now ~uuid:"11111111-1111-4111-8111-111111111111"
+         ~vault ~kind:"note" ~title:"Key Colon"
+         ~frontmatter:[ ("a:b", Note.String "value") ]
+         ~edit:false ())
+  with
+  | Error error -> Alcotest.fail error
+  | Ok _ -> (
+      match Note.show ~vault ~ref:"202605271234-key-colon" with
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok record ->
+          match List.assoc_opt "a:b" record.Note.frontmatter with
+          | Some (Note.String "value") -> ()
+          | Some other ->
+              Alcotest.failf "key 'a:b' became %s"
+                (Note.to_json other |> Output.Json.to_string)
+          | None ->
+              let keys = List.map fst record.Note.frontmatter |> String.concat ", " in
+              Alcotest.failf "key 'a:b' not found; frontmatter keys: [%s]" keys)
+
 let test_highlight_nested_delimiters_not_skipped () =
   let document = parse_ok "==a ==b== c==\n" in
   match document.blocks with
@@ -3724,6 +3750,8 @@ let () =
             test_note_update_preserves_unrelated_frontmatter_lines;
           Alcotest.test_case "update preserves quoted string types" `Quick
             test_note_update_preserves_quoted_string_types;
+          Alcotest.test_case "render escapes key colon" `Quick
+            test_note_render_escapes_key_colon;
           Alcotest.test_case "resolve errors and missing mode" `Quick
             test_note_resolve_ambiguous_and_missing_mode;
           Alcotest.test_case "show rejects indented frontmatter" `Quick
