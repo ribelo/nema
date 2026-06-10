@@ -690,9 +690,17 @@ and parse_paragraph ~references acc first rest =
   in
   let paragraph_lines, rest = collect [ first ] rest in
   let text =
-    paragraph_lines
-    |> List.map (fun line -> line_text_without_newline line.text)
-    |> String.concat "\n"
+    (* Keep the original bytes between lines (LF or CRLF) and strip only the
+       final line ending, so inline byte offsets map 1:1 onto the source. For
+       LF input this is identical to joining stripped lines with "\n". *)
+    let raw =
+      paragraph_lines |> List.map (fun line -> line.text) |> String.concat ""
+    in
+    if String.ends_with ~suffix:"\r\n" raw then
+      String.sub raw 0 (String.length raw - 2)
+    else if String.ends_with ~suffix:"\n" raw then
+      String.sub raw 0 (String.length raw - 1)
+    else raw
   in
   let end_offset =
     match List.rev paragraph_lines with last :: _ -> last.end_offset | [] -> first.end_offset

@@ -10,6 +10,23 @@ let check_position label position start_offset end_offset =
     (label ^ " start") start_offset (Position.start_offset position);
   Alcotest.(check int) (label ^ " end") end_offset (Position.end_offset position)
 
+let test_crlf_inline_positions () =
+  (* CRLF line breaks are two bytes. Inline positions after a CRLF must reflect
+     the original source offsets, not a single-byte-per-break collapse. *)
+  let source = "a\r\n[[B]]\r\n" in
+  match Parser.parse source with
+  | Error error -> Alcotest.failf "parse failed: %a" Parse_error.pp error
+  | Ok { Ast.blocks = [ { value = Paragraph inlines; _ } ]; _ } -> (
+      match
+        List.find_opt
+          (fun (i : Ast.inline) ->
+            match i.value with Ast.Wikilink _ -> true | _ -> false)
+          inlines
+      with
+      | Some link -> check_position "wikilink" link.position 3 8
+      | None -> Alcotest.fail "expected a wikilink inline")
+  | Ok _ -> Alcotest.fail "unexpected AST"
+
 let test_frontmatter_and_heading () =
   let source =
     "---\ntitle: Test note\naliases: [One, Two]\ndraft: false\n---\n# Heading [[Target#Part|Alias]] #tag\n"
@@ -3622,6 +3639,8 @@ let () =
         [
           Alcotest.test_case "frontmatter and heading" `Quick
             test_frontmatter_and_heading;
+          Alcotest.test_case "crlf inline positions" `Quick
+            test_crlf_inline_positions;
           Alcotest.test_case "blocks and obsidian inlines" `Quick
             test_blocks_and_obsidian_inlines;
           Alcotest.test_case "footnote definition continuation" `Quick

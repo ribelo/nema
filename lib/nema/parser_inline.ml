@@ -341,6 +341,13 @@ let rec parse_inlines ?(references = []) ~base text =
           let acc = emit_text text_start index acc in
           let item = inline (pos (base + index) (base + index + 2)) Ast.Hard_break in
           loop (index + 2) (index + 2) (item :: acc)
+      | '\\'
+        when index + 2 < len && text.[index + 1] = '\r' && text.[index + 2] = '\n'
+        ->
+          (* Backslash hard break before a CRLF line ending. *)
+          let acc = emit_text text_start index acc in
+          let item = inline (pos (base + index) (base + index + 3)) Ast.Hard_break in
+          loop (index + 3) (index + 3) (item :: acc)
       | '\\' when index + 1 < len && is_escapable text.[index + 1] ->
           let acc = emit_text text_start index acc in
           let item =
@@ -530,6 +537,20 @@ let rec parse_inlines ?(references = []) ~base text =
               (if hard then Ast.Hard_break else Ast.Soft_break)
           in
           loop (index + 1) (index + 1) (item :: acc)
+      | '\r' when index + 1 < len && text.[index + 1] = '\n' ->
+          (* CRLF line break: like the '\n' case but consume both bytes and keep
+             the '\r' out of the surrounding text run so positions stay aligned
+             with the original source. *)
+          let hard = index >= 2 && text.[index - 1] = ' ' && text.[index - 2] = ' ' in
+          let acc =
+            if hard then emit_text text_start (index - 2) acc
+            else emit_text text_start index acc
+          in
+          let item =
+            inline (pos (base + if hard then index - 2 else index) (base + index + 2))
+              (if hard then Ast.Hard_break else Ast.Soft_break)
+          in
+          loop (index + 2) (index + 2) (item :: acc)
       | '`' -> (
           match find_code_span_close text index with
           | None -> loop (index + 1) text_start acc
