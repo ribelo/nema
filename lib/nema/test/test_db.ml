@@ -684,6 +684,42 @@ let test_index_vault_resolves_planned_later_targets () =
          "MATCH (:Note {id: 'a'})-[r:LinksToBlock]->(:Block {id: 'b^block'}) RETURN count(r) AS count");
     close_conn conn
 
+let test_index_vault_incomplete_scan_preserves_notes () =
+  if require_ladybug_available () then (
+    let root =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-scan-incomplete-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    let vault_root = Filename.concat root "vault" in
+    let notes_dir = Filename.concat vault_root "notes" in
+    mkdir_p notes_dir;
+    let db_path = Filename.concat root "db" in
+    write_file (Filename.concat notes_dir "a.md") (note "# A\nBody\n");
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    let vault = vault_record vault_root in
+    let summary =
+      run_index_effect (Indexer.index_vault conn ~vault ~force:true)
+    in
+    Alcotest.(check int) "initial files indexed" 1 summary.files_indexed;
+    Alcotest.(check int64) "note present after initial index" 1L
+      (int_query conn "MATCH (n:Note) RETURN count(n) AS count");
+    (* Make the directory holding the note unreadable so the scan cannot
+       enumerate it. A partial listing must not be mistaken for deletions. *)
+    Unix.chmod notes_dir 0o000;
+    let errored =
+      run_index_exits_with_error
+        (Indexer.index_vault conn ~vault ~force:false)
+    in
+    Unix.chmod notes_dir 0o755;
+    Alcotest.(check bool) "incomplete scan aborts the index run" true errored;
+    Alcotest.(check int64) "note retained after failed scan" 1L
+      (int_query conn "MATCH (n:Note) RETURN count(n) AS count");
+    close_conn conn)
+
 let test_h1_title_resolution () =
   if require_ladybug_available () then
     let vault =
@@ -1249,6 +1285,8 @@ let () =
             test_ghost_notes_promote_to_real_metadata_target;
           Alcotest.test_case "index vault resolves planned later targets" `Slow
             test_index_vault_resolves_planned_later_targets;
+          Alcotest.test_case "index vault incomplete scan preserves notes"
+            `Slow test_index_vault_incomplete_scan_preserves_notes;
 	          Alcotest.test_case "index vault freshness and parse error" `Slow
 	            test_index_vault_freshness_and_parse_error;
 	          Alcotest.test_case "graph and search query helpers" `Slow

@@ -76,6 +76,13 @@ structured stderr warning naming the path; indexing continues.
 inv-f5ew — Files larger than 10 MB are skipped with a structured stderr
 warning naming the path and size; indexing continues.
 
+inv-f7gy — The vault walk distinguishes per-file exclusions from enumeration
+failures. Skipping an individual entry (symlink, non-UTF-8, oversized,
+dotfile) keeps the listing complete and indexing continues. If a directory
+cannot be enumerated (`readdir` fails), the listing is incomplete:
+`walk_files` returns an error and the indexer aborts before reconciling, so a
+partial scan is never mistaken for deletions of the missing notes.
+
 inv-f6fx — Nema reads only files under the active vault root. Wikilinks
 that resolve outside the vault (via `..` segments or absolute paths) are
 rejected at resolution time and produce a structured stderr warning.

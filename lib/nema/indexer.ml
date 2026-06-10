@@ -901,7 +901,9 @@ let fresh conn ~vault_root path =
   | _, (Error _ as error) -> error
 
 let index_vault_sync conn ~(vault : Vault.t) ~force =
-  let files = Vault.walk_files vault in
+  match Vault.walk_files vault with
+  | Error err -> Error (File_error (Vault.show_error err))
+  | Ok files ->
   let current_relatives =
     List.map (fun path -> relative_path ~root:vault.root path) files
   in

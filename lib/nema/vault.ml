@@ -12,6 +12,7 @@ type error =
   | Config_error of Config.error
   | No_local_vault_marker
   | Global_vault_not_configured
+  | Scan_failed of string
 
 let pp_error ppf = function
   | Config_error error -> Config.pp_error ppf error
@@ -21,6 +22,11 @@ let pp_error ppf = function
       Format.fprintf ppf
         "global vault is not configured; set vault_root in %s"
         (Config.global_config_path ())
+  | Scan_failed message ->
+      Format.fprintf ppf
+        "vault scan could not enumerate a directory (%s); refusing to derive \
+         the vault state from an incomplete listing"
+        message
 
 let show_error error = Format.asprintf "%a" pp_error error
 
@@ -184,33 +190,40 @@ let walk_files vault =
   let rec loop dir acc =
     match Sys.readdir dir with
     | exception Sys_error message ->
-        Output.Stderr.warn ("skipping unreadable directory: " ^ message);
-        acc
+        (* A directory we cannot enumerate makes the listing incomplete. We must
+           not return a partial result: callers use it to reconcile the index,
+           and a missing entry would be mistaken for a deleted note. Fail loudly
+           instead so the operator can fix permissions/mounts and retry. *)
+        Error (Scan_failed message)
     | entries ->
         Array.to_list entries
         |> List.sort String.compare
         |> List.fold_left
              (fun acc name ->
-               let path = Filename.concat dir name in
-               match stat_kind path with
-               | Some Unix.S_LNK ->
-                   Output.Stderr.warn ("skipping symlink in vault walk: " ^ path);
-                   acc
-               | Some Unix.S_DIR when excluded_dir name -> acc
-               | Some Unix.S_DIR -> loop path acc
-               | Some Unix.S_REG
-                 when markdown_file name
-                      && not (String.length name > 0 && name.[0] = '.') -> (
-                   match file_size path with
-                   | Some size when size > vault.config.max_file_size_bytes ->
+               match acc with
+               | Error _ -> acc
+               | Ok acc ->
+                   let path = Filename.concat dir name in
+                   match stat_kind path with
+                   | Some Unix.S_LNK ->
                        Output.Stderr.warn
-                         (Printf.sprintf
-                            "skipping markdown file larger than %d bytes: %s (%d bytes)"
-                            vault.config.max_file_size_bytes path size);
-                       acc
-                   | _ when read_valid_utf8 path -> path :: acc
-                   | _ -> acc)
-               | _ -> acc)
-             acc
+                         ("skipping symlink in vault walk: " ^ path);
+                       Ok acc
+                   | Some Unix.S_DIR when excluded_dir name -> Ok acc
+                   | Some Unix.S_DIR -> loop path acc
+                   | Some Unix.S_REG
+                     when markdown_file name
+                          && not (String.length name > 0 && name.[0] = '.') -> (
+                       match file_size path with
+                       | Some size when size > vault.config.max_file_size_bytes ->
+                           Output.Stderr.warn
+                             (Printf.sprintf
+                                "skipping markdown file larger than %d bytes: %s (%d bytes)"
+                                vault.config.max_file_size_bytes path size);
+                           Ok acc
+                       | _ when read_valid_utf8 path -> Ok (path :: acc)
+                       | _ -> Ok acc)
+                   | _ -> Ok acc)
+             (Ok acc)
   in
-  loop vault.root [] |> List.rev
+  loop vault.root [] |> Result.map List.rev

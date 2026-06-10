@@ -1998,7 +1998,11 @@ let test_vault_walker_scope () =
   match Vault.resolve (Explicit vault_root) with
   | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok vault ->
-      let names = Vault.walk_files vault |> List.map Filename.basename in
+      let names =
+        match Vault.walk_files vault with
+        | Error error -> Alcotest.fail (Vault.show_error error)
+        | Ok files -> List.map Filename.basename files
+      in
       Alcotest.(check (list string)) "scoped markdown files"
         [ "a.md"; "b.markdown"; "max.md" ] names
 
@@ -2071,8 +2075,42 @@ let test_vault_walker_skips_dotfiles () =
   match Vault.resolve (Explicit vault_root) with
   | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok vault ->
-      let names = Vault.walk_files vault |> List.map Filename.basename in
+      let names =
+        match Vault.walk_files vault with
+        | Error error -> Alcotest.fail (Vault.show_error error)
+        | Ok files -> List.map Filename.basename files
+      in
       Alcotest.(check (list string)) "dotfiles excluded" [ "visible.md" ] names
+
+let test_vault_walker_fails_on_unreadable_dir () =
+  (* An unreadable directory makes the listing incomplete. walk_files must fail
+     loudly rather than return a partial list, which the indexer would treat as
+     the full vault state and use to delete "missing" notes. *)
+  if Unix.geteuid () = 0 then
+    (* root ignores permission bits, so the directory stays readable. *)
+    ()
+  else begin
+    let root = temp_dir "walk-unreadable" in
+    let vault_root = Filename.concat root "vault" in
+    mkdir_p (Filename.concat vault_root ".nema");
+    let notes_dir = Filename.concat vault_root "notes" in
+    mkdir_p notes_dir;
+    write_file (Filename.concat notes_dir "a.md") "ok";
+    write_file (Filename.concat vault_root ".nema/config.toml") "";
+    match Vault.resolve (Explicit vault_root) with
+    | Error error -> Alcotest.fail (Vault.show_error error)
+    | Ok vault ->
+        Unix.chmod notes_dir 0o000;
+        let result = Vault.walk_files vault in
+        Unix.chmod notes_dir 0o755;
+        (match result with
+        | Error (Vault.Scan_failed _) -> ()
+        | Error other ->
+            Alcotest.failf "unexpected error: %s" (Vault.show_error other)
+        | Ok files ->
+            Alcotest.failf "expected scan failure, got %d files"
+              (List.length files))
+  end
 
 let test_embedding_payload_truncates_on_utf8_boundary () =
   Alcotest.(check string) "partial UTF-8 codepoint removed" "a"
@@ -3750,6 +3788,8 @@ let () =
             test_vault_discovery_and_repo_root_config;
           Alcotest.test_case "walker skips dotfiles" `Quick
             test_vault_walker_skips_dotfiles;
+          Alcotest.test_case "walker fails on unreadable dir" `Quick
+            test_vault_walker_fails_on_unreadable_dir;
           Alcotest.test_case "walker scope" `Quick test_vault_walker_scope;
         ] );
       ( "note",
