@@ -3130,13 +3130,15 @@ let test_rrf_duplicate_rank () =
   | _ -> Alcotest.fail "expected two results"
 
 let test_search_rrf_rejects_negative_k () =
-  (* RRF's k hyperparameter must be positive; a negative k causes division by
-     zero (when k = -rank) or negative scores, which is mathematically
-     nonsensical for ranking fusion. It is a programmer error, so rrf raises
-     rather than returning a meaningless score. *)
-  Alcotest.check_raises "negative k is rejected"
-    (Invalid_argument "Search.rrf: k must be positive") (fun () ->
-      ignore (Search.rrf ~bm25:[ ("a", 1.0) ] ~vector:[] ~top_k:1 ~k:(-1) ()))
+  (* RRF's k hyperparameter must be positive; non-positive values cannot
+     produce meaningful reciprocal ranks, so the pure helper returns no
+     fused results instead of raising at the boundary. *)
+  Alcotest.(check (list string)) "negative k" []
+    (Search.rrf ~bm25:[ ("a", 1.0) ] ~vector:[] ~top_k:1 ~k:(-1) ()
+    |> List.map fst);
+  Alcotest.(check (list string)) "zero k" []
+    (Search.rrf ~bm25:[ ("a", 1.0) ] ~vector:[] ~top_k:1 ~k:0 ()
+    |> List.map fst)
 
 let test_emitter_link_title_escapes_quote () =
   (* Markdown link titles containing double quotes must be escaped on emission

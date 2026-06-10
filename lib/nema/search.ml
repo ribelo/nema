@@ -223,8 +223,7 @@ let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
                            rows)))
 
 let rrf ~bm25 ~vector ~top_k ?(k = 60) () =
-  if k <= 0 then invalid_arg "Search.rrf: k must be positive";
-  if top_k <= 0 then []
+  if k <= 0 || top_k <= 0 then []
   else
     let table = Hashtbl.create 32 in
     let add ranked =
