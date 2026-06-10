@@ -832,7 +832,12 @@ let update ~vault ~ref ~frontmatter ~body =
                     let body = Option.value body ~default:old_body in
                     let frontmatter_text =
                       match raw with
-                      | None -> Ok (render_frontmatter frontmatter)
+                      | None ->
+                          (* The note has no frontmatter. Only synthesize a
+                             block when the caller actually supplies fields; a
+                             body-only update must not inject an empty one. *)
+                          if frontmatter = [] then Ok ""
+                          else Ok (render_frontmatter frontmatter)
                       | Some raw -> (
                           match Frontmatter.parse ~source:raw ~start_offset:0 ~raw with
                           | Error error -> Error (Parse_error error)

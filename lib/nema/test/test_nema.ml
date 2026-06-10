@@ -2529,6 +2529,16 @@ let test_note_render_escapes_key_colon () =
               let keys = List.map fst record.Note.frontmatter |> String.concat ", " in
               Alcotest.failf "key 'a:b' not found; frontmatter keys: [%s]" keys)
 
+let test_note_body_only_update_does_not_add_frontmatter () =
+  (* A body-only update on a note without frontmatter must not inject an empty
+     '---\n\n---\n' block; the file should contain only the new body. *)
+  let vault = note_vault "body-only-no-fm" in
+  let path = Filename.concat vault.Vault.root "plain.md" in
+  write_file path "Old body\n";
+  match Note.update ~vault ~ref:path ~frontmatter:[] ~body:(Some "New body\n") with
+  | Error e -> Alcotest.fail (Note.show_error e)
+  | Ok _ -> Alcotest.(check string) "body only" "New body\n" (read_file path)
+
 let test_highlight_nested_delimiters_not_skipped () =
   let document = parse_ok "==a ==b== c==\n" in
   match document.blocks with
@@ -3829,6 +3839,8 @@ let () =
             test_note_update_preserves_quoted_string_types;
           Alcotest.test_case "render escapes key colon" `Quick
             test_note_render_escapes_key_colon;
+          Alcotest.test_case "body only update does not add frontmatter" `Quick
+            test_note_body_only_update_does_not_add_frontmatter;
           Alcotest.test_case "resolve errors and missing mode" `Quick
             test_note_resolve_ambiguous_and_missing_mode;
           Alcotest.test_case "show rejects indented frontmatter" `Quick

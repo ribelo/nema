@@ -530,7 +530,9 @@ JSON mode (`--json <JSON>` or `--json -`). The update JSON shape is
 `{frontmatter, body}` (no `title` — retitling would change filename and is
 out of scope for v1). `frontmatter` merges into existing fields key by key;
 `body` when present replaces the post-frontmatter content entirely. At
-least one of `--frontmatter` or `--json` is required.
+least one of `--frontmatter` or `--json` is required. A body-only update
+preserves the note's frontmatter structure: a note that has no frontmatter
+stays that way (no empty `---`/`---` block is synthesized).
 
 inv-naxy — `nema note show <ref>` emits one record per note. JSON output
 (piped or `--json`) is `{path, frontmatter, body}` where `body` is the raw
