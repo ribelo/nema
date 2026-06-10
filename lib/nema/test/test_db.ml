@@ -903,6 +903,99 @@ let test_embed_pending_stub_provider () =
 		         "MATCH (c:EmbeddingCache) RETURN count(c) AS count");
 		    close_conn conn
 
+let test_embed_pending_recreates_missing_vector_index_when_all_sections_skipped () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-embed-index-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let note_path = Filename.concat vault "note.md" in
+    write_file note_path (note "# Heading\nBody\n");
+    let embedding_config = config_with_dimensions 4 in
+    let conn =
+      open_fresh ~path:db_path ~embedding_config |> ladybug_ok "open fresh"
+    in
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
+    let calls = ref 0 in
+    let provider : Indexer.embedding_provider =
+      {
+        model_id = "stub-model";
+        dimensions = 4;
+        config_hash = embedding_config.hash;
+        embed =
+          (fun payloads ->
+            incr calls;
+            Eta.Effect.pure
+              (List.map (fun _ -> [ 1.0; 0.0; 0.0; 0.0 ]) payloads));
+      }
+    in
+    let first =
+      run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ())
+    in
+    Alcotest.(check int) "initial embedded" 1 first.sections_embedded;
+    Db.Connection.exec conn
+      "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')"
+    |> eta_ok "drop Section vector index";
+    let second =
+      run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ())
+    in
+    Alcotest.(check int) "rerun skipped" 1 second.sections_skipped;
+    Alcotest.(check int) "provider not recalled" 1 !calls;
+    (match
+       Search.vector conn ~embedding_config ~query_vec:[| 1.0; 0.0; 0.0; 0.0 |]
+         ~top_k:1
+     with
+    | Ok (_ :: _) -> ()
+    | Ok [] -> Alcotest.fail "vector search returned no results"
+    | Error error ->
+        Alcotest.failf "vector search failed after embed_pending: %a"
+          Search.pp_error error);
+    close_conn conn
+
+let test_health_embedding_coverage_excludes_empty_synthetic_sections () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-health-embedding-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let note_path = Filename.concat vault "frontmatter-only.md" in
+    write_file note_path (note_with_frontmatter "title: Metadata\n" "");
+    let embedding_config = config_with_dimensions 4 in
+    let conn =
+      open_fresh ~path:db_path ~embedding_config |> ladybug_ok "open fresh"
+    in
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
+    let provider : Indexer.embedding_provider =
+      {
+        model_id = "stub-model";
+        dimensions = 4;
+        config_hash = embedding_config.hash;
+        embed =
+          (fun payloads ->
+            Eta.Effect.pure
+              (List.map (fun _ -> [ 1.0; 0.0; 0.0; 0.0 ]) payloads));
+      }
+    in
+    let summary =
+      run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ())
+    in
+    Alcotest.(check int) "sections scanned" 0 summary.sections_scanned;
+    let total, current =
+      Health.section_embedding_coverage conn embedding_config
+      |> eta_ok "section embedding coverage"
+    in
+    Alcotest.(check (pair int int)) "embedding coverage" (0, 0)
+      (total, current);
+    close_conn conn
+
 let test_search_rrf () =
   let fused =
     Search.rrf
@@ -1050,6 +1143,11 @@ let test_cypher_helpers () =
        "// RETURN bogus\nMATCH (n:Note) RETURN n.id AS id /* RETURN bogus */"
     |> Result.fold ~ok:Fun.id ~error:(fun error ->
            Alcotest.failf "commented return parse failed: %a" Cypher.pp_error error));
+  Alcotest.(check (list string)) "cypher return ignores union in comments"
+    [ "id" ]
+    (Cypher.return_columns "// UNION\nMATCH (n:Note) RETURN n.id AS id"
+    |> Result.fold ~ok:Fun.id ~error:(fun error ->
+           Alcotest.failf "commented union parse failed: %a" Cypher.pp_error error));
   Alcotest.(check (list string)) "cypher return ignores nested subquery return"
     [ "id" ]
     (Cypher.return_columns
@@ -1154,6 +1252,14 @@ let test_graph_query_helpers () =
       (List.exists (fun (id, distance) -> String.equal id "a" && distance = 0) neighborhood);
     Alcotest.(check bool) "neighbor b" true
       (List.exists (fun (id, distance) -> String.equal id "b" && distance = 1) neighborhood);
+    let missing_neighborhood =
+      Graph_query.neighborhood conn ~note_id:"does-not-exist" ~depth:1
+      |> Result.fold ~ok:Fun.id ~error:(fun error ->
+             Alcotest.failf "missing neighborhood failed: %a"
+               Graph_query.pp_error error)
+    in
+    Alcotest.(check (list (pair string int))) "missing neighborhood" []
+      missing_neighborhood;
     embed_search_fixture conn ~vault_root:vault;
     let bm25 =
       Search.bm25 conn ~query:"Apple" ~top_k:1
@@ -1359,6 +1465,13 @@ let () =
             test_index_file_rejects_parent_escape;
 	          Alcotest.test_case "index vault freshness and parse error" `Slow
 	            test_index_vault_freshness_and_parse_error;
+	          Alcotest.test_case
+	            "embed pending recreates missing vector index when skipped" `Slow
+	            test_embed_pending_recreates_missing_vector_index_when_all_sections_skipped;
+	          Alcotest.test_case
+	            "health embedding coverage excludes empty synthetic sections"
+	            `Slow
+	            test_health_embedding_coverage_excludes_empty_synthetic_sections;
 	          Alcotest.test_case "graph and search query helpers" `Slow
 	            test_graph_query_helpers;
 	        ] );

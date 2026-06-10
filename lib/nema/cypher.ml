@@ -215,7 +215,11 @@ let strip_comments text =
           loop (index + 1) (Some text.[index])
       | None
         when index + 1 < len && text.[index] = '/' && text.[index + 1] = '/' ->
-          ()
+          (match String.index_from_opt text (index + 2) '\n' with
+          | None -> ()
+          | Some next ->
+              Buffer.add_char buf '\n';
+              loop (next + 1) None)
       | None
         when index + 1 < len && text.[index] = '/' && text.[index + 1] = '*' -> (
           match find_substring text (index + 2) "*/" with
@@ -252,6 +256,7 @@ let strip_alias item =
         else Error (Unsupported_return ("return expression must use AS alias: " ^ item))
 
 let return_columns cypher =
+  let cypher = strip_comments cypher in
   if top_level_keyword cypher "UNION" <> None then
     Error (Unsupported_return "UNION queries are not supported")
   else match top_level_keyword cypher "RETURN" with

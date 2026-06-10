@@ -48,7 +48,8 @@ let int_query_result conn cypher =
 let section_embedding_coverage conn (config : Embedding_config.t) =
   Db.Connection.query conn
     (Db.Query.raw
-       ~cypher:"MATCH (s:Section) RETURN s.embedding_config_hash"
+       ~cypher:
+         "MATCH (s:Section) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.embedding_config_hash"
        ~decode:Db.Decode.(value "s.embedding_config_hash")
        ())
   |> Result.map (fun hashes ->

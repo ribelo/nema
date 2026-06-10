@@ -65,6 +65,17 @@ let run_index_effect effect =
       Alcotest.failf "index effect failed: %a"
         (Eta.Cause.pp Indexer.pp_error) error
 
+let expect_index_error expected effect =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+  match Eta.Runtime.run rt effect with
+  | Eta.Exit.Ok _ -> Alcotest.fail "expected index effect error"
+  | Eta.Exit.Error error ->
+      let message = Format.asprintf "%a" (Eta.Cause.pp Indexer.pp_error) error in
+      Alcotest.(check bool) "error message" true
+        (string_contains_substring expected message)
+
 let string_query conn cypher =
   Db.Connection.query conn
     (Db.Query.raw ~cypher ~decode:Db.Decode.(string "value") ())
@@ -157,6 +168,35 @@ let test_embed_pending_stub_provider () =
           Search.pp_error error);
     close_conn conn
 
+let test_embed_pending_rejects_non_positive_batch_size () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-embed-batch-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let note_path = Filename.concat vault "note.md" in
+    write_file note_path "---\nkind: note\n---\n# Heading\nBody\n";
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
+    let provider : Indexer.embedding_provider =
+      {
+        model_id = "stub-model";
+        dimensions = 4;
+        config_hash = (config_with_dimensions 4).hash;
+        embed = (fun _ -> Alcotest.fail "provider must not be called");
+      }
+    in
+    expect_index_error "batch_size must be positive"
+      (Indexer.embed_pending conn ~vault_root:vault provider ~batch_size:0 ());
+    close_conn conn
+
 let () =
   Alcotest.run "nema-embed"
     [
@@ -164,5 +204,7 @@ let () =
         [
           Alcotest.test_case "embed pending stub provider" `Slow
             test_embed_pending_stub_provider;
+          Alcotest.test_case "embed pending rejects non-positive batch size"
+            `Slow test_embed_pending_rejects_non_positive_batch_size;
         ] );
     ]

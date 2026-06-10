@@ -63,7 +63,21 @@ let unquote text =
   let len = String.length text in
   if len >= 2 then
     match (text.[0], text.[len - 1]) with
-    | '\'', '\'' -> String.sub text 1 (len - 2)
+    | '\'', '\'' ->
+        let buffer = Buffer.create (len - 2) in
+        let rec loop index =
+          if index >= len - 1 then Buffer.contents buffer
+          else if
+            text.[index] = '\'' && index + 1 < len - 1
+            && text.[index + 1] = '\''
+          then (
+            Buffer.add_char buffer '\'';
+            loop (index + 2))
+          else (
+            Buffer.add_char buffer text.[index];
+            loop (index + 1))
+        in
+        loop 1
     | '"', '"' ->
         let buffer = Buffer.create (len - 2) in
         let rec loop index =
@@ -181,8 +195,30 @@ let find_top_level_colon text =
   in
   loop 0 None 0
 
-let rec parse_scalar ~start_offset raw text =
+let strip_inline_comment text =
   let text = trim text in
+  let len = String.length text in
+  let starts_comment index =
+    Char.equal text.[index] '#'
+    && (index = 0 || match text.[index - 1] with ' ' | '\t' -> true | _ -> false)
+  in
+  let rec loop quote index =
+    if index >= len then text
+    else
+      match quote with
+      | Some q when Char.equal text.[index] q -> loop None (index + 1)
+      | Some _ when text.[index] = '\\' && index + 1 < len ->
+          loop quote (index + 2)
+      | Some _ -> loop quote (index + 1)
+      | None when text.[index] = '\'' || text.[index] = '"' ->
+          loop (Some text.[index]) (index + 1)
+      | None when starts_comment index -> String.sub text 0 index |> trim
+      | None -> loop None (index + 1)
+  in
+  loop None 0
+
+let rec parse_scalar ~start_offset raw text =
+  let text = strip_inline_comment text in
   match reject_yaml_feature ~start_offset raw text with
   | Error _ as error -> error
   | Ok () -> (
@@ -240,7 +276,7 @@ and parse_flow_object ~start_offset raw text =
   loop [] fields
 
 and parse_value ~start_offset raw text =
-  let text = trim text in
+  let text = strip_inline_comment text in
   if String.length text >= 2 && text.[0] = '{'
      && text.[String.length text - 1] = '}'
   then parse_flow_object ~start_offset raw text
@@ -309,7 +345,7 @@ let rec parse_object ~start_offset raw indent rows =
           let key = unquote key_text in
           let value_text =
             String.sub row.content (index + 1) (String.length row.content - index - 1)
-            |> trim
+            |> strip_inline_comment
           in
           if key = "" then error_row ~start_offset row "frontmatter key must not be empty"
           else
@@ -349,7 +385,8 @@ and parse_list ~start_offset raw indent rows =
       error_row ~start_offset row "frontmatter indentation is malformed"
   | row :: rest when String.starts_with ~prefix:"-" row.content ->
       let item_text =
-        String.sub row.content 1 (String.length row.content - 1) |> trim
+        String.sub row.content 1 (String.length row.content - 1)
+        |> strip_inline_comment
       in
       let item_result =
         match reject_yaml_feature_row ~start_offset row item_text with
@@ -375,16 +412,33 @@ and parse_list ~start_offset raw indent rows =
                   let key = unquote key_text in
                   let value_text =
                     String.sub item_text (index + 1) (String.length item_text - index - 1)
-                    |> trim
+                    |> strip_inline_comment
                   in
                   Result.bind (reject_yaml_feature_row ~start_offset row key_text) (fun () ->
-                  Result.bind (parse_value ~start_offset raw value_text) (fun value ->
-                         match rest with
-                         | next :: _ when next.indent > indent ->
-                             parse_object ~start_offset raw next.indent rest
-                             |> Result.map (fun (fields, rest) ->
-                                    (Ast.Yaml_object ((key, value) :: fields), rest))
-                         | _ -> Ok (Ast.Yaml_object [ (key, value) ], rest)))
+                  let parse_empty_value rest =
+                    match rest with
+                    | next :: _ when next.indent > indent ->
+                        if String.starts_with ~prefix:"-" next.content then
+                          parse_list ~start_offset raw next.indent rest
+                        else
+                          parse_object ~start_offset raw next.indent rest
+                          |> Result.map (fun (fields, rest) ->
+                                 (Ast.Yaml_object fields, rest))
+                    | _ -> Ok (Ast.Yaml_null, rest)
+                  in
+                  let value_result =
+                    if value_text = "" then parse_empty_value rest
+                    else
+                      parse_value ~start_offset raw value_text
+                      |> Result.map (fun value -> (value, rest))
+                  in
+                  Result.bind value_result (fun (value, rest) ->
+                    match rest with
+                    | next :: _ when next.indent > indent ->
+                        parse_object ~start_offset raw next.indent rest
+                        |> Result.map (fun (fields, rest) ->
+                               (Ast.Yaml_object ((key, value) :: fields), rest))
+                    | _ -> Ok (Ast.Yaml_object [ (key, value) ], rest)))
               | _ ->
                   parse_value ~start_offset raw item_text
                   |> Result.map (fun value -> (value, rest))

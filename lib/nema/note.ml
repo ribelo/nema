@@ -219,6 +219,7 @@ let rec yaml_at indent = function
       let pad = String.make indent ' ' in
       String.concat "\n"
         (List.map (fun (k, v) ->
+             let k = yaml_key k in
              match v with
              | Null | Bool _ | Number _ | Bare _ | String _ ->
                  pad ^ k ^ ": " ^ yaml_at 0 v
@@ -226,13 +227,19 @@ let rec yaml_at indent = function
                  pad ^ k ^ ":\n" ^ yaml_at (indent + 2) v)
            fields)
 
-let yaml_field (key, value) =
+and yaml_key key =
   (* A key that is not safe as a bare YAML scalar (e.g. it contains ':') must be
      quoted so the round trip through the frontmatter parser preserves it. *)
-  let key = if safe_bare_yaml key then key else yaml_string key in
+  if safe_bare_yaml key then key else yaml_string key
+
+let yaml_field (key, value) =
+  let key = yaml_key key in
   let rendered = yaml_at 2 value in
   if String.contains rendered '\n' then key ^ ":\n" ^ rendered
-  else key ^ ": " ^ yaml_at 0 value
+  else
+    match value with
+    | Object (_ :: _) -> key ^ ":\n" ^ rendered
+    | _ -> key ^ ": " ^ yaml_at 0 value
 
 let render_frontmatter fields =
   "---\n" ^ String.concat "\n" (List.map yaml_field fields) ^ "\n---\n"
@@ -267,6 +274,8 @@ let bare_safe_existing fields =
       (key, frontmatter_value_of_yaml value |> bare_safe_value))
     fields
 
+let cli_string_value text = if safe_bare_yaml text then Bare text else String text
+
 let parse_frontmatter_flag text =
   match String.index_opt text '=' with
   | None -> Error (Invalid_value "frontmatter must have KEY=VALUE shape")
@@ -287,13 +296,15 @@ let parse_frontmatter_flag text =
             List
               (value |> String.split_on_char ',' |> List.map String.trim
              |> List.filter (fun item -> item <> "")
-             |> List.map (fun item -> Bare item))
+             |> List.map cli_string_value)
           else
             match String.lowercase_ascii value with
             | "true" -> Bool true
             | "false" -> Bool false
             | "null" | "~" | "" -> Null
-            | _ -> if Frontmatter.is_number value then Number value else Bare value
+            | _ ->
+                if Frontmatter.is_number value then Number value
+                else cli_string_value value
         in
         Ok (key, value)
 
@@ -724,46 +735,66 @@ let chop_md_suffix name =
   | Some ext -> Filename.chop_suffix name ext
   | None -> name
 
-let resolve_existing_path ref =
-  let path = if Filename.is_relative ref then Filename.concat (Sys.getcwd ()) ref else ref in
-  if Sys.file_exists path && not (Sys.is_directory path) then Some path else None
+let path_candidates path =
+  if has_md_suffix path then [ path ]
+  else path :: List.map (fun ext -> path ^ ext) markdown_extensions
+
+let resolve_existing_path ~vault ref =
+  let path =
+    if Filename.is_relative ref then Filename.concat vault.Vault.root ref else ref
+  in
+  path_candidates path
+  |> List.find_opt (fun path -> Sys.file_exists path && not (Sys.is_directory path))
+  |> function
+  | None -> Ok None
+  | Some path ->
+      (* A ref that names an existing path must still resolve inside the vault;
+         reading or writing outside it is a boundary violation (inv-f6fx). *)
+      if Result.is_ok (Vault.resolve_within vault path) then Ok (Some path)
+      else Error (Note_ref_outside_vault ref)
 
 let collect_markdown_files root =
   let rec loop acc dir =
-    Sys.readdir dir
-    |> Array.fold_left
-         (fun acc name ->
-           let path = Filename.concat dir name in
-           if name = ".nema" then acc
-           else if Sys.is_directory path then loop acc path
-           else if has_md_suffix path then path :: acc
-           else acc)
-         acc
+    match Sys.readdir dir with
+    | exception Sys_error message -> Error (Io_error message)
+    | names ->
+        Array.fold_left
+          (fun result name ->
+            Result.bind result (fun acc ->
+                let path = Filename.concat dir name in
+                if name = ".nema" then Ok acc
+                else
+                  match Unix.lstat path with
+                  | exception Unix.Unix_error (_, _, message) ->
+                      Error (Io_error message)
+                  | { Unix.st_kind = Unix.S_DIR; _ } -> loop acc path
+                  | { st_kind = S_REG; _ } when has_md_suffix path ->
+                      Ok (path :: acc)
+                  | _ -> Ok acc))
+          (Ok acc) names
   in
   loop [] root
 
 let resolve_ref ~vault ~ref =
-  match resolve_existing_path ref with
-  | Some path ->
-      (* A ref that names an existing path must still resolve inside the vault;
-         reading or writing outside it is a boundary violation (inv-f6fx). *)
-      if Result.is_ok (Vault.resolve_within vault path) then Ok path
-      else Error (Note_ref_outside_vault ref)
-  | None ->
+  match resolve_existing_path ~vault ref with
+  | Error _ as error -> error
+  | Ok (Some path) -> Ok path
+  | Ok None ->
       let stem = if has_md_suffix ref then chop_md_suffix ref else ref in
+      Result.bind (collect_markdown_files vault.Vault.root) (fun files ->
       let matches =
-        collect_markdown_files vault.Vault.root
+        files
         |> List.filter (fun path ->
-               let name = Filename.basename path in
-               let candidate =
-                 if has_md_suffix name then chop_md_suffix name else name
-               in
-               candidate = stem)
+             let name = Filename.basename path in
+             let candidate =
+               if has_md_suffix name then chop_md_suffix name else name
+             in
+             candidate = stem)
       in
       match matches with
       | [ path ] -> Ok path
       | [] -> Error (Note_ref_not_found ref)
-      | _ -> Error (Ambiguous_note_ref ref)
+      | _ -> Error (Ambiguous_note_ref ref))
 
 let split_frontmatter source =
   let strip_cr line =

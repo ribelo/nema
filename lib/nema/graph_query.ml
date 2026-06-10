@@ -146,32 +146,52 @@ let neighbors conn note_id =
         |> List.sort_uniq String.compare)
   | Error _ as error, _ | _, (Error _ as error) -> error
 
+let note_exists conn note_id =
+  Db.Connection.query conn
+    (Db.Query.raw
+       ~cypher:
+         "MATCH (n:Note {id: $note_id}) WHERE n.state = 'indexed' RETURN n.id AS id"
+       ~params:[ Db.Param.string "note_id" note_id ]
+       ~decode:Db.Decode.(string "id")
+       ())
+  |> db "read graph neighborhood seed note"
+  |> Result.map (function [] -> false | _ -> true)
+
 let neighborhood conn ~note_id ~depth =
   if depth < 0 then Error (Invalid_value "graph neighborhood depth must be non-negative")
   else
-    let seen = Hashtbl.create 32 in
-    let rec loop distance frontier acc =
-      if distance > depth then Ok acc
-      else
-        let fresh =
-          frontier
-          |> List.filter (fun id ->
-                 if Hashtbl.mem seen id then false
-                 else (
-                   Hashtbl.add seen id ();
-                   true))
-        in
-        let acc = List.rev_append (List.rev_map (fun id -> (id, distance)) fresh) acc in
-        if distance = depth then Ok acc
-        else
-          List.fold_left
-            (fun result id ->
-              match result with
+    match note_exists conn note_id with
+    | Error _ as error -> error
+    | Ok false -> Ok []
+    | Ok true ->
+        let seen = Hashtbl.create 32 in
+        let rec loop distance frontier acc =
+          if distance > depth then Ok acc
+          else
+            let fresh =
+              frontier
+              |> List.filter (fun id ->
+                     if Hashtbl.mem seen id then false
+                     else (
+                       Hashtbl.add seen id ();
+                       true))
+            in
+            let acc =
+              List.rev_append (List.rev_map (fun id -> (id, distance)) fresh) acc
+            in
+            if distance = depth then Ok acc
+            else
+              List.fold_left
+                (fun result id ->
+                  match result with
+                  | Error _ as error -> error
+                  | Ok next ->
+                      neighbors conn id
+                      |> Result.map (fun ids -> List.rev_append ids next))
+                (Ok []) fresh
+              |> (function
               | Error _ as error -> error
-              | Ok next -> neighbors conn id |> Result.map (fun ids -> List.rev_append ids next))
-            (Ok []) fresh
-          |> (function
-          | Error _ as error -> error
-          | Ok next -> loop (distance + 1) next acc)
-    in
-    loop 0 [ note_id ] [] |> Result.map (fun rows -> unique_sorted (List.rev rows))
+              | Ok next -> loop (distance + 1) next acc)
+        in
+        loop 0 [ note_id ] []
+        |> Result.map (fun rows -> unique_sorted (List.rev rows))

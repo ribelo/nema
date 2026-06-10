@@ -1158,6 +1158,9 @@ let result_sync f =
 let embed_pending conn ~vault_root provider ?(batch_size = 16) () =
   let concurrency = default_embedding_concurrency in
   let open Eta.Effect in
+  if batch_size <= 0 then
+    from_result (Error (Embedding_error "batch_size must be positive"))
+  else
   result_sync (fun () -> acquire_vault_lock_sync ~vault_root)
   |> bind (fun lock_fd ->
   from_result (sections conn)
@@ -1227,13 +1230,12 @@ let embed_pending conn ~vault_root provider ?(batch_size = 16) () =
                |> bind (fun window_summary ->
                       run (merge_embedding_summary summary window_summary) rest)
          in
-         match (cached_count, pending) with
-         | 0, [] -> pure initial
-         | _, [] ->
+         match pending with
+         | [] ->
              result_sync (fun () -> drop_vector_index conn)
              |> bind (fun () -> pure initial)
              |> finally (result_sync (fun () -> create_vector_index conn))
-         | _, _ ->
+         | _ ->
              result_sync (fun () -> drop_vector_index conn)
              |> bind (fun () ->
                     run initial (Indexer_embedding_queue.batches batch_size pending))

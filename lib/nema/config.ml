@@ -555,6 +555,9 @@ let apply_partial partial =
             Option.value partial.embedding_dimensions
               ~default:default.embedding_dimensions
           in
+          let embedding_model =
+            Option.value partial.embedding_model ~default:default.embedding_model
+          in
           if max_file_size_bytes < 0 then
             Error
               (Invalid_value
@@ -566,6 +569,10 @@ let apply_partial partial =
             Error
               (Invalid_value
                  { key = "embedding.dimensions"; message = "must be positive" })
+          else if String.equal embedding_model "" then
+            Error
+              (Invalid_value
+                 { key = "embedding.model"; message = "must not be empty" })
           else if
             (match partial.vault_root with
             | Some root -> Filename.is_relative root && has_parent_segment root
@@ -589,8 +596,7 @@ let apply_partial partial =
                 embedding_provider =
                   Option.value partial.embedding_provider
                     ~default:default.embedding_provider;
-                embedding_model =
-                  Option.value partial.embedding_model ~default:default.embedding_model;
+                embedding_model;
                 embedding_dimensions;
                 search_backlinks_cap =
                   Option.value partial.search_backlinks_cap

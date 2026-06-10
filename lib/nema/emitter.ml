@@ -10,6 +10,11 @@ and escape_scalar specials text =
     text;
   Buffer.contents buffer
 
+and emit_link_destination destination =
+  if String.exists (function ' ' | '\t' -> true | _ -> false) destination then
+    "<" ^ destination ^ ">"
+  else destination
+
 and emit_inline (inline : Ast.inline) =
   match inline.Ast.value with
   | Text text ->
@@ -56,14 +61,14 @@ and emit_inline (inline : Ast.inline) =
         | None -> ""
         | Some title -> " \"" ^ escape_scalar [ '"' ] title ^ "\""
       in
-      "[" ^ emit_inlines label ^ "](" ^ destination ^ title ^ ")"
+      "[" ^ emit_inlines label ^ "](" ^ emit_link_destination destination ^ title ^ ")"
   | Image { alt; destination; title } ->
       let title =
         match title with
         | None -> ""
         | Some title -> " \"" ^ escape_scalar [ '"' ] title ^ "\""
       in
-      "![" ^ emit_inlines alt ^ "](" ^ destination ^ title ^ ")"
+      "![" ^ emit_inlines alt ^ "](" ^ emit_link_destination destination ^ title ^ ")"
   | Autolink link -> "<" ^ escape_scalar [ '>' ] link ^ ">"
   | Html_inline html -> html
   | Soft_break -> "\n"
@@ -223,7 +228,11 @@ let emit document =
              | None -> ""
              | Some title -> " \"" ^ escape_scalar [ '"' ] title ^ "\""
            in
-           "[" ^ definition.label ^ "]: " ^ definition.destination ^ title ^ "\n")
+           "["
+           ^ definition.label
+           ^ "]: "
+           ^ emit_link_destination definition.destination
+           ^ title ^ "\n")
     |> String.concat ""
   in
   frontmatter

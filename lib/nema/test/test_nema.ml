@@ -497,6 +497,25 @@ let test_frontmatter_list_objects_and_escapes () =
       ()
   | _ -> Alcotest.fail "expected YAML list object and unescaped string"
 
+let test_frontmatter_list_object_empty_key_nested_value () =
+  let document = parse_ok "---\nitems:\n  - key:\n      sub: value\n---\nbody\n" in
+  match document.frontmatter with
+  | Some
+      {
+        Ast.fields =
+          [
+            ( "items",
+              Yaml_list
+                [
+                  Yaml_object
+                    [ ("key", Yaml_object [ ("sub", Yaml_string "value") ]) ];
+                ] );
+          ];
+        _;
+      } ->
+      ()
+  | _ -> Alcotest.fail "expected nested object as empty list-object key value"
+
 let test_frontmatter_list_colon_scalars_and_plain_punctuation () =
   let document =
     parse_ok "---\nlinks:\n  - https://example.com/a\nplain: R&D wow! A*\n---\nbody\n"
@@ -513,6 +532,31 @@ let test_frontmatter_list_colon_scalars_and_plain_punctuation () =
       } ->
       ()
   | _ -> Alcotest.fail "expected colon URL and ordinary punctuation as scalars"
+
+let test_frontmatter_plain_scalar_strips_inline_comment () =
+  let document =
+    parse_ok
+      "---\ntitle: Hello # comment\nlanguage: C#\nquoted: \"Hello # not comment\"\n---\nbody\n"
+  in
+  match document.frontmatter with
+  | Some
+      {
+        Ast.fields =
+          [
+            ("title", Yaml_string "Hello");
+            ("language", Yaml_string "C#");
+            ("quoted", Yaml_string "Hello # not comment");
+          ];
+        _;
+      } ->
+      ()
+  | _ -> Alcotest.fail "expected plain scalar inline comment to be stripped"
+
+let test_frontmatter_single_quoted_string_unescapes_quote () =
+  let document = parse_ok "---\ntitle: 'It''s fine'\n---\nbody\n" in
+  match document.frontmatter with
+  | Some { Ast.fields = [ ("title", Yaml_string "It's fine") ]; _ } -> ()
+  | _ -> Alcotest.fail "expected doubled quote in single-quoted string to unescape"
 
 let test_frontmatter_yaml_feature_error_uses_row_position () =
   match Parser.parse "---\nok: 1\nbad: &anchor value\n---\nbody\n" with
@@ -674,6 +718,36 @@ let test_emitter_markdown_link_destination_escapes_paren () =
       Alcotest.failf "roundtrip changed destination to %S" destination
   | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
   | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_markdown_link_angle_destination_with_title_roundtrip () =
+  let document = parse_ok "[x](<a b> \"t\")\n" in
+  let emitted = Emitter.emit document in
+  let reparsed = parse_ok emitted in
+  match reparsed.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           {
+             value =
+               Markdown_link
+                 {
+                   destination = "a b";
+                   title = Some "t";
+                   _;
+                 };
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | [ { Ast.value = Paragraph [ { value = Markdown_link { destination; title; _ }; _ } ]; _ } ] ->
+      Alcotest.failf "roundtrip changed link to destination=%S title=%a"
+        destination (Fmt.option Fmt.string) title
+  | _ -> Alcotest.fail "unexpected reparsed shape"
 
 let rec inline_texts inlines =
   List.map
@@ -1794,6 +1868,21 @@ let test_config_rejects_zero_embedding_dimensions () =
         (string_contains_substring "positive" message
         || string_contains_substring "non-negative" message)
 
+let test_config_rejects_empty_embedding_model () =
+  let root = temp_dir "config-empty-emb-model" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml")
+    (String.concat "\n"
+       [ "[embedding]"; "model = \"\""; "dimensions = 128"; "" ]);
+  match Config.load ~vault_root:vault with
+  | Ok _ -> Alcotest.fail "expected empty embedding.model to be rejected"
+  | Error (Config.Invalid_value { key; message }) ->
+      Alcotest.(check string) "key" "embedding.model" key;
+      Alcotest.(check string) "message" "must not be empty" message
+  | Error error ->
+      Alcotest.failf "unexpected error: %s" (Config.show_error error)
+
 let test_config_context_isolation () =
   let root = temp_dir "config" in
   let global_config = Filename.concat root "xdg/nema/config.toml" in
@@ -2452,7 +2541,14 @@ let test_note_create_frontmatter_flags () =
   let vault = note_vault "note-fm-flags" in
   let now = local_time 2026 5 27 12 34 0 in
   let fields =
-    [ "type=task"; "status=open"; "priority=1"; "tags=a,b,c"; "parent=[[202401150001]]" ]
+    [
+      "type=task";
+      "status=open";
+      "priority=1";
+      "tags=a,b,c";
+      "parent=[[202401150001]]";
+      "description=hello: world";
+    ]
     |> List.map (fun flag ->
            match Note.parse_frontmatter_flag flag with
            | Ok field -> field
@@ -2474,7 +2570,18 @@ let test_note_create_frontmatter_flags () =
       Alcotest.(check bool) "list" true
         (string_contains_substring "tags: [a, b, c]" contents);
       Alcotest.(check bool) "wikilink string" true
-        (string_contains_substring "parent: \"[[202401150001]]\"" contents)
+        (string_contains_substring "parent: \"[[202401150001]]\"" contents);
+      Alcotest.(check bool) "unsafe scalar quoted" true
+        (string_contains_substring "description: \"hello: world\"" contents);
+      (match Note.show ~vault ~ref:path with
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok record -> (
+          match List.assoc_opt "description" record.Note.frontmatter with
+          | Some (Note.String "hello: world") -> ()
+          | Some other ->
+              Alcotest.failf "description became %s"
+                (Note.to_json other |> Output.Json.to_string)
+          | None -> Alcotest.fail "description missing"))
 
 let test_note_create_json_body () =
   let vault = note_vault "note-json-new" in
@@ -2643,6 +2750,30 @@ let test_note_render_escapes_key_colon () =
           | None ->
               let keys = List.map fst record.Note.frontmatter |> String.concat ", " in
               Alcotest.failf "key 'a:b' not found; frontmatter keys: [%s]" keys)
+
+let test_note_render_escapes_nested_key_colon () =
+  let vault = note_vault "note-nested-key-colon" in
+  let path = Filename.concat vault.Vault.root "nested.md" in
+  write_file path "---\nkind: note\n---\nBody\n";
+  match
+    Note.update ~vault ~ref:"nested"
+      ~frontmatter:[ ("meta", Note.Object [ ("a:b", Note.String "x") ]) ]
+      ~body:None
+  with
+  | Error error -> Alcotest.fail (Note.show_error error)
+  | Ok _ -> (
+      Alcotest.(check string) "written YAML"
+        "---\nkind: note\nmeta:\n  \"a:b\": \"x\"\n---\nBody\n"
+        (read_file path);
+      match Note.show ~vault ~ref:"nested" with
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok record -> (
+          match List.assoc_opt "meta" record.Note.frontmatter with
+          | Some (Note.Object [ ("a:b", Note.String "x") ]) -> ()
+          | Some other ->
+              Alcotest.failf "meta became %s"
+                (Note.to_json other |> Output.Json.to_string)
+          | None -> Alcotest.fail "meta missing"))
 
 let test_note_body_only_update_does_not_add_frontmatter () =
   (* A body-only update on a note without frontmatter must not inject an empty
@@ -3291,6 +3422,24 @@ let test_note_resolve_ref_markdown_extension () =
       Alcotest.(check string) "path" (Filename.concat dir "note.markdown") path
   | Error error -> Alcotest.fail (Note.show_error error)
 
+let test_note_resolve_ref_vault_relative_path () =
+  let vault = note_vault "note-vault-relative-ref" in
+  let dir = Filename.concat vault.Vault.root "notes" in
+  mkdir_p dir;
+  let path = Filename.concat dir "foo.md" in
+  write_file path "Body\n";
+  match Note.resolve_ref ~vault ~ref:"notes/foo" with
+  | Ok resolved -> Alcotest.(check string) "path" path resolved
+  | Error error -> Alcotest.fail (Note.show_error error)
+
+let test_note_resolve_ref_skips_symlinked_directories () =
+  let vault = note_vault "note-symlink-loop-ref" in
+  Unix.symlink vault.Vault.root (Filename.concat vault.root "loop");
+  match Note.resolve_ref ~vault ~ref:"missing" with
+  | Error (Note.Note_ref_not_found "missing") -> ()
+  | Error error -> Alcotest.failf "unexpected error: %s" (Note.show_error error)
+  | Ok path -> Alcotest.failf "unexpected path: %s" path
+
 let test_reference_definition_escaped_quote_in_title () =
   (* Reference definitions with escaped quotes inside parenthesised titles must
      parse the title boundaries correctly and unescape the content. *)
@@ -3727,8 +3876,14 @@ let () =
             test_frontmatter_nested_object;
           Alcotest.test_case "frontmatter list objects and escapes" `Quick
             test_frontmatter_list_objects_and_escapes;
+          Alcotest.test_case "frontmatter list object empty key nested value"
+            `Quick test_frontmatter_list_object_empty_key_nested_value;
           Alcotest.test_case "frontmatter colon scalars and punctuation" `Quick
             test_frontmatter_list_colon_scalars_and_plain_punctuation;
+          Alcotest.test_case "frontmatter plain scalar inline comment" `Quick
+            test_frontmatter_plain_scalar_strips_inline_comment;
+          Alcotest.test_case "frontmatter single quoted string unescapes quote"
+            `Quick test_frontmatter_single_quoted_string_unescapes_quote;
           Alcotest.test_case "frontmatter feature error row position" `Quick
             test_frontmatter_yaml_feature_error_uses_row_position;
           Alcotest.test_case "frontmatter flow object empty key" `Quick
@@ -3846,6 +4001,9 @@ let () =
             test_emitter_math_span_escapes_dollar;
           Alcotest.test_case "emitter markdown link destination escapes paren" `Quick
             test_emitter_markdown_link_destination_escapes_paren;
+          Alcotest.test_case
+            "markdown link angle destination with title roundtrip" `Quick
+            test_markdown_link_angle_destination_with_title_roundtrip;
           Alcotest.test_case "emitter image alt escapes bracket" `Quick
             test_emitter_image_alt_escapes_bracket;
           Alcotest.test_case "emitter autolink escapes gt" `Quick
@@ -3955,6 +4113,8 @@ let () =
             test_config_rejects_negative_embedding_dimensions;
           Alcotest.test_case "rejects zero embedding dimensions" `Quick
             test_config_rejects_zero_embedding_dimensions;
+          Alcotest.test_case "rejects empty embedding model" `Quick
+            test_config_rejects_empty_embedding_model;
           Alcotest.test_case "discovery and repo-root config" `Quick
             test_vault_discovery_and_repo_root_config;
           Alcotest.test_case "walker skips dotfiles" `Quick
@@ -4004,6 +4164,8 @@ let () =
             test_note_update_preserves_quoted_string_types;
           Alcotest.test_case "render escapes key colon" `Quick
             test_note_render_escapes_key_colon;
+          Alcotest.test_case "render escapes nested key colon" `Quick
+            test_note_render_escapes_nested_key_colon;
           Alcotest.test_case "body only update does not add frontmatter" `Quick
             test_note_body_only_update_does_not_add_frontmatter;
           Alcotest.test_case "update refuses path outside vault" `Quick
@@ -4016,5 +4178,9 @@ let () =
             test_note_show_rejects_indented_frontmatter;
           Alcotest.test_case "resolve ref markdown extension" `Quick
             test_note_resolve_ref_markdown_extension;
+          Alcotest.test_case "resolve ref vault-relative path" `Quick
+            test_note_resolve_ref_vault_relative_path;
+          Alcotest.test_case "resolve ref skips symlinked directories" `Quick
+            test_note_resolve_ref_skips_symlinked_directories;
         ] );
     ]
