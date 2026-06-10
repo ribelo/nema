@@ -502,7 +502,10 @@ inv-n7tu — Note CLI verbs that operate on an existing note (`note show`,
 (1) an existing filesystem path (absolute or relative to cwd); (2) a
 filename stem matched against `.md` files under the active vault root.
 Stem resolution is unambiguous by `inv-n1go`. A `<ref>` that resolves to
-zero or more than one file is a usage error.
+zero or more than one file is a usage error. In all cases the resolved
+file must lie within the vault root after canonicalisation (realpath, so
+`..` and symlinks cannot escape); a ref resolving outside the vault is
+refused and never read or written.
 inv-n2hp — Every new note carries frontmatter `id` (the timestamp), `kind`,
 `created` (ISO 8601), and `aliases: [<original title>]`. User-supplied
 frontmatter may not include `kind`; it is set only from the explicit kind

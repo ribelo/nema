@@ -42,6 +42,7 @@ type error =
   | Vault_marker_missing of string
   | Note_ref_not_found of string
   | Ambiguous_note_ref of string
+  | Note_ref_outside_vault of string
   | Editor_failed of int
 
 let pp_error ppf = function
@@ -52,6 +53,9 @@ let pp_error ppf = function
       Format.fprintf ppf "vault marker not found: %s" path
   | Note_ref_not_found ref -> Format.fprintf ppf "note ref not found: %s" ref
   | Ambiguous_note_ref ref -> Format.fprintf ppf "note ref is ambiguous: %s" ref
+  | Note_ref_outside_vault ref ->
+      Format.fprintf ppf
+        "note ref resolves outside the vault and was refused: %s" ref
   | Editor_failed status ->
       Format.fprintf ppf "editor exited with status %d" status
 
@@ -736,7 +740,11 @@ let collect_markdown_files root =
 
 let resolve_ref ~vault ~ref =
   match resolve_existing_path ref with
-  | Some path -> Ok path
+  | Some path ->
+      (* A ref that names an existing path must still resolve inside the vault;
+         reading or writing outside it is a boundary violation (inv-f6fx). *)
+      if Vault.contains_existing_path vault path then Ok path
+      else Error (Note_ref_outside_vault ref)
   | None ->
       let stem = if has_md_suffix ref then chop_md_suffix ref else ref in
       let matches =

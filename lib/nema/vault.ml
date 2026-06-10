@@ -227,3 +227,17 @@ let walk_files vault =
              (Ok acc)
   in
   loop vault.root [] |> Result.map List.rev
+
+(* Whether [path] denotes a file inside the vault. Both the root and the path
+   are canonicalised with realpath, so '..' segments and symlinks cannot escape
+   the boundary (inv-f6fx). Requires the path to exist; returns false when
+   either end cannot be resolved. *)
+let contains_existing_path vault path =
+  match Unix.realpath vault.root with
+  | exception Unix.Unix_error _ -> false
+  | root -> (
+      match Unix.realpath path with
+      | exception Unix.Unix_error _ -> false
+      | resolved ->
+          String.equal resolved root
+          || String.starts_with ~prefix:(root ^ Filename.dir_sep) resolved)

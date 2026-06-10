@@ -8,6 +8,7 @@ type error =
   | Vault_marker_missing of string
   | Note_ref_not_found of string
   | Ambiguous_note_ref of string
+  | Note_ref_outside_vault of string
   | Editor_failed of int
 
 val pp_error : Format.formatter -> error -> unit

@@ -2539,6 +2539,44 @@ let test_note_body_only_update_does_not_add_frontmatter () =
   | Error e -> Alcotest.fail (Note.show_error e)
   | Ok _ -> Alcotest.(check string) "body only" "New body\n" (read_file path)
 
+let test_note_update_refuses_path_outside_vault () =
+  (* A ref naming an existing file outside the vault must be refused; the vault
+     lock must never become a channel for editing arbitrary files. *)
+  let vault = note_vault "update-outside" in
+  let outside_dir = temp_dir "update-outside-target" in
+  let outside = Filename.concat outside_dir "outside.md" in
+  write_file outside "Outside body\n";
+  match
+    Note.update ~vault ~ref:outside
+      ~frontmatter:[ ("x", Note.String "y") ]
+      ~body:None
+  with
+  | Ok _ -> Alcotest.fail "expected refusal for path outside the vault"
+  | Error (Note.Note_ref_outside_vault _) ->
+      Alcotest.(check string) "outside file untouched" "Outside body\n"
+        (read_file outside)
+  | Error other -> Alcotest.failf "unexpected error: %s" (Note.show_error other)
+
+let test_note_update_refuses_symlink_escape () =
+  (* A symlink under the vault pointing outside is lexically "inside" but must
+     still be refused; realpath-based containment resolves the link target. *)
+  let vault = note_vault "update-symlink" in
+  let outside_dir = temp_dir "update-symlink-target" in
+  let outside = Filename.concat outside_dir "outside.md" in
+  write_file outside "Outside body\n";
+  let link = Filename.concat vault.Vault.root "link.md" in
+  Unix.symlink outside link;
+  match
+    Note.update ~vault ~ref:link
+      ~frontmatter:[ ("x", Note.String "y") ]
+      ~body:None
+  with
+  | Ok _ -> Alcotest.fail "expected refusal for symlink escaping the vault"
+  | Error (Note.Note_ref_outside_vault _) ->
+      Alcotest.(check string) "symlink target untouched" "Outside body\n"
+        (read_file outside)
+  | Error other -> Alcotest.failf "unexpected error: %s" (Note.show_error other)
+
 let test_highlight_nested_delimiters_not_skipped () =
   let document = parse_ok "==a ==b== c==\n" in
   match document.blocks with
@@ -3841,6 +3879,10 @@ let () =
             test_note_render_escapes_key_colon;
           Alcotest.test_case "body only update does not add frontmatter" `Quick
             test_note_body_only_update_does_not_add_frontmatter;
+          Alcotest.test_case "update refuses path outside vault" `Quick
+            test_note_update_refuses_path_outside_vault;
+          Alcotest.test_case "update refuses symlink escape" `Quick
+            test_note_update_refuses_symlink_escape;
           Alcotest.test_case "resolve errors and missing mode" `Quick
             test_note_resolve_ambiguous_and_missing_mode;
           Alcotest.test_case "show rejects indented frontmatter" `Quick
