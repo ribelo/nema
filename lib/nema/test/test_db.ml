@@ -720,6 +720,30 @@ let test_index_vault_incomplete_scan_preserves_notes () =
       (int_query conn "MATCH (n:Note) RETURN count(n) AS count");
     close_conn conn)
 
+let test_index_file_rejects_parent_escape () =
+  if require_ladybug_available () then (
+    let root =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-escape-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    let vault = Filename.concat root "vault" in
+    mkdir_p vault;
+    let db_path = Filename.concat root "db" in
+    (* A markdown file that is a sibling of the vault, reachable only via '..'. *)
+    write_file (Filename.concat vault "../outside.md") (note "# Outside\nBody\n");
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    let escape = Filename.concat vault "../outside.md" in
+    Alcotest.(check bool) "parent-escape path fails loudly" true
+      (run_index_exits_with_error
+         (Indexer.index_file conn ~vault:(vault_record vault) ~path:escape));
+    Alcotest.(check int64) "no note indexed from outside the vault" 0L
+      (int_query conn "MATCH (n:Note) RETURN count(n) AS count");
+    close_conn conn)
+
 let test_h1_title_resolution () =
   if require_ladybug_available () then
     let vault =
@@ -1287,6 +1311,8 @@ let () =
             test_index_vault_resolves_planned_later_targets;
           Alcotest.test_case "index vault incomplete scan preserves notes"
             `Slow test_index_vault_incomplete_scan_preserves_notes;
+          Alcotest.test_case "index file rejects parent escape" `Slow
+            test_index_file_rejects_parent_escape;
 	          Alcotest.test_case "index vault freshness and parse error" `Slow
 	            test_index_vault_freshness_and_parse_error;
 	          Alcotest.test_case "graph and search query helpers" `Slow

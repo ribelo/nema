@@ -83,9 +83,12 @@ cannot be enumerated (`readdir` fails), the listing is incomplete:
 `walk_files` returns an error and the indexer aborts before reconciling, so a
 partial scan is never mistaken for deletions of the missing notes.
 
-inv-f6fx — Nema reads only files under the active vault root. Wikilinks
-that resolve outside the vault (via `..` segments or absolute paths) are
-rejected at resolution time and produce a structured stderr warning.
+inv-f6fx — Nema reads and writes only files under the active vault root.
+Wikilinks that resolve outside the vault (via `..` segments or absolute
+paths) are rejected at resolution time and produce a structured stderr
+warning. File paths handed to indexing or note operations are canonicalised
+with realpath (resolving `..` and symlinks) and refused when they escape the
+vault root.
 
 ## Parser
 

@@ -2112,6 +2112,29 @@ let test_vault_walker_fails_on_unreadable_dir () =
               (List.length files))
   end
 
+let test_vault_resolve_within_rejects_parent_escape () =
+  (* A path that lexically starts with the vault root but escapes via '..' must
+     be rejected; an in-vault path must be accepted. *)
+  let root = temp_dir "resolve-within" in
+  let vault_root = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault_root ".nema");
+  write_file (Filename.concat vault_root "inside.md") "ok";
+  write_file (Filename.concat root "outside.md") "nope";
+  write_file (Filename.concat vault_root ".nema/config.toml") "";
+  match Vault.resolve (Explicit vault_root) with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok vault ->
+      (match
+         Vault.resolve_within vault (Filename.concat vault_root "../outside.md")
+       with
+      | Ok p -> Alcotest.failf "expected '..' escape to be rejected, got %s" p
+      | Error _ -> ());
+      (match
+         Vault.resolve_within vault (Filename.concat vault_root "inside.md")
+       with
+      | Ok _ -> ()
+      | Error msg -> Alcotest.failf "in-vault path was rejected: %s" msg)
+
 let test_embedding_payload_truncates_on_utf8_boundary () =
   Alcotest.(check string) "partial UTF-8 codepoint removed" "a"
     (Private.Indexer_embedding_queue.truncate_payload ~max_bytes:2
@@ -3838,6 +3861,8 @@ let () =
             test_vault_walker_skips_dotfiles;
           Alcotest.test_case "walker fails on unreadable dir" `Quick
             test_vault_walker_fails_on_unreadable_dir;
+          Alcotest.test_case "resolve within rejects parent escape" `Quick
+            test_vault_resolve_within_rejects_parent_escape;
           Alcotest.test_case "walker scope" `Quick test_vault_walker_scope;
         ] );
       ( "note",

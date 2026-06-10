@@ -26,8 +26,9 @@ val walk_files : t -> (string list, error) result
     (Scan_failed _)] if any directory cannot be read, so callers never derive
     vault state from an incomplete listing. *)
 
-val contains_existing_path : t -> string -> bool
-(** [contains_existing_path vault path] is whether the existing file [path] lies
-    within the vault root. Both ends are canonicalised with realpath, so [..]
-    segments and symlinks cannot escape the boundary (inv-f6fx). Returns [false]
-    if [path] does not exist or cannot be resolved. *)
+val resolve_within : t -> string -> (string, string) result
+(** [resolve_within vault path] canonicalises [path] with realpath (resolving
+    symlinks and [..]) and returns the canonical absolute path when it lies
+    within the vault root, or [Error message] when it cannot be resolved or
+    escapes the vault (inv-f6fx). A missing leaf is canonicalised via its parent
+    so a genuinely-inside missing file is not mistaken for an escape. *)

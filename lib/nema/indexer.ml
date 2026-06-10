@@ -77,15 +77,6 @@ let relative_path ~root path =
   then String.sub path (String.length prefix) (String.length path - String.length prefix)
   else Filename.basename path
 
-let path_under_root ~root path =
-  let root = trim_slashes root in
-  let path = trim_slashes path in
-  String.equal path root
-  ||
-  let prefix = root ^ "/" in
-  String.length path >= String.length prefix
-  && String.sub path 0 (String.length prefix) = prefix
-
 let drop_markdown_extension path =
   if Filename.check_suffix path ".markdown" then
     String.sub path 0 (String.length path - String.length ".markdown")
@@ -864,16 +855,15 @@ let index_file_sync conn ~candidates ~(vault : Vault.t) ~path =
 let index_file conn ~(vault : Vault.t) ~path =
   Eta.Effect.sync (fun () ->
       with_vault_lock_sync ~vault_root:vault.root (fun () ->
-      if not (path_under_root ~root:vault.root path) then
-        Error
-          (File_error
-             (Printf.sprintf
-                "index_file path is outside vault root: vault_root=%s path=%s"
-                vault.root path))
-      else
-        match query_note_candidates conn with
-        | Error _ as error -> error
-        | Ok candidates -> index_file_sync conn ~candidates ~vault ~path))
+      (* Canonicalise at the boundary so '..' segments and symlinks cannot index
+         a file outside the vault (inv-f6fx). The canonical path is used
+         downstream so the derived relative path is clean. *)
+      match Vault.resolve_within vault path with
+      | Error message -> Error (File_error message)
+      | Ok path -> (
+          match query_note_candidates conn with
+          | Error _ as error -> error
+          | Ok candidates -> index_file_sync conn ~candidates ~vault ~path)))
   |> Eta.Effect.bind Eta.Effect.from_result
 
 let existing_file_state conn relative =

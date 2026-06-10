@@ -743,7 +743,7 @@ let resolve_ref ~vault ~ref =
   | Some path ->
       (* A ref that names an existing path must still resolve inside the vault;
          reading or writing outside it is a boundary violation (inv-f6fx). *)
-      if Vault.contains_existing_path vault path then Ok path
+      if Result.is_ok (Vault.resolve_within vault path) then Ok path
       else Error (Note_ref_outside_vault ref)
   | None ->
       let stem = if has_md_suffix ref then chop_md_suffix ref else ref in

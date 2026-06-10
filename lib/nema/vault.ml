@@ -228,16 +228,34 @@ let walk_files vault =
   in
   loop vault.root [] |> Result.map List.rev
 
-(* Whether [path] denotes a file inside the vault. Both the root and the path
-   are canonicalised with realpath, so '..' segments and symlinks cannot escape
-   the boundary (inv-f6fx). Requires the path to exist; returns false when
-   either end cannot be resolved. *)
-let contains_existing_path vault path =
-  match Unix.realpath vault.root with
-  | exception Unix.Unix_error _ -> false
-  | root -> (
-      match Unix.realpath path with
-      | exception Unix.Unix_error _ -> false
-      | resolved ->
-          String.equal resolved root
-          || String.starts_with ~prefix:(root ^ Filename.dir_sep) resolved)
+(* Canonicalise [path] and confirm it lies within the vault. Resolves symlinks
+   and '..' via realpath so neither can escape the boundary (inv-f6fx). When the
+   leaf does not exist its parent is canonicalised instead, so a missing file
+   that is genuinely inside the vault is placed correctly rather than mistaken
+   for an escape. Returns the canonical absolute path, or an error message when
+   the path cannot be resolved or escapes the vault. *)
+let resolve_within vault path =
+  let canonical =
+    match Unix.realpath path with
+    | resolved -> Ok resolved
+    | exception Unix.Unix_error _ -> (
+        match Unix.realpath (Filename.dirname path) with
+        | dir -> Ok (Filename.concat dir (Filename.basename path))
+        | exception Unix.Unix_error _ ->
+            Error (Printf.sprintf "cannot resolve path: %s" path))
+  in
+  match canonical with
+  | Error _ as error -> error
+  | Ok canonical -> (
+      match Unix.realpath vault.root with
+      | exception Unix.Unix_error _ ->
+          Error (Printf.sprintf "cannot resolve vault root: %s" vault.root)
+      | root ->
+          if
+            String.equal canonical root
+            || String.starts_with ~prefix:(root ^ Filename.dir_sep) canonical
+          then Ok canonical
+          else
+            Error
+              (Printf.sprintf "path is outside vault root: vault_root=%s path=%s"
+                 root path))
