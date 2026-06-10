@@ -598,8 +598,7 @@ let open_available_path dir base =
   in
   loop 1
 
-let render ~tm ~uuid ~kind ~title ?body ?(frontmatter = []) template =
-  let id = timestamp tm in
+let render ~tm ~id ~uuid ~kind ~title ?body ?(frontmatter = []) template =
   let fields =
     merge_fields
       [
@@ -661,9 +660,14 @@ let create_sync ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~kind
                 | Ok value -> value
                 | Error error -> raise (Sys_error (show_error error))
               in
+              (* The note id is the unique filename stem chosen above (which
+                 carries a -N suffix on collision), not the bare minute-
+                 precision timestamp. This keeps ids unique for notes created in
+                 the same minute and matches the path-derived id in inv-g0ad. *)
+              let id = Filename.remove_extension (Filename.basename path) in
               let contents =
-                render ~tm ~uuid ~kind:kind_config.name ~title ?body ~frontmatter
-                  template
+                render ~tm ~id ~uuid ~kind:kind_config.name ~title ?body
+                  ~frontmatter template
               in
               let channel = Unix.out_channel_of_descr fd in
               (try

@@ -2169,7 +2169,7 @@ let test_note_create_default_and_collision () =
           Alcotest.(check bool) "canonical frontmatter" true
             (String.starts_with
                ~prefix:
-                 "---\nid: 202605271234\nkind: note\ncreated: 2026-05-27T12:34:00\naliases: [\"My Title\"]\n---\n# My Title\n"
+                 "---\nid: 202605271234-my-title\nkind: note\ncreated: 2026-05-27T12:34:00\naliases: [\"My Title\"]\n---\n# My Title\n"
                contents);
           match
             run_note_effect
@@ -2181,6 +2181,7 @@ let test_note_create_default_and_collision () =
           | Ok second ->
               Alcotest.(check string) "collision basename"
                 "202605271234-my-title-2.md" (Filename.basename second)))
+
 
 let test_note_create_rejects_newline_in_title () =
   (* Note titles containing newlines must be rejected because they would produce
@@ -2355,6 +2356,37 @@ let note_vault name =
   | Ok vault -> vault
 
 let read_file path = In_channel.with_open_bin path In_channel.input_all
+
+let frontmatter_id path =
+  match Parser.parse (read_file path) with
+  | Error error -> Alcotest.failf "parse failed: %a" Parse_error.pp error
+  | Ok { frontmatter = Some { Ast.fields; _ }; _ } -> (
+      match List.assoc_opt "id" fields with
+      | Some (Ast.Yaml_string id | Ast.Yaml_number id) -> id
+      | Some _ | None -> Alcotest.fail "missing or non-scalar id")
+  | Ok _ -> Alcotest.fail "expected frontmatter"
+
+let test_note_create_distinct_ids_same_minute () =
+  (* Two notes created in the same minute with different titles must receive
+     distinct frontmatter ids, since Note.id is the graph primary key. *)
+  let vault = note_vault "note-same-minute" in
+  let now = local_time 2026 5 27 12 34 0 in
+  let create title =
+    match
+      run_note_effect
+        (Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000" ~vault
+           ~kind:"note" ~title ~edit:false ())
+    with
+    | Error error -> Alcotest.fail error
+    | Ok path -> path
+  in
+  let alpha = create "Alpha" in
+  let beta = create "Beta" in
+  let alpha_id = frontmatter_id alpha in
+  let beta_id = frontmatter_id beta in
+  Alcotest.(check bool)
+    (Printf.sprintf "ids differ (%s vs %s)" alpha_id beta_id)
+    true (alpha_id <> beta_id)
 
 let test_note_create_frontmatter_flags () =
   let vault = note_vault "note-fm-flags" in
@@ -3875,6 +3907,8 @@ let () =
           Alcotest.test_case "slug policies" `Quick test_slug_policies;
           Alcotest.test_case "create default and collision" `Quick
             test_note_create_default_and_collision;
+          Alcotest.test_case "create distinct ids same minute" `Quick
+            test_note_create_distinct_ids_same_minute;
           Alcotest.test_case "create directory collision tries suffix" `Quick
             test_note_create_directory_collision_tries_suffix;
           Alcotest.test_case "create rejects newline in title" `Quick

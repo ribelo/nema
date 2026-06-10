@@ -514,10 +514,12 @@ zero or more than one file is a usage error. In all cases the resolved
 file must lie within the vault root after canonicalisation (realpath, so
 `..` and symlinks cannot escape); a ref resolving outside the vault is
 refused and never read or written.
-inv-n2hp — Every new note carries frontmatter `id` (the timestamp), `kind`,
-`created` (ISO 8601), and `aliases: [<original title>]`. User-supplied
-frontmatter may not include `kind`; it is set only from the explicit kind
-selection.
+inv-n2hp — Every new note carries frontmatter `id` (the unique filename stem
+per `inv-n1go`, i.e. `YYYYMMDDHHMM-<slug>` with any disambiguating `-<n>`
+suffix), `kind`, `created` (ISO 8601), and `aliases: [<original title>]`. The
+`id` is therefore unique across notes created in the same minute and equals
+the path-derived id of `inv-g0ad`. User-supplied frontmatter may not include
+`kind`; it is set only from the explicit kind selection.
 inv-n3iq — Every new note begins with an H1 line matching the original title.
 inv-n4jr — Templates are plain markdown files in
 `<vault>/.nema/templates/<name>.md` or `$XDG_CONFIG_HOME/nema/templates/<name>.md`.
