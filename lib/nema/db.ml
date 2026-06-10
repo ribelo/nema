@@ -164,7 +164,7 @@ let check_meta path ~(embedding_config : Embedding_config.t) ~index_rules_hash r
   | [
    ( (schema_version, _stored_provider, _stored_model),
      (stored_dimensions, _stored_document_input_type, _stored_query_input_type),
-     (_stored_payload_version, _stored_hash, stored_index_rules_hash) );
+     (_stored_payload_version, stored_hash, stored_index_rules_hash) );
   ] ->
       let expected_schema_version = Int64.of_int Schema.schema_version in
       let expected_dimensions = Int64.of_int embedding_config.dimensions in
@@ -178,6 +178,10 @@ let check_meta path ~(embedding_config : Embedding_config.t) ~index_rules_hash r
           (schema_mismatch path
              (Printf.sprintf "stored embedding_dimensions %Ld, expected %Ld"
                 stored_dimensions expected_dimensions))
+      else if stored_hash <> embedding_config.hash then
+        Error
+          (schema_mismatch path
+             "stored embedding_config_hash differs from the current embedding +              configuration")
       else if stored_index_rules_hash <> index_rules_hash then
         Error
           (schema_mismatch path

@@ -258,9 +258,15 @@ let test_open_vault_rejects_dimension_mismatch () =
         close_conn conn;
         Alcotest.fail "dimension mismatch unexpectedly opened");
     match open_vault ~path ~embedding_config:(config_with_model "other-model") with
-    | Ok conn -> close_conn conn
-    | Error error ->
-        Alcotest.failf "model mismatch should not block DB open: %a" Db.pp_error error
+    | Error (Db.Schema_mismatch message) ->
+        Alcotest.(check bool) "message mentions rebuild" true
+          (string_contains_substring "nema rebuild" message);
+        Alcotest.(check bool) "message mentions embedding config" true
+          (string_contains_substring "embedding_config_hash" message)
+    | Error error -> Alcotest.failf "unexpected error: %a" Db.pp_error error
+    | Ok conn ->
+        close_conn conn;
+        Alcotest.fail "embedding config mismatch unexpectedly opened"
 
 let test_open_vault_rejects_schema_version_mismatch () =
   if require_ladybug_available () then
