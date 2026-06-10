@@ -227,6 +227,11 @@ inv-g8ow — `LinksTo`, `Embeds`, and `NoteRelation` always have a defined
 target node, including ghost `Note` nodes for unresolved targets.
 inv-g9px — A ghost `Note` carries `state = unresolved`; on file appearance the
 same row is promoted in place to `state = indexed` and gains content fields.
+inv-g9rz — Reindexing a file is identified by its `relative_path`, not its
+canonical `Note.id`. When a file's frontmatter `id` changes, the old `Note`
+row is replaced and incoming note-level `LinksTo`/`Embeds` edges are
+redirected to the new id, so links that resolved to the file by name are not
+lost without reindexing the linking files.
 
 ## Kind rules and frontmatter
 

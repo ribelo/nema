@@ -744,6 +744,42 @@ let test_index_file_rejects_parent_escape () =
       (int_query conn "MATCH (n:Note) RETURN count(n) AS count");
     close_conn conn)
 
+let test_reindex_redirects_incoming_links_on_id_change () =
+  if require_ladybug_available () then (
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-id-change-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let target_path = Filename.concat vault "target.md" in
+    let source_path = Filename.concat vault "source.md" in
+    write_file target_path (note_with_frontmatter "id: old\n" "# Target\nBody\n");
+    write_file source_path (note "# Source\n[[target]]\n");
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:source_path);
+    Alcotest.(check int64) "source links to old canonical id" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'old'}) RETURN count(r) AS count");
+    (* Change only the target's canonical id and reindex only the target. *)
+    write_file target_path (note_with_frontmatter "id: new\n" "# Target\nBody\n");
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
+    Alcotest.(check int64) "incoming link redirected to new id" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'new'}) RETURN count(r) AS count");
+    Alcotest.(check int64) "no link remains to the old id" 0L
+      (int_query conn
+         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'old'}) RETURN count(r) AS count");
+    close_conn conn)
+
 let test_h1_title_resolution () =
   if require_ladybug_available () then
     let vault =
@@ -1309,6 +1345,8 @@ let () =
             test_ghost_notes_promote_to_real_metadata_target;
           Alcotest.test_case "index vault resolves planned later targets" `Slow
             test_index_vault_resolves_planned_later_targets;
+          Alcotest.test_case "reindex redirects incoming links on id change"
+            `Slow test_reindex_redirects_incoming_links_on_id_change;
           Alcotest.test_case "index vault incomplete scan preserves notes"
             `Slow test_index_vault_incomplete_scan_preserves_notes;
           Alcotest.test_case "index file rejects parent escape" `Slow

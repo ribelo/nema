@@ -449,6 +449,27 @@ let incoming_block_links conn ~target_note =
   in
   Db.Connection.query conn query |> db "read incoming Block fragment links"
 
+(* Capture note-level incoming links/embeds targeting whatever note currently
+   occupies [relative]. Keyed on relative_path (not note id) so that when a
+   file's canonical id changes, the edges pointing at the old id are recovered
+   and can be redirected to the new id after it is recreated. Sources at the
+   same relative_path are excluded: a file's own self-links belong to the
+   outgoing path, not this incoming redirect. *)
+let incoming_note_links conn ~relative ~label =
+  let query =
+    Db.Query.raw
+      ~params:[ Db.Param.string "relative" relative ]
+      ~cypher:
+        (Printf.sprintf
+           "MATCH (source:Note {state: 'indexed'})-[:%s]->(t:Note \
+            {relative_path: $relative, state: 'indexed'}) WHERE \
+            source.relative_path <> $relative RETURN source.id"
+           label)
+      ~decode:Db.Decode.(string "source.id")
+      ()
+  in
+  Db.Connection.query conn query |> db "read incoming Note links for relative path"
+
 let recreate_incoming_section_links conn ~target_note links =
   List.fold_left
     (fun result (source, heading) ->
@@ -481,6 +502,23 @@ let recreate_incoming_block_links conn ~target_note links =
             conn
             "MATCH (n:Note {id: $source}), (b:Block {note_id: $target_note, block_id: $block_id}) MERGE (n)-[:LinksToBlock]->(b)"))
     (Ok ()) links
+
+let recreate_incoming_note_links conn ~note_id ~label sources =
+  List.fold_left
+    (fun result source ->
+      Result.bind result (fun () ->
+          exec (Printf.sprintf "recreate incoming %s" label)
+            ~params:
+              [
+                Db.Param.string "source" source;
+                Db.Param.string "target" note_id;
+              ]
+            conn
+            (Printf.sprintf
+               "MATCH (n:Note {id: $source}), (t:Note {id: $target}) MERGE \
+                (n)-[:%s]->(t)"
+               label)))
+    (Ok ()) sources
 
 let create_section_link conn ~note_id ~target_note link =
   match link.Ast.heading with
@@ -666,6 +704,12 @@ let persist conn input =
         let note = input.note in
         let* incoming_sections = incoming_section_links conn ~target_note:note.id in
         let* incoming_blocks = incoming_block_links conn ~target_note:note.id in
+        let* incoming_links =
+          incoming_note_links conn ~relative:note.relative_path ~label:"LinksTo"
+        in
+        let* incoming_embeds =
+          incoming_note_links conn ~relative:note.relative_path ~label:"Embeds"
+        in
         let* () =
           delete_indexed_notes_for_relative_except conn
             ~relative:note.relative_path ~note_id:note.id
@@ -690,6 +734,14 @@ let persist conn input =
         in
         let* () =
           recreate_incoming_block_links conn ~target_note:note.id incoming_blocks
+        in
+        let* () =
+          recreate_incoming_note_links conn ~note_id:note.id ~label:"LinksTo"
+            incoming_links
+        in
+        let* () =
+          recreate_incoming_note_links conn ~note_id:note.id ~label:"Embeds"
+            incoming_embeds
         in
         let* () = create_tags conn ~note_id:note.id ~source:"inline" (uniq input.inline_tags) in
         let* () =
