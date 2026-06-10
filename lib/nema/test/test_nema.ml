@@ -954,6 +954,33 @@ let test_reference_links () =
       ()
   | _ -> Alcotest.fail "expected reference links and definitions"
 
+let test_indented_reference_definition () =
+  (* Reference definitions may be indented up to three spaces and must still be
+     collected and usable by reference links. *)
+  let document = parse_ok "See [x][ref]\n\n   [ref]: /url\n" in
+  let has_ref =
+    List.exists
+      (fun (d : Ast.reference_definition) ->
+        d.label = "ref" && d.destination = "/url")
+      document.references
+  in
+  Alcotest.(check bool) "indented reference collected" true has_ref;
+  let has_link =
+    List.exists
+      (fun (b : Ast.block) ->
+        match b.value with
+        | Paragraph inlines ->
+            List.exists
+              (fun (i : Ast.inline) ->
+                match i.value with
+                | Ast.Markdown_link { destination = "/url"; _ } -> true
+                | _ -> false)
+              inlines
+        | _ -> false)
+      document.blocks
+  in
+  Alcotest.(check bool) "reference link resolves to /url" true has_link
+
 let test_paragraph_stops_before_reference_definition () =
   let document = parse_ok "Paragraph\n[label]: https://example.com\n" in
   match document.blocks with
@@ -3728,6 +3755,8 @@ let () =
           Alcotest.test_case "unterminated YAML frontmatter errors" `Quick
             test_unterminated_yaml_frontmatter_errors;
           Alcotest.test_case "reference links" `Quick test_reference_links;
+          Alcotest.test_case "indented reference definition" `Quick
+            test_indented_reference_definition;
           Alcotest.test_case "paragraph stops before reference definition" `Quick
             test_paragraph_stops_before_reference_definition;
           Alcotest.test_case "html block termination" `Quick

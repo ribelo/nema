@@ -80,28 +80,37 @@ let strip_angle_destination destination =
   else destination
 
 let definition line =
-  let text = Parser_line.text_without_newline line.text in
-  if String.length text >= 4 && text.[0] = '[' && text.[1] <> '^' then
-    match String.index_opt text ']' with
-    | Some close when close + 1 < String.length text && text.[close + 1] = ':' ->
-        let label = String.sub text 1 (close - 1) |> String.trim in
-        let rest =
-          String.sub text (close + 2) (String.length text - close - 2)
-          |> String.trim
-        in
-        if label = "" || rest = "" then None
-        else
-          let destination, title = parse_target rest in
-          Some
-            {
-              Ast.position =
-                Position.unsafe_make ~start_offset:line.start_offset
-                  ~end_offset:line.end_offset;
-              label;
-              destination = strip_angle_destination destination;
-              title;
-            }
-    | _ -> None
-  else None
+  let raw = Parser_line.text_without_newline line.text in
+  (* A link reference definition may be indented up to three spaces; four or
+     more leading spaces is an indented code block, not a definition. *)
+  let indent =
+    let rec count i = if i < String.length raw && raw.[i] = ' ' then count (i + 1) else i in
+    count 0
+  in
+  if indent >= 4 then None
+  else
+    let text = String.sub raw indent (String.length raw - indent) in
+    if String.length text >= 4 && text.[0] = '[' && text.[1] <> '^' then
+      match String.index_opt text ']' with
+      | Some close when close + 1 < String.length text && text.[close + 1] = ':' ->
+          let label = String.sub text 1 (close - 1) |> String.trim in
+          let rest =
+            String.sub text (close + 2) (String.length text - close - 2)
+            |> String.trim
+          in
+          if label = "" || rest = "" then None
+          else
+            let destination, title = parse_target rest in
+            Some
+              {
+                Ast.position =
+                  Position.unsafe_make ~start_offset:line.start_offset
+                    ~end_offset:line.end_offset;
+                label;
+                destination = strip_angle_destination destination;
+                title;
+              }
+      | _ -> None
+    else None
 
 let collect lines = List.filter_map definition lines
