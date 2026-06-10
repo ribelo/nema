@@ -1631,13 +1631,16 @@ let test_indexer_frontmatter_json_preserves_raw () =
   | _ -> Alcotest.fail "document JSON must be an object"
 
 let test_indexer_sections_unique_heading_ids () =
-  let source = "# Same\nIntro\n## Same\nChild\n# Same\nAgain\n# !!!\nOther\n# !!!\n" in
+  let source =
+    "# Same\nIntro\n## Same\nChild\n# Same\nAgain\n# !!!\nOther\n# !!!\n# École\n# école\n"
+  in
   let document = parse_ok source in
   let sections =
     Private.Indexer_sections.build ~note_id:"note" ~source document.blocks
   in
   Alcotest.(check (list string))
-    "heading ids" [ ""; "same"; "same-2"; "same-3"; "section"; "section-2" ]
+    "heading ids"
+    [ ""; "same"; "same-2"; "same-3"; "section"; "section-2"; "école"; "école-2" ]
     (List.map
        (fun (section : Private.Indexer_sections.indexed_section) ->
          section.heading_id)
@@ -2114,7 +2117,11 @@ let test_slug_policies () =
   Alcotest.(check string) "heading words" "hello-ai"
     (Private.Slug.heading "Hello AI");
   Alcotest.(check string) "Unicode heading slug" "zażółć-gęślą"
-    (Private.Slug.heading "Zażółć gęślą")
+    (Private.Slug.heading "Zażółć gęślą");
+  Alcotest.(check string) "Unicode heading lowercase" "école"
+    (Private.Slug.heading "École");
+  Alcotest.(check string) "Unicode heading lowercase stable" "école"
+    (Private.Slug.heading "école")
 
 let test_vault_walker_skips_dotfiles () =
   (* walk_files must exclude files starting with '.' (dotfiles) at the vault
