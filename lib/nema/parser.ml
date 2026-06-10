@@ -49,12 +49,14 @@ let atx_heading line =
 
 let is_thematic line =
   let text = line_text_without_newline line.text |> String.trim in
-  let len = String.length text in
-  len >= 3
+  String.length text >= 3
   &&
   let ch = text.[0] in
   (ch = '-' || ch = '*' || ch = '_')
   && String.for_all (fun c -> c = ch || c = ' ') text
+  (* CommonMark requires at least three matching marker characters; "- -" has
+     only two and is a list item, not a thematic break. *)
+  && String.fold_left (fun n c -> if c = ch then n + 1 else n) 0 text >= 3
 
 let setext_marker line =
   let text = line_text_without_newline line.text |> String.trim in

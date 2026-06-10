@@ -27,6 +27,15 @@ let test_crlf_inline_positions () =
       | None -> Alcotest.fail "expected a wikilink inline")
   | Ok _ -> Alcotest.fail "unexpected AST"
 
+let test_two_marker_line_is_not_thematic_break () =
+  (* "- -" has only two dashes, so it is a list item, not a thematic break
+     (which requires three or more matching markers). *)
+  match Parser.parse "- -\n" with
+  | Ok { Ast.blocks = [ { value = Thematic_break; _ } ]; _ } ->
+      Alcotest.fail "two markers must not be a thematic break"
+  | Ok _ -> ()
+  | Error e -> Alcotest.failf "%a" Parse_error.pp e
+
 let test_frontmatter_and_heading () =
   let source =
     "---\ntitle: Test note\naliases: [One, Two]\ndraft: false\n---\n# Heading [[Target#Part|Alias]] #tag\n"
@@ -3641,6 +3650,8 @@ let () =
             test_frontmatter_and_heading;
           Alcotest.test_case "crlf inline positions" `Quick
             test_crlf_inline_positions;
+          Alcotest.test_case "two marker line is not thematic break" `Quick
+            test_two_marker_line_is_not_thematic_break;
           Alcotest.test_case "blocks and obsidian inlines" `Quick
             test_blocks_and_obsidian_inlines;
           Alcotest.test_case "footnote definition continuation" `Quick
