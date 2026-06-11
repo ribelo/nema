@@ -77,7 +77,7 @@ let parse_target text =
   else
     let dest_end =
       if text.[0] = '<' then
-        match String.index_opt text '>' with
+        match find_unescaped text 1 '>' with
         | Some close -> close + 1
         | None -> len
       else
@@ -112,7 +112,7 @@ let parse_target_strict text =
   else
     let dest_end =
       if text.[0] = '<' then
-        match String.index_opt text '>' with
+        match find_unescaped text 1 '>' with
         | Some close -> close + 1
         | None -> len
       else
@@ -141,7 +141,18 @@ let parse_target_strict text =
 let strip_angle_destination destination =
   let len = String.length destination in
   if len >= 2 && destination.[0] = '<' && destination.[len - 1] = '>' then
-    String.sub destination 1 (len - 2)
+    let inner = String.sub destination 1 (len - 2) in
+    let buf = Buffer.create (String.length inner) in
+    let rec loop i =
+      if i >= String.length inner then Buffer.contents buf
+      else if inner.[i] = '\\' && i + 1 < String.length inner && inner.[i + 1] = '>' then (
+        Buffer.add_char buf '>';
+        loop (i + 2))
+      else (
+        Buffer.add_char buf inner.[i];
+        loop (i + 1))
+    in
+    loop 0
   else destination
 
 let count_indent text =

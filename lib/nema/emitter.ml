@@ -15,7 +15,17 @@ and emit_link_destination destination =
     String.exists
       (function ' ' | '\t' | '(' | ')' -> true | _ -> false)
       destination
-  then "<" ^ destination ^ ">"
+  then
+    (* Escape '>' so the angle wrapper does not close early on reparsing. *)
+    let buf = Buffer.create (String.length destination + 2) in
+    Buffer.add_char buf '<';
+    String.iter
+      (fun ch ->
+        if ch = '>' then Buffer.add_string buf "\\>"
+        else Buffer.add_char buf ch)
+      destination;
+    Buffer.add_char buf '>';
+    Buffer.contents buf
   else destination
 
 and emit_inline (inline : Ast.inline) =

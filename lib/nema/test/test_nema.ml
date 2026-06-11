@@ -3857,6 +3857,43 @@ let test_angle_link_destination_allows_paren () =
   | Ok _ -> Alcotest.fail "expected markdown link"
   | Error error -> Alcotest.failf "%a" Parse_error.pp error
 
+let test_link_destination_gt_roundtrip () =
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value =
+                      Ast.Markdown_link
+                        {
+                          label = [ { position = Position.unsafe_make ~start_offset:0 ~end_offset:0; value = Ast.Text "x" } ];
+                          destination = "a>b c";
+                          title = None;
+                        };
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { blocks = [ { Ast.value =
+          Paragraph [ { value = Markdown_link { destination; _ }; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "destination" "a>b c" destination
+  | _ -> Alcotest.failf "link destination with > did not roundtrip: %S" emitted
+
 let test_markdown_link_title_trailing_garbage_not_dropped () =
   match Parser.parse "[x](url \"title\" garbage)\n" with
   | Ok { Ast.blocks = [ { value = Paragraph [ { value = Text text; _ } ]; _ } ]; _ } ->
@@ -4424,6 +4461,8 @@ let () =
             test_inline_link_escaped_quote_in_title;
           Alcotest.test_case "angle link destination allows paren" `Quick
             test_angle_link_destination_allows_paren;
+          Alcotest.test_case "link destination gt roundtrip" `Quick
+            test_link_destination_gt_roundtrip;
           Alcotest.test_case "markdown link title trailing garbage not dropped" `Quick
             test_markdown_link_title_trailing_garbage_not_dropped;
           Alcotest.test_case "emitter math span escapes dollar" `Quick
