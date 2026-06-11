@@ -83,6 +83,8 @@ let row_json row =
 let string_of_db_value value =
   Output.Json.to_string (Db.value_to_json value)
 
+let display_width = Unicode_string.display_width
+
 let print_cypher_table columns rows =
   let table_rows =
     rows
@@ -100,13 +102,13 @@ let print_cypher_table columns rows =
              (fun width row ->
                match List.nth_opt row index with
                | None -> width
-               | Some value -> max width (String.length value))
-             (String.length column) table_rows)
+               | Some value -> max width (display_width value))
+             (display_width column) table_rows)
   in
   let render_row row =
     row
     |> List.mapi (fun index value ->
-           value ^ String.make (List.nth widths index - String.length value) ' ')
+           value ^ String.make (List.nth widths index - display_width value) ' ')
     |> String.concat "  "
   in
   print_endline (render_row columns);

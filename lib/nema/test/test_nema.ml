@@ -1933,6 +1933,19 @@ let test_indexer_sections_preserve_whitespace_only_text () =
       Alcotest.(check string) "synthetic text" source section.text
   | _ -> Alcotest.fail "expected one synthetic section"
 
+let test_synthetic_section_preserves_leading_body_bytes () =
+  let source = "\n# Heading\nbody\n" in
+  let document = parse_ok source in
+  let sections =
+    Private.Indexer_sections.build ~body_start:0 ~note_id:"n" ~source
+      document.blocks
+  in
+  match sections with
+  | s0 :: _ ->
+      Alcotest.(check int) "synthetic start" 0 s0.byte_start;
+      Alcotest.(check string) "synthetic text" "\n" s0.text
+  | [] -> Alcotest.fail "missing synthetic section"
+
 let test_indexer_resolves_unicode_case_insensitively () =
   let candidates =
     [
@@ -1951,6 +1964,11 @@ let test_indexer_resolves_unicode_case_insensitively () =
     (Private.Indexer_link_resolver.resolve_candidate candidates "résumé");
   Alcotest.(check (option string)) "title" (Some "unicode")
     (Private.Indexer_link_resolver.resolve_candidate candidates "straße")
+
+let test_display_width_counts_cells_not_bytes () =
+  Alcotest.(check int) "ascii" 3 (Nema.Unicode_string.display_width "abc");
+  Alcotest.(check int) "acute e" 1 (Nema.Unicode_string.display_width "\195\169");
+  Alcotest.(check int) "cjk" 4 (Nema.Unicode_string.display_width "\230\151\165\230\156\172")
 
 let test_link_resolution_normalizes_unicode () =
   let composed = "Caf\195\169" in
@@ -3012,6 +3030,21 @@ let test_note_update_preserves_quoted_string_types () =
           in
           ())
 
+let test_note_update_validates_config_fields_before_write () =
+  let vault = note_vault "note-update-validate" in
+  let dir = Filename.concat vault.Vault.root "tasks" in
+  mkdir_p dir;
+  let task_path = Filename.concat dir "task.md" in
+  write_file task_path "---\nkind: task\nstatus: open\n---\n# Task\n";
+  match
+    Note.update ~vault ~ref:"task"
+      ~frontmatter:[ ("status", Note.String "not-a-status") ]
+      ~body:None
+  with
+  | Error (Note.Invalid_value _) -> ()
+  | Error e -> Alcotest.failf "wrong error: %s" (Note.show_error e)
+  | Ok _ -> Alcotest.fail "invalid task status update unexpectedly wrote file"
+
 let test_note_render_escapes_key_colon () =
   (* render_frontmatter must quote keys containing colons so they roundtrip
      correctly; emitting 'a:b: value' makes the parser treat 'a' as the key. *)
@@ -3071,6 +3104,16 @@ let test_note_body_only_update_does_not_add_frontmatter () =
   match Note.update ~vault ~ref:path ~frontmatter:[] ~body:(Some "New body\n") with
   | Error e -> Alcotest.fail (Note.show_error e)
   | Ok _ -> Alcotest.(check string) "body only" "New body\n" (read_file path)
+
+let test_note_show_lone_thematic_break_not_frontmatter () =
+  let vault = note_vault "note-lone-break" in
+  let path = Filename.concat vault.Vault.root "break.md" in
+  write_file path "---\n";
+  match Note.show ~vault ~ref:path with
+  | Ok { Note.frontmatter = []; body; _ } ->
+      Alcotest.(check string) "body" "---\n" body
+  | Ok _ -> Alcotest.fail "expected empty frontmatter"
+  | Error e -> Alcotest.failf "Note.show rejected valid markdown: %s" (Note.show_error e)
 
 let test_note_update_refuses_path_outside_vault () =
   (* A ref naming an existing file outside the vault must be refused; the vault
@@ -3758,6 +3801,12 @@ let test_cypher_validate_read_only_backtick_identifier () =
   match Cypher.validate_read_only "RETURN `CREATE` AS x" with
   | Ok () -> ()
   | Error e -> Alcotest.failf "error: %s" (Cypher.show_error e)
+
+let test_cypher_return_columns_backtick_keywords () =
+  Alcotest.(check (list string)) "columns" [ "value" ]
+    (Cypher.return_columns "MATCH (n) RETURN n.`ORDER` AS value"
+     |> Result.fold ~ok:Fun.id
+          ~error:(fun e -> Alcotest.failf "%s" (Cypher.show_error e)))
 
 let test_note_show_rejects_indented_frontmatter () =
   (* Note.show must not treat indented --- as a frontmatter delimiter, because
@@ -4543,12 +4592,16 @@ let () =
             test_indexer_sections_unique_heading_ids;
           Alcotest.test_case "indexer preserves whitespace-only synthetic section"
             `Quick test_indexer_sections_preserve_whitespace_only_text;
+          Alcotest.test_case "synthetic section preserves leading body bytes" `Quick
+            test_synthetic_section_preserves_leading_body_bytes;
           Alcotest.test_case "indexer heading id excludes block id" `Quick
             test_indexer_sections_heading_id_excludes_block_id;
           Alcotest.test_case "indexer indexes nested headings" `Quick
             test_nested_headings_are_indexed_as_sections;
           Alcotest.test_case "indexer resolves Unicode case-insensitively"
             `Quick test_indexer_resolves_unicode_case_insensitively;
+          Alcotest.test_case "display width counts cells not bytes" `Quick
+            test_display_width_counts_cells_not_bytes;
           Alcotest.test_case "link resolution normalizes unicode" `Quick
             test_link_resolution_normalizes_unicode;
           Alcotest.test_case "read snapshot stable read returns ok" `Quick
@@ -4573,6 +4626,8 @@ let () =
         [
           Alcotest.test_case "validate read only backtick identifier" `Quick
             test_cypher_validate_read_only_backtick_identifier;
+          Alcotest.test_case "return columns backtick keywords" `Quick
+            test_cypher_return_columns_backtick_keywords;
           Alcotest.test_case "validate read only allows create in rel type" `Quick
             test_cypher_validate_read_only_allows_create_in_rel_type;
           Alcotest.test_case "validate read only nested comment" `Quick
@@ -4667,12 +4722,16 @@ let () =
             test_note_update_preserves_unrelated_frontmatter_lines;
           Alcotest.test_case "update preserves quoted string types" `Quick
             test_note_update_preserves_quoted_string_types;
+          Alcotest.test_case "update validates config fields before write" `Quick
+            test_note_update_validates_config_fields_before_write;
           Alcotest.test_case "render escapes key colon" `Quick
             test_note_render_escapes_key_colon;
           Alcotest.test_case "render escapes nested key colon" `Quick
             test_note_render_escapes_nested_key_colon;
           Alcotest.test_case "body only update does not add frontmatter" `Quick
             test_note_body_only_update_does_not_add_frontmatter;
+          Alcotest.test_case "lone thematic break is not frontmatter" `Quick
+            test_note_show_lone_thematic_break_not_frontmatter;
           Alcotest.test_case "update refuses path outside vault" `Quick
             test_note_update_refuses_path_outside_vault;
           Alcotest.test_case "update refuses symlink escape" `Quick

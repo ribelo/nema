@@ -811,8 +811,7 @@ let rebuild_fts_index conn =
   | Ok () -> Db.Connection.exec conn Schema.fts_index.create_call)
   |> db "rebuild Section FTS index"
 
-let index_file_sync conn ~candidates ~(vault : Vault.t) ~path =
-  let vault_root = vault.root in
+let index_file_sync conn ~candidates ~(vault : Vault.t) ?(vault_root = vault.root) path =
   match Indexer_freshness.read_snapshot path |> Result.map_error freshness_error with
   | Error _ as error -> error
   | Ok { source; mtime_ms } -> (
@@ -939,9 +938,14 @@ let index_file conn ~(vault : Vault.t) ~path =
       match Vault.resolve_within vault path with
       | Error message -> Error (File_error message)
       | Ok path -> (
+          let vault_root =
+            match Unix.realpath vault.root with
+            | resolved -> resolved
+            | exception Unix.Unix_error _ -> vault.root
+          in
           match query_note_candidates conn with
           | Error _ as error -> error
-          | Ok candidates -> index_file_sync conn ~candidates ~vault ~path)))
+          | Ok candidates -> index_file_sync conn ~candidates ~vault ~vault_root path)))
   |> Eta.Effect.bind Eta.Effect.from_result
 
 let existing_file_state conn relative =
@@ -1020,7 +1024,7 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                       (Format.asprintf "index failed for %s: %a" path pp_error error);
                     Ok { summary with files_failed = summary.files_failed + 1 }
                 | Ok candidates -> (
-                    match index_file_sync conn ~candidates ~vault ~path with
+                    match index_file_sync conn ~candidates ~vault path with
                     | Ok () ->
                         indexed_files := path :: !indexed_files;
                         Ok { summary with files_indexed = summary.files_indexed + 1 }
@@ -1060,7 +1064,7 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                       (fun result path ->
                         Result.bind result (fun () ->
                             index_file_sync conn ~candidates:final_candidates
-                              ~vault ~path))
+                              ~vault path))
                       (Ok ()) reconcile_paths
                     |> Result.map (fun () -> summary)))
         |> Result.map (fun summary -> (summary, deleted_files))
@@ -1202,6 +1206,9 @@ let write_embedding_cache conn provider (section : Indexer_embedding_queue.secti
     "MERGE (c:EmbeddingCache {id: $id}) SET c.content_hash = $content_hash, c.embedding_config_hash = $config_hash, c.embedding = $embedding"
 
 let apply_batch conn provider sections vectors =
+  if List.length sections <> List.length vectors then
+    Error (Embedding_error "embedding provider returned wrong vector count")
+  else
   let rec loop summary sections vectors =
     match (sections, vectors) with
     | [], [] -> Ok summary

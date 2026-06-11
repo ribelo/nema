@@ -146,7 +146,7 @@ let split_top_level_commas text =
       | Some _, '\\' when index + 1 < len ->
           loop (index + 2) depth quote start acc
       | Some _, _ -> loop (index + 1) depth quote start acc
-      | None, (('\'' | '"') as q) -> loop (index + 1) depth (Some q) start acc
+      | None, (('\'' | '"' | '`') as q) -> loop (index + 1) depth (Some q) start acc
       | None, ('(' | '[' | '{') -> loop (index + 1) (depth + 1) None start acc
       | None, (')' | ']' | '}') ->
           loop (index + 1) (max 0 (depth - 1)) None start acc
@@ -166,7 +166,7 @@ let top_level_keyword_after text start keywords =
       | Some q, ch when Char.equal q ch -> loop (index + 1) depth None
       | Some _, '\\' when index + 1 < len -> loop (index + 2) depth quote
       | Some _, _ -> loop (index + 1) depth quote
-      | None, (('\'' | '"') as q) -> loop (index + 1) depth (Some q)
+      | None, (('\'' | '"' | '`') as q) -> loop (index + 1) depth (Some q)
       | None, ('(' | '[' | '{') -> loop (index + 1) (depth + 1) None
       | None, (')' | ']' | '}') -> loop (index + 1) (max 0 (depth - 1)) None
       | None, _ when depth = 0 -> (
@@ -210,7 +210,7 @@ let strip_comments text =
       | Some _ ->
           Buffer.add_char buf text.[index];
           loop (index + 1) quote
-      | None when text.[index] = '\'' || text.[index] = '"' ->
+      | None when text.[index] = '\'' || text.[index] = '"' || text.[index] = '`' ->
           Buffer.add_char buf text.[index];
           loop (index + 1) (Some text.[index])
       | None

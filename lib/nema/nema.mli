@@ -22,6 +22,7 @@ module Search = Search
 module Graph_query = Graph_query
 module Health = Health
 module Cypher = Cypher
+module Unicode_string = Unicode_string
 
 module Private : sig
   module Slug = Slug

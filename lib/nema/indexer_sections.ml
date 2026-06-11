@@ -65,11 +65,6 @@ let section_seeds blocks =
 
 let build ?(body_start = 0) ~note_id ~source blocks =
   let seeds = section_seeds blocks in
-  let body_start =
-    match blocks with
-    | [] -> body_start
-    | block :: _ -> Position.start_offset block.position
-  in
   let first_heading_start =
     match seeds with [] -> String.length source | seed :: _ -> seed.byte_start
   in

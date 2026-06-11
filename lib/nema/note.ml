@@ -859,7 +859,9 @@ let split_frontmatter source =
   match lines with
   | first :: rest when strip_cr first = "---" ->
       let rec loop raw = function
-        | [] -> Error (Invalid_value "unterminated frontmatter")
+        | [] ->
+            if raw = [] || raw = [""] then Ok (None, source)
+            else Error (Invalid_value "unterminated frontmatter")
         | line :: tail when strip_cr line = "---" ->
             let raw_text = String.concat "\n" (List.rev raw) in
             let body = String.concat "\n" tail in
@@ -912,6 +914,19 @@ let show ~vault ~ref =
                   in
                   Ok { path; frontmatter = fields; body })))
 
+let kind_from_frontmatter frontmatter =
+  match List.assoc_opt "kind" frontmatter with
+  | Some (String k | Bare k | Number k) -> Some k
+  | _ -> None
+
+let validate_merged_frontmatter vault merged =
+  match kind_from_frontmatter merged with
+  | None -> Ok ()
+  | Some kind_name -> (
+      match note_kind vault kind_name with
+      | Error _ as error -> error
+      | Ok kind_config -> validate_frontmatter_for_kind kind_config merged)
+
 let update ~vault ~ref ~frontmatter ~body =
   if frontmatter = [] && body = None then
     Error (Invalid_value "note update requires frontmatter or body")
@@ -927,23 +942,26 @@ let update ~vault ~ref ~frontmatter ~body =
                 | Error _ as error -> error
                 | Ok (raw, old_body) -> (
                     let body = Option.value body ~default:old_body in
-                    let frontmatter_text =
+                    let frontmatter_result =
                       match raw with
                       | None ->
                           (* The note has no frontmatter. Only synthesize a
                              block when the caller actually supplies fields; a
                              body-only update must not inject an empty one. *)
                           if frontmatter = [] then Ok ""
-                          else Ok (render_frontmatter frontmatter)
+                          else
+                            validate_merged_frontmatter vault frontmatter
+                            |> Result.map (fun () -> render_frontmatter frontmatter)
                       | Some raw -> (
                           match Frontmatter.parse ~source:raw ~start_offset:0 ~raw with
                           | Error error -> Error (Parse_error error)
                           | Ok parsed ->
                               let existing = bare_safe_existing parsed.Ast.fields in
                               let merged = merge_fields existing (bare_safe_updates frontmatter) in
-                              Ok (render_frontmatter merged))
+                              validate_merged_frontmatter vault merged
+                              |> Result.map (fun () -> render_frontmatter merged))
                     in
-                    match frontmatter_text with
+                    match frontmatter_result with
                     | Error _ as error -> error
                     | Ok text ->
                         let contents = text ^ body in

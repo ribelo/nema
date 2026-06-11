@@ -975,6 +975,40 @@ let test_index_file_rejects_invalid_universal_keys () =
          "created must be a valid ISO 8601 date or datetime" error);
     close_conn conn
 
+let test_index_file_symlink_root_preserves_relative_path () =
+  if require_ladybug_available () then
+    let real_root =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-real-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    let link_root =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-link-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p real_root;
+    Unix.symlink real_root link_root;
+    let db_path = Filename.concat link_root "db" in
+    let note_dir = Filename.concat link_root "dir" in
+    let note_path = Filename.concat note_dir "note.md" in
+    write_file note_path (note "# Note\nBody\n");
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record link_root) ~path:note_path);
+    Alcotest.(check string) "relative path through symlink" "dir/note.md"
+      (string_query conn
+         "MATCH (n:Note {id: 'note'}) RETURN n.relative_path AS value");
+    close_conn conn;
+    Sys.remove note_path;
+    Unix.rmdir note_dir;
+    Sys.remove db_path;
+    Sys.remove link_root;
+    Unix.rmdir real_root
+
 let test_reindex_redirects_incoming_links_on_id_change () =
   if require_ladybug_available () then (
     let vault =
@@ -1219,6 +1253,38 @@ let test_health_embedding_coverage_excludes_empty_synthetic_sections () =
     in
     Alcotest.(check (pair int int)) "embedding coverage" (0, 0)
       (total, current);
+    close_conn conn
+
+let test_embedding_wrong_vector_count_is_atomic_per_batch () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-embed-atomic-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let note_path = Filename.concat vault "note.md" in
+    write_file note_path (note "# A\nBody A\n# B\nBody B\n");
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
+    let provider : Indexer.embedding_provider =
+      {
+        model_id = "stub";
+        dimensions = 4;
+        config_hash = (config_with_dimensions 4).hash;
+        embed = (fun _payloads -> Eta.Effect.pure [ [ 0.1; 0.2; 0.3; 0.4 ] ]);
+      }
+    in
+    Alcotest.(check bool) "wrong vector count fails loudly" true
+      (run_index_exits_with_error
+         (Indexer.embed_pending conn ~vault_root:vault provider ~batch_size:2 ()));
+    Alcotest.(check int64) "no partial section embeddings" 0L
+      (int_query conn
+         "MATCH (s:Section) WHERE s.embedding IS NOT NULL RETURN count(s) AS count");
     close_conn conn
 
 let test_search_rrf () =
@@ -1793,6 +1859,8 @@ let () =
             test_index_file_rejects_parent_escape;
           Alcotest.test_case "index file rejects invalid universal keys" `Slow
             test_index_file_rejects_invalid_universal_keys;
+          Alcotest.test_case "index file symlink root preserves relative path" `Slow
+            test_index_file_symlink_root_preserves_relative_path;
 	          Alcotest.test_case "index vault freshness and parse error" `Slow
 	            test_index_vault_freshness_and_parse_error;
 	          Alcotest.test_case
@@ -1802,6 +1870,9 @@ let () =
 	            "health embedding coverage excludes empty synthetic sections"
 	            `Slow
 	            test_health_embedding_coverage_excludes_empty_synthetic_sections;
+          Alcotest.test_case
+            "embedding wrong vector count is atomic per batch" `Slow
+            test_embedding_wrong_vector_count_is_atomic_per_batch;
           Alcotest.test_case "graph and search query helpers" `Slow
             test_graph_query_helpers;
           Alcotest.test_case "search backlinks include note relation" `Slow
