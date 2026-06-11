@@ -159,12 +159,20 @@ let rec emit_block block =
         if contents = "" || contents.[String.length contents - 1] = '\n' then contents
         else contents ^ "\n"
       in
-      let has_inner_delimiter =
+      let max_inner_fence =
         contents
         |> String.split_on_char '\n'
-        |> List.exists (fun line -> String.trim line = "$$")
+        |> List.fold_left
+             (fun best line ->
+               let trimmed = String.trim line in
+               let len = String.length trimmed in
+               if len >= 2 && String.for_all (Char.equal '$') trimmed then
+                 max best len
+               else best)
+             0
       in
-      let fence = if has_inner_delimiter then "$$$$" else "$$" in
+      let fence_len = max 2 (max_inner_fence + 1) in
+      let fence = String.make fence_len '$' in
       fence ^ "\n" ^ contents ^ fence ^ "\n"
   | Block_quote contents -> quote_text (emit_blocks contents)
   | Html_block contents -> contents ^ "\n"

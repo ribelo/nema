@@ -3600,6 +3600,25 @@ let test_math_block_with_fence_in_contents_roundtrip () =
   | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
   | Ok _ -> Alcotest.fail "unexpected reparsed shape"
 
+let test_math_block_with_long_inner_dollar_line_roundtrips () =
+  (* A math block whose contents contain a longer all-dollar line (e.g. $$$$)
+     must roundtrip; the emitter must choose a fence strictly longer than any
+     inner all-dollar line. *)
+  let document = {
+    Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+    frontmatter = None; body_start = 0; references = [];
+    blocks = [
+      { position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+        block_id = None;
+        value = Ast.Math_block "x\n$$$$\ny\n" };
+    ];
+  } in
+  match Parser.parse (Emitter.emit document) with
+  | Ok reparsed ->
+      Alcotest.(check bool) "math block stable" true
+        (Ast.equal_document document reparsed)
+  | Error e -> Alcotest.failf "%a" Parse_error.pp e
+
 let test_rrf_duplicate_rank () =
   (* RRF must assign ranks based on deduplicated position, not original
      position. With duplicates in the input, the second unique item should
@@ -4447,6 +4466,8 @@ let () =
             test_math_block_with_inner_delimiter_roundtrips_or_is_rejected;
            Alcotest.test_case "math block with fence in contents roundtrip" `Quick
             test_math_block_with_fence_in_contents_roundtrip;
+          Alcotest.test_case "math block with long inner dollar line roundtrips" `Quick
+            test_math_block_with_long_inner_dollar_line_roundtrips;
           Alcotest.test_case "reference definition escaped quote in title" `Quick
             test_reference_definition_escaped_quote_in_title;
           Alcotest.test_case "reference label collapses internal whitespace" `Quick
