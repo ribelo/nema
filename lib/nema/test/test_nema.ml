@@ -3819,6 +3819,15 @@ let test_reference_definition_title_on_next_line () =
   | Ok _ -> Alcotest.fail "reference title on next line not parsed"
   | Error error -> Alcotest.failf "%a" Parse_error.pp error
 
+let test_reference_definition_trailing_garbage_not_silently_dropped () =
+  let doc = parse_ok "[x]: /url \"title\" garbage\n" in
+  Alcotest.(check int) "no accepted malformed reference" 0
+    (List.length doc.references);
+  match doc.blocks with
+  | [ { Ast.value = Paragraph [ { value = Text text; _ } ]; _ } ] ->
+      Alcotest.(check string) "line preserved" "[x]: /url \"title\" garbage" text
+  | _ -> Alcotest.fail "malformed reference was not preserved"
+
 let test_inline_link_escaped_quote_in_title () =
   (* Inline markdown links with escaped quotes inside titles must preserve the
      title through parsing. *)
@@ -4409,6 +4418,8 @@ let () =
             test_reference_definition_escaped_bracket_label;
           Alcotest.test_case "reference definition title on next line" `Quick
             test_reference_definition_title_on_next_line;
+          Alcotest.test_case "reference definition trailing garbage not dropped" `Quick
+            test_reference_definition_trailing_garbage_not_silently_dropped;
           Alcotest.test_case "inline link escaped quote in title" `Quick
             test_inline_link_escaped_quote_in_title;
           Alcotest.test_case "angle link destination allows paren" `Quick

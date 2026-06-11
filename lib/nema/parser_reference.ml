@@ -6,7 +6,7 @@ type line = Parser_line.t = {
 
 (* Find the first occurrence of [ch] in [text] from position [start], skipping
    backslash-escaped characters (\X). *) 
-let find_unescaped text start ch =
+let find_unescaped text start ch : int option =
   let len = String.length text in
   let rec loop index =
     if index >= len then None
@@ -174,26 +174,30 @@ let definition line =
   else
     let text = String.sub raw indent (String.length raw - indent) in
     if String.length text >= 4 && text.[0] = '[' && text.[1] <> '^' then
-      match find_unescaped text 1 ']' with
-      | Some close when close + 1 < String.length text && text.[close + 1] = ':' ->
-          let label = String.sub text 1 (close - 1) |> String.trim in
-          let rest =
-            String.sub text (close + 2) (String.length text - close - 2)
-            |> String.trim
-          in
-          if label = "" || rest = "" then None
-          else
-            let destination, title = parse_target rest in
-            Some
-              {
-                Ast.position =
-                  Position.unsafe_make ~start_offset:line.start_offset
-                    ~end_offset:line.end_offset;
-                label;
-                destination = strip_angle_destination destination;
-                title;
-              }
-      | _ -> None
+      match (find_unescaped text 1 ']' : int option) with
+      | Some close ->
+          if close + 1 < String.length text && text.[close + 1] = ':' then
+            let label = String.sub text 1 (close - 1) |> String.trim in
+            let rest =
+              String.sub text (close + 2) (String.length text - close - 2)
+              |> String.trim
+            in
+            if label = "" || rest = "" then None
+            else
+              match parse_target_strict rest with
+              | None -> None
+              | Some (destination, title) ->
+                  Some
+                    {
+                      Ast.position =
+                        Position.unsafe_make ~start_offset:line.start_offset
+                          ~end_offset:line.end_offset;
+                      label;
+                      destination = strip_angle_destination destination;
+                      title;
+                    }
+          else None
+      | None -> None
     else None
 
 let collect lines =
