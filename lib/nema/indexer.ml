@@ -168,6 +168,53 @@ let frontmatter_tags fields =
 let universal_frontmatter_keys =
   [ "kind"; "id"; "title"; "created"; "aliases"; "tags"; "tag" ]
 
+let is_string_scalar = function
+  | Ast.Yaml_string _ | Yaml_date _ | Yaml_number _ -> true
+  | _ -> false
+
+let validate_list_of_strings name values =
+  List.fold_left
+    (fun result item ->
+      match result with
+      | Error _ as error -> error
+      | Ok () ->
+          if is_string_scalar item then Ok ()
+          else Error (name ^ " must be a list of strings"))
+    (Ok ()) values
+
+let validate_universal_key name value =
+  match name with
+  | "id" | "kind" | "title" ->
+      if is_string_scalar value then Ok ()
+      else Error (name ^ " must be a string")
+  | "created" -> (
+      match value with
+      | Ast.Yaml_string text | Yaml_date text | Yaml_number text ->
+          let n = String.length text in
+          let is_digit = function '0' .. '9' -> true | _ -> false in
+          if
+            n >= 10
+            && is_digit text.[0]
+            && is_digit text.[1]
+            && is_digit text.[2]
+            && is_digit text.[3]
+            && text.[4] = '-'
+            && is_digit text.[5]
+            && is_digit text.[6]
+            && text.[7] = '-'
+            && is_digit text.[8]
+            && is_digit text.[9]
+            && (n = 10 || text.[10] = 'T' || text.[10] = ' ')
+          then Ok ()
+          else Error (name ^ " must be a valid ISO 8601 date or datetime")
+      | _ -> Error (name ^ " must be a string"))
+  | "aliases" | "tags" | "tag" -> (
+      match value with
+      | Ast.Yaml_string _ | Yaml_date _ | Yaml_number _ -> Ok ()
+      | Yaml_list values -> validate_list_of_strings name values
+      | _ -> Error (name ^ " must be a string or list of strings"))
+  | _ -> Ok ()
+
 let frontmatter_scalar_text = function
   | Ast.Yaml_string value | Yaml_date value | Yaml_number value -> Some value
   | Yaml_bool true -> Some "true"
@@ -267,7 +314,10 @@ let validate_frontmatter ~path ~(config : Config.t) frontmatter =
                    (Printf.sprintf "required field %S is missing" field))
       in
       let validate_one (name, value) =
-        if List.exists (String.equal name) universal_frontmatter_keys then Ok ()
+        if List.exists (String.equal name) universal_frontmatter_keys then
+          match validate_universal_key name value with
+          | Ok () -> Ok ()
+          | Error message -> Error (frontmatter_error path message)
         else
           match field_rule name with
           | None when kind_config.extra_fields -> Ok ()
@@ -322,9 +372,20 @@ let yaml_bool_value = function
   | Ast.Yaml_bool value -> Some value
   | _ -> None
 
-let note_field_row ~note_id ~key ~path ~ordinal value =
+let escape_for_id text =
+  String.concat ""
+    (List.map
+       (function
+         | '\\' -> "\\\\"
+         | '.' -> "\\."
+         | '[' -> "\\["
+         | ']' -> "\\]"
+         | ch -> String.make 1 ch)
+       (List.init (String.length text) (fun i -> text.[i])))
+
+let note_field_row ~note_id ~key ~path ~id_path ~ordinal value =
   {
-    Indexer_note_writer.id = note_id ^ "$" ^ path;
+    Indexer_note_writer.id = note_id ^ "$" ^ id_path;
     key;
     path;
     ordinal = Int64.of_int ordinal;
@@ -336,10 +397,10 @@ let note_field_row ~note_id ~key ~path ~ordinal value =
   }
 
 let build_note_fields ~note_id fields =
-  let rec flatten acc ~key ~path ~ordinal value =
+  let rec flatten acc ~key ~path ~id_path ~ordinal value =
     match value with
     | Ast.Yaml_list [] | Yaml_object [] ->
-        note_field_row ~note_id ~key ~path ~ordinal value :: acc
+        note_field_row ~note_id ~key ~path ~id_path ~ordinal value :: acc
     | Yaml_list values ->
         values
         |> List.mapi (fun index value -> (index, value))
@@ -347,6 +408,7 @@ let build_note_fields ~note_id fields =
              (fun acc (index, value) ->
                flatten acc ~key
                  ~path:(Printf.sprintf "%s[%d]" path index)
+                 ~id_path:(Printf.sprintf "%s[%d]" id_path index)
                  ~ordinal:index value)
              acc
     | Yaml_object fields ->
@@ -355,14 +417,17 @@ let build_note_fields ~note_id fields =
              (fun acc (child_key, value) ->
                flatten acc ~key
                  ~path:(path ^ "." ^ child_key)
+                 ~id_path:(id_path ^ "." ^ escape_for_id child_key)
                  ~ordinal value)
              acc
     | Yaml_null | Yaml_bool _ | Yaml_number _ | Yaml_date _ | Yaml_string _ ->
-        note_field_row ~note_id ~key ~path ~ordinal value :: acc
+        note_field_row ~note_id ~key ~path ~id_path ~ordinal value :: acc
   in
   fields
   |> List.fold_left
-       (fun acc (key, value) -> flatten acc ~key ~path:key ~ordinal:0 value)
+       (fun acc (key, value) ->
+         flatten acc ~key ~path:key ~id_path:(escape_for_id key) ~ordinal:0
+           value)
        []
   |> List.rev
 
@@ -532,7 +597,7 @@ let extract_note_metadata ~relative_path ~filename (document : Document.t) =
     frontmatter_tags;
   }
 
-let note_candidate_of_file ~vault_root path =
+let note_candidate_of_file ~config ~vault_root path =
   try
     let source = In_channel.with_open_bin path In_channel.input_all in
     match Parser.parse source with
@@ -541,20 +606,27 @@ let note_candidate_of_file ~vault_root path =
           (Format.asprintf "candidate parse failed for %s: %a" path
              Parse_error.pp error);
         None
-    | Ok document ->
+    | Ok document -> (
         let relative = relative_path ~root:vault_root path in
-        let metadata =
-          extract_note_metadata ~relative_path:relative
-            ~filename:(Filename.basename path) document
-        in
-        Some
-          {
-            Indexer_link_resolver.id = metadata.note_id;
-            relative_path = metadata.relative_path;
-            filename = metadata.filename;
-            title = metadata.h1_title;
-            aliases = metadata.aliases;
-          }
+        match validate_frontmatter ~path ~config document.frontmatter with
+        | Error error ->
+            Output.Stderr.error
+              (Format.asprintf "candidate validation failed for %s: %a" path
+                 pp_error error);
+            None
+        | Ok _ ->
+            let metadata =
+              extract_note_metadata ~relative_path:relative
+                ~filename:(Filename.basename path) document
+            in
+            Some
+              {
+                Indexer_link_resolver.id = metadata.note_id;
+                relative_path = metadata.relative_path;
+                filename = metadata.filename;
+                title = metadata.h1_title;
+                aliases = metadata.aliases;
+              })
   with Sys_error message ->
     Output.Stderr.error
       (Printf.sprintf "candidate read failed for %s: %s" path message);
@@ -796,16 +868,22 @@ let index_file_sync conn ~candidates ~(vault : Vault.t) ~path =
           | Ok (kind, _kind_config), Ok relations ->
           let relation_targets = List.map (fun r -> r.Indexer_note_writer.target) relations in
           let all_targets = link_targets @ embed_targets @ relation_targets |> uniq in
+          let canonical text =
+            text |> Unicode_string.normalize |> Unicode_string.lowercase
+          in
           let promotion_ghost_ids =
-            [
-              drop_markdown_extension relative;
-              drop_markdown_extension (Filename.basename path);
-              title;
-              metadata.h1_title;
-            ]
-            @ aliases
-            |> List.filter (fun id -> not (String.equal id ""))
-            |> uniq
+            let ids =
+              [
+                drop_markdown_extension relative;
+                drop_markdown_extension (Filename.basename path);
+                title;
+                metadata.h1_title;
+              ]
+              @ aliases
+              |> List.filter (fun id -> not (String.equal id ""))
+              |> uniq
+            in
+            ids @ List.map canonical ids |> uniq
           in
           let candidate_table =
             let t = Hashtbl.create (List.length candidates) in
@@ -905,7 +983,9 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
     | Error error -> Error error
     | Ok deleted_files ->
         let planned_candidates =
-          List.filter_map (note_candidate_of_file ~vault_root:vault.root) files
+          List.filter_map
+            (note_candidate_of_file ~config:vault.config ~vault_root:vault.root)
+            files
         in
         let existing_result = query_note_candidates conn in
         let candidates_result =
@@ -951,19 +1031,38 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
           (Ok { files_scanned = 0; files_indexed = 0; files_skipped = 0; files_failed = 0 })
           files
         in
-        let reconcile_result summary =
-          match query_note_candidates conn with
-          | Error _ as error -> error
-          | Ok final_candidates ->
-              List.fold_left
-                (fun result path ->
-                  Result.bind result (fun () ->
-                      index_file_sync conn ~candidates:final_candidates
-                        ~vault ~path))
-                (Ok ()) !indexed_files
-              |> Result.map (fun () -> summary)
+        let reindexed_relatives =
+          List.map (relative_path ~root:vault.root) !indexed_files
         in
-        Result.bind index_result reconcile_result
+        let dependent_result =
+          Indexer_note_writer.dependent_source_paths conn
+            ~target_relative_paths:reindexed_relatives
+          |> Result.map_error writer_error
+        in
+        let relative_to_path = Hashtbl.create (List.length files) in
+        List.iter
+          (fun path ->
+            let relative = relative_path ~root:vault.root path in
+            Hashtbl.replace relative_to_path relative path)
+          files;
+        Result.bind dependent_result (fun dependent_relatives ->
+            let dependent_paths =
+              List.filter_map
+                (fun relative -> Hashtbl.find_opt relative_to_path relative)
+                dependent_relatives
+            in
+            let reconcile_paths = uniq (!indexed_files @ dependent_paths) in
+            Result.bind index_result (fun summary ->
+                match query_note_candidates conn with
+                | Error _ as error -> error
+                | Ok final_candidates ->
+                    List.fold_left
+                      (fun result path ->
+                        Result.bind result (fun () ->
+                            index_file_sync conn ~candidates:final_candidates
+                              ~vault ~path))
+                      (Ok ()) reconcile_paths
+                    |> Result.map (fun () -> summary)))
         |> Result.map (fun summary -> (summary, deleted_files))
   in
   match summary with

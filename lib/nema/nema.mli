@@ -28,4 +28,5 @@ module Private : sig
   module Indexer_sections = Indexer_sections
   module Indexer_link_resolver = Indexer_link_resolver
   module Indexer_embedding_queue = Indexer_embedding_queue
+  module Indexer_freshness = Indexer_freshness
 end

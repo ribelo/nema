@@ -11,8 +11,11 @@ and escape_scalar specials text =
   Buffer.contents buffer
 
 and emit_link_destination destination =
-  if String.exists (function ' ' | '\t' -> true | _ -> false) destination then
-    "<" ^ destination ^ ">"
+  if
+    String.exists
+      (function ' ' | '\t' | '(' | ')' -> true | _ -> false)
+      destination
+  then "<" ^ destination ^ ">"
   else destination
 
 and emit_inline (inline : Ast.inline) =
@@ -102,7 +105,7 @@ and emit_inline (inline : Ast.inline) =
   | Tag tag -> "#" ^ tag
   | Block_id id -> "^" ^ id
   | Dataview_field { key; value } -> key ^ ":: " ^ emit_inlines value
-  | Math_span contents -> "$" ^ contents ^ "$"
+  | Math_span contents -> "$" ^ escape_scalar ['$'] contents ^ "$"
   | Highlight children -> "==" ^ emit_inlines children ^ "=="
   | Footnote_ref label -> "[^" ^ escape_scalar [ ']' ] label ^ "]"
 
@@ -141,7 +144,18 @@ let rec emit_block block =
       |> List.map (fun line -> if line = "" then "" else "    " ^ line)
       |> String.concat "\n"
       |> fun text -> text ^ "\n"
-  | Math_block contents -> "$$\n" ^ contents ^ "$$\n"
+  | Math_block contents ->
+      let contents =
+        if contents = "" || contents.[String.length contents - 1] = '\n' then contents
+        else contents ^ "\n"
+      in
+      let has_inner_delimiter =
+        contents
+        |> String.split_on_char '\n'
+        |> List.exists (fun line -> String.trim line = "$$")
+      in
+      let fence = if has_inner_delimiter then "$$$$" else "$$" in
+      fence ^ "\n" ^ contents ^ fence ^ "\n"
   | Block_quote contents -> quote_text (emit_blocks contents)
   | Html_block contents -> contents ^ "\n"
   | Callout { kind; title; contents } ->

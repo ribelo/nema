@@ -381,30 +381,60 @@ let set partial path value =
   | _ -> Error (Unknown_key path)
 
 let field_type_of_string path values relation = function
-  | "string" -> Ok (Field_string, relation)
-  | "number" -> Ok (Field_number, relation)
-  | "bool" -> Ok (Field_bool, relation)
+  | "string" -> (
+      match values with
+      | None -> Ok (Field_string, relation)
+      | Some _ ->
+          Error
+            (Invalid_value
+               { key = path ^ ".values"; message = "is only valid for enum fields" }))
+  | "number" -> (
+      match values with
+      | None -> Ok (Field_number, relation)
+      | Some _ ->
+          Error
+            (Invalid_value
+               { key = path ^ ".values"; message = "is only valid for enum fields" }))
+  | "bool" -> (
+      match values with
+      | None -> Ok (Field_bool, relation)
+      | Some _ ->
+          Error
+            (Invalid_value
+               { key = path ^ ".values"; message = "is only valid for enum fields" }))
   | "enum" -> (
       match values with
-      | Some (_ :: _ as values) -> Ok (Field_enum values, relation)
-      | _ ->
+      | Some values -> Ok (Field_enum values, relation)
+      | None ->
           Error
             (Invalid_value
-               { key = path ^ ".values"; message = "must contain at least one value" }))
+               { key = path ^ ".values"; message = "is required for enum fields" }))
   | "link" -> (
-      match relation with
-      | Some relation when relation <> "" -> Ok (Field_link, Some relation)
-      | _ ->
+      match values with
+      | None ->
+          (match relation with
+           | Some relation when relation <> "" -> Ok (Field_link, Some relation)
+           | _ ->
+               Error
+                 (Invalid_value
+                    { key = path ^ ".relation"; message = "is required for link fields" }))
+      | Some _ ->
           Error
             (Invalid_value
-               { key = path ^ ".relation"; message = "is required for link fields" }))
+               { key = path ^ ".values"; message = "is only valid for enum fields" }))
   | "link_list" -> (
-      match relation with
-      | Some relation when relation <> "" -> Ok (Field_link_list, Some relation)
-      | _ ->
+      match values with
+      | None ->
+          (match relation with
+           | Some relation when relation <> "" -> Ok (Field_link_list, Some relation)
+           | _ ->
+               Error
+                 (Invalid_value
+                    { key = path ^ ".relation"; message = "is required for link fields" }))
+      | Some _ ->
           Error
             (Invalid_value
-               { key = path ^ ".relation"; message = "is required for link fields" }))
+               { key = path ^ ".values"; message = "is only valid for enum fields" }))
   | actual ->
       Error
         (Unsupported_value

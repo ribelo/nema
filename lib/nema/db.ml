@@ -181,7 +181,7 @@ let check_meta path ~(embedding_config : Embedding_config.t) ~index_rules_hash r
       else if stored_hash <> embedding_config.hash then
         Error
           (schema_mismatch path
-             "stored embedding_config_hash differs from the current embedding +              configuration")
+             "stored embedding_config_hash differs from the current embedding configuration")
       else if stored_index_rules_hash <> index_rules_hash then
         Error
           (schema_mismatch path

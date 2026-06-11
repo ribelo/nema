@@ -23,14 +23,31 @@ let read_snapshot path =
   in
   let* source = source in
   let* after = file_stat path in
-  if
+  let metadata_changed =
     before.Unix.st_size <> after.Unix.st_size
     || before.Unix.st_mtime <> after.Unix.st_mtime
-  then
+    || before.Unix.st_ctime <> after.Unix.st_ctime
+  in
+  if metadata_changed then
     Error
       (File_error
          "file changed while it was being indexed; rerun indexing after writes finish")
-  else Ok { source; mtime_ms = mtime_ms_of_stat after }
+  else
+    (* Metadata matches, but on filesystems with coarse timestamp resolution
+       a same-size rewrite within the same tick can go undetected.  Re-read
+       and compare contents for defense in depth. *)
+    let re_read =
+      try Ok (In_channel.with_open_bin path In_channel.input_all)
+      with Sys_error message -> Error (File_error message)
+    in
+    match re_read with
+    | Error _ as error -> error
+    | Ok content when String.equal source content ->
+        Ok { source; mtime_ms = mtime_ms_of_stat after }
+    | Ok _ ->
+        Error
+          (File_error
+             "file content changed while it was being indexed; rerun indexing after writes finish")
 
 let timestamp_of_mtime_ms mtime_ms =
   let time = Int64.to_float mtime_ms /. 1000. in

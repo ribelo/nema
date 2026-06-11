@@ -35,22 +35,33 @@ let unique_heading_id seen heading =
   in
   loop 1
 
-let section_seeds blocks =
-  let seen = Hashtbl.create 16 in
-  List.filter_map
+let rec section_seeds_from_blocks seen blocks =
+  List.concat_map
     (fun (block : Ast.block) ->
       match block.value with
       | Heading { level; content } ->
           let heading = Indexer_ast_collect.inline_text content in
-          Some
+          [
             {
               level;
               heading;
               heading_id = unique_heading_id seen heading;
               byte_start = Position.start_offset block.position;
-            }
-      | _ -> None)
+            };
+          ]
+      | Block_quote blocks -> section_seeds_from_blocks seen blocks
+      | Callout { contents; _ } -> section_seeds_from_blocks seen contents
+      | List items ->
+          List.concat_map
+            (fun (item : Ast.list_item) ->
+              section_seeds_from_blocks seen item.blocks)
+            items
+      | _ -> [])
     blocks
+
+let section_seeds blocks =
+  let seen = Hashtbl.create 16 in
+  section_seeds_from_blocks seen blocks
 
 let build ?(body_start = 0) ~note_id ~source blocks =
   let seeds = section_seeds blocks in

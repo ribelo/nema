@@ -74,6 +74,8 @@ let exec operation ?params conn statement =
 
 let substring source start stop = String.sub source start (max 0 (stop - start))
 
+let canonical text = text |> Unicode_string.normalize |> Unicode_string.lowercase
+
 let uniq strings =
   List.fold_left
     (fun acc value -> if List.exists (String.equal value) acc then acc else value :: acc)
@@ -253,7 +255,7 @@ let create_sections conn ~note_id sections =
         ("note_id", Db.Value.String note_id);
         ("level", Db.Value.Int (Int64.of_int s.level));
         ("heading", Db.Value.String s.heading);
-        ("heading_fold", Db.Value.String (Unicode_string.lowercase s.heading));
+        ("heading_fold", Db.Value.String (canonical s.heading));
         ("heading_id", Db.Value.String s.heading_id);
         ("byte_start", Db.Value.Int (Int64.of_int s.byte_start));
         ("byte_end", Db.Value.Int (Int64.of_int s.byte_end));
@@ -417,7 +419,7 @@ let first_section_id conn ~target_note ~heading =
       ~params:
         [
           Db.Param.string "target_note" target_note;
-          Db.Param.string "heading_fold" (Unicode_string.lowercase heading);
+          Db.Param.string "heading_fold" (canonical heading);
         ]
       ~cypher:
         "MATCH (s:Section {note_id: $target_note, heading_fold: $heading_fold}) RETURN s.id ORDER BY s.byte_start LIMIT 1"
@@ -455,6 +457,20 @@ let incoming_block_links conn ~target_note =
    and can be redirected to the new id after it is recreated. Sources at the
    same relative_path are excluded: a file's own self-links belong to the
    outgoing path, not this incoming redirect. *)
+let old_note_id conn ~relative ~note_id =
+  let query =
+    Db.Query.raw
+      ~params:
+        [ Db.Param.string "relative" relative; Db.Param.string "note_id" note_id ]
+      ~cypher:
+        "MATCH (n:Note {relative_path: $relative, state: 'indexed'}) WHERE n.id <> $note_id RETURN n.id LIMIT 1"
+      ~decode:Db.Decode.(string "n.id")
+      ()
+  in
+  Db.Connection.query conn query
+  |> db "read old Note id for relative path"
+  |> Result.map (function [ id ] -> Some id | _ -> None)
+
 let incoming_note_links conn ~relative ~label =
   let query =
     Db.Query.raw
@@ -559,6 +575,89 @@ let create_section_and_block_links conn ~note_id pairs =
               create_section_link conn ~note_id ~target_note link)))
     (Ok ()) pairs
 
+let resolve_incoming_fragment_links conn ~note_id =
+  let query_incoming label =
+    Db.Query.raw
+      ~params:[ Db.Param.string "note_id" note_id ]
+      ~cypher:
+        (Printf.sprintf
+           "MATCH (source:Note)-[r:%s]->(t:Note {id: $note_id}) WHERE r.heading IS NOT NULL AND r.heading <> '' RETURN source.id, r.heading ORDER BY source.id"
+           label)
+      ~decode:Db.Decode.(tuple2 (string "source.id") (string "r.heading"))
+      ()
+  in
+  let query_incoming_blocks label =
+    Db.Query.raw
+      ~params:[ Db.Param.string "note_id" note_id ]
+      ~cypher:
+        (Printf.sprintf
+           "MATCH (source:Note)-[r:%s]->(t:Note {id: $note_id}) WHERE r.block_id IS NOT NULL AND r.block_id <> '' RETURN source.id, r.block_id ORDER BY source.id"
+           label)
+      ~decode:Db.Decode.(tuple2 (string "source.id") (string "r.block_id"))
+      ()
+  in
+  let ( let* ) = Result.bind in
+  let resolve_sections label =
+    let* links =
+      Db.Connection.query conn (query_incoming label)
+      |> db ("read incoming " ^ label ^ " section fragments")
+    in
+    List.fold_left
+      (fun result (source, headings) ->
+        Result.bind result (fun () ->
+            let headings =
+              if headings = "" then [] else String.split_on_char '\x1f' headings
+            in
+            List.fold_left
+              (fun result heading ->
+                Result.bind result (fun () ->
+                    match first_section_id conn ~target_note:note_id ~heading with
+                    | Error _ as error -> error
+                    | Ok None -> Ok ()
+                    | Ok (Some section_id) ->
+                        exec ("create " ^ label ^ " section fragment")
+                          ~params:
+                            [
+                              Db.Param.string "source" source;
+                              Db.Param.string "section_id" section_id;
+                            ]
+                          conn
+                          "MATCH (n:Note {id: $source}), (s:Section {id: $section_id}) MERGE (n)-[:LinksToSection]->(s)"))
+              (Ok ()) headings))
+      (Ok ()) links
+  in
+  let resolve_blocks label =
+    let* links =
+      Db.Connection.query conn (query_incoming_blocks label)
+      |> db ("read incoming " ^ label ^ " block fragments")
+    in
+    List.fold_left
+      (fun result (source, block_ids) ->
+        Result.bind result (fun () ->
+            let block_ids =
+              if block_ids = "" then [] else String.split_on_char '\x1f' block_ids
+            in
+            List.fold_left
+              (fun result block_id ->
+                Result.bind result (fun () ->
+                    exec ("create " ^ label ^ " block fragment")
+                      ~params:
+                        [
+                          Db.Param.string "source" source;
+                          Db.Param.string "target_note" note_id;
+                          Db.Param.string "block_id" block_id;
+                        ]
+                      conn
+                      "MATCH (n:Note {id: $source}), (b:Block {note_id: $target_note, block_id: $block_id}) MERGE (n)-[:LinksToBlock]->(b)"))
+              (Ok ()) block_ids))
+      (Ok ()) links
+  in
+  let* () = resolve_sections "LinksTo" in
+  let* () = resolve_blocks "LinksTo" in
+  let* () = resolve_sections "Embeds" in
+  let* () = resolve_blocks "Embeds" in
+  Ok ()
+
 let create_ghost_notes conn targets =
   let rows = List.map (fun target -> [ ("id", Db.Value.String target) ]) targets in
   if rows = [] then Ok ()
@@ -568,20 +667,59 @@ let create_ghost_notes conn targets =
       conn
       "UNWIND $rows AS r MERGE (n:Note {id: r.id}) SET n.kind = '', n.title = r.id, n.relative_path = '', n.filename = '', n.content_hash = '', n.state = 'unresolved'"
 
-let create_links conn ~note_id ~label target_ids =
+(* Multiple fragment links to the same target (e.g. [[t#A]] [[t#B]]) must not
+   overwrite each other. We encode the collected heading and block_id values
+   for a source-target pair as NUL-delimited strings on the single note-level
+   LinksTo/Embeds relationship; resolve_incoming_fragment_links splits them. *)
+let group_links_for_note_level pairs =
+  let tbl = Hashtbl.create (List.length pairs) in
+  List.iter
+    (fun (link, target) ->
+      let headings, block_ids =
+        Hashtbl.find_opt tbl target |> Option.value ~default:([], [])
+      in
+      let headings =
+        match link.Ast.heading with Some h -> h :: headings | None -> headings
+      in
+      let block_ids =
+        match link.Ast.block with Some b -> b :: block_ids | None -> block_ids
+      in
+      Hashtbl.replace tbl target (headings, block_ids))
+    pairs;
+  Hashtbl.to_seq tbl
+  |> List.of_seq
+  |> List.map (fun (target, (headings, block_ids)) ->
+         let encode items =
+           match List.rev items with [] -> "" | items -> String.concat "\x1f" items
+         in
+         let heading = encode headings in
+         let block_id = encode block_ids in
+         ( {
+             Ast.target;
+             Ast.heading = (if heading = "" then None else Some heading);
+             Ast.block = (if block_id = "" then None else Some block_id);
+             Ast.alias = None;
+           },
+           target ))
+
+let create_links conn ~note_id ~label pairs =
   List.fold_left
-    (fun result target ->
+    (fun result (link, target) ->
       Result.bind result (fun () ->
+          let heading = Option.value link.Ast.heading ~default:"" in
+          let block_id = Option.value link.Ast.block ~default:"" in
           exec ("create " ^ label)
             ~params:
               [
                 Db.Param.string "source" note_id;
                 Db.Param.string "target" target;
+                Db.Param.string "heading" heading;
+                Db.Param.string "block_id" block_id;
               ]
             conn
-            ("MATCH (n:Note {id: $source}), (t:Note {id: $target}) MERGE (n)-[:"
-            ^ label ^ "]->(t)")))
-    (Ok ()) target_ids
+            ("MATCH (n:Note {id: $source}), (t:Note {id: $target}) MERGE (n)-[r:" ^ label
+           ^ "]->(t) SET r.heading = $heading, r.block_id = $block_id")))
+    (Ok ()) pairs
 
 let promote_ghost_notes conn ~note_id ghost_ids =
   let ghost_ids =
@@ -602,12 +740,17 @@ let promote_ghost_notes conn ~note_id ghost_ids =
     let* () =
       exec "promote ghost LinksTo"
         ~params conn
-        "MATCH (target:Note {id: $note_id}) MATCH (source:Note)-[r:LinksTo]->(ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) MERGE (source)-[:LinksTo]->(target) DELETE r"
+        "MATCH (target:Note {id: $note_id}) MATCH (source:Note)-[r:LinksTo]->(ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) MERGE (source)-[new_r:LinksTo]->(target) SET new_r.heading = r.heading, new_r.block_id = r.block_id DELETE r"
     in
     let* () =
       exec "promote ghost Embeds"
         ~params conn
-        "MATCH (target:Note {id: $note_id}) MATCH (source:Note)-[r:Embeds]->(ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) MERGE (source)-[:Embeds]->(target) DELETE r"
+        "MATCH (target:Note {id: $note_id}) MATCH (source:Note)-[r:Embeds]->(ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) MERGE (source)-[new_r:Embeds]->(target) SET new_r.heading = r.heading, new_r.block_id = r.block_id DELETE r"
+    in
+    let* () =
+      exec "promote ghost NoteRelation"
+        ~params conn
+        "MATCH (target:Note {id: $note_id}) MATCH (source:Note)-[r:NoteRelation]->(ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) MERGE (source)-[new_r:NoteRelation]->(target) SET new_r.source = r.source, new_r.field = r.field, new_r.path = r.path, new_r.relation = r.relation, new_r.field_id = r.field_id, new_r.ordinal = r.ordinal DELETE r"
     in
     exec "delete promoted ghost Notes"
       ~params conn
@@ -697,6 +840,68 @@ let cleanup_deleted_files conn current_relatives =
               else Ok deleted))
         (Ok false) rows
 
+let dependent_source_paths conn ~target_relative_paths =
+  if target_relative_paths = [] then Ok []
+  else
+    let params =
+      [
+        Db.Param.list "target_relatives"
+          (List.map (fun p -> Db.Value.String p) target_relative_paths);
+      ]
+    in
+    let note_rel_query label =
+      Db.Query.raw
+        ~params
+        ~cypher:
+          (Printf.sprintf
+             "MATCH (source:Note {state: 'indexed'})-[:%s]->(target:Note {state: 'indexed'}) WHERE target.relative_path IN $target_relatives RETURN source.relative_path"
+             label)
+        ~decode:Db.Decode.(string "source.relative_path")
+        ()
+    in
+    let section_query rel_kind =
+      Db.Query.raw
+        ~params
+        ~cypher:
+          (Printf.sprintf
+             "MATCH (source:Note {state: 'indexed'})-[:%s]->(s:Section)<-[:HasSection]-(target:Note {state: 'indexed'}) WHERE target.relative_path IN $target_relatives RETURN source.relative_path"
+             rel_kind)
+        ~decode:Db.Decode.(string "source.relative_path")
+        ()
+    in
+    let block_query rel_kind =
+      Db.Query.raw
+        ~params
+        ~cypher:
+          (Printf.sprintf
+             "MATCH (source:Note {state: 'indexed'})-[:%s]->(b:Block)<-[:HasBlock]-(target:Note {state: 'indexed'}) WHERE target.relative_path IN $target_relatives RETURN source.relative_path"
+             rel_kind)
+        ~decode:Db.Decode.(string "source.relative_path")
+        ()
+    in
+    let ( let* ) = Result.bind in
+    let* links_to =
+      Db.Connection.query conn (note_rel_query "LinksTo")
+      |> db "read dependent LinksTo sources"
+    in
+    let* embeds =
+      Db.Connection.query conn (note_rel_query "Embeds")
+      |> db "read dependent Embeds sources"
+    in
+    let* note_relations =
+      Db.Connection.query conn (note_rel_query "NoteRelation")
+      |> db "read dependent NoteRelation sources"
+    in
+    let* section_links =
+      Db.Connection.query conn (section_query "LinksToSection")
+      |> db "read dependent LinksToSection sources"
+    in
+    let* block_links =
+      Db.Connection.query conn (block_query "LinksToBlock")
+      |> db "read dependent LinksToBlock sources"
+    in
+    Ok (uniq (links_to @ embeds @ note_relations @ section_links @ block_links))
+
 let persist conn input =
   Db.Connection.transaction conn (fun conn ->
       let result =
@@ -704,6 +909,25 @@ let persist conn input =
         let note = input.note in
         let* incoming_sections = incoming_section_links conn ~target_note:note.id in
         let* incoming_blocks = incoming_block_links conn ~target_note:note.id in
+        let* incoming_old_id =
+          old_note_id conn ~relative:note.relative_path ~note_id:note.id
+        in
+        let* incoming_sections =
+          match incoming_old_id with
+          | None -> Ok incoming_sections
+          | Some old_id ->
+              Result.map
+                (fun old_links -> incoming_sections @ old_links)
+                (incoming_section_links conn ~target_note:old_id)
+        in
+        let* incoming_blocks =
+          match incoming_old_id with
+          | None -> Ok incoming_blocks
+          | Some old_id ->
+              Result.map
+                (fun old_links -> incoming_blocks @ old_links)
+                (incoming_block_links conn ~target_note:old_id)
+        in
         let* incoming_links =
           incoming_note_links conn ~relative:note.relative_path ~label:"LinksTo"
         in
@@ -743,6 +967,7 @@ let persist conn input =
           recreate_incoming_note_links conn ~note_id:note.id ~label:"Embeds"
             incoming_embeds
         in
+        let* () = resolve_incoming_fragment_links conn ~note_id:note.id in
         let* () = create_tags conn ~note_id:note.id ~source:"inline" (uniq input.inline_tags) in
         let* () =
           create_tags conn ~note_id:note.id ~source:"frontmatter"
@@ -750,8 +975,14 @@ let persist conn input =
         in
         let* () = create_ghost_notes conn input.ghost_ids in
         let* () = create_relations conn ~note_id:note.id input.relations in
-        let* () = create_links conn ~note_id:note.id ~label:"LinksTo" input.link_targets in
-        let* () = create_links conn ~note_id:note.id ~label:"Embeds" input.embed_targets in
+        let* () =
+          create_links conn ~note_id:note.id ~label:"LinksTo"
+            (group_links_for_note_level input.links_with_target)
+        in
+        let* () =
+          create_links conn ~note_id:note.id ~label:"Embeds"
+            (group_links_for_note_level input.embeds_with_target)
+        in
         let* () = create_section_and_block_links conn ~note_id:note.id input.links_with_target in
         let* () = create_section_and_block_links conn ~note_id:note.id input.embeds_with_target in
         Ok ()

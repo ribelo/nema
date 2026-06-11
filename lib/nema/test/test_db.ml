@@ -165,14 +165,14 @@ let test_pool_smoke () =
     Fun.protect
       ~finally:(fun () -> ignore (Db.Database.close db))
       (fun () ->
-        let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+        let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
         let blocking_pool =
-          Eta.Effect.Blocking.Pool.create ~name:"nema-ladybug-test"
+          Eta_blocking.Pool.create ~name:"nema-ladybug-test"
             {
               max_threads = 2;
               max_queued = 8;
-              queue_policy = Eta.Effect.Blocking.Pool.Wait;
-              shutdown_policy = Eta.Effect.Blocking.Pool.Drain;
+              queue_policy = Eta_blocking.Pool.Wait;
+              shutdown_policy = Eta_blocking.Pool.Drain;
             }
         in
         let timeout = Eta.Duration.ms 1_000 in
@@ -199,7 +199,7 @@ let test_pool_smoke () =
                         let stats = Db.Pool.stats pool in
                         Db.Pool.shutdown pool
                         |> Eta.Effect.bind (fun () ->
-                               Eta.Effect.Blocking.Pool.shutdown blocking_pool
+                               Eta_blocking.Pool.shutdown blocking_pool
                                |> Eta.Effect.map (fun () -> (stats.Eta.Pool.opened, rows)))))
         in
         match Eta.Runtime.run rt program with
@@ -310,7 +310,7 @@ let test_open_vault_rejects_missing_meta () =
 let run_index_effect effect =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
-  let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+  let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
   match Eta.Runtime.run rt effect with
   | Eta.Exit.Ok value -> value
   | Eta.Exit.Error error ->
@@ -320,10 +320,19 @@ let run_index_effect effect =
 let run_index_exits_with_error effect =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
-  let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+  let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
   match Eta.Runtime.run rt effect with
   | Eta.Exit.Ok _ -> false
   | Eta.Exit.Error _ -> true
+
+let index_error_message effect =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+  match Eta.Runtime.run rt effect with
+  | Eta.Exit.Ok _ -> Alcotest.fail "expected error"
+  | Eta.Exit.Error error ->
+      Format.asprintf "%a" (Eta.Cause.pp Indexer.pp_error) error
 
 let int_query conn cypher =
   Db.Connection.query conn
@@ -543,6 +552,55 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 		         "MATCH (:Note {id: 'source'})-[r:LinksToBlock]->(:Block {note_id: 'target-id', block_id: 'tb'}) RETURN count(r) AS count");
 		    close_conn conn
 
+let test_multiple_late_fragment_links_same_target_survive () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-fragments-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let source_path = Filename.concat vault "source.md" in
+    let target_path = Filename.concat vault "target.md" in
+    write_file source_path (note "[[target#A]] [[target#B]]\n");
+    write_file target_path (note "# A\na\n# B\nb\n");
+    let conn = open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:source_path);
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
+    Alcotest.(check int64) "two section fragment edges" 2L
+      (int_query conn
+         "MATCH (:Note {id:'source'})-[:LinksToSection]->(:Section {note_id:'target'}) RETURN count(*) AS count");
+    close_conn conn
+
+let test_incoming_fragment_edges_survive_target_id_change () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-id-change-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let target_path = Filename.concat vault "target.md" in
+    let source_path = Filename.concat vault "source.md" in
+    write_file target_path
+      (note_with_frontmatter "id: old\n" "# H\nbody ^b\n");
+    write_file source_path (note "[[target#H]] [[target#^b]]\n");
+    let conn = open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:source_path);
+    write_file target_path
+      (note_with_frontmatter "id: new\n" "# H\nbody ^b\n");
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
+    Alcotest.(check int64) "section edge retargeted" 1L
+      (int_query conn
+         "MATCH (:Note {id:'source'})-[:LinksToSection]->(:Section {note_id:'new', heading:'H'}) RETURN count(*) AS count");
+    Alcotest.(check int64) "block edge retargeted" 1L
+      (int_query conn
+         "MATCH (:Note {id:'source'})-[:LinksToBlock]->(:Block {note_id:'new', block_id:'b'}) RETURN count(*) AS count");
+    close_conn conn
+
 let test_note_metadata_and_alias_resolution () =
   if require_ladybug_available () then
     let vault =
@@ -659,6 +717,90 @@ let test_ghost_notes_promote_to_real_metadata_target () =
          "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'meta-id'}) RETURN count(r) AS count");
     close_conn conn
 
+let test_relation_edges_preserved_on_ghost_promote () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-relation-promote-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let task_path = Filename.concat vault "task.md" in
+    let epic_path = Filename.concat vault "epic.md" in
+    write_file task_path
+      "---\nkind: task\nstatus: open\nepic: \"[[dep]]\"\n---\n# Task\n";
+    write_file epic_path
+      "---\nkind: epic\nid: dep-id\n---\n# Dep\n";
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:task_path);
+    Alcotest.(check int64) "ghost target exists before epic" 1L
+      (int_query conn
+         "MATCH (n:Note {id: 'dep', state: 'unresolved'}) RETURN count(n) AS count");
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:epic_path);
+    Alcotest.(check int64) "ghost removed after epic indexed" 0L
+      (int_query conn
+         "MATCH (n:Note {id: 'dep', state: 'unresolved'}) RETURN count(n) AS count");
+    Alcotest.(check int64) "NoteRelation redirected to canonical id" 1L
+      (int_query conn
+         "MATCH (:Note {id:'task'})-[r:NoteRelation {relation:'part_of'}]->(:Note {id:'dep-id'}) RETURN count(r) AS count");
+    close_conn conn
+
+let test_invalid_planned_candidate_does_not_suppress_ghost () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-invalid-candidate-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let bad_path = Filename.concat vault "bad.md" in
+    let source_path = Filename.concat vault "source.md" in
+    write_file bad_path "---\nkind: nope\n---\n# Bad\n";
+    write_file source_path (note "[[bad]]\n");
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    let vault_record = { Vault.root = vault; config = Config.default } in
+    let summary =
+      run_index_effect (Indexer.index_vault conn ~vault:vault_record ~force:true)
+    in
+    Alcotest.(check int) "one failed file" 1 summary.files_failed;
+    Alcotest.(check int64) "bad is unresolved ghost, not partial indexed target"
+      1L
+      (int_query conn
+         "MATCH (n:Note {id:'bad', state:'unresolved'}) RETURN count(n) AS count");
+    close_conn conn
+
+let test_section_resolution_normalizes_unicode () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-section-unicode-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let target_path = Filename.concat vault "target.md" in
+    let source_path = Filename.concat vault "source.md" in
+    write_file target_path (note "# Cafe\u{0301}\nbody\n");
+    write_file source_path (note "[[target#Café]]\n");
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:source_path);
+    Alcotest.(check int64) "unicode-equivalent heading edge" 1L
+      (int_query conn
+         "MATCH (:Note {id:'source'})-[:LinksToSection]->(:Section {note_id:'target'}) RETURN count(*) AS count");
+    close_conn conn
+
 let test_index_vault_resolves_planned_later_targets () =
   if require_ladybug_available () then
     let vault =
@@ -688,6 +830,43 @@ let test_index_vault_resolves_planned_later_targets () =
     Alcotest.(check int64) "planned block edge" 1L
       (int_query conn
          "MATCH (:Note {id: 'a'})-[r:LinksToBlock]->(:Block {id: 'b^block'}) RETURN count(r) AS count");
+    close_conn conn
+
+let test_fresh_sources_reconciled_after_target_alias_removed () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-alias-remove-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    write_file (Filename.concat vault "target.md")
+      (note_with_frontmatter "id: target\ntitle: Target\naliases: [Old]\n" "# Target\nBody\n");
+    write_file (Filename.concat vault "source.md")
+      (note_with_frontmatter "id: source\n" "# Source\n[[Old]]\n");
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    let vault_record = { Vault.root = vault; config = Config.default } in
+    let summary =
+      run_index_effect (Indexer.index_vault conn ~vault:vault_record ~force:true)
+    in
+    Alcotest.(check int) "initial files indexed" 2 summary.files_indexed;
+    Alcotest.(check int64) "source links to target via alias" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'source'})-[:LinksTo]->(:Note {id: 'target'}) RETURN count(*) AS count");
+    write_file (Filename.concat vault "target.md")
+      (note_with_frontmatter "id: target\ntitle: Target\n" "# Target\nBody\n");
+    let summary =
+      run_index_effect (Indexer.index_vault conn ~vault:vault_record ~force:false)
+    in
+    Alcotest.(check int) "changed target indexed" 1 summary.files_indexed;
+    Alcotest.(check int) "fresh source skipped" 1 summary.files_skipped;
+    Alcotest.(check int64) "stale alias link removed after reconcile" 0L
+      (int_query conn
+         "MATCH (:Note {id: 'source'})-[:LinksTo]->(:Note {id: 'target'}) RETURN count(*) AS count");
     close_conn conn
 
 let test_index_vault_incomplete_scan_preserves_notes () =
@@ -749,6 +928,52 @@ let test_index_file_rejects_parent_escape () =
     Alcotest.(check int64) "no note indexed from outside the vault" 0L
       (int_query conn "MATCH (n:Note) RETURN count(n) AS count");
     close_conn conn)
+
+let test_index_file_rejects_invalid_universal_keys () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-universal-keys-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    let id_bool_path = Filename.concat vault "id-bool.md" in
+    write_file id_bool_path (note_with_frontmatter "id: true\n" "Body\n");
+    let error =
+      index_error_message
+        (Indexer.index_file conn ~vault:(vault_record vault) ~path:id_bool_path)
+    in
+    Alcotest.(check bool) "id bool error mentions id must be a string" true
+      (string_contains_substring "id must be a string" error);
+    let aliases_mixed_path = Filename.concat vault "aliases-mixed.md" in
+    write_file aliases_mixed_path
+      (note_with_frontmatter "aliases: [Good, false]\n" "Body\n");
+    let error =
+      index_error_message
+        (Indexer.index_file conn ~vault:(vault_record vault)
+           ~path:aliases_mixed_path)
+    in
+    Alcotest.(check bool)
+      "aliases mixed error mentions list of strings" true
+      (string_contains_substring "aliases must be a list of strings" error);
+    let created_bad_path = Filename.concat vault "created-bad.md" in
+    write_file created_bad_path
+      (note_with_frontmatter "created: yesterday\n" "Body\n");
+    let error =
+      index_error_message
+        (Indexer.index_file conn ~vault:(vault_record vault)
+           ~path:created_bad_path)
+    in
+    Alcotest.(check bool)
+      "created bad error mentions valid ISO 8601" true
+      (string_contains_substring
+         "created must be a valid ISO 8601 date or datetime" error);
+    close_conn conn
 
 let test_reindex_redirects_incoming_links_on_id_change () =
   if require_ladybug_available () then (
@@ -1038,10 +1263,16 @@ let test_bm25_query_text () =
     (Search.bm25_query_text "alpha\tbeta"
     |> Result.fold ~ok:Fun.id ~error:(fun error ->
            Alcotest.failf "tab query failed: %a" Search.pp_error error));
-  match Search.bm25_query_text "bad\000query" with
+  (match Search.bm25_query_text "bad\000query" with
+   | Error (Search.Invalid_value _) -> ()
+   | Error error -> Alcotest.failf "unexpected bm25 error: %a" Search.pp_error error
+   | Ok _ -> Alcotest.fail "control-character query was accepted");
+  (* DEL (ASCII 0x7F) is also a control character and must be rejected. *)
+  let del = String.make 1 (Char.chr 127) in
+  match Search.bm25_query_text ("bad" ^ del ^ "query") with
   | Error (Search.Invalid_value _) -> ()
-  | Error error -> Alcotest.failf "unexpected bm25 error: %a" Search.pp_error error
-  | Ok _ -> Alcotest.fail "control-character query was accepted"
+  | Ok _ -> Alcotest.fail "DEL control character accepted"
+  | Error error -> Alcotest.failf "%a" Search.pp_error error
 
 let test_heading_breadcrumb () =
   Alcotest.(check string) "breadcrumb"
@@ -1190,6 +1421,39 @@ let test_link_candidate_resolution () =
   Alcotest.(check (option string)) "alias resolution uses same candidate chooser"
     (Some "gamma/deep/zettel")
     (Private.Indexer_link_resolver.resolve_candidate candidates "Shared Alias")
+
+let test_search_backlinks_include_note_relation () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-search-backlinks-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let target_path = Filename.concat vault "target.md" in
+    let task_path = Filename.concat vault "task.md" in
+    write_file target_path (note "# Target Header\nBody text.\n");
+    write_file task_path
+      "---\nkind: task\nstatus: open\ndepends_on: [\"[[Target Header]]\"]\n---\n# Task Title\nWork on the target.\n";
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
+    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:task_path);
+    Alcotest.(check int64) "NoteRelation edge exists" 1L
+      (int_query conn
+         "MATCH (:Note {id:'task'})-[r:NoteRelation]->(:Note {id:'target'}) RETURN count(r) AS count");
+    (match Search.hydrate_hit conn ~backlinks_cap:5 ~section_id:"target#1" with
+     | Error error -> Alcotest.failf "hydrate_hit failed: %a" Search.pp_error error
+     | Ok None -> Alcotest.fail "missing section target#1"
+     | Ok (Some hit) ->
+         Alcotest.(check bool) "backlinks contain task via NoteRelation" true
+           (List.exists
+              (fun (id, title) -> String.equal id "task" && String.equal title "Task Title")
+              hit.backlinks));
+    close_conn conn
 
 let test_graph_query_helpers () =
   if require_ladybug_available () then
@@ -1379,6 +1643,64 @@ let test_graph_query_helpers () =
       (List.filter_map (Db.Row.string "id") filtered);
     close_conn conn
 
+let test_fragment_edges_created_when_target_appears_later () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-fragment-late-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let source_path = Filename.concat vault "source.md" in
+    let target_path = Filename.concat vault "target.md" in
+    write_file source_path (note "[[target#Heading]] [[target#^b]]\n");
+    write_file target_path (note "# Heading\nBody ^b\n");
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:source_path);
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
+    Alcotest.(check int64) "late section edge" 1L
+      (int_query conn
+         "MATCH (:Note {id:'source'})-[:LinksToSection]->(:Section {id:'target#1'}) RETURN count(*) AS count");
+    Alcotest.(check int64) "late block edge" 1L
+      (int_query conn
+         "MATCH (:Note {id:'source'})-[:LinksToBlock]->(:Block {id:'target^b'}) RETURN count(*) AS count");
+    close_conn conn
+
+let test_index_dotted_key_vs_nested_object_distinct () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-dotted-key-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let note_path = Filename.concat vault "note.md" in
+    write_file note_path
+      (note_with_frontmatter "\"a.b\": literal\na:\n  b: nested\n" "Body\n");
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
+    Alcotest.(check int64) "literal dotted key field exists" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'note'})-[:HasField]->(:NoteField {key: 'a.b', path: \"a.b\", string_value: 'literal'}) RETURN count(*) AS count");
+    Alcotest.(check int64) "nested object field exists" 1L
+      (int_query conn
+         "MATCH (:Note {id: 'note'})-[:HasField]->(:NoteField {key: 'a', path: 'a.b', string_value: 'nested'}) RETURN count(*) AS count");
+    Alcotest.(check int64) "two distinct fields total" 2L
+      (int_query conn
+         "MATCH (:Note {id: 'note'})-[:HasField]->(f:NoteField) WHERE f.path = 'a.b' RETURN count(f) AS count");
+    close_conn conn
+
 let test_schema_ddl_shape () =
   Alcotest.(check bool) "positive schema version" true
     (Schema.schema_version > 0);
@@ -1455,14 +1777,22 @@ let () =
             test_frontmatter_kind_fields_and_relations;
           Alcotest.test_case "ghost notes promote to real metadata target" `Slow
             test_ghost_notes_promote_to_real_metadata_target;
+          Alcotest.test_case "relation edges preserved on ghost promote" `Slow
+            test_relation_edges_preserved_on_ghost_promote;
           Alcotest.test_case "index vault resolves planned later targets" `Slow
             test_index_vault_resolves_planned_later_targets;
+          Alcotest.test_case "fresh sources reconciled after target alias removed"
+            `Slow test_fresh_sources_reconciled_after_target_alias_removed;
+          Alcotest.test_case "invalid planned candidate does not suppress ghost"
+            `Slow test_invalid_planned_candidate_does_not_suppress_ghost;
           Alcotest.test_case "reindex redirects incoming links on id change"
             `Slow test_reindex_redirects_incoming_links_on_id_change;
           Alcotest.test_case "index vault incomplete scan preserves notes"
             `Slow test_index_vault_incomplete_scan_preserves_notes;
           Alcotest.test_case "index file rejects parent escape" `Slow
             test_index_file_rejects_parent_escape;
+          Alcotest.test_case "index file rejects invalid universal keys" `Slow
+            test_index_file_rejects_invalid_universal_keys;
 	          Alcotest.test_case "index vault freshness and parse error" `Slow
 	            test_index_vault_freshness_and_parse_error;
 	          Alcotest.test_case
@@ -1472,9 +1802,21 @@ let () =
 	            "health embedding coverage excludes empty synthetic sections"
 	            `Slow
 	            test_health_embedding_coverage_excludes_empty_synthetic_sections;
-	          Alcotest.test_case "graph and search query helpers" `Slow
-	            test_graph_query_helpers;
-	        ] );
+          Alcotest.test_case "graph and search query helpers" `Slow
+            test_graph_query_helpers;
+          Alcotest.test_case "search backlinks include note relation" `Slow
+            test_search_backlinks_include_note_relation;
+          Alcotest.test_case "fragment edges created when target appears later"
+            `Slow test_fragment_edges_created_when_target_appears_later;
+          Alcotest.test_case "multiple late fragment links same target survive" `Slow
+            test_multiple_late_fragment_links_same_target_survive;
+          Alcotest.test_case "incoming fragment edges survive target id change" `Slow
+            test_incoming_fragment_edges_survive_target_id_change;
+          Alcotest.test_case "section resolution normalizes unicode" `Slow
+            test_section_resolution_normalizes_unicode;
+          Alcotest.test_case "dotted key vs nested object distinct" `Slow
+            test_index_dotted_key_vs_nested_object_distinct;
+        ] );
       ( "search",
         [
           Alcotest.test_case "rrf" `Quick test_search_rrf;

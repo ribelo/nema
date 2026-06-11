@@ -28,7 +28,10 @@ let atx_heading line =
     else if stop < len && text.[stop] <> ' ' && text.[stop] <> '\t' then None
     else
       let content_start =
-        if stop < len && (text.[stop] = ' ' || text.[stop] = '\t') then stop + 1 else stop
+        let rec skip i =
+          if i < len && (text.[i] = ' ' || text.[i] = '\t') then skip (i + 1) else i
+        in
+        skip stop
       in
       let raw_content = String.sub text content_start (len - content_start) in
       let rec strip_closing_hashes text =
@@ -67,6 +70,12 @@ let setext_marker line =
     if (ch = '=' || ch = '-') && String.for_all (fun c -> c = ch || c = ' ') text
     then Some (if ch = '=' then 1 else 2)
     else None
+
+let math_fence_length text =
+  let raw = line_text_without_newline text |> String.trim in
+  let len = String.length raw in
+  if len >= 2 && String.for_all (Char.equal '$') raw then Some len
+  else None
 
 let fence_marker text =
   let raw = line_text_without_newline text in
@@ -166,16 +175,30 @@ let is_html_block_start_line line =
   let text = line_text_without_newline line.text in
   String.starts_with ~prefix:"<" (String.trim text) && is_html_block_start text
 
+let footnote_definition_prefix text =
+  let len = String.length text in
+  let rec skip_spaces i =
+    if i < len && i < 3 && (text.[i] = ' ' || text.[i] = '\t') then
+      skip_spaces (i + 1)
+    else i
+  in
+  let start = skip_spaces 0 in
+  if start + 2 < len && text.[start] = '[' && text.[start + 1] = '^' then
+    Some start
+  else None
+
 let is_footnote_definition_line line =
   let text = line_text_without_newline line.text in
-  String.length text > 2
-  && text.[0] = '['
-  && text.[1] = '^'
-  &&
-  match String.index_opt text ']' with
-  | Some close ->
-      close > 2 && close + 1 < String.length text && text.[close + 1] = ':'
+  match footnote_definition_prefix text with
   | None -> false
+  | Some start ->
+      let len = String.length text in
+      start + 2 < len
+      &&
+      match String.index_from_opt text (start + 2) ']' with
+      | Some close ->
+          close > start + 2 && close + 1 < len && text.[close + 1] = ':'
+      | None -> false
 
 let fence_closes ~opening closing =
   String.length closing >= String.length opening
@@ -193,7 +216,7 @@ let list_marker text =
     let marker = text.[indent] in
     if
       (marker = '-' || marker = '*' || marker = '+')
-      && text.[indent + 1] = ' '
+      && (text.[indent + 1] = ' ' || text.[indent + 1] = '\t')
     then Some (indent, String.make 1 marker, indent + 2)
     else
       let rec digits index =
@@ -206,7 +229,7 @@ let list_marker text =
       let stop = digits indent in
       if stop > indent && stop + 1 < String.length text
          && (text.[stop] = '.' || text.[stop] = ')')
-         && text.[stop + 1] = ' '
+         && (text.[stop + 1] = ' ' || text.[stop + 1] = '\t')
       then Some (indent, String.sub text indent (stop - indent + 1), stop + 2)
       else None
   else None
@@ -249,7 +272,15 @@ let rec parse_blocks ~references acc = function
   | [] -> List.rev acc
   | line :: rest when is_blank line -> parse_blocks ~references acc rest
   | line :: rest when reference_definition line <> None ->
-      parse_blocks ~references acc rest
+      (* Skip the reference definition line and also skip the title continuation
+         if it's on the next line. *)
+      let rest' =
+        match rest with
+        | next :: rest' when Parser_reference.is_title_continuation_line next ->
+            rest'
+        | _ -> rest
+      in
+      parse_blocks ~references acc rest'
   | line :: marker :: rest
     when setext_heading_candidate line && setext_marker marker <> None ->
       (match setext_marker marker with
@@ -302,7 +333,8 @@ and parse_non_heading ~references acc line rest =
       let value = Ast.Code_block { fence; info; contents; kind = code_kind info contents } in
       parse_blocks ~references (block (pos line.start_offset end_offset) value :: acc) rest
   | None when indented_code_line line <> None -> parse_indented_code ~references acc line rest
-  | None when String.trim text = "$$" ->
+  | None when math_fence_length text <> None ->
+      let opening_fence_len = Option.get (math_fence_length text) in
       let rec collect contents = function
         | [] ->
             let end_offset =
@@ -310,9 +342,10 @@ and parse_non_heading ~references acc line rest =
             in
             (List.rev contents, [], end_offset)
         | next :: rest ->
-            if String.trim (line_text_without_newline next.text) = "$$" then
-              (List.rev contents, rest, next.end_offset)
-            else collect (next :: contents) rest
+            match math_fence_length next.text with
+            | Some closing_len when closing_len >= opening_fence_len ->
+                (List.rev contents, rest, next.end_offset)
+            | _ -> collect (next :: contents) rest
       in
       let content_lines, rest, end_offset = collect [] rest in
       let contents = String.concat "" (List.map (fun line -> line.text) content_lines) in
@@ -323,7 +356,8 @@ and parse_non_heading ~references acc line rest =
       parse_block_quote ~references acc line rest
   | None when String.starts_with ~prefix:"<" (String.trim text) && is_html_block_start text ->
       parse_html_block ~references acc line rest
-  | None when String.starts_with ~prefix:"[^" text -> parse_footnote_or_paragraph ~references acc line rest
+  | None when footnote_definition_prefix text <> None ->
+      parse_footnote_or_paragraph ~references acc line rest
   | None -> (
       match list_marker line.text with
       | Some _ -> parse_list ~references acc line rest
@@ -440,34 +474,48 @@ and parse_html_block ~references acc line rest =
 
 and parse_footnote_or_paragraph ~references acc line rest =
   let text = line_text_without_newline line.text in
-  match String.index_opt text ']' with
-  | Some close when close > 2 && close + 1 < String.length text && text.[close + 1] = ':' ->
-      let label = String.sub text 2 (close - 2) in
-      let content_start = close + 2 in
-      let first_content =
-        String.sub text content_start (String.length text - content_start) |> String.trim
-      in
-      let rec collect lines = function
-        | next :: tail -> (
-            match indented_code_line next with
-            | Some _ -> collect (next :: lines) tail
-            | None -> (List.rev lines, next :: tail))
-        | [] -> (List.rev lines, [])
-      in
-      let continuation_lines, rest = collect [] rest in
-      let continuation = List.filter_map indented_code_line continuation_lines in
-      let content = String.concat "\n" (first_content :: continuation) in
-      let end_offset =
-        match List.rev continuation_lines with
-        | [] -> line.end_offset
-        | last :: _ -> last.end_offset
-      in
-      let value =
-        Ast.Footnote_def
-          { label; content = parse_inlines ~references ~base:(line.start_offset + content_start) content }
-      in
-      parse_blocks ~references (block (pos line.start_offset end_offset) value :: acc) rest
-  | _ -> parse_paragraph ~references acc line rest
+  match footnote_definition_prefix text with
+  | None -> parse_paragraph ~references acc line rest
+  | Some start -> (
+      let text = String.sub text start (String.length text - start) in
+      match String.index_opt text ']' with
+      | Some close when close > 2 && close + 1 < String.length text && text.[close + 1] = ':' ->
+          let label = String.sub text 2 (close - 2) in
+          let content_start = close + 2 in
+          let first_content_raw =
+            String.sub text content_start (String.length text - content_start)
+          in
+          let first_content = String.trim first_content_raw in
+          let rec leading_spaces_count s i =
+            if i < String.length s && (s.[i] = ' ' || s.[i] = '\t') then
+              leading_spaces_count s (i + 1)
+            else i
+          in
+          let inline_base =
+            line.start_offset + start + content_start
+            + leading_spaces_count first_content_raw 0
+          in
+          let rec collect lines = function
+            | next :: tail -> (
+                match indented_code_line next with
+                | Some _ -> collect (next :: lines) tail
+                | None -> (List.rev lines, next :: tail))
+            | [] -> (List.rev lines, [])
+          in
+          let continuation_lines, rest = collect [] rest in
+          let continuation = List.filter_map indented_code_line continuation_lines in
+          let content = String.concat "\n" (first_content :: continuation) in
+          let end_offset =
+            match List.rev continuation_lines with
+            | [] -> line.end_offset
+            | last :: _ -> last.end_offset
+          in
+          let value =
+            Ast.Footnote_def
+              { label; content = parse_inlines ~references ~base:inline_base content }
+          in
+          parse_blocks ~references (block (pos line.start_offset end_offset) value :: acc) rest
+      | _ -> parse_paragraph ~references acc line rest)
 
 and parse_indented_code ~references acc line rest =
   let rec has_following_indented_code = function
@@ -707,11 +755,31 @@ and parse_paragraph ~references acc first rest =
   let end_offset =
     match List.rev paragraph_lines with last :: _ -> last.end_offset | [] -> first.end_offset
   in
-  let inlines, block_id =
-    parse_inlines ~references ~base:first.start_offset text |> extract_trailing_block_id
-  in
-  let value = Ast.Paragraph inlines in
-  parse_blocks ~references (block ?block_id (pos first.start_offset end_offset) value :: acc) rest
+  match rest with
+  | marker :: rest' when setext_marker marker <> None ->
+      (* A setext heading marker immediately following a paragraph turns the
+         entire paragraph into a heading, even when the heading content spans
+         multiple lines. *)
+      (match setext_marker marker with
+      | None -> assert false
+      | Some level ->
+          let content, block_id =
+            parse_inlines ~references ~base:first.start_offset text
+            |> extract_trailing_block_id
+          in
+          let value = Ast.Heading { level; content } in
+          parse_blocks ~references
+            (block ?block_id
+               (pos first.start_offset marker.end_offset)
+               value :: acc)
+            rest')
+  | _ ->
+      let inlines, block_id =
+        parse_inlines ~references ~base:first.start_offset text
+        |> extract_trailing_block_id
+      in
+      let value = Ast.Paragraph inlines in
+      parse_blocks ~references (block ?block_id (pos first.start_offset end_offset) value :: acc) rest
 
 let parse_frontmatter source source_lines =
   match source_lines with

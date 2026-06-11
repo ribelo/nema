@@ -1,3 +1,20 @@
+let normalize text =
+  let n = Uunf.create `NFC in
+  let buf = Buffer.create (String.length text) in
+  let rec add v =
+    match Uunf.add n v with
+    | `Await -> ()
+    | `Uchar u -> Uutf.Buffer.add_utf_8 buf u; add `Await
+    | `End -> ()
+  in
+  Uutf.String.fold_utf_8
+    (fun () _ -> function
+      | `Uchar u -> add (`Uchar u)
+      | `Malformed bytes -> Buffer.add_string buf bytes)
+    () text;
+  add `End;
+  Buffer.contents buf
+
 let lowercase text =
   let buffer = Buffer.create (String.length text) in
   Uutf.String.fold_utf_8

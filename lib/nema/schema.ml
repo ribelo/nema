@@ -127,8 +127,18 @@ let node_tables ~embedding_dimensions =
 
 let rel_tables =
   [
-    { name = "LinksTo"; from_table = "Note"; to_table = "Note"; properties = [] };
-    { name = "Embeds"; from_table = "Note"; to_table = "Note"; properties = [] };
+    {
+      name = "LinksTo";
+      from_table = "Note";
+      to_table = "Note";
+      properties = [ ("heading", "STRING"); ("block_id", "STRING") ];
+    };
+    {
+      name = "Embeds";
+      from_table = "Note";
+      to_table = "Note";
+      properties = [ ("heading", "STRING"); ("block_id", "STRING") ];
+    };
     {
       name = "LinksToSection";
       from_table = "Note";

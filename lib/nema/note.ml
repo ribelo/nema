@@ -140,6 +140,7 @@ let rec to_db_value = function
 
 let safe_bare_yaml text =
   text <> ""
+  && String.trim text = text
   && not
        (String.exists
           (function
@@ -154,6 +155,7 @@ let safe_bare_yaml text =
      | "true" | "false" | "null" | "~" -> false
      | _ -> true)
   && (not (Frontmatter.is_number text))
+  && not (Frontmatter.looks_like_number text)
   && not (Frontmatter.is_iso_date text)
 
 let record_to_json (record : show) =
@@ -470,6 +472,53 @@ let note_kind vault kind =
 let universal_frontmatter_keys =
   [ "kind"; "id"; "title"; "created"; "aliases"; "tags"; "tag" ]
 
+let is_string_value = function
+  | String _ | Bare _ | Number _ -> true
+  | _ -> false
+
+let validate_list_of_strings name values =
+  List.fold_left
+    (fun result item ->
+      match result with
+      | Error _ as error -> error
+      | Ok () ->
+          if is_string_value item then Ok ()
+          else Error (name ^ " must be a list of strings"))
+    (Ok ()) values
+
+let validate_universal_key name value =
+  match name with
+  | "id" | "kind" | "title" ->
+      if is_string_value value then Ok ()
+      else Error (name ^ " must be a string")
+  | "created" -> (
+      match value with
+      | String text | Bare text | Number text ->
+          let n = String.length text in
+          let is_digit = function '0' .. '9' -> true | _ -> false in
+          if
+            n >= 10
+            && is_digit text.[0]
+            && is_digit text.[1]
+            && is_digit text.[2]
+            && is_digit text.[3]
+            && text.[4] = '-'
+            && is_digit text.[5]
+            && is_digit text.[6]
+            && text.[7] = '-'
+            && is_digit text.[8]
+            && is_digit text.[9]
+            && (n = 10 || text.[10] = 'T' || text.[10] = ' ')
+          then Ok ()
+          else Error (name ^ " must be a valid ISO 8601 date or datetime")
+      | _ -> Error (name ^ " must be a string"))
+  | "aliases" | "tags" | "tag" -> (
+      match value with
+      | String _ | Bare _ | Number _ -> Ok ()
+      | List values -> validate_list_of_strings name values
+      | _ -> Error (name ^ " must be a string or list of strings"))
+  | _ -> Ok ()
+
 let frontmatter_scalar_text = function
   | String value | Bare value | Number value -> Some value
   | Bool true -> Some "true"
@@ -566,7 +615,10 @@ let validate_frontmatter_for_kind (kind_config : Config.note_kind) frontmatter =
                   kind_config.name))
   in
   let validate_one (name, value) =
-    if List.exists (String.equal name) universal_frontmatter_keys then Ok ()
+    if List.exists (String.equal name) universal_frontmatter_keys then
+      match validate_universal_key name value with
+      | Ok () -> Ok ()
+      | Error message -> Error (Invalid_value message)
     else
       match field_rule name with
       | None when kind_config.extra_fields -> Ok ()
@@ -636,6 +688,8 @@ let create_sync ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~kind
     Error (Invalid_value "note title must not contain newlines")
   else if List.mem_assoc "kind" frontmatter then
     Error (Invalid_value "frontmatter.kind is set from --kind and cannot be supplied")
+  else if List.mem_assoc "id" frontmatter then
+    Error (Invalid_value "frontmatter.id is derived from the filename and cannot be supplied")
   else if not (marker_exists vault) then
     Error (Vault_marker_missing (Vault.marker_dir vault.root))
   else

@@ -6,7 +6,7 @@ type note_candidate = {
   aliases : string list;
 }
 
-let lowercase = Unicode_string.lowercase
+let canonical text = text |> Unicode_string.normalize |> Unicode_string.lowercase
 
 type index = {
   all : note_candidate list;
@@ -40,9 +40,9 @@ let suffixes path =
   loop [] (path_segments path)
 
 let shortest_unique_suffix_length all candidate =
-  let path = candidate_path_key candidate |> lowercase in
+  let path = candidate_path_key candidate |> canonical in
   let all_paths =
-    List.map (fun candidate -> candidate_path_key candidate |> lowercase) all
+    List.map (fun candidate -> candidate_path_key candidate |> canonical) all
   in
   suffixes path
   |> List.find_opt (fun suffix ->
@@ -57,7 +57,7 @@ let shortest_unique_suffix_length all candidate =
 
 let candidate_sort_key all candidate =
   ( shortest_unique_suffix_length all candidate,
-    lowercase (candidate_path_key candidate) )
+    canonical (candidate_path_key candidate) )
 
 let candidate_sort sort_keys left right =
   let left_key = Hashtbl.find sort_keys left.id in
@@ -72,19 +72,19 @@ let choose_candidate index candidates =
   | candidate :: _ -> Some candidate.id
 
 let under_prefix prefix candidate =
-  starts_with ~prefix:(lowercase prefix ^ "/")
-    (lowercase (candidate_path_key candidate))
+  starts_with ~prefix:(canonical prefix ^ "/")
+    (canonical (candidate_path_key candidate))
 
 let matches_path_suffix target candidate =
-  let path = candidate_path_key candidate |> lowercase in
-  let target = lowercase target in
+  let path = candidate_path_key candidate |> canonical in
+  let target = canonical target in
   String.equal path target || String.ends_with ~suffix:("/" ^ target) path
 
 let filename_stem filename =
   filename |> Filename.basename |> Filename.remove_extension
 
 let add_candidate table key candidate =
-  Hashtbl.add table (lowercase key) candidate
+  Hashtbl.add table (canonical key) candidate
 
 let build candidates =
   let size = max 16 (List.length candidates) in
@@ -103,8 +103,8 @@ let build candidates =
 
 let resolve index target =
   let basename = Filename.basename target in
-  let target_key = lowercase basename in
-  let candidates table key = Hashtbl.find_all table (lowercase key) in
+  let target_key = canonical basename in
+  let candidates table key = Hashtbl.find_all table (canonical key) in
   let filename_matches, alias_matches, title_matches =
     match path_prefix target with
     | None ->
@@ -120,16 +120,16 @@ let resolve index target =
         in
         ( List.filter
             (fun candidate ->
-              String.equal (lowercase (filename_stem candidate.filename)) target_key)
+              String.equal (canonical (filename_stem candidate.filename)) target_key)
             scoped,
           List.filter
             (fun candidate ->
               List.exists
-                (fun alias -> String.equal (lowercase alias) target_key)
+                (fun alias -> String.equal (canonical alias) target_key)
                 candidate.aliases)
             scoped,
           List.filter
-            (fun candidate -> String.equal (lowercase candidate.title) target_key)
+            (fun candidate -> String.equal (canonical candidate.title) target_key)
             scoped )
   in
   (* Path-scoped lookups filter the candidate set, but the sort key stays global

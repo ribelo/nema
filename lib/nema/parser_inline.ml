@@ -14,6 +14,22 @@ let find_from source start needle =
   in
   loop start
 
+(* Find the matching closing `]]` for a wikilink, accounting for nested
+   `[[...]]` inside aliases. Returns the index of the closing `]]` only when
+   the nesting depth returns to zero. *)
+let find_wikilink_close text start =
+  let len = String.length text in
+  let rec loop index depth =
+    if index + 2 > len then None
+    else if starts_with_at text index "[[" then
+      loop (index + 2) (depth + 1)
+    else if starts_with_at text index "]]" then
+      if depth = 1 then Some index
+      else loop (index + 2) (depth - 1)
+    else loop (index + 1) depth
+  in
+  loop start 1
+
 (* Find the first occurrence of [ch] in [text] at or after [start] that is not
    backslash-escaped. Used by inline constructs whose closing delimiter is a
    single character that the emitter escapes for round-trip safety. *)
@@ -81,8 +97,10 @@ let split_once text ch =
         Some (String.sub text (index + 1) (String.length text - index - 1)) )
 
 let lookup_reference = Parser_reference.lookup
-let parse_link_target = Parser_reference.parse_target
-let strip_angle_destination = Parser_reference.strip_angle_destination
+let parse_link_target text =
+  match Parser_reference.parse_target_strict text with
+  | Some (destination, title) -> Some (Parser_reference.strip_angle_destination destination, title)
+  | None -> None
 
 let find_closing_label text open_index =
   let len = String.length text in
@@ -100,11 +118,20 @@ let find_closing_label text open_index =
 
 let find_closing_destination text open_index =
   let len = String.length text in
+  let rec skip_angle index =
+    if index >= len then len
+    else
+      match text.[index] with
+      | '\\' when index + 1 < len -> skip_angle (index + 2)
+      | '>' -> index + 1
+      | _ -> skip_angle (index + 1)
+  in
   let rec loop depth index =
     if index >= len then None
     else
       match text.[index] with
       | '\\' -> loop depth (min len (index + 2))
+      | '<' -> loop depth (skip_angle (index + 1))
       | '(' -> loop (depth + 1) (index + 1)
       | ')' when depth = 0 -> Some index
       | ')' -> loop (depth - 1) (index + 1)
@@ -273,6 +300,15 @@ let is_word_char = function
   | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' -> true
   | _ -> false
 
+let is_url_fragment text index =
+  let rec scan i =
+    if i < 2 then false
+    else if is_space text.[i] then false
+    else if text.[i - 2] = ':' && text.[i - 1] = '/' && text.[i] = '/' then true
+    else scan (i - 1)
+  in
+  scan (index - 1)
+
 let is_autolink text =
   (String.starts_with ~prefix:"http://" text
   || String.starts_with ~prefix:"https://" text
@@ -284,6 +320,24 @@ let dataview_key text =
   if key = "" || String.exists (function ' ' | '\t' | '\n' -> true | _ -> false) key then
     None
   else Some key
+
+let merge_text_inlines inlines =
+  let rec loop acc = function
+    | [] -> List.rev acc
+    | (i1 : Ast.inline) :: (i2 : Ast.inline) :: rest
+      when (match i1.value with Text _ -> true | _ -> false)
+           && (match i2.value with Text _ -> true | _ -> false) ->
+        let t1 = match i1.value with Text t -> t | _ -> "" in
+        let t2 = match i2.value with Text t -> t | _ -> "" in
+        let merged =
+          inline
+            (pos (Position.start_offset i1.position) (Position.end_offset i2.position))
+            (Ast.Text (t1 ^ t2))
+        in
+        loop acc (merged :: rest)
+    | item :: rest -> loop (item :: acc) rest
+  in
+  loop [] inlines
 
 let rec parse_inlines ?(references = []) ~base text =
   let len = String.length text in
@@ -334,7 +388,7 @@ let rec parse_inlines ?(references = []) ~base text =
         in
         loop (close + 1) (close + 1) (item :: acc)
   and loop index text_start acc =
-    if index >= len then List.rev (emit_text text_start len acc)
+    if index >= len then merge_text_inlines (List.rev (emit_text text_start len acc))
     else
       match text.[index] with
       | '\\' when index + 1 < len && text.[index + 1] = '\n' ->
@@ -355,9 +409,7 @@ let rec parse_inlines ?(references = []) ~base text =
           in
           loop (index + 2) (index + 2) (item :: acc)
       | '!' when index + 2 < len && starts_with_at text (index + 1) "[[" -> (
-          (* Obsidian wikilinks are closed by the first literal ]]. Escaped
-             closers inside aliases are not part of Nema's current syntax. *)
-          match find_from text (index + 3) "]]" with
+          match find_wikilink_close text (index + 3) with
           | None -> loop (index + 1) text_start acc
           | Some close ->
               let body = String.sub text (index + 3) (close - index - 3) in
@@ -377,23 +429,24 @@ let rec parse_inlines ?(references = []) ~base text =
           | Some close when close + 1 < len && text.[close + 1] = '(' -> (
               match find_closing_destination text (close + 1) with
               | None -> loop (index + 1) text_start acc
-              | Some dest_close ->
+              | Some dest_close -> (
                   let alt_text = String.sub text (index + 2) (close - index - 2) in
-                  let destination, title =
+                  match
                     String.sub text (close + 2) (dest_close - close - 2)
                     |> parse_link_target
-                  in
-                  let destination = strip_angle_destination destination in
-                  let acc = emit_text text_start index acc in
-                  let alt = parse_inlines ~references ~base:(base + index + 2) alt_text in
-                  let item =
-                    inline (pos (base + index) (base + dest_close + 1))
-                      (Ast.Image { alt; destination; title })
-                  in
-                  loop (dest_close + 1) (dest_close + 1) (item :: acc))
+                  with
+                  | None -> loop (index + 1) text_start acc
+                  | Some (destination, title) ->
+                      let acc = emit_text text_start index acc in
+                      let alt = parse_inlines ~references ~base:(base + index + 2) alt_text in
+                      let item =
+                        inline (pos (base + index) (base + dest_close + 1))
+                          (Ast.Image { alt; destination; title })
+                      in
+                      loop (dest_close + 1) (dest_close + 1) (item :: acc)))
           | Some _ -> loop (index + 1) text_start acc)
       | '[' when index + 1 < len && text.[index + 1] = '[' -> (
-          match find_from text (index + 2) "]]" with
+          match find_wikilink_close text (index + 2) with
           | None -> loop (index + 1) text_start acc
           | Some close ->
               let body = String.sub text (index + 2) (close - index - 2) in
@@ -459,20 +512,21 @@ let rec parse_inlines ?(references = []) ~base text =
           | Some close when close + 1 < len && text.[close + 1] = '(' -> (
               match find_closing_destination text (close + 1) with
               | None -> loop (index + 1) text_start acc
-              | Some dest_close ->
+              | Some dest_close -> (
                   let label_text = String.sub text (index + 1) (close - index - 1) in
-                  let destination, title =
+                  match
                     String.sub text (close + 2) (dest_close - close - 2)
                     |> parse_link_target
-                  in
-                  let destination = strip_angle_destination destination in
-                  let acc = emit_text text_start index acc in
-                  let label = parse_inlines ~references ~base:(base + index + 1) label_text in
-                  let item =
-                    inline (pos (base + index) (base + dest_close + 1))
-                      (Markdown_link { label; destination; title })
-                  in
-                  loop (dest_close + 1) (dest_close + 1) (item :: acc))
+                  with
+                  | None -> loop (index + 1) text_start acc
+                  | Some (destination, title) ->
+                      let acc = emit_text text_start index acc in
+                      let label = parse_inlines ~references ~base:(base + index + 1) label_text in
+                      let item =
+                        inline (pos (base + index) (base + dest_close + 1))
+                          (Markdown_link { label; destination; title })
+                      in
+                      loop (dest_close + 1) (dest_close + 1) (item :: acc)))
           | Some close when close + 1 < len && text.[close + 1] = '[' -> (
               match String.index_from_opt text (close + 2) ']' with
               | None -> loop (index + 1) text_start acc
@@ -633,11 +687,14 @@ let rec parse_inlines ?(references = []) ~base text =
           match find_math_close text (index + 1) with
           | None -> loop (index + 1) text_start acc
           | Some close ->
-              let contents = String.sub text (index + 1) (close - index - 1) in
+              let contents =
+                String.sub text (index + 1) (close - index - 1) |> unescape_scalar
+              in
               let acc = emit_text text_start index acc in
               let item = inline (pos (base + index) (base + close + 1)) (Math_span contents) in
               loop (close + 1) (close + 1) (item :: acc))
-      | '^' when index + 1 < len && is_tag_char text.[index + 1] ->
+      | '^' when index + 1 < len && is_tag_char text.[index + 1]
+                 && (index = 0 || not (is_word_char text.[index - 1])) ->
           let rec finish i = if i < len && is_tag_char text.[i] then finish (i + 1) else i in
           let stop = finish (index + 1) in
           let ident = String.sub text (index + 1) (stop - index - 1) in
@@ -645,7 +702,8 @@ let rec parse_inlines ?(references = []) ~base text =
           let item = inline (pos (base + index) (base + stop)) (Block_id ident) in
           loop stop stop (item :: acc)
       | '#' when index + 1 < len && is_tag_char text.[index + 1]
-                 && (index = 0 || not (is_word_char text.[index - 1])) ->
+                 && (index = 0 || not (is_word_char text.[index - 1]))
+                 && not (is_url_fragment text index) ->
           let rec finish i = if i < len && is_tag_char text.[i] then finish (i + 1) else i in
           let stop = finish (index + 1) in
           let tag = String.sub text (index + 1) (stop - index - 1) in

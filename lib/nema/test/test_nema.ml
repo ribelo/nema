@@ -140,6 +140,17 @@ let test_footnote_definition_continuation_roundtrip () =
   Alcotest.(check bool) "footnote continuation roundtrip" true
     (Ast.equal_document document reparsed)
 
+let test_footnote_definition_trimmed_content_position () =
+  let source = "[^n]:   [[Target]]\n" in
+  match Parser.parse source with
+  | Ok { Ast.blocks = [ { value = Footnote_def { content; _ }; _ } ]; _ } -> (
+      match content with
+      | [ { Ast.value = Wikilink _; position } ] ->
+          check_position "footnote link" position 8 18
+      | _ -> Alcotest.fail "expected one wikilink")
+  | Ok _ -> Alcotest.fail "unexpected AST"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
 let test_obsidian_embed_and_block_ids () =
   let document = parse_ok "Paragraph ![[Image#^asset]] ^para\n- item ^li\n" in
   match document.blocks with
@@ -195,6 +206,16 @@ let test_wikilink_empty_target_with_alias_is_literal () =
   match document.blocks with
   | [ { Ast.value = Paragraph [ { value = Text "[[|alias]]"; _ } ]; _ } ] -> ()
   | _ -> Alcotest.fail "expected malformed empty-target wikilink to stay literal"
+
+let test_nested_wikilink_in_alias () =
+  match Parser.parse "[[A|see [[B]]]]\n" with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Wikilink link; _ } ]; _ } ]; _ } -> (
+      Alcotest.(check string) "outer target" "A" link.target;
+      match link.alias with
+      | Some [ { value = Text "see "; _ }; { value = Wikilink { target = "B"; _ }; _ } ] -> ()
+      | _ -> Alcotest.fail "alias did not contain nested wikilink")
+  | Ok _ -> Alcotest.fail "unexpected AST"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
 
 let test_trailing_block_ids_inside_inline_containers () =
   let document =
@@ -408,6 +429,31 @@ let test_loose_list_item_continuation_block () =
       ()
   | _ -> Alcotest.fail "expected loose list item continuation block"
 
+let test_list_marker_accepts_tab_after_marker () =
+  match Parser.parse "-\titem\n1.\tordered\n" with
+  | Ok { Ast.blocks = [ { value = List [ first ]; _ }; { value = List [ second ]; _ } ]; _ } ->
+      let item_text = match first.content with
+        | [ { Ast.value = Text t; _ } ] -> t
+        | _ -> Alcotest.fail "expected single Text in bullet item"
+      in
+      let ordered_text = match second.content with
+        | [ { Ast.value = Text t; _ } ] -> t
+        | _ -> Alcotest.fail "expected single Text in ordered item"
+      in
+      Alcotest.(check string) "bullet text" "item" item_text;
+      Alcotest.(check string) "ordered text" "ordered" ordered_text
+  | Ok { blocks = [ { value = List items; _ } ] } ->
+      (* If parser combines into one list, check content is still correct *)
+      Alcotest.(check int) "list items" 2 (List.length items);
+      let texts = List.map (fun (item : Ast.list_item) ->
+        match item.Ast.content with
+        | [ { Ast.value = Text t; _ } ] -> t
+        | _ -> Alcotest.fail "expected single Text"
+      ) items in
+      Alcotest.(check (list string)) "items" ["item"; "ordered"] texts
+  | Ok _ -> Alcotest.fail "expected list blocks"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
 let test_frontmatter_errors () =
   match Parser.parse "---\ntitle without separator\n---\n" with
   | Ok _ -> Alcotest.fail "expected parse error"
@@ -496,6 +542,77 @@ let test_frontmatter_list_objects_and_escapes () =
       } ->
       ()
   | _ -> Alcotest.fail "expected YAML list object and unescaped string"
+
+let test_caret_inside_word_is_text_not_block_id () =
+  let doc = parse_ok "E = mc^2\n" in
+  match doc.blocks with
+  | [ { Ast.value = Paragraph [ { value = Text "E = mc^2"; _ } ]; _ } ] -> ()
+  | _ -> Alcotest.fail "caret exponent parsed as block id"
+
+let test_url_fragment_is_not_tag () =
+  let doc = parse_ok "See https://example.com/#anchor\n" in
+  match doc.blocks with
+  | [ { Ast.value = Paragraph inlines; _ } ] ->
+      Alcotest.(check bool) "no tag" false
+        (List.exists
+           (fun (i : Ast.inline) ->
+              match i.value with Tag "anchor" -> true | _ -> false)
+           inlines)
+  | _ -> Alcotest.fail "unexpected AST"
+
+let test_multiline_setext_heading () =
+  let doc = parse_ok "Foo\nbar\n---\n" in
+  match doc.blocks with
+  | [ { Ast.value =
+          Heading { level = 2;
+                    content = [ { value = Text "Foo"; _ };
+                                { value = Soft_break; _ };
+                                { value = Text "bar"; _ } ] }; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "multi-line setext heading parsed incorrectly"
+
+let test_indented_footnote_definition () =
+  let doc = parse_ok "   [^n]: footnote\n" in
+  match doc.blocks with
+  | [ { Ast.value = Footnote_def { label = "n"; _ }; _ } ] -> ()
+  | _ -> Alcotest.fail "1-3 space indented footnote definition not recognized"
+
+let test_malformed_reference_title_continuation_is_not_dropped () =
+  let doc = parse_ok "[ref]: /url\n  \"unterminated\nText\n" in
+  let rec text_of_inlines acc (inlines : Ast.inline list) =
+    match inlines with
+    | [] -> String.concat "" (List.rev acc)
+    | i :: rest ->
+        (match i.Ast.value with
+         | Ast.Text text -> text_of_inlines (text :: acc) rest
+         | _ -> text_of_inlines acc rest)
+  in
+  let text =
+    match doc.blocks with
+    | [ { Ast.value = Paragraph inlines; _ } ] -> text_of_inlines [] inlines
+    | _ -> Alcotest.fail "expected paragraph containing malformed continuation"
+  in
+  let contains_substring ~needle haystack =
+    let rec loop i =
+      if i + String.length needle > String.length haystack then false
+      else if String.sub haystack i (String.length needle) = needle then true
+      else loop (i + 1)
+    in
+    loop 0
+  in
+  Alcotest.(check bool) "malformed title line preserved" true
+    (contains_substring ~needle:"unterminated" text)
+
+let test_frontmatter_unicode_escape_decoding () =
+  let check source expected =
+    match Parser.parse source with
+    | Ok { Ast.frontmatter = Some { fields = [ ("title", Ast.Yaml_string value) ]; _ }; _ } ->
+        Alcotest.(check string) "decoded title" expected value
+    | Ok _ -> Alcotest.fail "unexpected AST"
+    | Error e -> Alcotest.failf "parse error: %a" Parse_error.pp e
+  in
+  check "---\ntitle: \"\\u0041\"\n---\nbody\n" "A";
+  check "---\ntitle: \"\\u00E9\"\n---\nbody\n" "é"
 
 let test_frontmatter_list_object_empty_key_nested_value () =
   let document = parse_ok "---\nitems:\n  - key:\n      sub: value\n---\nbody\n" in
@@ -718,6 +835,41 @@ let test_emitter_markdown_link_destination_escapes_paren () =
       Alcotest.failf "roundtrip changed destination to %S" destination
   | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
   | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_markdown_link_destination_unbalanced_paren_roundtrips () =
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+                    value =
+                      Ast.Markdown_link
+                        {
+                          label = [ { position = Position.unsafe_make ~start_offset:0 ~end_offset:0; value = Ast.Text "label" } ];
+                          destination = "url)y";
+                          title = None;
+                        };
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  match Parser.parse (Emitter.emit document) with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Markdown_link { destination = "url)y"; _ }; _ } ]; _ } ]; _ } -> ()
+  | Ok _ -> Alcotest.fail "destination with ')' did not roundtrip"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
 
 let test_markdown_link_angle_destination_with_title_roundtrip () =
   let document = parse_ok "[x](<a b> \"t\")\n" in
@@ -1297,6 +1449,20 @@ let test_atx_heading_normalization_and_unclosed_positions () =
       | _ -> Alcotest.fail "expected unclosed math block")
   | _ -> Alcotest.fail "expected normalized ATX headings and unclosed blocks"
 
+let test_atx_heading_multiple_spaces_position () =
+  match Parser.parse "#   [[Target]]\n" with
+  | Ok { Ast.blocks = [ { value = Heading { content; _ }; _ } ]; _ } -> (
+      match
+        List.find_opt
+          (fun (inline : Ast.inline) ->
+            match inline.value with Wikilink _ -> true | _ -> false)
+          content
+      with
+      | Some link -> check_position "heading wikilink" link.position 4 14
+      | None -> Alcotest.fail "missing wikilink")
+  | Ok _ -> Alcotest.fail "unexpected AST"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
 let test_fenced_code_rejects_invalid_closer () =
   let fence = String.make 3 (Char.chr 96) in
   let source =
@@ -1734,6 +1900,28 @@ let test_indexer_sections_heading_id_excludes_block_id () =
         section.heading_id
   | _ -> Alcotest.fail "expected synthetic and heading sections"
 
+let test_nested_headings_are_indexed_as_sections () =
+  let source = "> # Quoted\n> body\n" in
+  let document = parse_ok source in
+  let sections =
+    Private.Indexer_sections.build ~note_id:"n" ~source document.blocks
+  in
+  Alcotest.(check bool) "quoted heading section exists" true
+    (List.exists
+       (fun (s : Private.Indexer_sections.indexed_section) ->
+          s.heading = "Quoted" && s.level = 1)
+       sections);
+  let source = "- item\n  # Nested\n  body\n" in
+  let document = parse_ok source in
+  let sections =
+    Private.Indexer_sections.build ~note_id:"n" ~source document.blocks
+  in
+  Alcotest.(check bool) "list item heading section exists" true
+    (List.exists
+       (fun (s : Private.Indexer_sections.indexed_section) ->
+          s.heading = "Nested" && s.level = 1)
+       sections)
+
 let test_indexer_sections_preserve_whitespace_only_text () =
   let source = "  \n\t\n" in
   let document = parse_ok source in
@@ -1763,6 +1951,39 @@ let test_indexer_resolves_unicode_case_insensitively () =
     (Private.Indexer_link_resolver.resolve_candidate candidates "résumé");
   Alcotest.(check (option string)) "title" (Some "unicode")
     (Private.Indexer_link_resolver.resolve_candidate candidates "straße")
+
+let test_link_resolution_normalizes_unicode () =
+  let composed = "Caf\195\169" in
+  let decomposed = "Cafe\204\129" in
+  let candidates =
+    [
+      {
+        Private.Indexer_link_resolver.id = "cafe";
+        relative_path = "cafe.md";
+        filename = "cafe.md";
+        title = composed;
+        aliases = [];
+      };
+    ]
+  in
+  Alcotest.(check (option string)) "unicode-equivalent title resolves"
+    (Some "cafe")
+    (Private.Indexer_link_resolver.resolve_candidate candidates decomposed)
+
+let test_read_snapshot_stable_read_returns_ok () =
+  let tmp = Filename.temp_file "nema-freshness" ".md" in
+  Fun.protect
+    ~finally:(fun () -> try Sys.remove tmp with _ -> ()) (fun () ->
+      let content = String.make 100 'a' in
+      let oc = open_out_bin tmp in
+      output_string oc content;
+      close_out oc;
+      (match Private.Indexer_freshness.read_snapshot tmp with
+       | Ok { source; _ } ->
+           Alcotest.(check string) "stable read" content source
+       | Error error ->
+           Alcotest.failf "stable read failed: %a"
+             Private.Indexer_freshness.pp_error error))
 
 let test_health_check_json () =
   let check =
@@ -1835,6 +2056,49 @@ let test_config_rejects_vault_root_traversal () =
       Alcotest.(check bool) "mentions traversal" true
         (string_contains_substring "vault" message
         && string_contains_substring "relative" message)
+
+let test_config_rejects_values_on_non_enum_field () =
+  let root = temp_dir "config-non-enum-values" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "[note.kinds.note]";
+         "folder = \"notes\"";
+         "";
+         "[note.kinds.note.fields.status]";
+         "type = \"string\"";
+         "values = [\"open\", \"closed\"]";
+         "";
+       ]);
+  match Config.load ~vault_root:vault with
+  | Error (Config.Invalid_value { key; _ }) ->
+      Alcotest.(check string) "key"
+        "note.kinds.note.fields.status.values" key
+  | Ok _ -> Alcotest.fail "values on non-enum field was silently ignored"
+  | Error error ->
+      Alcotest.failf "unexpected error: %s" (Config.show_error error)
+
+let test_default_config_loads_enum_fields () =
+  let root = temp_dir "config-default-enum" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file
+    (Filename.concat vault ".nema/config.toml")
+    Config.default_config_toml;
+  match Config.load ~vault_root:vault with
+  | Error e ->
+      Alcotest.failf "default config failed to load: %a" Config.pp_error e
+  | Ok config -> (
+      match Config.find_note_kind config "task" with
+      | None -> Alcotest.fail "missing task kind in default config"
+      | Some task -> (
+          match List.assoc_opt "status" task.fields with
+          | Some { Config.field_type = Config.Field_enum values; _ } ->
+              Alcotest.(check (list string)) "enum values"
+                [ "open"; "blocked"; "done"; "dropped" ] values
+          | _ -> Alcotest.fail "task.status was not parsed as enum"))
 
 let test_config_rejects_negative_embedding_dimensions () =
   (* embedding.dimensions must be positive; zero or negative dimensions are
@@ -2170,7 +2434,7 @@ let local_time year month day hour minute second =
 let run_note_effect effect =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
-  let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+  let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
   match Eta.Runtime.run rt effect with
   | Eta.Exit.Ok value -> Ok value
   | Eta.Exit.Error error ->
@@ -2210,7 +2474,9 @@ let test_slug_policies () =
   Alcotest.(check string) "Unicode heading lowercase" "école"
     (Private.Slug.heading "École");
   Alcotest.(check string) "Unicode heading lowercase stable" "école"
-    (Private.Slug.heading "école")
+    (Private.Slug.heading "école");
+  Alcotest.(check string) "Unicode heading punctuation as separator" "hello-world"
+    (Private.Slug.heading "Hello—World 🙂")
 
 let test_vault_walker_skips_dotfiles () =
   (* walk_files must exclude files starting with '.' (dotfiles) at the vault
@@ -2288,6 +2554,14 @@ let test_embedding_payload_truncates_on_utf8_boundary () =
   Alcotest.(check string) "partial UTF-8 codepoint removed" "a"
     (Private.Indexer_embedding_queue.truncate_payload ~max_bytes:2
        ~section_id:"note#1" "aé")
+
+let test_truncate_payload_rejects_negative_max_bytes () =
+  Alcotest.check_raises "negative max_bytes"
+    (Invalid_argument "max_bytes must be non-negative")
+    (fun () ->
+       ignore
+         (Private.Indexer_embedding_queue.truncate_payload
+            ~max_bytes:(-1) ~section_id:"s" ""))
 
 let test_note_create_default_and_collision () =
   let root = temp_dir "note-default" in
@@ -2536,6 +2810,19 @@ let test_note_create_distinct_ids_same_minute () =
   Alcotest.(check bool)
     (Printf.sprintf "ids differ (%s vs %s)" alpha_id beta_id)
     true (alpha_id <> beta_id)
+
+let test_note_create_rejects_frontmatter_id_override () =
+  let vault = note_vault "create-id-override" in
+  match
+    run_note_effect
+      (Note.create ~vault ~kind:"note" ~title:"A"
+         ~frontmatter:[ ("id", Note.Bare "fixed") ]
+         ~edit:false ())
+  with
+  | Error error ->
+      Alcotest.(check bool) "mentions id" true
+        (string_contains_substring "id" error)
+  | Ok _ -> Alcotest.fail "Note.create accepted caller-supplied id"
 
 let test_note_create_frontmatter_flags () =
   let vault = note_vault "note-fm-flags" in
@@ -3186,6 +3473,16 @@ let test_emitter_code_span_backtick_roundtrip () =
   | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
   | Ok _ -> Alcotest.fail "unexpected reparsed shape"
 
+let test_plain_text_with_escapable_characters_roundtrips () =
+  (* Plain text containing characters that the emitter escapes must roundtrip
+     without splitting into multiple inline Text nodes. *)
+  let source = "a * b [c] $d\n" in
+  let document = parse_ok source in
+  let emitted = Emitter.emit document in
+  let reparsed = parse_ok emitted in
+  Alcotest.(check bool) "roundtrip stable" true
+    (Ast.equal_document document reparsed)
+
 let test_emitter_wikilink_alias_escapes_pipe () =
   (* Wikilink aliases containing '|' must be escaped on emission so the
      re-parser does not split the alias early. *)
@@ -3225,6 +3522,54 @@ let test_emitter_wikilink_alias_escapes_pipe () =
       Alcotest.failf "reparsed as %d inlines" (List.length inlines)
   | Error error -> Alcotest.failf "reparse failed: %a" Parse_error.pp error
   | Ok _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_math_block_without_trailing_newline_roundtrips () =
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value = Ast.Math_block "x";
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok { Ast.blocks = [ { value = Math_block "x\n"; _ } ]; _ }
+  | Ok { Ast.blocks = [ { value = Math_block "x"; _ } ]; _ } -> ()
+  | Ok _ -> Alcotest.failf "bad math block roundtrip: %S" emitted
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
+let test_math_block_with_inner_delimiter_roundtrips_or_is_rejected () =
+  let document =
+    {
+      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+      frontmatter = None;
+      body_start = 0;
+      references = [];
+      blocks =
+        [
+          {
+            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+            block_id = None;
+            value = Ast.Math_block "x\n$$\ny\n";
+          };
+        ];
+    }
+  in
+  let emitted = Emitter.emit document in
+  match Parser.parse emitted with
+  | Ok reparsed ->
+      Alcotest.(check bool) "math block stable" true
+        (Ast.equal_document document reparsed)
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
 
 let test_math_block_with_fence_in_contents_roundtrip () =
   (* A math block whose contents contain '$$' must roundtrip correctly; the
@@ -3451,6 +3796,29 @@ let test_reference_definition_escaped_quote_in_title () =
         (Fmt.option Fmt.string) title
   | _ -> Alcotest.fail "expected one reference"
 
+let test_reference_label_collapses_internal_whitespace () =
+  let source = "[foo bar][]\n\n[foo   bar]: https://example.com\n" in
+  match Parser.parse source with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Markdown_link { destination; _ }; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "destination" "https://example.com" destination
+  | Ok _ -> Alcotest.fail "reference link did not resolve"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
+let test_reference_definition_escaped_bracket_label () =
+  let source = "[a\\]b][]\n\n[a\\]b]: https://example.com\n" in
+  match Parser.parse source with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Markdown_link { destination; _ }; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "destination" "https://example.com" destination
+  | Ok _ -> Alcotest.fail "escaped-bracket reference label did not resolve"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
+let test_reference_definition_title_on_next_line () =
+  let source = "[ref][]\n\n[ref]: https://example.com\n  \"Title\"\n" in
+  match Parser.parse source with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Markdown_link { title = Some "Title"; _ }; _ } ]; _ } ]; _ } -> ()
+  | Ok _ -> Alcotest.fail "reference title on next line not parsed"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
 let test_inline_link_escaped_quote_in_title () =
   (* Inline markdown links with escaped quotes inside titles must preserve the
      title through parsing. *)
@@ -3472,6 +3840,20 @@ let test_inline_link_escaped_quote_in_title () =
   ] ->
       ()
   | _ -> Alcotest.fail "expected inline link with escaped quote in title"
+
+let test_angle_link_destination_allows_paren () =
+  match Parser.parse "[x](<foo)bar>)\n" with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Markdown_link { destination; _ }; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "destination" "foo)bar" destination
+  | Ok _ -> Alcotest.fail "expected markdown link"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
+let test_markdown_link_title_trailing_garbage_not_dropped () =
+  match Parser.parse "[x](url \"title\" garbage)\n" with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Text text; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "literal preserved" "[x](url \"title\" garbage)" text
+  | Ok _ -> Alcotest.fail "malformed link should not silently drop trailing text"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
 
 let test_note_create_directory_collision_tries_suffix () =
   (* If a directory exists with the same stem as the generated note filename,
@@ -3843,12 +4225,16 @@ let () =
             test_footnote_definition_continuation;
           Alcotest.test_case "footnote continuation roundtrip" `Quick
             test_footnote_definition_continuation_roundtrip;
+          Alcotest.test_case "footnote definition trimmed content position" `Quick
+            test_footnote_definition_trimmed_content_position;
           Alcotest.test_case "obsidian embeds and block ids" `Quick
             test_obsidian_embed_and_block_ids;
           Alcotest.test_case "wikilink alias inline AST and block id" `Quick
             test_wikilink_alias_inline_ast_and_block_id;
           Alcotest.test_case "wikilink empty target alias literal" `Quick
             test_wikilink_empty_target_with_alias_is_literal;
+          Alcotest.test_case "nested wikilink in alias" `Quick
+            test_nested_wikilink_in_alias;
           Alcotest.test_case "trailing block ids inside inline containers" `Quick
             test_trailing_block_ids_inside_inline_containers;
           Alcotest.test_case "setext and ordered lists" `Quick
@@ -3865,6 +4251,8 @@ let () =
             test_list_item_continuation_blocks;
           Alcotest.test_case "loose list item continuation block" `Quick
             test_loose_list_item_continuation_block;
+          Alcotest.test_case "list marker accepts tab after marker" `Quick
+            test_list_marker_accepts_tab_after_marker;
           Alcotest.test_case "frontmatter errors" `Quick test_frontmatter_errors;
           Alcotest.test_case "frontmatter error position" `Quick
             test_frontmatter_error_position;
@@ -3876,6 +4264,8 @@ let () =
             test_frontmatter_nested_object;
           Alcotest.test_case "frontmatter list objects and escapes" `Quick
             test_frontmatter_list_objects_and_escapes;
+          Alcotest.test_case "frontmatter unicode escape decoding" `Quick
+            test_frontmatter_unicode_escape_decoding;
           Alcotest.test_case "frontmatter list object empty key nested value"
             `Quick test_frontmatter_list_object_empty_key_nested_value;
           Alcotest.test_case "frontmatter colon scalars and punctuation" `Quick
@@ -3912,6 +4302,16 @@ let () =
             test_inline_delimiters_skip_opaque_constructs;
           Alcotest.test_case "trailing block id ignores trailing spaces" `Quick
             test_trailing_block_id_ignores_trailing_spaces;
+          Alcotest.test_case "caret inside word is text not block id" `Quick
+            test_caret_inside_word_is_text_not_block_id;
+          Alcotest.test_case "url fragment is not tag" `Quick
+            test_url_fragment_is_not_tag;
+          Alcotest.test_case "multi-line setext heading" `Quick
+            test_multiline_setext_heading;
+          Alcotest.test_case "indented footnote definition" `Quick
+            test_indented_footnote_definition;
+          Alcotest.test_case "malformed reference title continuation is not dropped" `Quick
+            test_malformed_reference_title_continuation_is_not_dropped;
           Alcotest.test_case "math span delimiter rules" `Quick
             test_math_span_delimiter_rules;
           Alcotest.test_case "first-line thematic break" `Quick
@@ -3943,6 +4343,8 @@ let () =
             test_code_span_emit_backtick_roundtrip;
           Alcotest.test_case "ATX headings and unclosed positions" `Quick
             test_atx_heading_normalization_and_unclosed_positions;
+          Alcotest.test_case "ATX heading multiple spaces position" `Quick
+            test_atx_heading_multiple_spaces_position;
           Alcotest.test_case "fenced code rejects invalid closer" `Quick
             test_fenced_code_rejects_invalid_closer;
           Alcotest.test_case "nested block positions use original source" `Quick
@@ -3991,16 +4393,34 @@ let () =
             test_code_block_with_fence_in_contents_roundtrip;
           Alcotest.test_case "emitter code span backtick roundtrip" `Quick
             test_emitter_code_span_backtick_roundtrip;
-          Alcotest.test_case "math block with fence in contents roundtrip" `Quick
+          Alcotest.test_case "plain text with escapable characters roundtrips" `Quick
+            test_plain_text_with_escapable_characters_roundtrips;
+           Alcotest.test_case "math block without trailing newline roundtrips" `Quick
+            test_math_block_without_trailing_newline_roundtrips;
+           Alcotest.test_case "math block with inner delimiter roundtrips" `Quick
+            test_math_block_with_inner_delimiter_roundtrips_or_is_rejected;
+           Alcotest.test_case "math block with fence in contents roundtrip" `Quick
             test_math_block_with_fence_in_contents_roundtrip;
           Alcotest.test_case "reference definition escaped quote in title" `Quick
             test_reference_definition_escaped_quote_in_title;
+          Alcotest.test_case "reference label collapses internal whitespace" `Quick
+            test_reference_label_collapses_internal_whitespace;
+          Alcotest.test_case "reference definition escaped bracket label" `Quick
+            test_reference_definition_escaped_bracket_label;
+          Alcotest.test_case "reference definition title on next line" `Quick
+            test_reference_definition_title_on_next_line;
           Alcotest.test_case "inline link escaped quote in title" `Quick
             test_inline_link_escaped_quote_in_title;
+          Alcotest.test_case "angle link destination allows paren" `Quick
+            test_angle_link_destination_allows_paren;
+          Alcotest.test_case "markdown link title trailing garbage not dropped" `Quick
+            test_markdown_link_title_trailing_garbage_not_dropped;
           Alcotest.test_case "emitter math span escapes dollar" `Quick
             test_emitter_math_span_escapes_dollar;
           Alcotest.test_case "emitter markdown link destination escapes paren" `Quick
             test_emitter_markdown_link_destination_escapes_paren;
+          Alcotest.test_case "markdown link destination unbalanced paren roundtrips" `Quick
+            test_markdown_link_destination_unbalanced_paren_roundtrips;
           Alcotest.test_case
             "markdown link angle destination with title roundtrip" `Quick
             test_markdown_link_angle_destination_with_title_roundtrip;
@@ -4054,10 +4474,18 @@ let () =
             `Quick test_indexer_sections_preserve_whitespace_only_text;
           Alcotest.test_case "indexer heading id excludes block id" `Quick
             test_indexer_sections_heading_id_excludes_block_id;
+          Alcotest.test_case "indexer indexes nested headings" `Quick
+            test_nested_headings_are_indexed_as_sections;
           Alcotest.test_case "indexer resolves Unicode case-insensitively"
             `Quick test_indexer_resolves_unicode_case_insensitively;
+          Alcotest.test_case "link resolution normalizes unicode" `Quick
+            test_link_resolution_normalizes_unicode;
+          Alcotest.test_case "read snapshot stable read returns ok" `Quick
+            test_read_snapshot_stable_read_returns_ok;
           Alcotest.test_case "embedding truncates on UTF-8 boundary" `Quick
             test_embedding_payload_truncates_on_utf8_boundary;
+          Alcotest.test_case "truncate payload rejects negative max bytes" `Quick
+            test_truncate_payload_rejects_negative_max_bytes;
           Alcotest.test_case "yaml number scientific notation" `Quick
             test_json_view_yaml_number_scientific_notation;
           Alcotest.test_case "yaml number positive sign" `Quick
@@ -4109,6 +4537,10 @@ let () =
             test_config_rejects_negative_max_file_size;
           Alcotest.test_case "rejects vault root traversal" `Quick
             test_config_rejects_vault_root_traversal;
+          Alcotest.test_case "rejects values on non-enum field" `Quick
+            test_config_rejects_values_on_non_enum_field;
+          Alcotest.test_case "default config loads enum fields" `Quick
+            test_default_config_loads_enum_fields;
           Alcotest.test_case "rejects negative embedding dimensions" `Quick
             test_config_rejects_negative_embedding_dimensions;
           Alcotest.test_case "rejects zero embedding dimensions" `Quick
@@ -4137,6 +4569,8 @@ let () =
             test_note_create_default_and_collision;
           Alcotest.test_case "create distinct ids same minute" `Quick
             test_note_create_distinct_ids_same_minute;
+          Alcotest.test_case "create rejects frontmatter id override" `Quick
+            test_note_create_rejects_frontmatter_id_override;
           Alcotest.test_case "create directory collision tries suffix" `Quick
             test_note_create_directory_collision_tries_suffix;
           Alcotest.test_case "create rejects newline in title" `Quick

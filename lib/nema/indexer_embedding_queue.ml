@@ -86,6 +86,7 @@ let valid_utf8_prefix_length text max_bytes =
     if start + width <= limit then limit else start
 
 let truncate_payload ?(max_bytes = 32 * 1024) ~section_id text =
+  if max_bytes < 0 then invalid_arg "max_bytes must be non-negative";
   if String.length text <= max_bytes then text
   else (
     let length = valid_utf8_prefix_length text max_bytes in

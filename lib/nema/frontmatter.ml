@@ -80,20 +80,31 @@ let unquote text =
         loop 1
     | '"', '"' ->
         let buffer = Buffer.create (len - 2) in
+        let is_hex ch =
+          (ch >= '0' && ch <= '9')
+          || (ch >= 'a' && ch <= 'f')
+          || (ch >= 'A' && ch <= 'F')
+        in
         let rec loop index =
           if index >= len - 1 then Buffer.contents buffer
           else if text.[index] = '\\' && index + 1 < len then (
-            let ch =
-              match text.[index + 1] with
-              | '"' -> '"'
-              | '\\' -> '\\'
-              | 'n' -> '\n'
-              | 'r' -> '\r'
-              | 't' -> '\t'
-              | other -> other
-            in
-            Buffer.add_char buffer ch;
-            loop (index + 2))
+            match text.[index + 1] with
+            | '"' -> Buffer.add_char buffer '"'; loop (index + 2)
+            | '\\' -> Buffer.add_char buffer '\\'; loop (index + 2)
+            | 'n' -> Buffer.add_char buffer '\n'; loop (index + 2)
+            | 'r' -> Buffer.add_char buffer '\r'; loop (index + 2)
+            | 't' -> Buffer.add_char buffer '\t'; loop (index + 2)
+            | 'u' when index + 5 < len
+              && is_hex text.[index + 2]
+              && is_hex text.[index + 3]
+              && is_hex text.[index + 4]
+              && is_hex text.[index + 5] ->
+                let code =
+                  int_of_string ("0x" ^ String.sub text (index + 2) 4)
+                in
+                Uutf.Buffer.add_utf_8 buffer (Uchar.of_int code);
+                loop (index + 6)
+            | other -> Buffer.add_char buffer other; loop (index + 2))
           else (
             Buffer.add_char buffer text.[index];
             loop (index + 1))

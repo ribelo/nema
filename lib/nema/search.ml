@@ -61,7 +61,9 @@ let bm25_query_text query =
   if query = "" then Ok None
   else if
     String.exists
-      (fun ch -> Char.code ch < 0x20 && not (query_separator ch))
+      (fun ch ->
+         let code = Char.code ch in
+         (code < 0x20 && not (query_separator ch)) || code = 0x7F)
       query
   then
     Error (Invalid_value "BM25 query must not contain control characters")
@@ -254,7 +256,7 @@ let backlinks conn ~note_id ~cap =
   if cap <= 0 then Ok []
   else
     let cypher =
-      "MATCH (src:Note)-[r:LinksTo|Embeds]->(dst:Note {id: $note_id}) RETURN DISTINCT src.id, src.title ORDER BY src.title ASC, src.id ASC LIMIT $cap"
+      "MATCH (src:Note)-[r:LinksTo|Embeds|NoteRelation]->(dst:Note {id: $note_id}) RETURN DISTINCT src.id, src.title ORDER BY src.title ASC, src.id ASC LIMIT $cap"
     in
     Db.Connection.query conn
       (Db.Query.raw ~cypher

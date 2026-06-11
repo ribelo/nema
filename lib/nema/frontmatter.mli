@@ -3,6 +3,12 @@ val is_number : string -> bool
     integer or float, including dot-prefixed and scientific-notation forms.
     Hexadecimal, octal, and other non-YAML numeric literals are not numbers. *)
 
+val looks_like_number : string -> bool
+(** [looks_like_number text] is whether [text] contains only digits and dots
+    (and an optional leading sign). Strings that pass this check but fail
+    [is_number] cause the frontmatter parser to emit a malformed-number error,
+    so they must not be emitted as bare scalars. *)
+
 val is_iso_date : string -> bool
 (** [is_iso_date text] is whether [text] is an ISO [YYYY-MM-DD] date, which a
     bare YAML scalar would be parsed as. *)

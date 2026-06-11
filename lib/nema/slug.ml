@@ -6,13 +6,17 @@ let word_slug text =
       let last = Buffer.nth buffer (Buffer.length buffer - 1) in
       if last <> '-' then Buffer.add_char buffer '-'
   in
-  String.iter
-    (function
-      | 'A' .. 'Z' as ch -> Buffer.add_char buffer (Char.lowercase_ascii ch)
-      | 'a' .. 'z' | '0' .. '9' as ch -> Buffer.add_char buffer ch
-      | ch when Char.code ch >= 0x80 -> Buffer.add_char buffer ch
-      | _ -> add_dash ())
-    text;
+  Uutf.String.fold_utf_8
+    (fun () _ -> function
+      | `Uchar uchar ->
+          (match Uucp.Gc.general_category uchar with
+           | `Ll | `Lu | `Lt | `Lm | `Lo  (* letters *)
+           | `Nd | `Nl | `No                (* numbers *)
+           | `Mn | `Mc | `Me ->              (* combining marks *)
+               Uutf.Buffer.add_utf_8 buffer uchar
+           | _ -> add_dash ())
+      | `Malformed _ -> add_dash ())
+    () text;
   let text = Buffer.contents buffer in
   let len = String.length text in
   if len > 0 && text.[len - 1] = '-' then String.sub text 0 (len - 1)

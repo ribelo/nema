@@ -173,7 +173,7 @@ let with_vault_and_key vault_path global_vault f =
 let run_effect pp_error eff =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
-  let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+  let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
   match Eta.Runtime.run rt eff with
   | Eta.Exit.Ok value -> Ok value
   | Eta.Exit.Error error -> Error (Format.asprintf "%a" (Eta.Cause.pp pp_error) error)
@@ -181,8 +181,8 @@ let run_effect pp_error eff =
 let run_effect_with_http pp_error f =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
-  let rt = Eta.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
-  let client = Eta_http.Client.make ~sw ~net:(Eio.Stdenv.net env) () in
+  let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
+  let client = Eta_http_eio.Client.make ~sw ~net:(Eio.Stdenv.net env) () in
   match Eta.Runtime.run rt (f client) with
   | Eta.Exit.Ok value -> Ok value
   | Eta.Exit.Error error -> Error (Format.asprintf "%a" (Eta.Cause.pp pp_error) error)
