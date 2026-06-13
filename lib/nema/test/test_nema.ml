@@ -1350,6 +1350,53 @@ let test_trailing_block_id_ignores_trailing_spaces () =
       ()
   | _ -> Alcotest.fail "expected trailing spaces after block id to be ignored"
 
+let test_block_id_requires_whitespace_and_block_end () =
+  List.iter
+    (fun source ->
+      match (parse_ok (source ^ "\n")).blocks with
+      | [ { Ast.block_id = None; _ } ] -> ()
+      | _ -> Alcotest.failf "expected %S not to extract a block id" source)
+    [
+      "text.^id";
+      "!^id";
+      "]]^id";
+      ")^id";
+      "2.^id";
+      "^^id";
+      "`code`^id";
+      "*em*^id";
+      "**bold**^id";
+      "==mark==^id";
+      "[[A]]^id";
+      "[text](url)^id";
+      "![alt](img.png)^id";
+      "![[Note]]^id";
+      "<https://x.com>^id";
+      "<br>^id";
+      "[^n]^id";
+    ];
+  match (parse_ok "before ^id after\n").blocks with
+  | [ { Ast.value = Paragraph [ { value = Text "before ^id after"; _ } ]; block_id = None; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected middle block-id-looking text to stay literal"
+
+let test_list_item_continuation_trailing_block_id () =
+  match (parse_ok "- item\n  cont ^id\n").blocks with
+  | [ { Ast.value = List [ item ]; _ } ] ->
+      Alcotest.(check (option string)) "list item block id" (Some "id")
+        item.block_id;
+      (match item.content with
+      | [ { value = Text "item"; _ }; { value = Soft_break; _ }; { value = Text "cont"; _ } ] ->
+          ()
+      | _ -> Alcotest.fail "expected continuation block id removed from item content")
+  | _ -> Alcotest.fail "expected list item continuation block id"
+
+let test_heading_block_id_requires_space_before_closing_hashes () =
+  match (parse_ok "# Hi ^id###\n").blocks with
+  | [ { Ast.value = Heading { level = 1; content = [ { value = Text "Hi ^id###"; _ } ] }; block_id = None; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected caret before content hashes to stay literal"
+
 let test_math_span_delimiter_rules () =
   let document =
     parse_ok
@@ -3660,9 +3707,7 @@ let test_emphasis_commonmark_edge_cases () =
      Ast.value =
        Paragraph
          [
-           { value = Text "foo "; _ };
-           { value = Block_id "id"; _ };
-           { value = Text " "; _ };
+           { value = Text "foo ^id "; _ };
            { value = Emphasis [ { value = Text "bar"; _ } ]; _ };
          ];
      block_id = None;
@@ -3670,7 +3715,7 @@ let test_emphasis_commonmark_edge_cases () =
    };
   ] ->
       ()
-  | _ -> Alcotest.fail "expected non-trailing block id to stay inline"
+  | _ -> Alcotest.fail "expected non-trailing block id to stay literal"
 
 let test_highlight_rejects_empty_or_space_padded_runs () =
   let text source =
@@ -3925,6 +3970,26 @@ let test_wikilink_rejects_empty_heading () =
   match document.blocks with
   | [ { Ast.value = Paragraph [ { value = Text "[[Note#]]"; _ } ]; _ } ] -> ()
   | _ -> Alcotest.fail "expected empty-heading wikilink to stay literal"
+
+let test_wikilink_same_note_block_ref () =
+  match (parse_ok "[[#^block-id]]\n").blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           {
+             value =
+               Wikilink
+                 { target = ""; heading = None; block = Some "block-id"; alias = None };
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected same-note block reference wikilink"
 
 let test_reference_definition_nested_paren_title () =
   (* Reference definitions must support nested parentheses inside parenthesized
@@ -5192,6 +5257,12 @@ let () =
             test_inline_delimiters_skip_opaque_constructs;
           Alcotest.test_case "trailing block id ignores trailing spaces" `Quick
             test_trailing_block_id_ignores_trailing_spaces;
+          Alcotest.test_case "block id requires whitespace and block end" `Quick
+            test_block_id_requires_whitespace_and_block_end;
+          Alcotest.test_case "list item continuation trailing block id" `Quick
+            test_list_item_continuation_trailing_block_id;
+          Alcotest.test_case "heading block id before content hashes" `Quick
+            test_heading_block_id_requires_space_before_closing_hashes;
           Alcotest.test_case "caret inside word is text not block id" `Quick
             test_caret_inside_word_is_text_not_block_id;
           Alcotest.test_case "url fragment is not tag" `Quick
@@ -5301,6 +5372,8 @@ let () =
             test_heading_inside_list_item_without_blank;
           Alcotest.test_case "wikilink rejects empty heading" `Quick
             test_wikilink_rejects_empty_heading;
+          Alcotest.test_case "wikilink same-note block ref" `Quick
+            test_wikilink_same_note_block_ref;
           Alcotest.test_case "reference definition nested paren title" `Quick
             test_reference_definition_nested_paren_title;
           Alcotest.test_case "frontmatter block quoted key unquoted" `Quick

@@ -616,8 +616,8 @@ let parse_wikilink_parts body =
   in
   parts
 
-let is_tag_char = function
-  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' | '-' | '/' -> true
+let is_block_id_char = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' -> true
   | _ -> false
 
 let is_tag_unit_char = function
@@ -1164,14 +1164,20 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
               let acc = emit_text text_start index acc in
               let item = inline (pos (base + index) (base + close + 1)) (Math_span contents) in
               loop (close + 1) (close + 1) (item :: acc))
-      | '^' when allow_block_id && index + 1 < len && is_tag_char text.[index + 1]
-                 && (index = 0 || not (is_word_char text.[index - 1])) ->
-          let rec finish i = if i < len && is_tag_char text.[i] then finish (i + 1) else i in
+      | '^' when allow_block_id && index + 1 < len
+                 && is_block_id_char text.[index + 1]
+                 && (index = 0 || is_space text.[index - 1]) ->
+          let rec finish i =
+            if i < len && is_block_id_char text.[i] then finish (i + 1) else i
+          in
           let stop = finish (index + 1) in
-          let ident = String.sub text (index + 1) (stop - index - 1) in
-          let acc = emit_text text_start index acc in
-          let item = inline (pos (base + index) (base + stop)) (Block_id ident) in
-          loop stop stop (item :: acc)
+          if String.trim (String.sub text stop (len - stop)) <> "" then
+            loop (index + 1) text_start acc
+          else
+            let ident = String.sub text (index + 1) (stop - index - 1) in
+            let acc = emit_text text_start index acc in
+            let item = inline (pos (base + index) (base + stop)) (Block_id ident) in
+            loop stop stop (item :: acc)
       | '#' when index + 1 < len
                  && (index = text_start || index = 0
                     || not (is_word_char text.[index - 1]))

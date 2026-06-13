@@ -716,14 +716,16 @@ and parse_list ~references acc line rest =
     let continuation =
       parse_inlines ~references ~base:(line.start_offset + continuation_start) text
     in
-    let content =
+    let content, block_id =
       parent.Ast.content
       @ [ inline (pos line.start_offset line.start_offset) Ast.Soft_break ]
       @ continuation
+      |> extract_trailing_block_id
     in
     {
       parent with
       Ast.content;
+      block_id = (match block_id with Some _ -> block_id | None -> parent.block_id);
       position =
         pos (Position.start_offset parent.position) line.end_offset;
     }
