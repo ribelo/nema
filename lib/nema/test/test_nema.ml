@@ -1589,6 +1589,68 @@ let test_bracketed_dataview_field () =
       ()
   | _ -> Alcotest.fail "expected bracketed Dataview field"
 
+let test_dataview_empty_key_stays_literal () =
+  let document = parse_ok "[:: value]\n" in
+  match document.blocks with
+  | [ { Ast.value = Paragraph [ { value = Text "[:: value]"; _ } ]; _ } ] -> ()
+  | _ -> Alcotest.fail "expected empty Dataview key to stay literal"
+
+let test_dataview_value_does_not_recurse () =
+  let document = parse_ok "[key:: a::b]\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           {
+             value = Dataview_field { key = "key"; value = [ { value = Text "a::b"; _ } ] };
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected Dataview value colons as text"
+
+let test_dataview_does_not_preempt_markdown_links () =
+  let document =
+    parse_ok
+      "[ref]: /url\n\n[key:: value](dest.md) [key:: value][ref] [a [key:: value] b](dest.md)\n"
+  in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Markdown_link { destination = "dest.md"; _ }; _ };
+           { value = Text " "; _ };
+           { value = Markdown_link { destination = "/url"; _ }; _ };
+           { value = Text " "; _ };
+           { value = Markdown_link { destination = "dest.md"; _ }; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected Markdown links to take precedence over Dataview"
+
+let test_dataview_value_code_span_with_bracket () =
+  let tick = String.make 1 (Char.chr 96) in
+  let document = parse_ok ("[key:: " ^ tick ^ "]" ^ tick ^ "]\n") in
+  match document.blocks with
+  | [ { Ast.value = Paragraph [ { value = Dataview_field { key = "key"; value = [ { value = Code_span "]"; _ } ] }; _ } ]; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected Dataview code span value containing bracket"
+
+let test_dataview_unmatched_nested_bracket_stays_literal () =
+  let document = parse_ok "[key:: [value]\n" in
+  match document.blocks with
+  | [ { Ast.value = Paragraph [ { value = Text "[key:: [value]"; _ } ]; _ } ] -> ()
+  | _ -> Alcotest.fail "expected unmatched Dataview bracket to stay literal"
+
 let test_frontmatter_flow_commas_and_block_scalars () =
   let document =
     parse_ok
@@ -4563,6 +4625,16 @@ let () =
             test_indented_blockquote_and_code_emit_newline;
           Alcotest.test_case "bracketed Dataview field" `Quick
             test_bracketed_dataview_field;
+          Alcotest.test_case "Dataview empty key stays literal" `Quick
+            test_dataview_empty_key_stays_literal;
+          Alcotest.test_case "Dataview value does not recurse" `Quick
+            test_dataview_value_does_not_recurse;
+          Alcotest.test_case "Dataview does not preempt markdown links" `Quick
+            test_dataview_does_not_preempt_markdown_links;
+          Alcotest.test_case "Dataview value code span with bracket" `Quick
+            test_dataview_value_code_span_with_bracket;
+          Alcotest.test_case "Dataview unmatched nested bracket stays literal" `Quick
+            test_dataview_unmatched_nested_bracket_stays_literal;
           Alcotest.test_case "frontmatter flow commas and block scalars" `Quick
             test_frontmatter_flow_commas_and_block_scalars;
           Alcotest.test_case "frontmatter rejects malformed flow and keys" `Quick
