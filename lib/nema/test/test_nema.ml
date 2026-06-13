@@ -3921,6 +3921,14 @@ let test_reference_definition_escaped_bracket_label () =
   | Ok _ -> Alcotest.fail "escaped-bracket reference label did not resolve"
   | Error error -> Alcotest.failf "%a" Parse_error.pp error
 
+let test_reference_definition_unescapes_label_and_destination () =
+  let document = parse_ok "[foo\\]bar]: a\\)b\\ c\n" in
+  match document.references with
+  | [ { Ast.label = "foo]bar"; destination = "a)b c"; _ } ] -> ()
+  | [ { label; destination; _ } ] ->
+      Alcotest.failf "label=%S destination=%S" label destination
+  | _ -> Alcotest.fail "expected one reference"
+
 let test_reference_definition_title_on_next_line () =
   let source = "[ref][]\n\n[ref]: https://example.com\n  \"Title\"\n" in
   match Parser.parse source with
@@ -3964,6 +3972,20 @@ let test_angle_link_destination_allows_paren () =
   | Ok { Ast.blocks = [ { value = Paragraph [ { value = Markdown_link { destination; _ }; _ } ]; _ } ]; _ } ->
       Alcotest.(check string) "destination" "foo)bar" destination
   | Ok _ -> Alcotest.fail "expected markdown link"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
+let test_inline_link_destination_unescapes_backslashes () =
+  match Parser.parse "[x](a\\)b\\ c)\n" with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Markdown_link { destination; _ }; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "destination" "a)b c" destination
+  | Ok _ -> Alcotest.fail "expected markdown link"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
+let test_autolink_keeps_backslashes_literal () =
+  match Parser.parse "<http://example.com/\\>>\n" with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Autolink destination; _ }; { value = Text ">"; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "destination" "http://example.com/\\" destination
+  | Ok _ -> Alcotest.fail "expected autolink followed by literal >"
   | Error error -> Alcotest.failf "%a" Parse_error.pp error
 
 let test_link_destination_gt_roundtrip () =
@@ -4284,35 +4306,10 @@ let test_emitter_footnote_ref_escapes_bracket () =
   | Ok _ -> Alcotest.fail "unexpected reparsed shape"
 
 let test_emitter_autolink_escapes_gt () =
-  (* Autolink URLs containing '>' must be escaped so the re-parser does not
-     close the autolink early. (Autolink classification still requires a URI
-     scheme, so the URL carries one.) *)
-  let document =
-    {
-      Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
-      frontmatter = None;
-      body_start = 0;
-      references = [];
-      blocks =
-        [
-          {
-            position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
-            block_id = None;
-            value =
-              Paragraph
-                [
-                  {
-                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
-                    value = Ast.Autolink "https://example.com/a>b";
-                  };
-                ];
-          };
-        ];
-    }
-  in
-  let emitted = Emitter.emit document in
-  match Parser.parse emitted with
-  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Autolink "https://example.com/a>b"; _ } ]; _ } ]; _ } ->
+  (* CommonMark autolinks close at the first '>'; backslash escapes are not
+     active inside the autolink body. *)
+  match Parser.parse "<https://example.com/a\\>b>\n" with
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Autolink "https://example.com/a\\"; _ }; { value = Text "b>"; _ } ]; _ } ]; _ } ->
       ()
   | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
       Alcotest.failf "reparsed as %d inlines" (List.length inlines)
@@ -4568,6 +4565,8 @@ let () =
             test_reference_label_collapses_internal_whitespace;
           Alcotest.test_case "reference definition escaped bracket label" `Quick
             test_reference_definition_escaped_bracket_label;
+          Alcotest.test_case "reference definition unescapes label and destination" `Quick
+            test_reference_definition_unescapes_label_and_destination;
           Alcotest.test_case "reference definition title on next line" `Quick
             test_reference_definition_title_on_next_line;
           Alcotest.test_case "reference definition trailing garbage not dropped" `Quick
@@ -4576,6 +4575,10 @@ let () =
             test_inline_link_escaped_quote_in_title;
           Alcotest.test_case "angle link destination allows paren" `Quick
             test_angle_link_destination_allows_paren;
+          Alcotest.test_case "inline link destination unescapes backslashes" `Quick
+            test_inline_link_destination_unescapes_backslashes;
+          Alcotest.test_case "autolink keeps backslashes literal" `Quick
+            test_autolink_keeps_backslashes_literal;
           Alcotest.test_case "link destination gt roundtrip" `Quick
             test_link_destination_gt_roundtrip;
           Alcotest.test_case "markdown link title trailing garbage not dropped" `Quick

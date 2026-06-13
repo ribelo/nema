@@ -16,8 +16,24 @@ let find_unescaped text start ch : int option =
   in
   loop start
 
+let unescape_scalar text =
+  let len = String.length text in
+  if not (String.contains text '\\') then text
+  else
+    let buffer = Buffer.create len in
+    let rec loop index =
+      if index >= len then Buffer.contents buffer
+      else if text.[index] = '\\' && index + 1 < len then (
+        Buffer.add_char buffer text.[index + 1];
+        loop (index + 2))
+      else (
+        Buffer.add_char buffer text.[index];
+        loop (index + 1))
+    in
+    loop 0
+
 let normalize_label label =
-  let label = String.trim label in
+  let label = label |> unescape_scalar |> String.trim in
   let len = String.length label in
   let buffer = Buffer.create len in
   let rec loop index in_space =
@@ -141,19 +157,8 @@ let parse_target_strict text =
 let strip_angle_destination destination =
   let len = String.length destination in
   if len >= 2 && destination.[0] = '<' && destination.[len - 1] = '>' then
-    let inner = String.sub destination 1 (len - 2) in
-    let buf = Buffer.create (String.length inner) in
-    let rec loop i =
-      if i >= String.length inner then Buffer.contents buf
-      else if inner.[i] = '\\' && i + 1 < String.length inner && inner.[i + 1] = '>' then (
-        Buffer.add_char buf '>';
-        loop (i + 2))
-      else (
-        Buffer.add_char buf inner.[i];
-        loop (i + 1))
-    in
-    loop 0
-  else destination
+    String.sub destination 1 (len - 2) |> unescape_scalar
+  else unescape_scalar destination
 
 let count_indent text =
   let rec count i = if i < String.length text && text.[i] = ' ' then count (i + 1) else i in
@@ -188,7 +193,9 @@ let definition line =
       match (find_unescaped text 1 ']' : int option) with
       | Some close ->
           if close + 1 < String.length text && text.[close + 1] = ':' then
-            let label = String.sub text 1 (close - 1) |> String.trim in
+            let label =
+              String.sub text 1 (close - 1) |> unescape_scalar |> String.trim
+            in
             let rest =
               String.sub text (close + 2) (String.length text - close - 2)
               |> String.trim

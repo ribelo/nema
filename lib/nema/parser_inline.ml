@@ -617,10 +617,10 @@ let rec parse_inlines ?(references = []) ~base text =
              contain quotes). Only if that fails do we parse an HTML tag, whose
              scan treats quoted attribute values as opaque. *)
           let autolink =
-            match find_unescaped text (index + 1) '>' with
+            match String.index_from_opt text (index + 1) '>' with
             | Some close ->
                 let contents =
-                  unescape_scalar (String.sub text (index + 1) (close - index - 1))
+                  String.sub text (index + 1) (close - index - 1)
                 in
                 if is_autolink contents then Some (close, contents) else None
             | None -> None
