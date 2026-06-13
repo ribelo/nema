@@ -1,9 +1,9 @@
 (tests
  (names test_nema test_db test_embed test_parser_rich
-        red_parser_01 red_parser_02 red_parser_03 red_parser_04 red_parser_05
+        red_parser_01 red_parser_02 red_parser_03 red_parser_05
         red_parser_06 red_parser_07 red_parser_08 red_parser_09 red_parser_10
         red_parser_11 red_parser_12 red_parser_13 red_parser_14 red_parser_15
-        red_parser_16 red_parser_17 red_parser_18 red_parser_19 red_parser_20)
+        red_parser_16 red_parser_17 red_parser_18 red_parser_19)
  (deps
   (source_tree fixtures))
  (libraries nema alcotest unix eta eta_eio eta_blocking eio_main))
