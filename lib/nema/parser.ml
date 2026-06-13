@@ -803,8 +803,19 @@ let parse_frontmatter source source_lines =
   | _ -> Ok (None, 0, source_lines)
 
 let parse source =
-  match Parser_rich.parse source with
+  let source_lines = lines source in
+  match parse_frontmatter source source_lines with
   | Error _ as error -> error
-  | Ok document -> Ok (Parser_rich.to_legacy document)
+  | Ok (frontmatter, body_start, body_lines) ->
+      let references = collect_references body_lines in
+      let blocks = parse_blocks ~references [] body_lines in
+      Ok
+        {
+          Ast.position = pos 0 (String.length source);
+          frontmatter;
+          body_start;
+          references;
+          blocks;
+        }
 
 module Rich = Parser_rich
