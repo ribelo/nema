@@ -230,6 +230,35 @@ let test_wikilink_escaped_delimiters () =
       ()
   | _ -> Alcotest.fail "expected escaped wikilink delimiters to stay in their fields"
 
+let test_wikilink_delimiter_edge_cases () =
+  let document =
+    parse_ok "[[A\\|B\\|C]] [[A\\#B\\#C]] [[A\\\\|B]] [[A\\\\\\|B]]\n"
+  in
+  (match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Wikilink { target = "A|B|C"; alias = None; _ }; _ };
+           { value = Text " "; _ };
+           { value = Wikilink { target = "A#B#C"; heading = None; _ }; _ };
+           { value = Text " "; _ };
+           { value = Wikilink { target = "A\\"; alias = Some [ { value = Text "B"; _ } ]; _ }; _ };
+           { value = Text " "; _ };
+           { value = Wikilink { target = "A\\|B"; alias = None; _ }; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected escaped delimiter edge cases");
+  match Parser.parse "[[A#^B#C]]\n" with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Text "[[A#^B#C]]"; _ } ]; _ } ]; _ } ->
+      ()
+  | Ok _ -> Alcotest.fail "expected invalid wikilinks to stay literal"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
 let test_wikilink_rejects_nested_target_delimiters () =
   match Parser.parse "[[A [[B]]]]\n" with
   | Ok { Ast.blocks = [ { value = Paragraph [ { value = Text "[[A [[B]]]]"; _ } ]; _ } ]; _ } ->
@@ -4617,6 +4646,8 @@ let () =
             test_wikilink_empty_target_with_alias_is_literal;
           Alcotest.test_case "wikilink escaped delimiters" `Quick
             test_wikilink_escaped_delimiters;
+          Alcotest.test_case "wikilink delimiter edge cases" `Quick
+            test_wikilink_delimiter_edge_cases;
           Alcotest.test_case "wikilink rejects nested target delimiters" `Quick
             test_wikilink_rejects_nested_target_delimiters;
           Alcotest.test_case "nested wikilink in alias" `Quick
