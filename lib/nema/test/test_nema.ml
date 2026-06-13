@@ -4038,10 +4038,61 @@ let test_emitter_escapes_dollar_and_equals () =
 let test_frontmatter_unquote_escapes_before_closing_quote () =
   (* The unquote function must handle backslash escapes that appear immediately
      before the closing double-quote, e.g. \" -> ". *)
-  let document = parse_ok "---\nkey: \"foo\\\"\n---\nbody\n" in
+  let document = parse_ok "---\nkey: \"foo\\\"\"\n---\nbody\n" in
   match document.frontmatter with
   | Some { Ast.fields = [ ("key", Ast.Yaml_string "foo\"") ]; _ } -> ()
   | _ -> Alcotest.fail "expected escaped quote before closing delimiter to unescape"
+
+let test_frontmatter_plain_indicator_text () =
+  let document = parse_ok "---\nemphasis: *bold*\nentity: &copy;\n---\nbody\n" in
+  match document.frontmatter with
+  | Some
+      {
+        Ast.fields =
+          [
+            ("emphasis", Ast.Yaml_string "*bold*");
+            ("entity", Ast.Yaml_string "&copy;");
+          ];
+        _;
+      } ->
+      ()
+  | _ -> Alcotest.fail "expected non-feature indicator text to remain plain strings"
+
+let test_frontmatter_double_quoted_extended_escapes () =
+  let source =
+    "---\nbackspace: \"a\\bc\"\nformfeed: \"a\\fc\"\nface1: \"\\U0001F600\"\nface2: \"\\uD83D\\uDE00\"\n---\nbody\n"
+  in
+  match (parse_ok source).frontmatter with
+  | Some
+      {
+        Ast.fields =
+          [
+            ("backspace", Ast.Yaml_string backspace);
+            ("formfeed", Ast.Yaml_string formfeed);
+            ("face1", Ast.Yaml_string face1);
+            ("face2", Ast.Yaml_string face2);
+          ];
+        _;
+      } ->
+      Alcotest.(check string) "backspace" ("a" ^ String.make 1 (Char.chr 8) ^ "c") backspace;
+      Alcotest.(check string) "form feed" ("a" ^ String.make 1 (Char.chr 12) ^ "c") formfeed;
+      Alcotest.(check string) "8 hex unicode" "\xF0\x9F\x98\x80" face1;
+      Alcotest.(check string) "surrogate pair" "\xF0\x9F\x98\x80" face2
+  | _ -> Alcotest.fail "expected decoded double-quoted scalar escapes"
+
+let test_frontmatter_rejects_malformed_quoted_and_flow_scalars () =
+  List.iter
+    (fun source ->
+      match Parser.parse source with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.failf "expected frontmatter parse error for %S" source)
+    [
+      "---\nkey: \"\\u00GH\"\n---\nbody\n";
+      "---\nkey: \"open\n---\nbody\n";
+      "---\nkey: 'open\n---\nbody\n";
+      "---\nkey: {a: 1\n---\nbody\n";
+      "---\nkey: [a, b\n---\nbody\n";
+    ]
 
 let test_footnote_definition_empty_label () =
   (* A footnote definition with an empty label [^]: is malformed and should be
@@ -5618,6 +5669,12 @@ let () =
             test_emitter_escapes_dollar_and_equals;
           Alcotest.test_case "frontmatter unquote escapes before closing quote" `Quick
             test_frontmatter_unquote_escapes_before_closing_quote;
+          Alcotest.test_case "frontmatter plain indicator text" `Quick
+            test_frontmatter_plain_indicator_text;
+          Alcotest.test_case "frontmatter double quoted extended escapes" `Quick
+            test_frontmatter_double_quoted_extended_escapes;
+          Alcotest.test_case "frontmatter rejects malformed quoted and flow scalars" `Quick
+            test_frontmatter_rejects_malformed_quoted_and_flow_scalars;
           Alcotest.test_case "footnote definition empty label" `Quick
             test_footnote_definition_empty_label;
           Alcotest.test_case "footnote definition escaped label" `Quick

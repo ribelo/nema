@@ -134,10 +134,26 @@ let unquote text =
 
 let reject_yaml_feature ~start_offset raw text =
   let text = trim text in
+  let yaml_name_char = function
+    | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' | '-' -> true
+    | _ -> false
+  in
   let feature_token index =
-    (index = 0 || match text.[index - 1] with ' ' | '\t' -> true | _ -> false)
-    && index + 1 < String.length text
-    && (match text.[index + 1] with ' ' | '\t' -> false | _ -> true)
+    let len = String.length text in
+    (index = 0 || match text.[index - 1] with ' ' | '\t' | '[' | '{' | ',' -> true | _ -> false)
+    &&
+    if index + 1 >= len then true
+    else if not (yaml_name_char text.[index + 1]) then false
+    else
+      let rec name_end i =
+        if i < len && yaml_name_char text.[i] then name_end (i + 1) else i
+      in
+      match name_end (index + 1) with
+      | stop when stop = len -> true
+      | stop -> (
+          match text.[stop] with
+          | ' ' | '\t' | ',' | ']' | '}' -> true
+          | _ -> false)
   in
   let rec loop index quote =
     if index >= String.length text then Ok ()
@@ -160,8 +176,101 @@ let reject_yaml_feature ~start_offset raw text =
           | '|' | '>' when index = 0 ->
               error ~start_offset raw "frontmatter block scalars are not supported"
           | _ -> loop (index + 1) None)
+	  in
+	  loop 0 None
+
+let hex_value = function
+  | '0' .. '9' as ch -> Some (Char.code ch - Char.code '0')
+  | 'a' .. 'f' as ch -> Some (10 + Char.code ch - Char.code 'a')
+  | 'A' .. 'F' as ch -> Some (10 + Char.code ch - Char.code 'A')
+  | _ -> None
+
+let decode_hex text index count =
+  let rec loop acc offset =
+    if offset = count then Some acc
+    else
+      match hex_value text.[index + offset] with
+      | None -> None
+      | Some value -> loop ((acc * 16) + value) (offset + 1)
   in
-  loop 0 None
+  if index + count <= String.length text then loop 0 0 else None
+
+let high_surrogate code = code >= 0xD800 && code <= 0xDBFF
+let low_surrogate code = code >= 0xDC00 && code <= 0xDFFF
+
+let scalar_error ~start_offset raw message = error ~start_offset raw message
+
+let parse_quoted_scalar ~start_offset raw text =
+  let len = String.length text in
+  if len < 2 then scalar_error ~start_offset raw "frontmatter quoted scalar is unterminated"
+  else
+    match text.[0] with
+    | '\'' ->
+        if text.[len - 1] <> '\'' then
+          scalar_error ~start_offset raw "frontmatter single-quoted scalar is unterminated"
+        else Ok (unquote text)
+    | '"' ->
+        if text.[len - 1] <> '"' then
+          scalar_error ~start_offset raw "frontmatter double-quoted scalar is unterminated"
+        else
+          let buffer = Buffer.create (len - 2) in
+          let add_code code =
+            try
+              Uutf.Buffer.add_utf_8 buffer (Uchar.of_int code);
+              Ok ()
+            with Invalid_argument _ ->
+              scalar_error ~start_offset raw "frontmatter unicode escape is invalid"
+          in
+          let rec loop index =
+            if index >= len - 1 then Ok (Buffer.contents buffer)
+            else if text.[index] <> '\\' then (
+              Buffer.add_char buffer text.[index];
+              loop (index + 1))
+            else if index + 1 >= len - 1 then
+              scalar_error ~start_offset raw "frontmatter double-quoted escape is incomplete"
+            else
+              match text.[index + 1] with
+              | '"' -> Buffer.add_char buffer '"'; loop (index + 2)
+              | '\\' -> Buffer.add_char buffer '\\'; loop (index + 2)
+              | 'n' -> Buffer.add_char buffer '\n'; loop (index + 2)
+              | 'r' -> Buffer.add_char buffer '\r'; loop (index + 2)
+              | 't' -> Buffer.add_char buffer '\t'; loop (index + 2)
+              | 'b' -> Buffer.add_char buffer (Char.chr 8); loop (index + 2)
+              | 'f' -> Buffer.add_char buffer (Char.chr 12); loop (index + 2)
+              | 'u' -> (
+                  match decode_hex text (index + 2) 4 with
+                  | None ->
+                      scalar_error ~start_offset raw "frontmatter unicode escape is invalid"
+                  | Some high when high_surrogate high -> (
+                      if
+                        index + 12 <= len - 1
+                        && text.[index + 6] = '\\'
+                        && text.[index + 7] = 'u'
+                      then
+                        match decode_hex text (index + 8) 4 with
+                        | Some low when low_surrogate low ->
+                            let code =
+                              0x10000 + (((high - 0xD800) lsl 10) + (low - 0xDC00))
+                            in
+                            Result.bind (add_code code) (fun () -> loop (index + 12))
+                        | _ ->
+                            scalar_error ~start_offset raw
+                              "frontmatter unicode escape is invalid"
+                      else
+                        scalar_error ~start_offset raw
+                          "frontmatter unicode escape is invalid")
+                  | Some low when low_surrogate low ->
+                      scalar_error ~start_offset raw "frontmatter unicode escape is invalid"
+                  | Some code -> Result.bind (add_code code) (fun () -> loop (index + 6)))
+              | 'U' -> (
+                  match decode_hex text (index + 2) 8 with
+                  | None ->
+                      scalar_error ~start_offset raw "frontmatter unicode escape is invalid"
+                  | Some code -> Result.bind (add_code code) (fun () -> loop (index + 10)))
+              | other -> Buffer.add_char buffer other; loop (index + 2)
+          in
+          loop 1
+    | _ -> Ok text
 
 let split_top_level_commas text =
   let len = String.length text in
@@ -254,22 +363,25 @@ let rec parse_scalar ~start_offset raw text =
   | Ok () -> (
   match String.lowercase_ascii text with
   | "" | "null" | "~" -> Ok Ast.Yaml_null
-  | "true" -> Ok (Yaml_bool true)
-  | "false" -> Ok (Yaml_bool false)
-  | _ when String.length text >= 2 && text.[0] = '[' && text.[String.length text - 1] = ']' ->
-      let inner = String.sub text 1 (String.length text - 2) in
-      let items =
+	  | "true" -> Ok (Yaml_bool true)
+	  | "false" -> Ok (Yaml_bool false)
+	  | _ when String.length text >= 2 && text.[0] = '[' && text.[String.length text - 1] = ']' ->
+	      let inner = String.sub text 1 (String.length text - 2) in
+	      let items =
         if trim inner = "" then [] else split_top_level_commas inner
       in
       parse_list_items ~start_offset raw items
       |> Result.map (fun values -> Ast.Yaml_list values)
   | _ when is_number text -> Ok (Yaml_number text)
-  | _ when looks_like_number text ->
-      error ~start_offset raw "frontmatter number is malformed"
-  | _ when is_iso_date text ->
-      if is_valid_iso_date text then Ok (Yaml_date text)
-      else Ok (Yaml_string text)
-  | _ -> Ok (Yaml_string (unquote text)))
+	  | _ when looks_like_number text ->
+	      error ~start_offset raw "frontmatter number is malformed"
+	  | _ when is_iso_date text ->
+	      if is_valid_iso_date text then Ok (Yaml_date text)
+	      else Ok (Yaml_string text)
+	  | _ when String.length text > 0 && (text.[0] = '\'' || text.[0] = '"') ->
+	      parse_quoted_scalar ~start_offset raw text
+	      |> Result.map (fun value -> Ast.Yaml_string value)
+	  | _ -> Ok (Yaml_string (unquote text)))
 
 and parse_list_items ~start_offset raw = function
   | [] -> Ok []
@@ -312,6 +424,11 @@ and parse_value ~start_offset raw text =
   if String.length text >= 2 && text.[0] = '{'
      && text.[String.length text - 1] = '}'
   then parse_flow_object ~start_offset raw text
+  else if String.length text > 0 && text.[0] = '{' then
+    error ~start_offset raw "frontmatter flow object is unterminated"
+  else if String.length text > 0 && text.[0] = '['
+          && text.[String.length text - 1] <> ']'
+  then error ~start_offset raw "frontmatter flow list is unterminated"
   else parse_scalar ~start_offset raw text
 
 type row = {
