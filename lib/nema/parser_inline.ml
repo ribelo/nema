@@ -836,7 +836,8 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
           match find_unescaped text (index + 2) ']' with
           | Some close when close > index + 2 ->
               let label =
-                String.sub text (index + 2) (close - index - 2) |> unescape_scalar
+                String.sub text (index + 2) (close - index - 2)
+                |> Parser_reference.normalize_label
               in
               let acc = emit_text text_start index acc in
               let item = inline (pos (base + index) (base + close + 1)) (Footnote_ref label) in

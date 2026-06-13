@@ -567,7 +567,7 @@ and parse_footnote_or_paragraph ~references acc line rest =
       match Parser_reference.find_unescaped text 2 ']' with
       | Some close when close > 2 && close + 1 < String.length text && text.[close + 1] = ':' ->
           let label =
-            String.sub text 2 (close - 2) |> Parser_reference.unescape_scalar
+            String.sub text 2 (close - 2) |> Parser_reference.normalize_label
           in
           let content_start = close + 2 in
           let first_content_raw =
@@ -598,11 +598,13 @@ and parse_footnote_or_paragraph ~references acc line rest =
             | [] -> line.end_offset
             | last :: _ -> last.end_offset
           in
-          let value =
-            Ast.Footnote_def
-              { label; content = parse_inlines ~references ~base:inline_base content }
+          let content, block_id =
+            parse_inlines ~references ~base:inline_base content
+            |> extract_trailing_block_id
           in
-          parse_blocks ~references (block (pos line.start_offset end_offset) value :: acc) rest
+          let value = Ast.Footnote_def { label; content } in
+          parse_blocks ~references
+            (block ?block_id (pos line.start_offset end_offset) value :: acc) rest
       | _ -> parse_paragraph ~references acc line rest)
 
 and parse_indented_code ~references acc line rest =

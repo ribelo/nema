@@ -151,6 +151,45 @@ let test_footnote_definition_trimmed_content_position () =
   | Ok _ -> Alcotest.fail "unexpected AST"
   | Error error -> Alcotest.failf "%a" Parse_error.pp error
 
+let test_footnote_reference_label_normalization () =
+  match (parse_ok "[^A  B] [^a b]\n").blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Footnote_ref "a b"; _ };
+           { value = Text " "; _ };
+           { value = Footnote_ref "a b"; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected normalized footnote refs"
+
+let test_footnote_definition_label_and_block_id_normalization () =
+  (match (parse_ok "[^A  B]: text ^fn-id\n").blocks with
+  | [ { Ast.value = Footnote_def { label = "a b"; content = [ { value = Text "text"; _ } ]; _ }; block_id = Some "fn-id"; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected normalized footnote definition label and block id");
+  match (parse_ok "[^n]: *text* ^fn-id\n").blocks with
+  | [
+   {
+     Ast.value =
+       Footnote_def
+         {
+           label = "n";
+           content =
+             [ { value = Emphasis [ { value = Text "text"; _ } ]; _ } ];
+         };
+     block_id = Some "fn-id";
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected formatted footnote content with block id"
+
 let test_obsidian_embed_and_block_ids () =
   let document = parse_ok "Paragraph ![[Image#^asset]] ^para\n- item ^li\n" in
   match document.blocks with
@@ -4906,6 +4945,10 @@ let () =
             test_footnote_definition_continuation_roundtrip;
           Alcotest.test_case "footnote definition trimmed content position" `Quick
             test_footnote_definition_trimmed_content_position;
+          Alcotest.test_case "footnote reference label normalization" `Quick
+            test_footnote_reference_label_normalization;
+          Alcotest.test_case "footnote definition label and block id normalization" `Quick
+            test_footnote_definition_label_and_block_id_normalization;
           Alcotest.test_case "obsidian embeds and block ids" `Quick
             test_obsidian_embed_and_block_ids;
           Alcotest.test_case "wikilink alias inline AST and block id" `Quick
