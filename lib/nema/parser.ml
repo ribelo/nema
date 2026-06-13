@@ -195,7 +195,7 @@ let is_footnote_definition_line line =
       let len = String.length text in
       start + 2 < len
       &&
-      match String.index_from_opt text (start + 2) ']' with
+      match Parser_reference.find_unescaped text (start + 2) ']' with
       | Some close ->
           close > start + 2 && close + 1 < len && text.[close + 1] = ':'
       | None -> false
@@ -478,9 +478,11 @@ and parse_footnote_or_paragraph ~references acc line rest =
   | None -> parse_paragraph ~references acc line rest
   | Some start -> (
       let text = String.sub text start (String.length text - start) in
-      match String.index_opt text ']' with
+      match Parser_reference.find_unescaped text 2 ']' with
       | Some close when close > 2 && close + 1 < String.length text && text.[close + 1] = ':' ->
-          let label = String.sub text 2 (close - 2) in
+          let label =
+            String.sub text 2 (close - 2) |> Parser_reference.unescape_scalar
+          in
           let content_start = close + 2 in
           let first_content_raw =
             String.sub text content_start (String.length text - content_start)

@@ -3264,6 +3264,18 @@ let test_footnote_definition_empty_label () =
   | [ { Ast.value = Paragraph [ { value = Text "[^]: content"; _ } ]; _ } ] -> ()
   | _ -> Alcotest.fail "expected empty-label footnote to be parsed as paragraph"
 
+let test_footnote_definition_escaped_label () =
+  let document = parse_ok "[^\\]]: content\n" in
+  match document.blocks with
+  | [ { Ast.value = Footnote_def { label = "]"; _ }; _ } ] -> ()
+  | _ -> Alcotest.fail "expected escaped-bracket footnote label"
+
+let test_footnote_definition_escaped_label_requires_close () =
+  let document = parse_ok "[^\\]: content\n" in
+  match document.blocks with
+  | [ { Ast.value = Paragraph _; _ } ] -> ()
+  | _ -> Alcotest.fail "expected malformed escaped footnote label as paragraph"
+
 let test_reference_definition_parenthesized_title_with_url_paren () =
   (* Parenthesized titles in reference definitions must still parse correctly
      when the destination URL itself contains parentheses. *)
@@ -4521,6 +4533,10 @@ let () =
             test_frontmatter_unquote_escapes_before_closing_quote;
           Alcotest.test_case "footnote definition empty label" `Quick
             test_footnote_definition_empty_label;
+          Alcotest.test_case "footnote definition escaped label" `Quick
+            test_footnote_definition_escaped_label;
+          Alcotest.test_case "footnote definition escaped label requires close" `Quick
+            test_footnote_definition_escaped_label_requires_close;
           Alcotest.test_case "reference definition parenthesized title with url paren" `Quick
             test_reference_definition_parenthesized_title_with_url_paren;
           Alcotest.test_case "emitter escapes bang bracket" `Quick

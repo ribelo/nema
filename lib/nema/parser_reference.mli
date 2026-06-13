@@ -5,6 +5,8 @@ type line = Parser_line.t = {
 }
 
 val lookup : Ast.reference_definition list -> string -> (string * string option) option
+val find_unescaped : string -> int -> char -> int option
+val unescape_scalar : string -> string
 val parse_target : string -> string * string option
 val parse_target_strict : string -> (string * string option) option
 val strip_angle_destination : string -> string
