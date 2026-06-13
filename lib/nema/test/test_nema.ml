@@ -1251,8 +1251,60 @@ let test_math_span_delimiter_rules () =
       Alcotest.(check int) "math span count" 1 math_count;
       Alcotest.(check string) "math literal text"
         "Cost is $5 and $escaped$ but $x + y$ works and $ no math $ and $$blockish$$ stays"
-        text
+        text;
+      let no_cross_break =
+        parse_ok "$x\ny$\n"
+      in
+      let break_count =
+        match no_cross_break.blocks with
+        | [ { Ast.value = Paragraph inlines; _ } ] ->
+            List.fold_left
+              (fun count (inline : Ast.inline) ->
+                match inline.value with Math_span _ -> count + 1 | _ -> count)
+              0 inlines
+        | _ -> 0
+      in
+      Alcotest.(check int) "math span line break count" 0 break_count;
+      let adjacent = parse_ok "$a$$b$\n" in
+      (match adjacent.blocks with
+      | [ { Ast.value = Paragraph inlines; _ } ] -> (
+          match
+            List.find_map
+              (fun (inline : Ast.inline) ->
+                match inline.value with Math_span math -> Some math | _ -> None)
+              inlines
+          with
+          | Some math -> Alcotest.(check string) "adjacent math close" "a" math
+          | None -> Alcotest.fail "expected adjacent math span")
+      | _ -> Alcotest.fail "expected adjacent math paragraph")
   | _ -> Alcotest.fail "expected math spans to reject escaped and whitespace delimiters"
+
+let test_math_block_list_continuations () =
+  let rec count_item (item : Ast.list_item) =
+    count_math_blocks item.blocks
+    + List.fold_left (fun count child -> count + count_item child) 0 item.children
+  and count_math_blocks blocks =
+    List.fold_left
+      (fun count (block : Ast.block) ->
+        match block.value with
+        | Math_block _ -> count + 1
+        | List items -> count + List.fold_left (fun acc item -> acc + count_item item) 0 items
+        | Block_quote blocks | Callout { contents = blocks; _ } ->
+            count + count_math_blocks blocks
+        | _ -> count)
+      0 blocks
+  in
+  List.iter
+    (fun source ->
+      let document = parse_ok source in
+      Alcotest.(check int) "math block count" 1 (count_math_blocks document.blocks))
+    [
+      "- item\n  $$\n  x\n  $$\n";
+      "- parent\n  - child\n    $$\n    x\n    $$\n";
+      "- [ ] todo\n  $$\n  x\n  $$\n";
+      "- item\n $$\n x\n $$\n";
+      "> $$\nx\n> $$\n";
+    ]
 
 let test_first_line_thematic_break_not_frontmatter_error () =
   match (parse_ok "---\n").blocks with
@@ -4871,6 +4923,8 @@ let () =
             test_malformed_reference_title_continuation_is_not_dropped;
           Alcotest.test_case "math span delimiter rules" `Quick
             test_math_span_delimiter_rules;
+          Alcotest.test_case "math block list continuations" `Quick
+            test_math_block_list_continuations;
           Alcotest.test_case "first-line thematic break" `Quick
             test_first_line_thematic_break_not_frontmatter_error;
           Alcotest.test_case "thematic break tabs and indented code" `Quick

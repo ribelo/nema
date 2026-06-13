@@ -440,12 +440,22 @@ and parse_non_heading ~references acc line rest =
       | None -> parse_paragraph ~references acc line rest)
 
 and collect_quoted first rest =
-  let rec collect quoted = function
+  let quote_content_line line =
+    match quoted_line line with Some line -> line | None -> line
+  in
+  let toggles_math line = math_fence_length (quote_content_line line).text <> None in
+  let toggle_math open_math line = if toggles_math line then not open_math else open_math in
+  let rec collect open_math quoted = function
     | next :: rest when String.starts_with ~prefix:">" (String.trim next.text) ->
-        collect (next :: quoted) rest
+        collect (toggle_math open_math next) (next :: quoted) rest
+    | next :: rest when open_math && not (is_blank next) ->
+        collect (toggle_math open_math next) (next :: quoted) rest
     | rest -> (List.rev quoted, rest)
   in
-  collect [ first ] rest
+  collect (toggle_math false first) [ first ] rest
+
+and quote_content_line line =
+  match quoted_line line with Some line -> Some line | None -> Some line
 
 and parse_callout ~references acc line rest =
   let quoted, rest = collect_quoted line rest in
@@ -475,7 +485,7 @@ and parse_callout ~references acc line rest =
           in
           let contents =
             match quoted with
-            | _first :: rest -> List.filter_map quoted_line rest |> parse_blocks ~references []
+            | _first :: rest -> List.filter_map quote_content_line rest |> parse_blocks ~references []
             | [] -> []
           in
           let end_offset =
@@ -498,7 +508,7 @@ and parse_block_quote ~references acc line rest =
   let quoted, rest = collect_quoted line rest in
   let contents =
     quoted
-    |> List.filter_map quoted_line
+    |> List.filter_map quote_content_line
     |> parse_blocks ~references []
   in
   let end_offset =
@@ -648,6 +658,7 @@ and parse_list ~references acc line rest =
     let line_indent = leading_spaces line.text in
     String.starts_with ~prefix:">" (String.trim text)
     || fence_marker text <> None
+    || math_fence_length text <> None
     || is_thematic stripped
     || atx_heading stripped <> None
     || line_indent >= content_indent + 4

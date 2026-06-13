@@ -227,7 +227,6 @@ let valid_math_close text index =
   index > 0
   && not (escaped_at text index)
   && (index = 0 || text.[index - 1] <> '$')
-  && (index + 1 >= String.length text || text.[index + 1] <> '$')
   && not (match text.[index - 1] with ' ' | '\t' | '\n' | '\r' -> true | _ -> false)
 
 let syntax_skip text index =
@@ -281,6 +280,11 @@ let find_math_close text start =
   let rec loop index =
     match find_delimiter text index "$" with
     | None -> None
+    | Some close
+      when String.exists
+             (fun ch -> ch = '\n' || ch = '\r')
+             (String.sub text start (close - start)) ->
+        None
     | Some close when valid_math_close text close -> Some close
     | Some close -> loop (close + 1)
   in
