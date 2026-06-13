@@ -475,7 +475,38 @@ let rec legacy_inline (inline : R.inline) : Ast.inline =
   in
   { Ast.position = inline.span; value }
 
-let rec legacy_block (block : R.block) : Ast.block option =
+let rec legacy_list_children blocks =
+  blocks
+  |> List.concat_map (fun (block : R.block) ->
+         match block.value with
+         | R.List { items; _ } -> List.map legacy_list_item items
+         | _ -> [])
+
+and legacy_list_item (item : R.list_item) : Ast.list_item =
+  let legacy_blocks = List.filter_map legacy_block item.blocks in
+  let content, blocks =
+    match legacy_blocks with
+    | { Ast.value = Paragraph content; _ } :: rest -> (content, rest)
+    | blocks -> ([], blocks)
+  in
+  {
+    Ast.position = item.span;
+    marker = item.marker;
+    checked =
+      (match item.task with
+      | Some Checked -> Some true
+      | Some Unchecked -> Some false
+      | _ -> None);
+    block_id = None;
+    content;
+    children = legacy_list_children item.blocks;
+    blocks =
+      List.filter
+        (function { Ast.value = Ast.List _; _ } -> false | _ -> true)
+        blocks;
+  }
+
+and legacy_block (block : R.block) : Ast.block option =
   let value =
     match block.value with
     | Blocks blocks -> (
@@ -508,24 +539,7 @@ let rec legacy_block (block : R.block) : Ast.block option =
                contents = List.filter_map legacy_block contents;
              })
     | List { items; _ } ->
-        Some
-          (List
-             (List.map
-                (fun (item : R.list_item) ->
-                  {
-                    Ast.position = item.span;
-                    marker = item.marker;
-                    checked =
-                      (match item.task with
-                      | Some Checked -> Some true
-                      | Some Unchecked -> Some false
-                      | _ -> None);
-                    block_id = None;
-                    content = [];
-                    children = [];
-                    blocks = List.filter_map legacy_block item.blocks;
-                  })
-                items))
+        Some (List (List.map legacy_list_item items))
     | Footnote_def { label; contents } ->
         let content =
           contents
@@ -542,12 +556,31 @@ let rec legacy_block (block : R.block) : Ast.block option =
     (fun value -> { Ast.position = block.span; block_id = block.block_id; value })
     value
 
+let rec legacy_references_from_block (block : R.block) =
+  match block.value with
+  | R.Link_reference_definition { label = Some label; destination = Some destination; title } ->
+      [
+        {
+          Ast.position = block.span;
+          label;
+          destination;
+          title;
+        };
+      ]
+  | Blocks blocks | Block_quote blocks -> List.concat_map legacy_references_from_block blocks
+  | Callout { contents; _ } -> List.concat_map legacy_references_from_block contents
+  | List { items; _ } ->
+      items
+      |> List.concat_map (fun (item : R.list_item) ->
+             List.concat_map legacy_references_from_block item.blocks)
+  | _ -> []
+
 let to_legacy (document : R.document) =
   let blocks = List.filter_map legacy_block document.blocks in
   {
     Ast.position = document.span;
     frontmatter = document.frontmatter;
     body_start = document.body_start;
-    references = [];
+    references = List.concat_map legacy_references_from_block document.blocks;
     blocks;
   }
