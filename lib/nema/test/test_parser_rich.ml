@@ -6,6 +6,38 @@ let parse source =
   | Ok doc -> doc
   | Error error -> Alcotest.failf "parse failed: %a" Parse_error.pp error
 
+let literal_text (inlines : R.inline list) =
+  let value_name (inline : R.inline) =
+    match inline.R.value with
+    | R.Text _ -> "Text"
+    | R.Soft_break -> "Soft_break"
+    | R.Hard_break -> "Hard_break"
+    | R.Code_span _ -> "Code_span"
+    | R.Emphasis _ -> "Emphasis"
+    | R.Strong _ -> "Strong"
+    | R.Link _ -> "Link"
+    | R.Image _ -> "Image"
+    | R.Autolink _ -> "Autolink"
+    | R.Html_inline _ -> "Html_inline"
+    | R.Strikethrough _ -> "Strikethrough"
+    | R.Math_span _ -> "Math_span"
+    | R.Wikilink _ -> "Wikilink"
+    | R.Embed _ -> "Embed"
+    | R.Tag _ -> "Tag"
+    | R.Block_id _ -> "Block_id"
+    | R.Dataview_field _ -> "Dataview_field"
+    | R.Highlight _ -> "Highlight"
+    | R.Footnote_ref _ -> "Footnote_ref"
+  in
+  let rec loop acc = function
+    | [] -> Some (String.concat "" (List.rev acc))
+    | ({ R.value = R.Text text; _ } : R.inline) :: rest -> loop (text :: acc) rest
+    | ({ R.value = R.Soft_break; _ } : R.inline) :: rest -> loop ("\n" :: acc) rest
+    | ({ R.value = R.Hard_break; _ } : R.inline) :: rest -> loop ("\n" :: acc) rest
+    | inline :: _ -> Alcotest.failf "expected only literal text, got %s" (value_name inline)
+  in
+  loop [] inlines
+
 let test_frontmatter_offsets_body_parse () =
   let source = "---\ntitle: Rich\n---\n# Heading\n" in
   let doc = parse source in
@@ -135,6 +167,85 @@ let test_obsidian_wikilink_uses_raw_source_escapes () =
       ()
   | _ -> Alcotest.fail "expected escaped delimiters to stay inside wikilink fields"
 
+let test_obsidian_wikilink_normalizes_parts () =
+  let doc = parse "[[  Note  #  Heading  |  Alias  ]] [[# Local heading]] [[Note#^block-id]] [[Note|   ]]\n" in
+  match doc.blocks with
+  | [
+   {
+     R.value =
+       Paragraph
+         [
+           {
+             value =
+               Wikilink
+                 {
+                   target = "Note";
+                   heading = Some "Heading";
+                   alias = Some [ { value = Text "Alias"; _ } ];
+                   _;
+                 };
+             _;
+           };
+           { value = Text " "; _ };
+           { value = Wikilink { target = ""; heading = Some "Local heading"; alias = None; _ }; _ };
+           { value = Text " "; _ };
+           { value = Wikilink { target = "Note"; block = Some "block-id"; alias = None; _ }; _ };
+           { value = Text " "; _ };
+           { value = Wikilink { target = "Note"; alias = None; _ }; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected normalized Obsidian wikilink parts"
+
+let test_obsidian_wikilink_rejects_malformed_parts () =
+  let doc = parse "[[Note#   ]] [[Note#^bad block]] [[Note#^bad#block]]\n" in
+  match doc.blocks with
+  | [ { R.value = Paragraph inlines; _ } ] ->
+      Alcotest.(check (option string))
+        "literal malformed wikilinks"
+        (Some "[[Note#   ]] [[Note#^bad block]] [[Note#^bad#block]]")
+        (literal_text inlines)
+  | _ -> Alcotest.fail "expected malformed wikilinks to stay literal"
+
+let test_obsidian_embed_normalizes_parts () =
+  let doc = parse "![[  Note  #  Heading  |  Alias  ]] ![[Note#^block-id|   ]]\n" in
+  match doc.blocks with
+  | [
+   {
+     R.value =
+       Paragraph
+         [
+           {
+             value =
+               Embed
+                 {
+                   target = "Note";
+                   heading = Some "Heading";
+                   alias = Some [ { value = Text "Alias"; _ } ];
+                   _;
+                 };
+             _;
+           };
+           { value = Text " "; _ };
+           { value = Embed { target = "Note"; block = Some "block-id"; alias = None; _ }; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected normalized Obsidian embed parts"
+
+let test_obsidian_embed_rejects_empty_or_missing_targets () =
+  let doc = parse "![[]] ![[#Heading]] ![[Note\nAlias]]\n" in
+  match doc.blocks with
+  | [ { R.value = Paragraph inlines; _ } ] ->
+      Alcotest.(check (option string))
+        "literal malformed embeds" (Some "![[]] ![[#Heading]] ![[Note\nAlias]]")
+        (literal_text inlines)
+  | _ -> Alcotest.fail "expected malformed embeds to stay literal"
+
 let test_obsidian_extensions_do_not_enter_code_spans () =
   let tick = String.make 1 (Char.chr 96) in
   let doc = parse (tick ^ "[[Not a link]] #tag ==mark==" ^ tick ^ "\n") in
@@ -188,6 +299,14 @@ let () =
             test_obsidian_inline_extensions_in_text_nodes;
           Alcotest.test_case "obsidian wikilink uses raw source escapes" `Quick
             test_obsidian_wikilink_uses_raw_source_escapes;
+          Alcotest.test_case "obsidian wikilink normalizes parts" `Quick
+            test_obsidian_wikilink_normalizes_parts;
+          Alcotest.test_case "obsidian wikilink rejects malformed parts" `Quick
+            test_obsidian_wikilink_rejects_malformed_parts;
+          Alcotest.test_case "obsidian embed normalizes parts" `Quick
+            test_obsidian_embed_normalizes_parts;
+          Alcotest.test_case "obsidian embed rejects empty or missing targets" `Quick
+            test_obsidian_embed_rejects_empty_or_missing_targets;
           Alcotest.test_case "obsidian extensions do not enter code spans" `Quick
             test_obsidian_extensions_do_not_enter_code_spans;
           Alcotest.test_case "obsidian block id and callout" `Quick

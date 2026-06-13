@@ -298,21 +298,65 @@ let rec find_highlight_close text start =
   in
   loop start
 
+type wikilink_parts = {
+  target : string;
+  heading : string option;
+  block : string option;
+  alias : string option;
+}
+
+let contains_line_break text =
+  String.exists (function '\n' | '\r' -> true | _ -> false) text
+
+let block_ref_char = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' -> true
+  | _ -> false
+
+let valid_block_ref text =
+  text <> "" && String.for_all block_ref_char text
+
+let empty_to_none text =
+  let text = String.trim text in
+  if text = "" then None else Some text
+
 let parse_wikilink_parts body =
+  if contains_line_break body then None
+  else
   let target_part, alias = split_once_unescaped body '|' in
-  let target, heading, block =
+  let alias = Option.bind alias (fun raw -> raw |> unescape_scalar |> empty_to_none) in
+  let target_part = String.trim target_part in
+  let parts =
     match index_unescaped_opt target_part '#' with
-    | None -> (unescape_scalar target_part, None, None)
-    | Some index ->
-        let target = String.sub target_part 0 index |> unescape_scalar in
+    | None ->
+        Some
+          {
+            target = target_part |> unescape_scalar |> String.trim;
+            heading = None;
+            block = None;
+            alias;
+          }
+    | Some index -> (
+        let target =
+          String.sub target_part 0 index |> unescape_scalar |> String.trim
+        in
         let fragment =
           String.sub target_part (index + 1) (String.length target_part - index - 1)
+          |> String.trim
         in
         if String.starts_with ~prefix:"^" fragment then
-          (target, None, Some (String.sub fragment 1 (String.length fragment - 1) |> unescape_scalar))
-        else (target, Some (unescape_scalar fragment), None)
+          let block =
+            String.sub fragment 1 (String.length fragment - 1)
+            |> unescape_scalar |> String.trim
+          in
+          if valid_block_ref block then
+            Some { target; heading = None; block = Some block; alias }
+          else None
+        else
+          let heading = fragment |> unescape_scalar |> String.trim in
+          if heading = "" then None
+          else Some { target; heading = Some heading; block = None; alias })
   in
-  (target, heading, block, alias)
+  parts
 
 let is_tag_char = function
   | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' | '-' | '/' -> true
@@ -363,8 +407,7 @@ let merge_text_inlines inlines =
 
 let rec parse_inlines ?(references = []) ~base text =
   let len = String.length text in
-  let parse_wikilink_node ~bang ~base body =
-    let target, heading, block, alias_text = parse_wikilink_parts body in
+  let parse_wikilink_node ~bang ~base body parts =
     let alias =
       Option.map
         (fun alias ->
@@ -372,9 +415,11 @@ let rec parse_inlines ?(references = []) ~base text =
           parse_inlines ~references
             ~base:(base + marker_len + String.length body - String.length alias)
             alias)
-        alias_text
+        parts.alias
     in
-    let link = { Ast.target; heading; block; alias } in
+    let link =
+      { Ast.target = parts.target; heading = parts.heading; block = parts.block; alias }
+    in
     if bang then inline (pos base (base + String.length body + 5)) (Embed link)
     else inline (pos base (base + String.length body + 4)) (Wikilink link)
   in
@@ -435,16 +480,12 @@ let rec parse_inlines ?(references = []) ~base text =
           | None -> loop (index + 1) text_start acc
           | Some close ->
               let body = String.sub text (index + 3) (close - index - 3) in
-              let target, heading, block, alias_text = parse_wikilink_parts body in
-              if
-                (target = "" && heading = None && block = None && alias_text <> None)
-                || heading = Some "" || block = Some ""
-              then
-                loop (index + 1) text_start acc
-              else
+              (match parse_wikilink_parts body with
+              | Some parts when parts.target <> "" ->
                 let acc = emit_text text_start index acc in
                 loop (close + 2) (close + 2)
-                  (parse_wikilink_node ~bang:true ~base:(base + index) body :: acc))
+                  (parse_wikilink_node ~bang:true ~base:(base + index) body parts :: acc)
+              | _ -> loop (close + 2) text_start acc))
       | '!' when index + 1 < len && text.[index + 1] = '[' -> (
           match find_closing_label text (index + 1) with
           | None -> loop (index + 1) text_start acc
@@ -472,16 +513,13 @@ let rec parse_inlines ?(references = []) ~base text =
           | None -> loop (index + 1) text_start acc
           | Some close ->
               let body = String.sub text (index + 2) (close - index - 2) in
-              let target, heading, block, alias_text = parse_wikilink_parts body in
-              if
-                (target = "" && heading = None && block = None && alias_text <> None)
-                || heading = Some "" || block = Some ""
-              then
-                loop (index + 1) text_start acc
-              else
+              (match parse_wikilink_parts body with
+              | Some parts
+                when parts.target <> "" || parts.heading <> None || parts.block <> None ->
                 let acc = emit_text text_start index acc in
                 loop (close + 2) (close + 2)
-                  (parse_wikilink_node ~bang:false ~base:(base + index) body :: acc))
+                  (parse_wikilink_node ~bang:false ~base:(base + index) body parts :: acc)
+              | _ -> loop (close + 2) text_start acc))
       | '[' when index + 2 < len && text.[index + 1] = '^' -> (
           match find_unescaped text (index + 2) ']' with
           | Some close when close > index + 2 ->
