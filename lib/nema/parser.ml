@@ -85,14 +85,32 @@ let is_thematic line =
   match marker_count with Some count -> count >= 3 | None -> false
 
 let setext_marker line =
-  let text = line_text_without_newline line.text |> String.trim in
+  let text = line_text_without_newline line.text in
   let len = String.length text in
-  if len = 0 then None
+  let rec indent index =
+    if index < len && index < 3 && text.[index] = ' ' then indent (index + 1)
+    else index
+  in
+  let start = indent 0 in
+  if start >= len then None
   else
-    let ch = text.[0] in
-    if (ch = '=' || ch = '-') && String.for_all (fun c -> c = ch || c = ' ') text
-    then Some (if ch = '=' then 1 else 2)
-    else None
+    let ch = text.[start] in
+    if ch <> '=' && ch <> '-' then None
+    else
+      let rec markers index =
+        if index < len && text.[index] = ch then markers (index + 1) else index
+      in
+      let stop = markers start in
+      if stop = start then None
+      else
+        let rec trailing index =
+          if index >= len then true
+          else
+            match text.[index] with
+            | ' ' | '\t' -> trailing (index + 1)
+            | _ -> false
+        in
+        if trailing stop then Some (if ch = '=' then 1 else 2) else None
 
 let math_fence_length text =
   let raw = line_text_without_newline text |> String.trim in
@@ -257,15 +275,6 @@ let list_marker text =
       else None
   else None
 
-let setext_heading_candidate line =
-  (not (is_blank line))
-  && atx_heading line = None
-  && (not (is_thematic line))
-  && fence_marker line.text = None
-  && list_marker line.text = None
-  && (not (String.starts_with ~prefix:">" (String.trim (line_text_without_newline line.text))))
-  && (not (String.starts_with ~prefix:"<" (String.trim (line_text_without_newline line.text))))
-
 let indented_code_line line =
   let text = line_text_without_newline line.text in
   let len = String.length text in
@@ -284,6 +293,16 @@ let indented_code_line line =
       | _ -> None
   in
   loop 0 0
+
+let setext_heading_candidate line =
+  (not (is_blank line))
+  && atx_heading line = None
+  && (not (is_thematic line))
+  && indented_code_line line = None
+  && fence_marker line.text = None
+  && list_marker line.text = None
+  && (not (String.starts_with ~prefix:">" (String.trim (line_text_without_newline line.text))))
+  && (not (String.starts_with ~prefix:"<" (String.trim (line_text_without_newline line.text))))
 
 let leading_spaces text =
   let text = line_text_without_newline text in
@@ -322,7 +341,7 @@ let rec parse_blocks ~references acc = function
       (match setext_marker marker with
       | None -> parse_non_heading ~references acc line (marker :: rest)
       | Some level ->
-          let text = line_text_without_newline line.text in
+          let text = line_text_without_newline line.text |> String.trim in
           let content, block_id =
             parse_inlines ~references ~base:line.start_offset text
             |> extract_trailing_block_id
@@ -804,6 +823,11 @@ and parse_paragraph ~references acc first rest =
       (match setext_marker marker with
       | None -> assert false
       | Some level ->
+          let text =
+            paragraph_lines
+            |> List.map (fun line -> line_text_without_newline line.text |> String.trim)
+            |> String.concat "\n"
+          in
           let content, block_id =
             parse_inlines ~references ~base:first.start_offset text
             |> extract_trailing_block_id

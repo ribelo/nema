@@ -649,6 +649,51 @@ let test_multiline_setext_heading () =
       ()
   | _ -> Alcotest.fail "multi-line setext heading parsed incorrectly"
 
+let test_setext_commonmark_marker_rules () =
+  let heading_text content =
+    List.fold_left
+      (fun acc (inline : Ast.inline) ->
+        match inline.value with
+        | Text text -> acc ^ text
+        | Soft_break | Hard_break -> acc ^ "\n"
+        | _ -> acc)
+      "" content
+  in
+  let expect_not_heading source =
+    match (parse_ok source).blocks with
+    | [ { Ast.value = Heading _; _ } ] ->
+        Alcotest.failf "unexpected setext heading for %S" source
+    | _ -> ()
+  in
+  List.iter expect_not_heading
+    [
+      "\tFoo\n---\n";
+      "Foo\n\t---\n";
+      "    Foo\n---\n";
+      "Foo\n    ---\n";
+      "Foo\n= =\n";
+      "Foo\n--- -\n";
+    ];
+  (match (parse_ok "Foo\n- -\n").blocks with
+  | [ { Ast.value = Paragraph _; _ }; { value = List _; _ } ] -> ()
+  | _ -> Alcotest.fail "expected dash pair to parse as paragraph then list");
+  (match (parse_ok "Foo\n- - -\n").blocks with
+  | [ { Ast.value = Paragraph _; _ }; { value = Thematic_break; _ } ] -> ()
+  | _ -> Alcotest.fail "expected spaced triple dash to parse as thematic break");
+  List.iter
+    (fun (source, expected) ->
+      match (parse_ok source).blocks with
+      | [ { Ast.value = Heading { level = 2; content }; _ } ] ->
+          Alcotest.(check string) "setext content" expected (heading_text content)
+      | _ -> Alcotest.failf "expected setext heading for %S" source)
+    [
+      ("  Foo\n---\n", "Foo");
+      ("Foo   \n---\n", "Foo");
+      ("Foo\t\n---\n", "Foo");
+      ("  Foo\n  bar\n---\n", "Foo\nbar");
+      ("Foo\n-\n", "Foo");
+    ]
+
 let test_indented_footnote_definition () =
   let doc = parse_ok "   [^n]: footnote\n" in
   match doc.blocks with
@@ -4763,6 +4808,8 @@ let () =
             test_url_fragment_is_not_tag;
           Alcotest.test_case "multi-line setext heading" `Quick
             test_multiline_setext_heading;
+          Alcotest.test_case "setext CommonMark marker rules" `Quick
+            test_setext_commonmark_marker_rules;
           Alcotest.test_case "indented footnote definition" `Quick
             test_indented_footnote_definition;
           Alcotest.test_case "malformed reference title continuation is not dropped" `Quick
