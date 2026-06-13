@@ -4632,6 +4632,70 @@ let test_bare_url_fragment_then_tag () =
       ()
   | _ -> Alcotest.fail "expected bare URL fragment and separate tag"
 
+let test_obsidian_tag_format_rules () =
+  List.iter
+    (fun source ->
+      match paragraph_inlines (source ^ "\n") with
+      | [ { value = Text text; _ } ] -> Alcotest.(check string) source source text
+      | _ -> Alcotest.failf "expected %S to stay literal text" source)
+    [ "#123"; "#0"; "#/hello"; "#//"; "#//a" ];
+  List.iter
+    (fun (source, tag, trailing) ->
+      match paragraph_inlines (source ^ "\n") with
+      | [ { value = Tag actual; _ }; { value = Text actual_trailing; _ } ] ->
+          Alcotest.(check string) (source ^ " tag") tag actual;
+          Alcotest.(check string) (source ^ " trailing") trailing actual_trailing
+      | _ -> Alcotest.failf "expected %S to stop before invalid slash segment" source)
+    [
+      ("#hello/", "hello", "/");
+      ("#a/b/", "a/b", "/");
+      ("#a//b", "a", "//b");
+      ("#a/b//c", "a/b", "//c");
+    ]
+
+let test_obsidian_tag_unicode_and_escapes () =
+  let describe inlines =
+    inlines
+    |> List.map (fun (inline : Ast.inline) ->
+           match inline.value with
+           | Text text -> Printf.sprintf "Text %S" text
+           | Tag tag -> Printf.sprintf "Tag %S" tag
+           | _ -> "Other")
+    |> String.concat "; "
+  in
+  let inlines =
+    paragraph_inlines "#täg é#tag 字#tag #a#b #tag\\/sub #tag\\_sub #tag\\-sub\n"
+  in
+  match inlines with
+  | [
+   { value = Tag "täg"; _ };
+   { value = Text " é#tag 字#tag "; _ };
+   { value = Tag "a"; _ };
+   { value = Tag "b"; _ };
+   { value = Text " "; _ };
+   { value = Tag "tag/sub"; _ };
+   { value = Text " "; _ };
+   { value = Tag "tag_sub"; _ };
+   { value = Text " "; _ };
+   { value = Tag "tag-sub"; _ };
+  ] ->
+      ()
+  | _ ->
+      Alcotest.failf "expected Obsidian tag Unicode, boundary, and escape behavior; got %s"
+        (describe inlines)
+
+let test_obsidian_tag_hyphen_is_allowed () =
+  match paragraph_inlines "#-hello #--- #kebab-case\n" with
+  | [
+   { value = Tag "-hello"; _ };
+   { value = Text " "; _ };
+   { value = Tag "---"; _ };
+   { value = Text " "; _ };
+   { value = Tag "kebab-case"; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected hyphen to be an allowed Obsidian tag character"
+
 let test_embed_alias_keeps_block_id_text () =
   match paragraph_inlines "![[Note|alias ^id]]\n" with
   | [ { value = Embed { target = "Note"; alias = Some [ { value = Text "alias ^id"; _ } ]; _ }; _ } ] ->
@@ -5305,6 +5369,12 @@ let () =
             test_angle_autolink_followed_by_tag;
           Alcotest.test_case "bare URL fragment then tag" `Quick
             test_bare_url_fragment_then_tag;
+          Alcotest.test_case "Obsidian tag format rules" `Quick
+            test_obsidian_tag_format_rules;
+          Alcotest.test_case "Obsidian tag Unicode and escapes" `Quick
+            test_obsidian_tag_unicode_and_escapes;
+          Alcotest.test_case "Obsidian tag hyphen is allowed" `Quick
+            test_obsidian_tag_hyphen_is_allowed;
           Alcotest.test_case "embed alias keeps block id text" `Quick
             test_embed_alias_keeps_block_id_text;
           Alcotest.test_case "embed-like image alt stays text" `Quick

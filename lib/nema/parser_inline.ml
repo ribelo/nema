@@ -620,9 +620,13 @@ let is_tag_char = function
   | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' | '-' | '/' -> true
   | _ -> false
 
+let is_tag_unit_char = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' | '-' -> true
+  | c -> Char.code c >= 0x80
+
 let is_word_char = function
   | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' -> true
-  | _ -> false
+  | c -> Char.code c >= 0x80
 
 let is_url_fragment text index =
   let rec scan i =
@@ -632,6 +636,60 @@ let is_url_fragment text index =
     else scan (i - 1)
   in
   scan (index - 1)
+
+let obsidian_tag_at text index =
+  let len = String.length text in
+  let buffer = Buffer.create 16 in
+  let has_non_digit = ref false in
+  let add_char c =
+    Buffer.add_char buffer c;
+    if not (is_ascii_digit c) then has_non_digit := true
+  in
+  let finish stop =
+    if Buffer.length buffer > 0 && !has_non_digit then
+      Some (stop, Buffer.contents buffer)
+    else None
+  in
+  let rec loop i =
+    if i >= len then finish i
+    else
+      match text.[i] with
+      | '/' ->
+          if Buffer.length buffer = 0 then None
+          else if i + 1 >= len || text.[i + 1] = '/' then finish i
+          else if text.[i + 1] = '\\' && i + 2 < len && is_escapable text.[i + 2]
+                  && is_tag_unit_char text.[i + 2]
+          then (
+            add_char '/';
+            loop (i + 1))
+          else if is_tag_unit_char text.[i + 1] then (
+            add_char '/';
+            loop (i + 1))
+          else finish i
+      | '\\'
+        when i + 1 < len && is_escapable text.[i + 1]
+             && (is_tag_unit_char text.[i + 1] || text.[i + 1] = '/') ->
+          if text.[i + 1] = '/' then
+            if Buffer.length buffer = 0 then None
+            else if i + 2 >= len || text.[i + 2] = '/' then finish i
+            else if text.[i + 2] = '\\' && i + 3 < len && is_escapable text.[i + 3]
+                    && is_tag_unit_char text.[i + 3]
+            then (
+              add_char '/';
+              loop (i + 2))
+            else if is_tag_unit_char text.[i + 2] then (
+              add_char '/';
+              loop (i + 2))
+            else finish i
+          else (
+            add_char text.[i + 1];
+            loop (i + 2))
+      | c when is_tag_unit_char c ->
+          add_char c;
+          loop (i + 1)
+      | _ -> finish i
+  in
+  loop (index + 1)
 
 let dataview_key text =
   let key = String.trim text in
@@ -1114,15 +1172,16 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
           let acc = emit_text text_start index acc in
           let item = inline (pos (base + index) (base + stop)) (Block_id ident) in
           loop stop stop (item :: acc)
-      | '#' when index + 1 < len && is_tag_char text.[index + 1]
-                 && (index = 0 || not (is_word_char text.[index - 1]))
-                 && not (is_url_fragment text index) ->
-          let rec finish i = if i < len && is_tag_char text.[i] then finish (i + 1) else i in
-          let stop = finish (index + 1) in
-          let tag = String.sub text (index + 1) (stop - index - 1) in
-          let acc = emit_text text_start index acc in
-          let item = inline (pos (base + index) (base + stop)) (Tag tag) in
-          loop stop stop (item :: acc)
+      | '#' when index + 1 < len
+                 && (index = text_start || index = 0
+                    || not (is_word_char text.[index - 1]))
+                 && not (is_url_fragment text index) -> (
+          match obsidian_tag_at text index with
+          | None -> loop (index + 1) text_start acc
+          | Some (stop, tag) ->
+              let acc = emit_text text_start index acc in
+              let item = inline (pos (base + index) (base + stop)) (Tag tag) in
+              loop stop stop (item :: acc))
       | ':' when allow_dataview && index + 1 < len && text.[index + 1] = ':' ->
           let key = String.sub text text_start (index - text_start) |> dataview_key in
           (match key with
