@@ -565,6 +565,25 @@ let test_frontmatter_list_objects_and_escapes () =
       ()
   | _ -> Alcotest.fail "expected YAML list object and unescaped string"
 
+let test_frontmatter_invalid_dates_are_strings () =
+  let source =
+    "---\ndates:\n  - 2026-13-01\n  - 2026-02-30\nflow: {bad: 2026-00-01}\n---\nbody\n"
+  in
+  match (parse_ok source).frontmatter with
+  | Some
+      {
+        Ast.fields =
+          [
+            ( "dates",
+              Yaml_list
+                [ Yaml_string "2026-13-01"; Yaml_string "2026-02-30" ] );
+            ("flow", Yaml_object [ ("bad", Yaml_string "2026-00-01") ]);
+          ];
+        _;
+      } ->
+      ()
+  | _ -> Alcotest.fail "expected invalid ISO-shaped dates to remain strings"
+
 let test_caret_inside_word_is_text_not_block_id () =
   let doc = parse_ok "E = mc^2\n" in
   match doc.blocks with
@@ -4418,6 +4437,8 @@ let () =
             test_frontmatter_flow_object_rejects_empty_key;
           Alcotest.test_case "frontmatter ISO date" `Quick
             test_frontmatter_iso_date;
+          Alcotest.test_case "frontmatter invalid dates are strings" `Quick
+            test_frontmatter_invalid_dates_are_strings;
           Alcotest.test_case "frontmatter rejects malformed number" `Quick
             test_frontmatter_rejects_malformed_number;
           Alcotest.test_case "frontmatter accepts dot prefixed number" `Quick

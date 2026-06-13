@@ -3,6 +3,7 @@
 module Position = Position
 module Parse_error = Parse_error
 module Ast = Ast
+module Rich_ast = Rich_ast
 module Document = Document
 module Frontmatter = Frontmatter
 module Parser = Parser

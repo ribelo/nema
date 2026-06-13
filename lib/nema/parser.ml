@@ -810,3 +810,5 @@ let parse source =
       let references = collect_references body_lines in
       let blocks = parse_blocks ~references [] body_lines in
       Ok { Ast.position = pos 0 (String.length source); frontmatter; body_start; references; blocks }
+
+module Rich = Parser_rich

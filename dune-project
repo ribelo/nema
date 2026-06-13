@@ -13,6 +13,7 @@
   (ocaml (>= 5.1))
   (dune (>= 3.0))
   cmdliner
+  cmarkit
   eta
   eta_ai
   eta_ai_openrouter

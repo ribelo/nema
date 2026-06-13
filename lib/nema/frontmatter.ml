@@ -48,6 +48,25 @@ let is_iso_date text =
   && is_digit text.[3] && is_digit text.[5] && is_digit text.[6]
   && is_digit text.[8] && is_digit text.[9]
 
+let is_valid_iso_date text =
+  if not (is_iso_date text) then false
+  else
+    let int_at start len = int_of_string (String.sub text start len) in
+    let year = int_at 0 4 in
+    let month = int_at 5 2 in
+    let day = int_at 8 2 in
+    let leap =
+      (year mod 4 = 0 && year mod 100 <> 0) || year mod 400 = 0
+    in
+    let days_in_month =
+      match month with
+      | 1 | 3 | 5 | 7 | 8 | 10 | 12 -> 31
+      | 4 | 6 | 9 | 11 -> 30
+      | 2 -> if leap then 29 else 28
+      | _ -> 0
+    in
+    year > 0 && day >= 1 && day <= days_in_month
+
 let looks_like_number text =
   let len = String.length text in
   let start =
@@ -247,7 +266,9 @@ let rec parse_scalar ~start_offset raw text =
   | _ when is_number text -> Ok (Yaml_number text)
   | _ when looks_like_number text ->
       error ~start_offset raw "frontmatter number is malformed"
-  | _ when is_iso_date text -> Ok (Yaml_date text)
+  | _ when is_iso_date text ->
+      if is_valid_iso_date text then Ok (Yaml_date text)
+      else Ok (Yaml_string text)
   | _ -> Ok (Yaml_string (unquote text)))
 
 and parse_list_items ~start_offset raw = function
