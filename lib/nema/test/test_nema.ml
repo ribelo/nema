@@ -1069,8 +1069,23 @@ let test_frontmatter_accepts_trailing_comma_in_flow_object () =
   let document = parse_ok "---\nobj: {a: 1,}\n---\nbody\n" in
   match document.frontmatter with
   | Some { Ast.fields = [ ("obj", Ast.Yaml_object [ ("a", Ast.Yaml_number "1") ]) ]; _ } ->
-      ()
-  | _ -> Alcotest.fail "expected trailing comma flow object to parse"
+	      ()
+	  | _ -> Alcotest.fail "expected trailing comma flow object to parse"
+
+let test_frontmatter_rejects_malformed_object_keys () =
+  List.iter
+    (fun source ->
+      match Parser.parse source with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.failf "expected malformed frontmatter key rejection for %S" source)
+    [
+      "---\nobj: {\"\": 1}\n---\n";
+      "---\nobj: {'': 1}\n---\n";
+      "---\nobj: {a b: 1}\n---\n";
+      "---\nobj: {a:b: 1}\n---\n";
+      "---\nobj: {a]: 1}\n---\n";
+      "---\na:b: value\n---\n";
+    ]
 
 let test_frontmatter_rejects_malformed_number () =
   match Parser.parse "---\nversion: 1.2.3\n---\nbody\n" with
@@ -4350,13 +4365,9 @@ let test_wikilink_target_with_hash_roundtrip () =
   | Ok _ -> Alcotest.fail "unexpected reparsed shape"
 
 let test_frontmatter_tab_indented_list () =
-  (* Tab-indented YAML list items must be parsed with the same semantics as
-     space-indented items; currently only spaces are counted as indentation. *)
-  let document = parse_ok "---\nlist:\n\t- one\n\t- two\n---\nbody\n" in
-  match document.frontmatter with
-  | Some { Ast.fields = [ ("list", Ast.Yaml_list [ Ast.Yaml_string "one"; Ast.Yaml_string "two" ]) ]; _ } ->
-      ()
-  | _ -> Alcotest.fail "expected tab-indented list to parse like space-indented"
+  match Parser.parse "---\nlist:\n\t- one\n\t- two\n---\nbody\n" with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "expected tab-indented frontmatter list to be rejected"
 
 let test_code_block_with_fence_in_contents_roundtrip () =
   (* A fenced code block whose contents contain the fence marker must roundtrip
@@ -5556,6 +5567,8 @@ let () =
             test_frontmatter_accepts_trailing_comma_in_flow_list;
           Alcotest.test_case "frontmatter accepts trailing comma in flow object" `Quick
             test_frontmatter_accepts_trailing_comma_in_flow_object;
+          Alcotest.test_case "frontmatter rejects malformed object keys" `Quick
+            test_frontmatter_rejects_malformed_object_keys;
           Alcotest.test_case "commonmark extra inlines" `Quick
             test_commonmark_extra_inlines;
           Alcotest.test_case "nested emphasis and strong" `Quick

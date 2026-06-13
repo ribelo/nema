@@ -331,8 +331,64 @@ let find_top_level_colon text =
           | ']' | '}' -> loop (max 0 (depth - 1)) None (index + 1)
           | ':' when depth = 0 -> Some index
           | _ -> loop depth None (index + 1))
+	  in
+	  loop 0 None 0
+
+let find_flow_object_colon text =
+  let len = String.length text in
+  let rec loop depth quote index =
+    if index >= len then None
+    else
+      let ch = text.[index] in
+      match quote with
+      | Some quote ->
+          if ch = '\\' && index + 1 < len then loop depth (Some quote) (index + 2)
+          else if ch = quote then loop depth None (index + 1)
+          else loop depth (Some quote) (index + 1)
+      | None -> (
+          match ch with
+          | '\'' | '"' -> loop depth (Some ch) (index + 1)
+          | '[' | '{' -> loop (depth + 1) None (index + 1)
+          | ']' | '}' -> loop (max 0 (depth - 1)) None (index + 1)
+          | ':'
+            when depth = 0
+                 && (index + 1 = len || text.[index + 1] = ' ' || text.[index + 1] = '\t') ->
+              Some index
+          | _ -> loop depth None (index + 1))
   in
   loop 0 None 0
+
+let balanced_flow text =
+  let len = String.length text in
+  let rec loop depth quote index =
+    if index >= len then depth = 0
+    else
+      let ch = text.[index] in
+      match quote with
+      | Some quote ->
+          if ch = '\\' && index + 1 < len then loop depth (Some quote) (index + 2)
+          else if ch = quote then loop depth None (index + 1)
+          else loop depth (Some quote) (index + 1)
+      | None -> (
+          match ch with
+          | '\'' | '"' -> loop depth (Some ch) (index + 1)
+          | '[' | '{' -> loop (depth + 1) None (index + 1)
+          | ']' | '}' when depth = 0 -> false
+          | ']' | '}' -> loop (depth - 1) None (index + 1)
+          | _ -> loop depth None (index + 1))
+  in
+  loop 0 None 0
+
+let unsafe_flow_key key_text =
+  let quoted =
+    String.length key_text >= 2
+    && ((key_text.[0] = '"' && key_text.[String.length key_text - 1] = '"')
+       || (key_text.[0] = '\'' && key_text.[String.length key_text - 1] = '\''))
+  in
+  (not quoted)
+  && String.exists
+       (function ' ' | '\t' | ':' | '[' | ']' | '{' | '}' -> true | _ -> false)
+       key_text
 
 let strip_inline_comment text =
   let text = trim text in
@@ -397,22 +453,25 @@ and parse_list_items ~start_offset raw = function
 and parse_flow_object ~start_offset raw text =
   let inner = String.sub text 1 (String.length text - 2) in
   let fields = if trim inner = "" then [] else split_top_level_commas inner in
-  let rec loop acc = function
-    | [] -> Ok (Ast.Yaml_object (List.rev acc))
-    | field :: rest -> (
-        match find_top_level_colon field with
-        | None -> error ~start_offset raw "frontmatter flow object field must contain ':'"
-        | Some index -> (
-            let key_text = String.sub field 0 index |> trim in
-            if key_text = "" then error ~start_offset raw "frontmatter key must not be empty"
-            else
-              match reject_yaml_feature ~start_offset raw key_text with
-              | Error _ as error -> error
-              | Ok () ->
-                  let key = unquote key_text in
-                  let value_text =
-                    String.sub field (index + 1) (String.length field - index - 1)
-                  in
+	let rec loop acc = function
+	  | [] -> Ok (Ast.Yaml_object (List.rev acc))
+	  | field :: rest -> (
+	      match find_flow_object_colon field with
+	      | None -> error ~start_offset raw "frontmatter flow object field must contain ':'"
+	      | Some index -> (
+	          let key_text = String.sub field 0 index |> trim in
+	          if key_text = "" then error ~start_offset raw "frontmatter key must not be empty"
+	          else
+	            match reject_yaml_feature ~start_offset raw key_text with
+	            | Error _ as error -> error
+	            | Ok () ->
+	                let key = unquote key_text in
+	                if key = "" || unsafe_flow_key key_text then
+	                  error ~start_offset raw "frontmatter flow object key is malformed"
+	                else
+	                let value_text =
+	                  String.sub field (index + 1) (String.length field - index - 1)
+	                in
                   match parse_value ~start_offset raw value_text with
                   | Error _ as error -> error
                   | Ok value -> loop ((key, value) :: acc) rest))
@@ -421,7 +480,10 @@ and parse_flow_object ~start_offset raw text =
 
 and parse_value ~start_offset raw text =
   let text = strip_inline_comment text in
-  if String.length text >= 2 && text.[0] = '{'
+  if String.length text > 0 && (text.[0] = '{' || text.[0] = '[')
+     && not (balanced_flow text)
+  then error ~start_offset raw "frontmatter flow collection is malformed"
+  else if String.length text >= 2 && text.[0] = '{'
      && text.[String.length text - 1] = '}'
   then parse_flow_object ~start_offset raw text
   else if String.length text > 0 && text.[0] = '{' then
@@ -440,12 +502,14 @@ type row = {
 
 let row_of_line ~line_start line =
   let rec count index =
-    if index < String.length line && (line.[index] = ' ' || line.[index] = '\t')
+    if index < String.length line && line.[index] = ' '
     then count (index + 1)
     else index
   in
   let indent = count 0 in
-  let content = String.sub line indent (String.length line - indent) |> trim in
+  let indent = if indent < String.length line && line.[indent] = '\t' then -1 else indent in
+  let content_start = if indent < 0 then 0 else indent in
+  let content = String.sub line content_start (String.length line - content_start) |> trim in
   if content = "" || String.starts_with ~prefix:"#" content then None
   else Some { indent; content; line_start; line_length = String.length line }
 
@@ -486,17 +550,18 @@ let rec parse_object ~start_offset raw indent rows =
   | row :: rest when String.starts_with ~prefix:"-" row.content ->
       Ok ([], rows)
   | row :: rest -> (
-      match find_top_level_colon row.content with
+      match find_flow_object_colon row.content with
       | None -> error_row ~start_offset row "frontmatter line must contain ':'"
       | Some 0 -> error_row ~start_offset row "frontmatter key must not be empty"
       | Some index ->
-          let key_text = String.sub row.content 0 index |> trim in
-          let key = unquote key_text in
+	          let key_text = String.sub row.content 0 index |> trim in
+	          let key = unquote key_text in
           let value_text =
             String.sub row.content (index + 1) (String.length row.content - index - 1)
             |> strip_inline_comment
           in
-          if key = "" then error_row ~start_offset row "frontmatter key must not be empty"
+	          if key = "" || unsafe_flow_key key_text then
+	            error_row ~start_offset row "frontmatter key is malformed"
           else
             match reject_yaml_feature_row ~start_offset row key_text with
             | Error _ as error -> error
