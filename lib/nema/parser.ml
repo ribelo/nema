@@ -583,20 +583,46 @@ and parse_footnote_or_paragraph ~references acc line rest =
             line.start_offset + start + content_start
             + leading_spaces_count first_content_raw 0
           in
+          let continuation_text line =
+            match indented_code_line line with
+            | Some text -> Some text
+            | None ->
+                if is_blank line then None
+                else
+                  let text = line_text_without_newline line.text in
+                  if atx_heading line <> None || is_thematic line
+                     || fence_marker line.text <> None
+                     || math_fence_length line.text <> None
+                     || list_marker line.text <> None
+                     || footnote_definition_prefix text <> None
+                     || is_html_block_start_line line
+                  then None
+                  else Some (String.trim text)
+          in
+          let rec has_following_indented_continuation = function
+            | [] -> false
+            | next :: tail when is_blank next -> has_following_indented_continuation tail
+            | next :: _ -> indented_code_line next <> None
+          in
           let rec collect lines = function
+            | next :: tail when is_blank next && has_following_indented_continuation tail ->
+                collect lines tail
             | next :: tail -> (
-                match indented_code_line next with
-                | Some _ -> collect (next :: lines) tail
+                match continuation_text next with
+                | Some text -> collect ((next, text) :: lines) tail
                 | None -> (List.rev lines, next :: tail))
             | [] -> (List.rev lines, [])
           in
           let continuation_lines, rest = collect [] rest in
-          let continuation = List.filter_map indented_code_line continuation_lines in
-          let content = String.concat "\n" (first_content :: continuation) in
+          let continuation = List.map snd continuation_lines in
+          let content_parts =
+            if first_content = "" then continuation else first_content :: continuation
+          in
+          let content = String.concat "\n" content_parts in
           let end_offset =
             match List.rev continuation_lines with
             | [] -> line.end_offset
-            | last :: _ -> last.end_offset
+            | (last, _) :: _ -> last.end_offset
           in
           let content, block_id =
             parse_inlines ~references ~base:inline_base content

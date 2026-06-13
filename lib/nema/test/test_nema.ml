@@ -214,6 +214,72 @@ let test_footnote_definition_inside_list_item () =
       ()
   | _ -> Alcotest.fail "expected continuation footnote definition inside list item"
 
+let test_footnote_definition_lazy_and_blank_continuations () =
+  let expect source =
+    match (parse_ok source).blocks with
+    | [ { Ast.value = Footnote_def { content; _ }; _ } ] -> (
+        match content with
+        | [ { Ast.value = Text "first"; _ }; { value = Soft_break; _ }; { value = Text "second"; _ } ] ->
+            ()
+        | _ -> Alcotest.fail "expected flattened footnote continuation")
+    | _ -> Alcotest.failf "expected footnote definition for %S" source
+  in
+  expect "[^n]: first\n\n    second\n";
+  expect "[^n]: first\n   second\n";
+  match (parse_ok "> [^n]: first\n> second\n").blocks with
+  | [
+   {
+     Ast.value =
+       Block_quote
+         [
+           {
+             value =
+               Footnote_def
+                 {
+                   content =
+                     [
+                       { value = Text "first"; _ };
+                       { value = Soft_break; _ };
+                       { value = Text "second"; _ };
+                     ];
+                   _;
+                 };
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected blockquote footnote lazy continuation"
+
+let test_footnote_definition_commonmark_edge_cases () =
+  List.iter
+    (fun source ->
+      match (parse_ok source).blocks with
+      | [ { Ast.value = Footnote_def { label = "n"; content = []; _ }; _ } ] -> ()
+      | _ -> Alcotest.failf "expected empty valid footnote definition for %S" source)
+    [ "[^n]:\n"; "[^n]:   \n" ];
+  (match (parse_ok "[^n]:\n    second\n").blocks with
+  | [ { Ast.value = Footnote_def { label = "n"; content = [ { value = Text "second"; _ } ]; _ }; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected indented continuation after empty first line");
+  (match (parse_ok "[^n]:   pre text\n").blocks with
+  | [ { Ast.value = Footnote_def { label = "n"; content = [ { value = Text "pre text"; _ } ]; _ }; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected leading marker padding to be stripped");
+  (match (parse_ok "[^n]: /url\n").blocks with
+  | [ { Ast.value = Footnote_def { label = "n"; content = [ { value = Text "/url"; _ } ]; _ }; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected /url to remain footnote content");
+  match (parse_ok "[^n]: one\n[^n]: two\n").blocks with
+  | [
+   { Ast.value = Footnote_def { label = "n"; content = [ { value = Text "one"; _ } ]; _ }; _ };
+   { value = Footnote_def { label = "n"; content = [ { value = Text "two"; _ } ]; _ }; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected duplicate footnote definitions to stay explicit"
+
 let test_obsidian_embed_and_block_ids () =
   let document = parse_ok "Paragraph ![[Image#^asset]] ^para\n- item ^li\n" in
   match document.blocks with
@@ -4975,6 +5041,10 @@ let () =
             test_footnote_definition_label_and_block_id_normalization;
           Alcotest.test_case "footnote definition inside list item" `Quick
             test_footnote_definition_inside_list_item;
+          Alcotest.test_case "footnote definition lazy and blank continuations" `Quick
+            test_footnote_definition_lazy_and_blank_continuations;
+          Alcotest.test_case "footnote definition CommonMark edge cases" `Quick
+            test_footnote_definition_commonmark_edge_cases;
           Alcotest.test_case "obsidian embeds and block ids" `Quick
             test_obsidian_embed_and_block_ids;
           Alcotest.test_case "wikilink alias inline AST and block id" `Quick
