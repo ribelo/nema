@@ -1134,10 +1134,10 @@ let test_nested_emphasis_and_strong () =
          [
            {
              value =
-               Strong
+               Emphasis
                  [
                    {
-                     value = Emphasis [ { value = Text "bold-italic"; _ } ];
+                     value = Strong [ { value = Text "bold-italic"; _ } ];
                      _;
                    };
                  ];
@@ -3484,17 +3484,97 @@ let test_note_update_refuses_symlink_escape () =
 let test_highlight_nested_delimiters_not_skipped () =
   let document = parse_ok "==a ==b== c==\n" in
   match document.blocks with
-  | [ { Ast.value = Paragraph inlines; _ } ] ->
-      let count_highlight =
-        List.fold_left
-          (fun acc (inline : Ast.inline) ->
-            match inline.Ast.value with Ast.Highlight _ -> acc + 1 | _ -> acc)
-          0 inlines
-      in
-      (* The outer == should consume the entire "a ==b== c" as content;
-         if inner == is not skipped, we get 3 highlights instead of 1. *)
-      Alcotest.(check int) "highlight count" 1 count_highlight
+  | [ { Ast.value = Paragraph [ { value = Highlight [ { value = Text text; _ } ]; _ } ]; _ } ] ->
+      Alcotest.(check string) "highlight text" "a ==b== c" text
   | _ -> Alcotest.fail "expected one paragraph"
+
+let test_emphasis_triple_delimiter_preference () =
+  let expect source =
+    match (parse_ok source).blocks with
+    | [
+     {
+       Ast.value =
+         Paragraph
+           [
+             {
+               value =
+                 Emphasis
+                   [ { value = Strong [ { value = Text "a"; _ } ]; _ } ];
+               _;
+             };
+           ];
+       _;
+     };
+    ] ->
+        ()
+    | _ -> Alcotest.failf "expected emphasis wrapping strong for %S" source
+  in
+  expect "***a***\n";
+  expect "___a___\n"
+
+let test_emphasis_commonmark_edge_cases () =
+  (match (parse_ok "**a*b**\n").blocks with
+  | [ { Ast.value = Paragraph [ { value = Strong [ { value = Text "a*b"; _ } ]; _ } ]; _ } ] -> ()
+  | _ -> Alcotest.fail "expected inner star to stay literal inside strong");
+  (match (parse_ok "**foo*\n").blocks with
+  | [ { Ast.value = Paragraph [ { value = Text "*"; _ }; { value = Emphasis [ { value = Text "foo"; _ } ]; _ } ]; _ } ] -> ()
+  | _ -> Alcotest.fail "expected unmatched strong opener to leave literal star");
+  (match (parse_ok "**a*\n").blocks with
+  | [ { Ast.value = Paragraph [ { value = Text "*"; _ }; { value = Emphasis [ { value = Text "a"; _ } ]; _ } ]; _ } ] -> ()
+  | _ -> Alcotest.fail "expected single closer to form emphasis after literal star");
+  (match (parse_ok "_a__b__c_\n").blocks with
+  | [ { Ast.value = Paragraph [ { value = Emphasis [ { value = Text "a__b__c"; _ } ]; _ } ]; _ } ] -> ()
+  | _ -> Alcotest.fail "expected intraword underscores to stay literal in emphasis");
+  match (parse_ok "foo ^id *bar*\n").blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Text "foo "; _ };
+           { value = Block_id "id"; _ };
+           { value = Text " "; _ };
+           { value = Emphasis [ { value = Text "bar"; _ } ]; _ };
+         ];
+     block_id = None;
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected non-trailing block id to stay inline"
+
+let test_highlight_rejects_empty_or_space_padded_runs () =
+  let text source =
+    match (parse_ok source).blocks with
+    | [ { Ast.value = Paragraph inlines; _ } ] ->
+        inlines
+        |> List.map (fun (inline : Ast.inline) ->
+             match inline.value with
+             | Text text -> text
+             | Highlight children ->
+                 "==" ^ String.concat "" (inline_texts children) ^ "=="
+             | _ -> Alcotest.fail "unexpected inline")
+        |> String.concat ""
+    | _ -> Alcotest.failf "expected paragraph for %S" source
+  in
+  List.iter
+    (fun source ->
+      Alcotest.(check string) "literal highlight" (String.trim source) (text source))
+    [ "====\n"; "== foo==\n"; "a====\n"; "====a\n" ];
+  match (parse_ok "==a==b====\n").blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Highlight [ { value = Text "a"; _ } ]; _ };
+           { value = Text "b===="; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected trailing empty highlight run to stay literal"
 
 let test_emitter_escapes_dollar_and_equals () =
   (* Text nodes containing $x$ or ==x== must be escaped on emission so that
@@ -4986,6 +5066,12 @@ let () =
             test_frontmatter_rejects_malformed_flow_and_keys;
           Alcotest.test_case "highlight nested delimiters not skipped" `Quick
             test_highlight_nested_delimiters_not_skipped;
+          Alcotest.test_case "emphasis triple delimiter preference" `Quick
+            test_emphasis_triple_delimiter_preference;
+          Alcotest.test_case "emphasis CommonMark edge cases" `Quick
+            test_emphasis_commonmark_edge_cases;
+          Alcotest.test_case "highlight rejects empty or space padded runs" `Quick
+            test_highlight_rejects_empty_or_space_padded_runs;
           Alcotest.test_case "emitter escapes dollar and equals" `Quick
             test_emitter_escapes_dollar_and_equals;
           Alcotest.test_case "frontmatter unquote escapes before closing quote" `Quick

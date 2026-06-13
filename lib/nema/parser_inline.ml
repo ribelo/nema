@@ -531,7 +531,8 @@ let rec find_highlight_close text start =
   let rec loop index =
     if index + 2 > len then None
     else if starts_with_at text index "==" && not (escaped_at text index) then
-      if can_close_delimiter text index then Some index
+      if index = start then loop (index + 2)
+      else if can_close_delimiter text index then Some index
       else
         match find_highlight_close text (index + 2) with
         | None -> loop (index + 2)
@@ -662,7 +663,8 @@ let merge_text_inlines inlines =
   loop [] inlines
 
 let rec parse_inlines ?(references = []) ?(allow_dataview = true)
-    ?(allow_block_id = true) ?(allow_wikilinks = true) ~base text =
+    ?(allow_block_id = true) ?(allow_wikilinks = true)
+    ?(allow_highlight = true) ~base text =
   let len = String.length text in
   let parse_wikilink_node ~bang ~base body parts =
     let alias =
@@ -1016,10 +1018,10 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
           if not (can_open_delimiter text index 3) then loop (index + 1) text_start acc
           else emit_delimited index text_start acc ~width:3 ~delimiter:"***"
             ~make:(fun ~inner ~inner_base ~close ->
-              Strong
+              Emphasis
                 [
                   inline (pos (base + index + 2) (base + close + 1))
-                    (Emphasis
+                    (Strong
                        (parse_inlines ~references ~allow_dataview
                           ~base:inner_base inner));
                 ]))
@@ -1047,10 +1049,10 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
           else
             emit_delimited index text_start acc ~width:3 ~delimiter:"___"
               ~make:(fun ~inner ~inner_base ~close ->
-                Strong
+                Emphasis
                   [
                     inline (pos (base + index + 2) (base + close + 1))
-                      (Emphasis
+                      (Strong
                          (parse_inlines ~references ~allow_dataview
                             ~base:inner_base inner));
                   ]))
@@ -1077,7 +1079,9 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                 Emphasis
                   (parse_inlines ~references ~allow_dataview ~base:inner_base
                      inner)))
-      | '=' when index + 1 < len && text.[index + 1] = '=' -> (
+      | '=' when allow_highlight && index + 1 < len && text.[index + 1] = '=' -> (
+          if not (can_open_delimiter text index 2) then loop (index + 1) text_start acc
+          else
           match find_highlight_close text (index + 2) with
           | None -> loop (index + 1) text_start acc
           | Some close ->
@@ -1087,6 +1091,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                 inline (pos (base + index) (base + close + 2))
                   (Highlight
                      (parse_inlines ~references ~allow_dataview
+                        ~allow_highlight:false
                         ~base:(base + index + 2) inner))
               in
               loop (close + 2) (close + 2) (item :: acc))
