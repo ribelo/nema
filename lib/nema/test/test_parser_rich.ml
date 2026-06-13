@@ -84,6 +84,75 @@ let test_cmarkit_extensions_are_rich_nodes () =
   Alcotest.(check bool) "table" true has_table;
   Alcotest.(check bool) "math" true has_math
 
+let test_obsidian_inline_extensions_in_text_nodes () =
+  let doc = parse "See [[Target#Heading|Alias]] #tag ==mark==\n" in
+  match doc.blocks with
+  | [
+   {
+     R.value =
+       Paragraph
+         [
+           { value = Text "See "; _ };
+           {
+             value =
+               Wikilink
+                 {
+                   target = "Target";
+                   heading = Some "Heading";
+                   alias = Some [ { value = Text "Alias"; _ } ];
+                   _;
+                 };
+             _;
+           };
+           { value = Text " "; _ };
+           { value = Tag "tag"; _ };
+           { value = Text " "; _ };
+           { value = Highlight [ { value = Text "mark"; _ } ]; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected Obsidian inline extensions in rich paragraph"
+
+let test_obsidian_extensions_do_not_enter_code_spans () =
+  let tick = String.make 1 (Char.chr 96) in
+  let doc = parse (tick ^ "[[Not a link]] #tag ==mark==" ^ tick ^ "\n") in
+  match doc.blocks with
+  | [ { R.value = Paragraph [ { value = Code_span "[[Not a link]] #tag ==mark=="; _ } ]; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected code span to stay opaque"
+
+let test_obsidian_block_id_and_callout () =
+  let doc = parse "Paragraph ^p\n\n> [!warning] Careful\n> Body [[Note]]\n" in
+  match doc.blocks with
+  | [
+   { R.value = Paragraph [ { value = Text "Paragraph"; _ } ]; block_id = Some "p"; _ };
+   {
+     value =
+       Callout
+         {
+           kind = "warning";
+           title = [ { value = Text "Careful"; _ } ];
+           contents =
+             [
+               {
+                 value =
+                   Paragraph
+                     [
+                       { value = Text "Body "; _ };
+                       { value = Wikilink { target = "Note"; _ }; _ };
+                     ];
+                 _;
+               };
+             ];
+         };
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected block id annotation and callout"
+
 let () =
   Alcotest.run "parser_rich"
     [
@@ -95,5 +164,11 @@ let () =
             test_reference_link_resolves_definition;
           Alcotest.test_case "cmarkit extensions are rich nodes" `Quick
             test_cmarkit_extensions_are_rich_nodes;
+          Alcotest.test_case "obsidian inline extensions in text nodes" `Quick
+            test_obsidian_inline_extensions_in_text_nodes;
+          Alcotest.test_case "obsidian extensions do not enter code spans" `Quick
+            test_obsidian_extensions_do_not_enter_code_spans;
+          Alcotest.test_case "obsidian block id and callout" `Quick
+            test_obsidian_block_id_and_callout;
         ] );
     ]

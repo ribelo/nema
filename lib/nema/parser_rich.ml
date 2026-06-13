@@ -30,6 +30,62 @@ let link_definition def =
   let title = def |> Cmarkit.Link_definition.title |> link_title in
   { R.label; destination; title }
 
+let rec inline_of_legacy (inline : Ast.inline) : R.inline =
+  let value =
+    match inline.value with
+    | Text text -> R.Text text
+    | Soft_break -> Soft_break
+    | Hard_break -> Hard_break
+    | Code_span text -> Code_span text
+    | Emphasis children -> Emphasis (List.map inline_of_legacy children)
+    | Strong children -> Strong (List.map inline_of_legacy children)
+    | Markdown_link { label; destination; title } ->
+        Link
+          {
+            label = List.map inline_of_legacy label;
+            destination = Some destination;
+            title;
+            reference_label = None;
+          }
+    | Image { alt; destination; title } ->
+        Image
+          {
+            label = List.map inline_of_legacy alt;
+            destination = Some destination;
+            title;
+            reference_label = None;
+          }
+    | Autolink link -> Autolink { link; is_email = false }
+    | Html_inline html -> Html_inline html
+    | Wikilink link ->
+        Wikilink
+          {
+            target = link.target;
+            heading = link.heading;
+            block = link.block;
+            alias = Option.map (List.map inline_of_legacy) link.alias;
+          }
+    | Embed link ->
+        Embed
+          {
+            target = link.target;
+            heading = link.heading;
+            block = link.block;
+            alias = Option.map (List.map inline_of_legacy) link.alias;
+          }
+    | Tag tag -> Tag tag
+    | Block_id id -> Block_id id
+    | Dataview_field { key; value } ->
+        Dataview_field { key; value = List.map inline_of_legacy value }
+    | Math_span tex -> Math_span { display = false; tex }
+    | Highlight children -> Highlight (List.map inline_of_legacy children)
+    | Footnote_ref label -> Footnote_ref label
+  in
+  { R.span = inline.position; value }
+
+let obsidian_text_inlines ~base text =
+  Parser_inline.parse ~base text |> List.map inline_of_legacy
+
 let rec link_from_cmarkit ~base defs label reference =
   let destination, title, reference_label =
     match reference with
@@ -53,6 +109,8 @@ and inlines_from_cmarkit ~base defs inline_node =
   match inline_node with
   | Cmarkit.Inline.Inlines (children, _meta) ->
       List.concat_map (fun child -> inlines_from_cmarkit ~base defs child) children
+  | Cmarkit.Inline.Text (text, meta) ->
+      obsidian_text_inlines ~base:(Position.start_offset (span_of_meta ~base meta)) text
   | inline_node -> [ inline_from_cmarkit ~base defs inline_node ]
 
 and inline_from_cmarkit ~base defs inline_node =
@@ -111,6 +169,108 @@ and inline_from_cmarkit ~base defs inline_node =
              tex = Cmarkit.Inline.Math_span.tex math;
            })
   | _ -> inline span (R.Text "")
+
+let rec extract_trailing_block_id inlines =
+  let trim_trailing_text (items : R.inline list) =
+    match List.rev items with
+    | { R.value = R.Text text; span } :: rest ->
+        let trimmed = String.trim text in
+        if trimmed = "" then List.rev rest
+        else List.rev ({ R.value = R.Text trimmed; span } :: rest)
+    | _ -> items
+  in
+  let rec split_rev acc = function
+    | [] -> (List.rev acc, None)
+    | ({ R.value = R.Block_id id; _ } : R.inline) :: rest when rest = [] ->
+        (trim_trailing_text (List.rev acc), Some id)
+    | item :: rest -> split_rev (item :: acc) rest
+  in
+  split_rev [] inlines
+
+let callout_marker text =
+  let len = String.length text in
+  if len >= 4 && text.[0] = '[' && text.[1] = '!' then
+    match String.index_opt text ']' with
+    | Some close when close > 2 ->
+        let kind = String.sub text 2 (close - 2) in
+        let rest =
+          String.sub text (close + 1) (len - close - 1) |> String.trim
+        in
+        Some (kind, rest)
+    | _ -> None
+  else None
+
+let split_inlines_at_soft_break (inlines : R.inline list) =
+  let rec loop acc = function
+    | [] -> (List.rev acc, [])
+    | ({ R.value = R.Soft_break; _ } : R.inline) :: rest -> (List.rev acc, rest)
+    | item :: rest -> loop (item :: acc) rest
+  in
+  loop [] inlines
+
+let rec transform_obsidian_block (block : R.block) =
+  let block_id, value =
+    match block.value with
+    | R.Paragraph inlines ->
+        let inlines, block_id = extract_trailing_block_id inlines in
+        (block_id, R.Paragraph inlines)
+    | Heading { level; content } ->
+        let content, block_id = extract_trailing_block_id content in
+        (block_id, Heading { level; content })
+    | Block_quote ({ R.value = Paragraph ({ value = Text marker_text; span = marker_span } :: tail); _ } :: contents) -> (
+        match callout_marker marker_text with
+        | Some (kind, title_text) ->
+            let title_tail, body_tail = split_inlines_at_soft_break tail in
+            let title =
+              let title_head =
+                if title_text = "" then []
+                else [ { R.span = marker_span; value = R.Text title_text } ]
+              in
+              title_head @ title_tail
+            in
+            let contents =
+              let contents = List.map transform_obsidian_block contents in
+              match body_tail with
+              | [] -> contents
+              | body_tail ->
+                  { R.span = marker_span; block_id = None; value = R.Paragraph body_tail }
+                  :: contents
+            in
+            ( None,
+              R.Callout
+                {
+                  kind;
+                  title;
+                  contents = List.map transform_obsidian_block contents;
+                } )
+        | None ->
+            ( None,
+              R.Block_quote
+                (List.map transform_obsidian_block
+                   ({ block with value = R.Paragraph ({ value = Text marker_text; span = marker_span } :: tail) }
+                    :: contents)) ))
+    | Block_quote blocks ->
+        (None, Block_quote (List.map transform_obsidian_block blocks))
+    | Callout { kind; title; contents } ->
+        (None, Callout { kind; title; contents = List.map transform_obsidian_block contents })
+    | List { kind; tight; items } ->
+        let items =
+          List.map
+            (fun (item : R.list_item) ->
+              let blocks = List.map transform_obsidian_block item.blocks in
+              { item with R.blocks })
+            items
+        in
+        (None, List { kind; tight; items })
+    | Blocks blocks -> (None, Blocks (List.map transform_obsidian_block blocks))
+    | _ -> (None, block.value)
+  in
+  let block_id =
+    match block.block_id with
+    | Some _ as existing -> existing
+    | None -> block_id
+  in
+  { block with R.block_id = block_id; value }
 
 let code_block_from_cmarkit code =
   let info = code |> Cmarkit.Block.Code_block.info_string |> Option.map fst in
@@ -258,7 +418,8 @@ let parse source =
       let cmarkit = Cmarkit.Doc.of_string ~strict:false ~layout:true ~locs:true body in
       let blocks =
         blocks_from_cmarkit ~base:body_start (Cmarkit.Doc.defs cmarkit)
-          (Cmarkit.Doc.block cmarkit)
+        (Cmarkit.Doc.block cmarkit)
+        |> List.map transform_obsidian_block
       in
       Ok { R.span = source_span source; frontmatter; body_start; blocks }
 
