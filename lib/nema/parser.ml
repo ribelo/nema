@@ -169,7 +169,9 @@ let strip_quote text =
   let start = indent 0 in
   if start < len && text.[start] = '>' then
     let content_start =
-      if start + 1 < len && text.[start + 1] = ' ' then start + 2 else start + 1
+      if start + 1 < len && (text.[start + 1] = ' ' || text.[start + 1] = '\t') then
+        start + 2
+      else start + 1
     in
     String.sub text content_start (len - content_start)
   else text
@@ -184,7 +186,9 @@ let quoted_line line =
   let start = indent 0 in
   if start < len && text.[start] = '>' then
     let content_start =
-      if start + 1 < len && text.[start + 1] = ' ' then start + 2 else start + 1
+      if start + 1 < len && (text.[start + 1] = ' ' || text.[start + 1] = '\t') then
+        start + 2
+      else start + 1
     in
     Some
       {
@@ -486,12 +490,31 @@ and collect_quoted first rest =
   let quote_content_line line =
     match quoted_line line with Some line -> line | None -> line
   in
+  let quote_marker line = quoted_line line <> None in
+  let lazy_continuation line =
+    let text = line_text_without_newline line.text in
+    (not (is_blank line))
+    && atx_heading line = None
+    && not (is_thematic line)
+    && setext_marker line = None
+    && fence_marker line.text = None
+    && math_fence_length line.text = None
+    && reference_definition line = None
+    && not (is_footnote_definition_line line)
+    && not (is_html_block_start_line line)
+    && list_marker line.text = None
+    && not (String.starts_with ~prefix:">" (String.trim text))
+  in
   let toggles_math line = math_fence_length (quote_content_line line).text <> None in
   let toggle_math open_math line = if toggles_math line then not open_math else open_math in
   let rec collect open_math quoted = function
-    | next :: rest when String.starts_with ~prefix:">" (String.trim next.text) ->
+    | next :: rest when quote_marker next ->
         collect (toggle_math open_math next) (next :: quoted) rest
+    | blank :: ((next :: _) as rest) when is_blank blank && quote_marker next ->
+        collect open_math (blank :: quoted) rest
     | next :: rest when open_math && not (is_blank next) ->
+        collect (toggle_math open_math next) (next :: quoted) rest
+    | next :: rest when lazy_continuation next ->
         collect (toggle_math open_math next) (next :: quoted) rest
     | rest -> (List.rev quoted, rest)
   in
@@ -499,6 +522,12 @@ and collect_quoted first rest =
 
 and quote_content_line line =
   match quoted_line line with Some line -> Some line | None -> Some line
+
+and lift_trailing_block_id blocks =
+  match List.rev blocks with
+  | ({ Ast.block_id = Some id; _ } as last) :: rest ->
+      (List.rev ({ last with Ast.block_id = None } :: rest), Some id)
+  | _ -> (blocks, None)
 
 and parse_callout ~references acc line rest =
   let quoted, rest = collect_quoted line rest in
@@ -510,7 +539,15 @@ and parse_callout ~references acc line rest =
       | None -> parse_block_quote ~references acc line rest
       | Some close ->
           let kind =
-            if close > 2 then String.sub first 2 (close - 2) |> String.lowercase_ascii else ""
+            if close > 2 then String.sub first 2 (close - 2) |> String.trim else ""
+          in
+          if kind = "" then parse_block_quote ~references acc line rest
+          else
+          let marker_end =
+            if close + 1 < String.length first
+               && (first.[close + 1] = '+' || first.[close + 1] = '-')
+            then close + 2
+            else close + 1
           in
           let title_start =
             let rec skip index =
@@ -519,7 +556,7 @@ and parse_callout ~references acc line rest =
               then skip (index + 1)
               else index
             in
-            skip (close + 1)
+            skip marker_end
           in
           let title =
             if title_start < String.length first then
@@ -534,30 +571,38 @@ and parse_callout ~references acc line rest =
           let end_offset =
             match List.rev quoted with last :: _ -> last.end_offset | [] -> line.end_offset
           in
+          let title, block_id =
+            parse_inlines ~references
+              ~base:(first_line.start_offset + title_start)
+              title
+            |> extract_trailing_block_id
+          in
           let value =
             Ast.Callout
               {
                 kind;
-                title =
-                  parse_inlines ~references
-                    ~base:(first_line.start_offset + title_start)
-                    title;
+                title;
                 contents;
               }
           in
-          parse_blocks ~references (block (pos line.start_offset end_offset) value :: acc) rest)
+          parse_blocks ~references
+            (block ?block_id (pos line.start_offset end_offset) value :: acc)
+            rest)
 
 and parse_block_quote ~references acc line rest =
   let quoted, rest = collect_quoted line rest in
-  let contents =
+  let contents, block_id =
     quoted
     |> List.filter_map quote_content_line
     |> parse_blocks ~references []
+    |> lift_trailing_block_id
   in
   let end_offset =
     match List.rev quoted with last :: _ -> last.end_offset | [] -> line.end_offset
   in
-  parse_blocks ~references (block (pos line.start_offset end_offset) (Ast.Block_quote contents) :: acc) rest
+  parse_blocks ~references
+    (block ?block_id (pos line.start_offset end_offset) (Ast.Block_quote contents) :: acc)
+    rest
 
 and parse_html_block ~references acc line rest =
   let first_text = line_text_without_newline line.text in

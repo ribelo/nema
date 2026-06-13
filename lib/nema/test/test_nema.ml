@@ -2034,7 +2034,7 @@ let test_fenced_code_rejects_invalid_closer () =
 let test_nested_block_positions_use_original_source () =
   let quote_source = "> quoted ^qid\n" in
   (match (parse_ok quote_source).blocks with
-  | [ { Ast.value = Block_quote [ { block_id = Some "qid"; position; value = Paragraph [ { value = Text "quoted"; _ } ]; _ } ]; _ } ] ->
+  | [ { Ast.value = Block_quote [ { block_id = None; position; value = Paragraph [ { value = Text "quoted"; _ } ]; _ } ]; block_id = Some "qid"; _ } ] ->
       check_position "quoted paragraph" position 2 (String.length quote_source)
   | _ -> Alcotest.fail "expected quoted block id with original position");
   let callout_source = "> [!note] Title\n> body ^cid\n" in
@@ -2054,6 +2054,73 @@ let test_nested_block_positions_use_original_source () =
       check_position "callout title" title_pos 10 15;
       check_position "callout body" body_pos 18 (String.length callout_source)
   | _ -> Alcotest.fail "expected callout nested positions in original source"
+
+let test_block_quote_lazy_continuations () =
+  let document = parse_ok "> foo\nbar\n\n> baz\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Block_quote
+         [
+           {
+             value =
+               Paragraph
+                 [
+                   { value = Text "foo"; _ };
+                   { value = Soft_break; _ };
+                   { value = Text "bar"; _ };
+                 ];
+             _;
+           };
+           { value = Paragraph [ { value = Text "baz"; _ } ]; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected block quote lazy continuations"
+
+let test_callout_marker_and_block_id_rules () =
+  (match (parse_ok "> [!] Title\n").blocks with
+  | [ { Ast.value = Block_quote [ { value = Paragraph [ { value = Text "[!] Title"; _ } ]; _ } ]; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected empty callout kind to stay block quote");
+  let document = parse_ok "> [! info]+ **Title ^callout-id**\n> - task\ncontinuation\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Callout
+         {
+           kind = "info";
+           title = [ { value = Strong [ { value = Text "Title"; _ } ]; _ } ];
+           contents =
+             [
+               {
+                 value =
+                   List
+                     [
+                       {
+                         content =
+                           [
+                             { value = Text "task"; _ };
+                             { value = Soft_break; _ };
+                             { value = Text "continuation"; _ };
+                           ];
+                         _;
+                       };
+                     ];
+                 _;
+               };
+             ];
+         };
+     block_id = Some "callout-id";
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected callout marker, title id, and lazy content"
 
 let test_indented_blockquote_and_code_emit_newline () =
   let document = parse_ok "  > quoted\n" in
@@ -5437,6 +5504,10 @@ let () =
             test_fenced_code_rejects_invalid_closer;
           Alcotest.test_case "nested block positions use original source" `Quick
             test_nested_block_positions_use_original_source;
+          Alcotest.test_case "block quote lazy continuations" `Quick
+            test_block_quote_lazy_continuations;
+          Alcotest.test_case "callout marker and block id rules" `Quick
+            test_callout_marker_and_block_id_rules;
           Alcotest.test_case "indented blockquote and code emit newline" `Quick
             test_indented_blockquote_and_code_emit_newline;
           Alcotest.test_case "bracketed Dataview field" `Quick
