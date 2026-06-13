@@ -390,6 +390,15 @@ let unsafe_flow_key key_text =
        (function ' ' | '\t' | ':' | '[' | ']' | '{' | '}' -> true | _ -> false)
        key_text
 
+let needs_quoted_continuation text =
+  let len = String.length text in
+  len > 0
+  && (text.[0] = '"' || text.[0] = '\'')
+  && (len = 1 || text.[len - 1] <> text.[0] || (len >= 2 && text.[len - 2] = '\\'))
+
+let starts_flow_collection text =
+  String.length text > 0 && (text.[0] = '[' || text.[0] = '{')
+
 let strip_inline_comment text =
   let text = trim text in
   let len = String.length text in
@@ -517,6 +526,27 @@ let error_row ~start_offset row message =
   error_at ~start_offset ~line_start:row.line_start ~line_length:row.line_length
     message
 
+let collect_value_continuations indent value_text rows =
+  let flow = starts_flow_collection value_text && not (balanced_flow value_text) in
+  let quoted = needs_quoted_continuation value_text in
+  let plain =
+    (not flow) && (not quoted)
+    &&
+    match rows with
+    | next :: _ when next.indent > indent ->
+        not (String.starts_with ~prefix:"-" next.content)
+        && find_flow_object_colon next.content = None
+    | _ -> false
+  in
+  if not (flow || quoted || plain) then (value_text, rows)
+  else
+    let rec loop acc = function
+      | next :: rest when next.indent > indent ->
+          loop (acc ^ " " ^ next.content) rest
+      | rest -> (acc, rest)
+    in
+    loop value_text rows
+
 let reject_yaml_feature_row ~start_offset row text =
   match reject_yaml_feature ~start_offset "" text with
   | Ok () -> Ok ()
@@ -579,12 +609,13 @@ let rec parse_object ~start_offset raw indent rows =
                         |> Result.map (fun (fields, rest) -> (Ast.Yaml_object fields, rest))
                   | _ -> Ok (Ast.Yaml_null, rest)
                 in
-                let value_result =
-                  if value_text = "" then parse_nested rest
-                  else
-                    parse_value ~start_offset raw value_text
-                    |> Result.map (fun value -> (value, rest))
-                in
+	              let value_result =
+	                if value_text = "" then parse_nested rest
+	                else
+	                  let value_text, rest = collect_value_continuations indent value_text rest in
+	                  parse_value ~start_offset raw value_text
+	                  |> Result.map (fun value -> (value, rest))
+	              in
                 (match value_result with
                 | Error _ as error -> error
                 | Ok (value, rest) ->

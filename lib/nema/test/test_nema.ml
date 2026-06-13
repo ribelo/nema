@@ -1087,6 +1087,28 @@ let test_frontmatter_rejects_malformed_object_keys () =
       "---\na:b: value\n---\n";
     ]
 
+let test_frontmatter_multiline_scalars_and_flow_collections () =
+  let document =
+    parse_ok
+      "---\nplain: value\n  continuation\nquoted: \"value\n  continuation\"\nitems: [a,\n  b]\nmeta: {a: 1,\n  b: 2}\n---\nbody\n"
+  in
+  match document.frontmatter with
+  | Some
+      {
+        Ast.fields =
+          [
+            ("plain", Ast.Yaml_string "value continuation");
+            ("quoted", Ast.Yaml_string "value continuation");
+            ("items", Ast.Yaml_list [ Ast.Yaml_string "a"; Ast.Yaml_string "b" ]);
+            ( "meta",
+              Ast.Yaml_object
+                [ ("a", Ast.Yaml_number "1"); ("b", Ast.Yaml_number "2") ] );
+          ];
+        _;
+      } ->
+      ()
+  | _ -> Alcotest.fail "expected folded scalar and multiline flow frontmatter values"
+
 let test_frontmatter_rejects_malformed_number () =
   match Parser.parse "---\nversion: 1.2.3\n---\nbody\n" with
   | Ok _ -> Alcotest.fail "expected malformed number rejection"
@@ -5569,6 +5591,8 @@ let () =
             test_frontmatter_accepts_trailing_comma_in_flow_object;
           Alcotest.test_case "frontmatter rejects malformed object keys" `Quick
             test_frontmatter_rejects_malformed_object_keys;
+          Alcotest.test_case "frontmatter multiline scalars and flow collections" `Quick
+            test_frontmatter_multiline_scalars_and_flow_collections;
           Alcotest.test_case "commonmark extra inlines" `Quick
             test_commonmark_extra_inlines;
           Alcotest.test_case "nested emphasis and strong" `Quick
