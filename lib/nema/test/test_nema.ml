@@ -187,18 +187,19 @@ let test_wikilink_alias_inline_ast_and_block_id () =
                      Some
                        [
                          { value = Strong [ { value = Text "alias"; _ } ]; _ };
+                         { value = Text " ^alias-id"; _ };
                        ];
                    _;
                  };
              _;
            };
          ];
-     block_id = Some "alias-id";
+     block_id = None;
      _;
    };
   ] ->
       Alcotest.(check string) "roundtrip alias"
-        "[[note|**alias**]] ^alias-id\n" (Emitter.emit document)
+        "[[note|**alias** \\^alias-id]]\n" (Emitter.emit document)
   | _ -> Alcotest.fail "expected wikilink alias as inline AST and trailing block id"
 
 let test_wikilink_empty_target_with_alias_is_literal () =
@@ -4198,6 +4199,18 @@ let test_bare_url_fragment_then_tag () =
       ()
   | _ -> Alcotest.fail "expected bare URL fragment and separate tag"
 
+let test_embed_alias_keeps_block_id_text () =
+  match paragraph_inlines "![[Note|alias ^id]]\n" with
+  | [ { value = Embed { target = "Note"; alias = Some [ { value = Text "alias ^id"; _ } ]; _ }; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected block id syntax to stay inside embed alias"
+
+let test_embed_like_image_alt_stays_text () =
+  match paragraph_inlines "![![[Note]]](image.png)\n" with
+  | [ { value = Image { destination = "image.png"; alt = [ { value = Text "![[Note]]"; _ } ]; _ }; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected embed-like image alt text"
+
 let test_link_destination_gt_roundtrip () =
   let document =
     {
@@ -4829,6 +4842,10 @@ let () =
             test_angle_autolink_followed_by_tag;
           Alcotest.test_case "bare URL fragment then tag" `Quick
             test_bare_url_fragment_then_tag;
+          Alcotest.test_case "embed alias keeps block id text" `Quick
+            test_embed_alias_keeps_block_id_text;
+          Alcotest.test_case "embed-like image alt stays text" `Quick
+            test_embed_like_image_alt_stays_text;
           Alcotest.test_case "link destination gt roundtrip" `Quick
             test_link_destination_gt_roundtrip;
           Alcotest.test_case "markdown link title trailing garbage not dropped" `Quick

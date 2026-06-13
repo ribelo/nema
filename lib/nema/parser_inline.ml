@@ -624,14 +624,16 @@ let merge_text_inlines inlines =
   in
   loop [] inlines
 
-let rec parse_inlines ?(references = []) ?(allow_dataview = true) ~base text =
+let rec parse_inlines ?(references = []) ?(allow_dataview = true)
+    ?(allow_block_id = true) ?(allow_wikilinks = true) ~base text =
   let len = String.length text in
   let parse_wikilink_node ~bang ~base body parts =
     let alias =
       Option.map
         (fun alias ->
           let marker_len = if bang then 3 else 2 in
-          parse_inlines ~references ~allow_dataview:false
+          parse_inlines ~references ~allow_dataview:false ~allow_block_id:false
+            ~allow_wikilinks
             ~base:(base + marker_len + String.length body - String.length alias)
             alias)
         parts.alias
@@ -702,7 +704,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true) ~base text =
             text_inline ~base:(base + index) (String.make 1 text.[index + 1])
           in
           loop (index + 2) (index + 2) (item :: acc)
-      | '!' when index + 2 < len && starts_with_at text (index + 1) "[[" -> (
+      | '!' when allow_wikilinks && index + 2 < len && starts_with_at text (index + 1) "[[" -> (
           match find_wikilink_close text (index + 3) with
           | None -> loop (index + 1) text_start acc
           | Some close ->
@@ -730,6 +732,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true) ~base text =
                       let acc = emit_text text_start index acc in
                       let alt =
                         parse_inlines ~references ~allow_dataview
+                          ~allow_block_id:false ~allow_wikilinks:false
                           ~base:(base + index + 2) alt_text
                       in
                       let item =
@@ -754,6 +757,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true) ~base text =
                       let acc = emit_text text_start index acc in
                       let alt =
                         parse_inlines ~references ~allow_dataview
+                          ~allow_block_id:false ~allow_wikilinks:false
                           ~base:(base + index + 2) alt_text
                       in
                       let item =
@@ -769,6 +773,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true) ~base text =
                   let acc = emit_text text_start index acc in
                   let alt =
                     parse_inlines ~references ~allow_dataview
+                      ~allow_block_id:false ~allow_wikilinks:false
                       ~base:(base + index + 2) alt_text
                   in
                   let item =
@@ -776,7 +781,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true) ~base text =
                       (Ast.Image { alt; destination; title })
                   in
                   loop (close + 1) (close + 1) (item :: acc)))
-      | '[' when index + 1 < len && text.[index + 1] = '[' -> (
+      | '[' when allow_wikilinks && index + 1 < len && text.[index + 1] = '[' -> (
           match find_wikilink_close text (index + 2) with
           | None -> loop (index + 1) text_start acc
           | Some close ->
@@ -1058,7 +1063,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true) ~base text =
               let acc = emit_text text_start index acc in
               let item = inline (pos (base + index) (base + close + 1)) (Math_span contents) in
               loop (close + 1) (close + 1) (item :: acc))
-      | '^' when index + 1 < len && is_tag_char text.[index + 1]
+      | '^' when allow_block_id && index + 1 < len && is_tag_char text.[index + 1]
                  && (index = 0 || not (is_word_char text.[index - 1])) ->
           let rec finish i = if i < len && is_tag_char text.[i] then finish (i + 1) else i in
           let stop = finish (index + 1) in
