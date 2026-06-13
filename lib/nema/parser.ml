@@ -51,15 +51,38 @@ let atx_heading line =
       Some (level, content_start, content)
 
 let is_thematic line =
-  let text = line_text_without_newline line.text |> String.trim in
-  String.length text >= 3
+  let text = line_text_without_newline line.text in
+  let len = String.length text in
+  let rec indent index =
+    if index < len && index < 3 && text.[index] = ' ' then indent (index + 1)
+    else index
+  in
+  let start = indent 0 in
+  let rec rtrim index =
+    if index >= start && (text.[index] = ' ' || text.[index] = '\t') then
+      rtrim (index - 1)
+    else index
+  in
+  let stop = rtrim (len - 1) in
+  start <= stop
   &&
-  let ch = text.[0] in
+  let ch = text.[start] in
   (ch = '-' || ch = '*' || ch = '_')
-  && String.for_all (fun c -> c = ch || c = ' ') text
+  &&
+  let marker_count =
+    let rec loop count index =
+      if index > stop then Some count
+      else
+        let c = text.[index] in
+        if c = ch then loop (count + 1) (index + 1)
+        else if c = ' ' || c = '\t' then loop count (index + 1)
+        else None
+    in
+    loop 0 start
+  in
   (* CommonMark requires at least three matching marker characters; "- -" has
      only two and is a list item, not a thematic break. *)
-  && String.fold_left (fun n c -> if c = ch then n + 1 else n) 0 text >= 3
+  match marker_count with Some count -> count >= 3 | None -> false
 
 let setext_marker line =
   let text = line_text_without_newline line.text |> String.trim in
@@ -245,9 +268,22 @@ let setext_heading_candidate line =
 
 let indented_code_line line =
   let text = line_text_without_newline line.text in
-  if String.length text >= 4 && String.sub text 0 4 = "    " then
-    Some (String.sub text 4 (String.length text - 4))
-  else None
+  let len = String.length text in
+  let rec loop index column =
+    if index >= len then None
+    else
+      match text.[index] with
+      | ' ' ->
+          let column = column + 1 in
+          if column >= 4 then Some (String.sub text (index + 1) (len - index - 1))
+          else loop (index + 1) column
+      | '\t' ->
+          let column = column + (4 - (column mod 4)) in
+          if column >= 4 then Some (String.sub text (index + 1) (len - index - 1))
+          else loop (index + 1) column
+      | _ -> None
+  in
+  loop 0 0
 
 let leading_spaces text =
   let text = line_text_without_newline text in
@@ -556,40 +592,39 @@ and parse_list ~references acc line rest =
     in
     List.fold_left max 0 end_offsets
   in
-  let strip_list_continuation indent line =
+  let continuation_indent item_indent marker = item_indent + String.length marker + 1 in
+  let strip_list_continuation content_indent line =
     let text = line_text_without_newline line.text in
     let line_indent = leading_spaces line.text in
-    let strip =
-      if line_indent >= indent + 4 then indent else min (indent + 2) line_indent
-    in
+    let strip = min content_indent line_indent in
     {
       line with
       text = String.sub text strip (String.length text - strip);
       start_offset = line.start_offset + strip;
     }
   in
-  let block_continuation indent line =
-    let stripped = strip_list_continuation indent line in
+  let block_continuation content_indent line =
+    let stripped = strip_list_continuation content_indent line in
     let text = line_text_without_newline stripped.text in
     let line_indent = leading_spaces line.text in
     String.starts_with ~prefix:">" (String.trim text)
     || fence_marker text <> None
     || is_thematic stripped
     || atx_heading stripped <> None
-    || line_indent >= indent + 4
+    || line_indent >= content_indent + 4
   in
-  let collect_block_continuation indent first rest =
+  let collect_block_continuation item_indent content_indent first rest =
     let rec collect acc = function
       | next :: tail -> (
           match list_marker next.text with
-          | Some (item_indent, _, _) when item_indent <= indent ->
+          | Some (next_item_indent, _, _) when next_item_indent <= item_indent ->
               (List.rev acc, next :: tail)
-          | _ when is_blank next || leading_spaces next.text > indent ->
-              collect (strip_list_continuation indent next :: acc) tail
+          | _ when is_blank next || leading_spaces next.text > item_indent ->
+              collect (strip_list_continuation content_indent next :: acc) tail
           | _ -> (List.rev acc, next :: tail))
       | [] -> (List.rev acc, [])
     in
-    let lines, rest = collect [ strip_list_continuation indent first ] rest in
+    let lines, rest = collect [ strip_list_continuation content_indent first ] rest in
     (parse_blocks ~references [] lines, rest)
   in
   let append_continuation parent line continuation_start =
@@ -667,8 +702,9 @@ and parse_list ~references acc line rest =
               | parent :: parents -> (
                   match rest with
                   | following :: _ when leading_spaces following.text > indent ->
+                      let content_indent = continuation_indent indent parent.marker in
                       let blocks, rest =
-                        collect_block_continuation indent next rest
+                        collect_block_continuation indent content_indent next rest
                       in
                       let parent =
                         {
@@ -686,8 +722,11 @@ and parse_list ~references acc line rest =
               match items with
               | [] -> (List.rev items, next :: rest)
               | parent :: parents ->
-                  if block_continuation indent next then
-                    let blocks, rest = collect_block_continuation indent next rest in
+                  let content_indent = continuation_indent indent parent.marker in
+                  if block_continuation content_indent next then
+                    let blocks, rest =
+                      collect_block_continuation indent content_indent next rest
+                    in
                     let parent =
                       {
                         parent with
@@ -701,7 +740,7 @@ and parse_list ~references acc line rest =
                   else
                     let parent =
                       append_continuation parent next
-                        (min (indent + 2)
+                        (min content_indent
                            (String.length (line_text_without_newline next.text)))
                     in
                     parse_items indent (parent :: parents) rest

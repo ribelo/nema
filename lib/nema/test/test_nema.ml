@@ -349,7 +349,7 @@ let test_pipe_tables_are_plain_paragraphs () =
 
 let test_nested_lists_and_indented_code () =
   let document =
-    parse_ok "- parent\n  - child\n    1. grandchild\n- sibling\n\n    code\n\n    line\n"
+    parse_ok "- parent\n  - child\n    1. grandchild\n- sibling\n\n      code\n\n      line\n"
   in
   match document.blocks with
   | [
@@ -417,7 +417,7 @@ let test_list_item_continuation_paragraph () =
   | _ -> Alcotest.fail "expected list continuation paragraph"
 
 let test_list_item_continuation_blocks () =
-  let document = parse_ok "- first\n  > quoted [[Note]]\n\n    code\n- second\n" in
+  let document = parse_ok "- first\n  > quoted [[Note]]\n\n      code\n- second\n" in
   match document.blocks with
   | [
    {
@@ -1213,6 +1213,42 @@ let test_first_line_thematic_break_not_frontmatter_error () =
   match (parse_ok "---\n").blocks with
   | [ { Ast.value = Thematic_break; _ } ] -> ()
   | _ -> Alcotest.fail "expected first-line thematic break"
+
+let test_thematic_break_tabs_and_indented_code () =
+  let expect_thematic source =
+    match (parse_ok source).blocks with
+    | [ { Ast.value = Thematic_break; _ } ] -> ()
+    | _ -> Alcotest.failf "expected thematic break for %S" source
+  in
+  let expect_code ?(contents = "---") source =
+    match (parse_ok source).blocks with
+    | [ { Ast.value = Indented_code_block actual; _ } ] ->
+        Alcotest.(check string) "code contents" contents actual
+    | _ -> Alcotest.failf "expected indented code for %S" source
+  in
+  List.iter expect_thematic [ "-\t-\t-\n"; "*\t*\t*\n"; "_\t_\t_\n"; "- \t- \t-\n"; "-\t-\t-\t\n" ];
+  expect_code "    ---\n";
+  expect_code ~contents:"- - -" "    - - -\n";
+  expect_code ~contents:" ---" "     ---\n";
+  expect_code "\t---\n";
+  expect_code ~contents:"\t---" "\t\t---\n";
+  expect_code ~contents:" ---" "\t ---\n";
+  match (parse_ok "- item\n\n      ---\n").blocks with
+  | [
+   {
+     Ast.value =
+       List
+         [
+           {
+             blocks = [ { value = Indented_code_block "---"; _ } ];
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected indented code block inside list item"
 
 let test_unterminated_yaml_frontmatter_errors () =
   match Parser.parse "---\ntitle: Missing close\nbody\n" with
@@ -4735,6 +4771,8 @@ let () =
             test_math_span_delimiter_rules;
           Alcotest.test_case "first-line thematic break" `Quick
             test_first_line_thematic_break_not_frontmatter_error;
+          Alcotest.test_case "thematic break tabs and indented code" `Quick
+            test_thematic_break_tabs_and_indented_code;
           Alcotest.test_case "unterminated YAML frontmatter errors" `Quick
             test_unterminated_yaml_frontmatter_errors;
           Alcotest.test_case "reference links" `Quick test_reference_links;
