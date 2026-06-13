@@ -3941,6 +3941,48 @@ let test_reference_definition_unescapes_label_and_destination () =
       Alcotest.failf "label=%S destination=%S" label destination
   | _ -> Alcotest.fail "expected one reference"
 
+let test_reference_definition_balanced_bracket_label () =
+  let source = "[a [b] c]: https://example.com\n\n[a [b] c]\n" in
+  match Parser.parse source with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Markdown_link { destination; _ }; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "destination" "https://example.com" destination
+  | Ok _ -> Alcotest.fail "balanced-bracket reference label did not resolve"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
+let test_reference_shortcut_link_resolves () =
+  let source = "[ref]: https://example.com\n\nSee [ref].\n" in
+  match Parser.parse source with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Text "See "; _ }; { value = Markdown_link { destination; _ }; _ }; { value = Text "."; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "destination" "https://example.com" destination
+  | Ok _ -> Alcotest.fail "shortcut reference link did not resolve"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
+let test_image_reference_link_resolves () =
+  let source = "[img]: /image.png\n\n![alt][img] ![img][] ![img]\n" in
+  match Parser.parse source with
+  | Ok
+      {
+        Ast.blocks =
+          [
+            {
+              value =
+                Paragraph
+                  [
+                    { value = Image { destination = "/image.png"; _ }; _ };
+                    { value = Text " "; _ };
+                    { value = Image { destination = "/image.png"; _ }; _ };
+                    { value = Text " "; _ };
+                    { value = Image { destination = "/image.png"; _ }; _ };
+                  ];
+              _;
+            };
+          ];
+        _;
+      } ->
+      ()
+  | Ok _ -> Alcotest.fail "image reference links did not resolve"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
 let test_reference_definition_title_on_next_line () =
   let source = "[ref][]\n\n[ref]: https://example.com\n  \"Title\"\n" in
   match Parser.parse source with
@@ -4583,6 +4625,12 @@ let () =
             test_reference_definition_escaped_bracket_label;
           Alcotest.test_case "reference definition unescapes label and destination" `Quick
             test_reference_definition_unescapes_label_and_destination;
+          Alcotest.test_case "reference definition balanced bracket label" `Quick
+            test_reference_definition_balanced_bracket_label;
+          Alcotest.test_case "reference shortcut link resolves" `Quick
+            test_reference_shortcut_link_resolves;
+          Alcotest.test_case "image reference link resolves" `Quick
+            test_image_reference_link_resolves;
           Alcotest.test_case "reference definition title on next line" `Quick
             test_reference_definition_title_on_next_line;
           Alcotest.test_case "reference definition trailing garbage not dropped" `Quick

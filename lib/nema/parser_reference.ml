@@ -16,6 +16,20 @@ let find_unescaped text start ch : int option =
   in
   loop start
 
+let find_label_close text open_index =
+  let len = String.length text in
+  let rec loop depth index =
+    if index >= len then None
+    else
+      match text.[index] with
+      | '\\' -> loop depth (min len (index + 2))
+      | '[' -> loop (depth + 1) (index + 1)
+      | ']' when depth = 0 -> Some index
+      | ']' -> loop (depth - 1) (index + 1)
+      | _ -> loop depth (index + 1)
+  in
+  loop 0 (open_index + 1)
+
 let unescape_scalar text =
   let len = String.length text in
   if not (String.contains text '\\') then text
@@ -190,7 +204,7 @@ let definition line =
   else
     let text = String.sub raw indent (String.length raw - indent) in
     if String.length text >= 4 && text.[0] = '[' && text.[1] <> '^' then
-      match (find_unescaped text 1 ']' : int option) with
+      match (find_label_close text 0 : int option) with
       | Some close ->
           if close + 1 < String.length text && text.[close + 1] = ':' then
             let label =

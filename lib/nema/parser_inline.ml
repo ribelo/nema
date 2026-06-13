@@ -507,7 +507,43 @@ let rec parse_inlines ?(references = []) ~base text =
                           (Ast.Image { alt; destination; title })
                       in
                       loop (dest_close + 1) (dest_close + 1) (item :: acc)))
-          | Some _ -> loop (index + 1) text_start acc)
+          | Some close when close + 1 < len && text.[close + 1] = '[' -> (
+              match find_closing_label text (close + 1) with
+              | None -> loop (index + 1) text_start acc
+              | Some ref_close -> (
+                  let alt_text = String.sub text (index + 2) (close - index - 2) in
+                  let reference_text =
+                    String.sub text (close + 2) (ref_close - close - 2)
+                  in
+                  let reference_label =
+                    if reference_text = "" then alt_text else reference_text
+                  in
+                  match lookup_reference references reference_label with
+                  | None -> loop (index + 1) text_start acc
+                  | Some (destination, title) ->
+                      let acc = emit_text text_start index acc in
+                      let alt =
+                        parse_inlines ~references ~base:(base + index + 2) alt_text
+                      in
+                      let item =
+                        inline (pos (base + index) (base + ref_close + 1))
+                          (Ast.Image { alt; destination; title })
+                      in
+                      loop (ref_close + 1) (ref_close + 1) (item :: acc)))
+          | Some close -> (
+              let alt_text = String.sub text (index + 2) (close - index - 2) in
+              match lookup_reference references alt_text with
+              | None -> loop (index + 1) text_start acc
+              | Some (destination, title) ->
+                  let acc = emit_text text_start index acc in
+                  let alt =
+                    parse_inlines ~references ~base:(base + index + 2) alt_text
+                  in
+                  let item =
+                    inline (pos (base + index) (base + close + 1))
+                      (Ast.Image { alt; destination; title })
+                  in
+                  loop (close + 1) (close + 1) (item :: acc)))
       | '[' when index + 1 < len && text.[index + 1] = '[' -> (
           match find_wikilink_close text (index + 2) with
           | None -> loop (index + 1) text_start acc
@@ -588,7 +624,7 @@ let rec parse_inlines ?(references = []) ~base text =
                       in
                       loop (dest_close + 1) (dest_close + 1) (item :: acc)))
           | Some close when close + 1 < len && text.[close + 1] = '[' -> (
-              match String.index_from_opt text (close + 2) ']' with
+              match find_closing_label text (close + 1) with
               | None -> loop (index + 1) text_start acc
               | Some ref_close -> (
                   let label_text = String.sub text (index + 1) (close - index - 1) in
@@ -610,7 +646,21 @@ let rec parse_inlines ?(references = []) ~base text =
                           (Markdown_link { label; destination; title })
                       in
                       loop (ref_close + 1) (ref_close + 1) (item :: acc)))
-          | Some _ -> loop (index + 1) text_start acc)
+          | Some close -> (
+              let label_text = String.sub text (index + 1) (close - index - 1) in
+              match lookup_reference references label_text with
+              | None -> loop (index + 1) text_start acc
+              | Some (destination, title) ->
+                  let acc = emit_text text_start index acc in
+                  let label =
+                    parse_inlines ~references ~base:(base + index + 1) label_text
+                  in
+                  let item =
+                    inline (pos (base + index) (base + close + 1))
+                      (Markdown_link { label; destination; title })
+                  in
+                  loop (close + 1) (close + 1) (item :: acc))
+      )
       | '<' -> (
           (* CommonMark tries the autolink rule first: it closes at the first
              unescaped '>' and the body must be a valid URI (which may itself
