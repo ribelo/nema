@@ -21,6 +21,7 @@ let find_wikilink_close text start =
   let len = String.length text in
   let rec loop index depth =
     if index + 2 > len then None
+    else if text.[index] = '\\' && index + 1 < len then loop (index + 2) depth
     else if starts_with_at text index "[[" then
       loop (index + 2) (depth + 1)
     else if starts_with_at text index "]]" then
@@ -96,6 +97,31 @@ let split_once text ch =
       ( String.sub text 0 index,
         Some (String.sub text (index + 1) (String.length text - index - 1)) )
 
+let escaped_before text index =
+  let rec count backslashes i =
+    if i >= 0 && text.[i] = '\\' then count (backslashes + 1) (i - 1)
+    else backslashes
+  in
+  count 0 (index - 1) mod 2 = 1
+
+let split_once_unescaped text ch =
+  let rec loop index =
+    if index >= String.length text then (text, None)
+    else if text.[index] = ch && not (escaped_before text index) then
+      ( String.sub text 0 index,
+        Some (String.sub text (index + 1) (String.length text - index - 1)) )
+    else loop (index + 1)
+  in
+  loop 0
+
+let index_unescaped_opt text ch =
+  let rec loop index =
+    if index >= String.length text then None
+    else if text.[index] = ch && not (escaped_before text index) then Some index
+    else loop (index + 1)
+  in
+  loop 0
+
 let lookup_reference = Parser_reference.lookup
 let parse_link_target text =
   match Parser_reference.parse_target_strict text with
@@ -153,11 +179,7 @@ let find_code_span_close text open_index =
   loop (open_index + width)
 
 let escaped_at text index =
-  let rec count backslashes i =
-    if i >= 0 && text.[i] = '\\' then count (backslashes + 1) (i - 1)
-    else backslashes
-  in
-  count 0 (index - 1) mod 2 = 1
+  escaped_before text index
 
 let valid_math_open text index =
   index + 1 < String.length text
@@ -277,18 +299,18 @@ let rec find_highlight_close text start =
   loop start
 
 let parse_wikilink_parts body =
-  let target_part, alias = split_once body '|' in
+  let target_part, alias = split_once_unescaped body '|' in
   let target, heading, block =
-    match String.index_opt target_part '#' with
-    | None -> (target_part, None, None)
+    match index_unescaped_opt target_part '#' with
+    | None -> (unescape_scalar target_part, None, None)
     | Some index ->
-        let target = String.sub target_part 0 index in
+        let target = String.sub target_part 0 index |> unescape_scalar in
         let fragment =
           String.sub target_part (index + 1) (String.length target_part - index - 1)
         in
         if String.starts_with ~prefix:"^" fragment then
-          (target, None, Some (String.sub fragment 1 (String.length fragment - 1)))
-        else (target, Some fragment, None)
+          (target, None, Some (String.sub fragment 1 (String.length fragment - 1) |> unescape_scalar))
+        else (target, Some (unescape_scalar fragment), None)
   in
   (target, heading, block, alias)
 

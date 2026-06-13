@@ -207,6 +207,28 @@ let test_wikilink_empty_target_with_alias_is_literal () =
   | [ { Ast.value = Paragraph [ { value = Text "[[|alias]]"; _ } ]; _ } ] -> ()
   | _ -> Alcotest.fail "expected malformed empty-target wikilink to stay literal"
 
+let test_wikilink_escaped_delimiters () =
+  let document = parse_ok "[[A\\|B]] [[A\\#B]] [[A\\]B]] [[A#B\\|C]]\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Wikilink { target = "A|B"; heading = None; alias = None; _ }; _ };
+           { value = Text " "; _ };
+           { value = Wikilink { target = "A#B"; heading = None; _ }; _ };
+           { value = Text " "; _ };
+           { value = Wikilink { target = "A]B"; _ }; _ };
+           { value = Text " "; _ };
+           { value = Wikilink { target = "A"; heading = Some "B|C"; alias = None; _ }; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected escaped wikilink delimiters to stay in their fields"
+
 let test_nested_wikilink_in_alias () =
   match Parser.parse "[[A|see [[B]]]]\n" with
   | Ok { Ast.blocks = [ { value = Paragraph [ { value = Wikilink link; _ } ]; _ } ]; _ } -> (
@@ -4347,6 +4369,8 @@ let () =
             test_wikilink_alias_inline_ast_and_block_id;
           Alcotest.test_case "wikilink empty target alias literal" `Quick
             test_wikilink_empty_target_with_alias_is_literal;
+          Alcotest.test_case "wikilink escaped delimiters" `Quick
+            test_wikilink_escaped_delimiters;
           Alcotest.test_case "nested wikilink in alias" `Quick
             test_nested_wikilink_in_alias;
           Alcotest.test_case "trailing block ids inside inline containers" `Quick
