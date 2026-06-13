@@ -230,6 +230,13 @@ let test_wikilink_escaped_delimiters () =
       ()
   | _ -> Alcotest.fail "expected escaped wikilink delimiters to stay in their fields"
 
+let test_wikilink_rejects_nested_target_delimiters () =
+  match Parser.parse "[[A [[B]]]]\n" with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Text "[[A [[B]]]]"; _ } ]; _ } ]; _ } ->
+      ()
+  | Ok _ -> Alcotest.fail "expected nested target delimiters to stay literal"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
 let test_nested_wikilink_in_alias () =
   match Parser.parse "[[A|see [[B]]]]\n" with
   | Ok { Ast.blocks = [ { value = Paragraph [ { value = Wikilink link; _ } ]; _ } ]; _ } -> (
@@ -4610,6 +4617,8 @@ let () =
             test_wikilink_empty_target_with_alias_is_literal;
           Alcotest.test_case "wikilink escaped delimiters" `Quick
             test_wikilink_escaped_delimiters;
+          Alcotest.test_case "wikilink rejects nested target delimiters" `Quick
+            test_wikilink_rejects_nested_target_delimiters;
           Alcotest.test_case "nested wikilink in alias" `Quick
             test_nested_wikilink_in_alias;
           Alcotest.test_case "trailing block ids inside inline containers" `Quick

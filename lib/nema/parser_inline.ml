@@ -535,6 +535,19 @@ let block_ref_char = function
 let valid_block_ref text =
   text <> "" && String.for_all block_ref_char text
 
+let contains_unescaped_substring text needle =
+  let len = String.length text and needle_len = String.length needle in
+  let rec loop index =
+    if index + needle_len > len then false
+    else if starts_with_at text index needle && not (escaped_before text index) then true
+    else loop (index + 1)
+  in
+  loop 0
+
+let valid_wikilink_target_source text =
+  (not (contains_unescaped_substring text "[["))
+  && not (contains_unescaped_substring text "]]")
+
 let empty_to_none text =
   let text = String.trim text in
   if text = "" then None else Some text
@@ -545,6 +558,8 @@ let parse_wikilink_parts body =
   let target_part, alias = split_once_unescaped body '|' in
   let alias = Option.bind alias (fun raw -> raw |> unescape_scalar |> empty_to_none) in
   let target_part = String.trim target_part in
+  if not (valid_wikilink_target_source target_part) then None
+  else
   let parts =
     match index_unescaped_opt target_part '#' with
     | None ->
