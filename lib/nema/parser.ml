@@ -118,7 +118,7 @@ let math_fence_length text =
   if len >= 2 && String.for_all (Char.equal '$') raw then Some len
   else None
 
-let fence_marker text =
+let fence_marker_detail text =
   let raw = line_text_without_newline text in
   let len = String.length raw in
   let rec count_indent index =
@@ -138,10 +138,15 @@ let fence_marker text =
       if stop >= 3 then
         let info = String.sub text stop (String.length text - stop) |> String.trim in
         if ch = '`' && String.contains info '`' then None
-        else Some (String.sub text 0 stop, info)
+        else Some (indent, String.sub text 0 stop, info)
       else None
     else None
   else None
+
+let fence_marker text =
+  match fence_marker_detail text with
+  | Some (_, fence, info) -> Some (fence, info)
+  | None -> None
 
 let code_kind info contents =
   let info = Option.value ~default:"" info |> String.lowercase_ascii in
@@ -368,8 +373,8 @@ let rec parse_blocks ~references acc = function
 
 and parse_non_heading ~references acc line rest =
   let text = line_text_without_newline line.text in
-  match fence_marker line.text with
-  | Some (fence, info_text) ->
+  match fence_marker_detail line.text with
+  | Some (opening_indent, fence, info_text) ->
       let rec collect contents = function
         | [] ->
             let end_offset =
@@ -383,7 +388,23 @@ and parse_non_heading ~references acc line rest =
             | _ -> collect (next :: contents) rest)
       in
       let content_lines, rest, end_offset = collect [] rest in
-      let contents = String.concat "" (List.map (fun line -> line.text) content_lines) in
+      let strip_content_line line =
+        let text = line_text_without_newline line.text in
+        let len = String.length text in
+        let rec strip index remaining =
+          if remaining > 0 && index < len && text.[index] = ' ' then
+            strip (index + 1) (remaining - 1)
+          else index
+        in
+        let start = strip 0 opening_indent in
+        let newline =
+          if String.ends_with ~suffix:"\r\n" line.text || String.ends_with ~suffix:"\n" line.text
+          then "\n"
+          else ""
+        in
+        String.sub text start (len - start) ^ newline
+      in
+      let contents = String.concat "" (List.map strip_content_line content_lines) in
       let info = if info_text = "" then None else Some info_text in
       let value = Ast.Code_block { fence; info; contents; kind = code_kind info contents } in
       parse_blocks ~references (block (pos line.start_offset end_offset) value :: acc) rest
@@ -613,12 +634,11 @@ and parse_list ~references acc line rest =
   in
   let continuation_indent item_indent marker = item_indent + String.length marker + 1 in
   let strip_list_continuation content_indent line =
-    let text = line_text_without_newline line.text in
     let line_indent = leading_spaces line.text in
     let strip = min content_indent line_indent in
     {
       line with
-      text = String.sub text strip (String.length text - strip);
+      text = String.sub line.text strip (String.length line.text - strip);
       start_offset = line.start_offset + strip;
     }
   in

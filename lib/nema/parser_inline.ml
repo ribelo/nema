@@ -82,11 +82,29 @@ let find_html_close text start =
 let text_inline ~base text = inline (pos base (base + String.length text)) (Ast.Text text)
 
 let normalize_code_span contents =
+  let contents =
+    let len = String.length contents in
+    let buffer = Buffer.create len in
+    let rec loop index =
+      if index < len then
+        match contents.[index] with
+        | '\r' when index + 1 < len && contents.[index + 1] = '\n' ->
+            Buffer.add_char buffer ' ';
+            loop (index + 2)
+        | '\r' | '\n' ->
+            Buffer.add_char buffer ' ';
+            loop (index + 1)
+        | ch ->
+            Buffer.add_char buffer ch;
+            loop (index + 1)
+    in
+    loop 0;
+    Buffer.contents buffer
+  in
   let len = String.length contents in
   if len >= 2 && contents.[0] = ' ' && contents.[len - 1] = ' ' then
     let inner = String.sub contents 1 (len - 2) in
-    if String.exists (fun ch -> ch <> ' ' && ch <> '\t' && ch <> '\n' && ch <> '\r') inner
-    then inner
+    if String.exists (fun ch -> ch <> ' ' && ch <> '\t') inner then inner
     else contents
   else contents
 

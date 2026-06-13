@@ -1475,6 +1475,61 @@ let test_fenced_code_precedes_setext () =
       ()
   | _ -> Alcotest.fail "expected unterminated fenced code block, not setext heading"
 
+let test_code_span_normalizes_line_endings () =
+  let tick = String.make 1 (Char.chr 96) in
+  let expect contents expected =
+    let source = "start " ^ tick ^ contents ^ tick ^ " end" in
+    match (parse_ok source).blocks with
+    | [ { Ast.value = Paragraph inlines; _ } ] -> (
+        match
+          List.find_opt
+            (fun (inline : Ast.inline) ->
+              match inline.value with Code_span _ -> true | _ -> false)
+            inlines
+        with
+        | Some { value = Code_span actual; _ } ->
+            Alcotest.(check string) "code span" expected actual
+        | _ -> Alcotest.failf "expected code span for %S" source)
+    | _ -> Alcotest.failf "expected paragraph for %S" source
+  in
+  List.iter
+    (fun (contents, expected) -> expect contents expected)
+    [
+      ("foo\nbar", "foo bar");
+      ("\nfoo", " foo");
+      ("foo\r\nbar", "foo bar");
+      (" foo \n bar ", "foo   bar");
+      ("foo  \nbar", "foo   bar");
+    ]
+
+let test_fenced_code_normalizes_content_indent_and_newlines () =
+  let fence = String.make 3 (Char.chr 96) in
+  let expect source expected =
+    match (parse_ok source).blocks with
+    | [ { Ast.value = Code_block { contents; _ }; _ } ] ->
+        Alcotest.(check string) "code contents" expected contents
+    | _ -> Alcotest.failf "expected fenced code block for %S" source
+  in
+  List.iter
+    (fun (source, expected) -> expect source expected)
+    [
+      ("  " ^ fence ^ "\n  code\n  " ^ fence ^ "\n", "code\n");
+      ("  " ^ fence ^ "\n code\n  " ^ fence ^ "\n", "code\n");
+      ("  " ^ fence ^ "\n    code\n  " ^ fence ^ "\n", "  code\n");
+      ("  " ^ fence ^ "\n  a\n b\n  c\n  " ^ fence ^ "\n", "a\nb\nc\n");
+      (fence ^ "\r\nline1\r\nline2\r\n" ^ fence ^ "\r\n", "line1\nline2\n");
+      (fence ^ "\r\nline\r\n", "line\n");
+      ("  " ^ fence ^ "\n  a\n\n  b\n  " ^ fence ^ "\n", "a\n\nb\n");
+    ];
+  (match (parse_ok ("- item\n  " ^ fence ^ "\n  code\n  " ^ fence ^ "\n")).blocks with
+  | [ { Ast.value = List [ { blocks = [ { value = Code_block { contents = "code\n"; _ }; _ } ]; _ } ]; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected list item to contain a fenced code block");
+  match (parse_ok ("\t" ^ fence ^ "\n\tcode\n\t" ^ fence ^ "\n")).blocks with
+  | [ { Ast.value = Indented_code_block contents; _ } ] ->
+      Alcotest.(check string) "tab-indented fence contents" "```\ncode\n```" contents
+  | _ -> Alcotest.fail "expected tab-indented fence to be indented code"
+
 let test_variable_length_fenced_code () =
   let fence = String.make 3 (Char.chr 96) in
   let longer_fence = String.make 4 (Char.chr 96) in
@@ -4839,6 +4894,10 @@ let () =
             test_inferred_excalidraw_code_block_roundtrip;
           Alcotest.test_case "fenced code precedes setext" `Quick
             test_fenced_code_precedes_setext;
+          Alcotest.test_case "code span normalizes line endings" `Quick
+            test_code_span_normalizes_line_endings;
+          Alcotest.test_case "fenced code normalizes content indent and newlines" `Quick
+            test_fenced_code_normalizes_content_indent_and_newlines;
           Alcotest.test_case "variable length fenced code" `Quick
             test_variable_length_fenced_code;
           Alcotest.test_case "code span runs and link delimiters" `Quick
