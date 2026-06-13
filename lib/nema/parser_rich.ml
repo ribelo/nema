@@ -14,6 +14,12 @@ let span_of_meta ~base meta = span_of_textloc ~base (Cmarkit.Meta.textloc meta)
 let inline span value : R.inline = { span; value }
 let block ?block_id span value : R.block = { span; block_id; value }
 
+let source_slice source span =
+  let start = Position.start_offset span in
+  let stop = Position.end_offset span in
+  if start < 0 || stop < start || stop > String.length source then ""
+  else String.sub source start (stop - start)
+
 let tight_lines_to_string lines =
   lines |> List.map Cmarkit.Block_line.tight_to_string |> String.concat "\n"
 
@@ -86,7 +92,7 @@ let rec inline_of_legacy (inline : Ast.inline) : R.inline =
 let obsidian_text_inlines ~base text =
   Parser_inline.parse ~base text |> List.map inline_of_legacy
 
-let rec link_from_cmarkit ~base defs label reference =
+let rec link_from_cmarkit ~source ~base defs label reference =
   let destination, title, reference_label =
     match reference with
     | `Inline (def, _) ->
@@ -103,17 +109,25 @@ let rec link_from_cmarkit ~base defs label reference =
         in
         (destination, title, Some reference_label)
   in
-  { R.label = inlines_from_cmarkit ~base defs label; destination; title; reference_label }
+  {
+    R.label = inlines_from_cmarkit ~source ~base defs label;
+    destination;
+    title;
+    reference_label;
+  }
 
-and inlines_from_cmarkit ~base defs inline_node =
+and inlines_from_cmarkit ~source ~base defs inline_node =
   match inline_node with
   | Cmarkit.Inline.Inlines (children, _meta) ->
-      List.concat_map (fun child -> inlines_from_cmarkit ~base defs child) children
+      List.concat_map (fun child -> inlines_from_cmarkit ~source ~base defs child) children
   | Cmarkit.Inline.Text (text, meta) ->
-      obsidian_text_inlines ~base:(Position.start_offset (span_of_meta ~base meta)) text
-  | inline_node -> [ inline_from_cmarkit ~base defs inline_node ]
+      let span = span_of_meta ~base meta in
+      let raw = source_slice source span in
+      let text = if raw = "" then text else raw in
+      obsidian_text_inlines ~base:(Position.start_offset span) text
+  | inline_node -> [ inline_from_cmarkit ~source ~base defs inline_node ]
 
-and inline_from_cmarkit ~base defs inline_node =
+and inline_from_cmarkit ~source ~base defs inline_node =
   let span = span_of_meta ~base (Cmarkit.Inline.meta inline_node) in
   match inline_node with
   | Cmarkit.Inline.Text (text, meta) -> inline (span_of_meta ~base meta) (R.Text text)
@@ -128,24 +142,24 @@ and inline_from_cmarkit ~base defs inline_node =
       inline (span_of_meta ~base meta) (R.Code_span (Cmarkit.Inline.Code_span.code code))
   | Cmarkit.Inline.Emphasis (emph, meta) ->
       let children =
-        inlines_from_cmarkit ~base defs (Cmarkit.Inline.Emphasis.inline emph)
+        inlines_from_cmarkit ~source ~base defs (Cmarkit.Inline.Emphasis.inline emph)
       in
       inline (span_of_meta ~base meta) (R.Emphasis children)
   | Cmarkit.Inline.Strong_emphasis (emph, meta) ->
       let children =
-        inlines_from_cmarkit ~base defs (Cmarkit.Inline.Emphasis.inline emph)
+        inlines_from_cmarkit ~source ~base defs (Cmarkit.Inline.Emphasis.inline emph)
       in
       inline (span_of_meta ~base meta) (R.Strong children)
   | Cmarkit.Inline.Link (link, meta) ->
       let value =
-        link_from_cmarkit ~base defs
+        link_from_cmarkit ~source ~base defs
           (Cmarkit.Inline.Link.text link)
           (Cmarkit.Inline.Link.reference link)
       in
       inline (span_of_meta ~base meta) (R.Link value)
   | Cmarkit.Inline.Image (link, meta) ->
       let value =
-        link_from_cmarkit ~base defs
+        link_from_cmarkit ~source ~base defs
           (Cmarkit.Inline.Link.text link)
           (Cmarkit.Inline.Link.reference link)
       in
@@ -158,7 +172,7 @@ and inline_from_cmarkit ~base defs inline_node =
       inline (span_of_meta ~base meta) (R.Html_inline (tight_lines_to_string html))
   | Cmarkit.Inline.Ext_strikethrough (strike, meta) ->
       let children =
-        inlines_from_cmarkit ~base defs (Cmarkit.Inline.Strikethrough.inline strike)
+        inlines_from_cmarkit ~source ~base defs (Cmarkit.Inline.Strikethrough.inline strike)
       in
       inline (span_of_meta ~base meta) (R.Strikethrough children)
   | Cmarkit.Inline.Ext_math_span (math, meta) ->
@@ -286,12 +300,18 @@ let table_align = function
   | `Center -> R.Center
   | `Right -> R.Right
 
-let table_row ~base defs (row, _meta) =
+let table_row ~source ~base defs (row, _meta) =
   match row with
   | `Header cells ->
-      R.Header (List.map (fun (inline, _layout) -> inlines_from_cmarkit ~base defs inline) cells)
+      R.Header
+        (List.map
+           (fun (inline, _layout) -> inlines_from_cmarkit ~source ~base defs inline)
+           cells)
   | `Data cells ->
-      R.Data (List.map (fun (inline, _layout) -> inlines_from_cmarkit ~base defs inline) cells)
+      R.Data
+        (List.map
+           (fun (inline, _layout) -> inlines_from_cmarkit ~source ~base defs inline)
+           cells)
   | `Sep seps ->
       R.Separator (List.map (fun ((align, _count), _meta) -> Option.map table_align align) seps)
 
@@ -304,31 +324,31 @@ let task_status item =
          | `Cancelled -> R.Cancelled
          | `Other uchar -> R.Other uchar)
 
-let rec blocks_from_cmarkit ~base defs block_node =
+let rec blocks_from_cmarkit ~source ~base defs block_node =
   let keep_semantic_block = function
     | { R.value = R.Blocks []; _ } -> false
     | _ -> true
   in
   match block_node with
   | Cmarkit.Block.Blocks (children, _meta) ->
-      List.concat_map (fun child -> blocks_from_cmarkit ~base defs child) children
+      List.concat_map (fun child -> blocks_from_cmarkit ~source ~base defs child) children
       |> List.filter keep_semantic_block
   | block_node ->
-      let block = block_from_cmarkit ~base defs block_node in
+      let block = block_from_cmarkit ~source ~base defs block_node in
       if keep_semantic_block block then [ block ] else []
 
-and block_from_cmarkit ~base defs block_node =
+and block_from_cmarkit ~source ~base defs block_node =
   let span = span_of_meta ~base (Cmarkit.Block.meta block_node) in
   match block_node with
   | Cmarkit.Block.Blank_line _ -> block span (R.Blocks [])
   | Cmarkit.Block.Paragraph (paragraph, meta) ->
       let inlines =
-        inlines_from_cmarkit ~base defs (Cmarkit.Block.Paragraph.inline paragraph)
+        inlines_from_cmarkit ~source ~base defs (Cmarkit.Block.Paragraph.inline paragraph)
       in
       block (span_of_meta ~base meta) (R.Paragraph inlines)
   | Cmarkit.Block.Heading (heading, meta) ->
       let content =
-        inlines_from_cmarkit ~base defs (Cmarkit.Block.Heading.inline heading)
+        inlines_from_cmarkit ~source ~base defs (Cmarkit.Block.Heading.inline heading)
       in
       block (span_of_meta ~base meta)
         (R.Heading { level = Cmarkit.Block.Heading.level heading; content })
@@ -342,7 +362,7 @@ and block_from_cmarkit ~base defs block_node =
       block (span_of_meta ~base meta) (R.Html_block (block_lines_to_string html))
   | Cmarkit.Block.Block_quote (quote, meta) ->
       let blocks =
-        blocks_from_cmarkit ~base defs (Cmarkit.Block.Block_quote.block quote)
+        blocks_from_cmarkit ~source ~base defs (Cmarkit.Block.Block_quote.block quote)
       in
       block (span_of_meta ~base meta) (R.Block_quote blocks)
   | Cmarkit.Block.List (list, meta) ->
@@ -356,7 +376,7 @@ and block_from_cmarkit ~base defs block_node =
         |> List.map (fun (item, item_meta) ->
                let marker = Cmarkit.Block.List_item.marker item |> fst in
                let blocks =
-                 blocks_from_cmarkit ~base defs (Cmarkit.Block.List_item.block item)
+                 blocks_from_cmarkit ~source ~base defs (Cmarkit.Block.List_item.block item)
                in
                {
                  R.span = span_of_meta ~base item_meta;
@@ -370,13 +390,13 @@ and block_from_cmarkit ~base defs block_node =
   | Cmarkit.Block.Ext_table (table, meta) ->
       let rows =
         Cmarkit.Block.Table.rows table
-        |> List.map (fun (row, _blanks) -> table_row ~base defs row)
+        |> List.map (fun (row, _blanks) -> table_row ~source ~base defs row)
       in
       block (span_of_meta ~base meta) (R.Table rows)
   | Cmarkit.Block.Ext_footnote_definition (footnote, meta) ->
       let label = Cmarkit.Block.Footnote.label footnote |> Cmarkit.Label.text_to_string in
       let contents =
-        blocks_from_cmarkit ~base defs (Cmarkit.Block.Footnote.block footnote)
+        blocks_from_cmarkit ~source ~base defs (Cmarkit.Block.Footnote.block footnote)
       in
       block (span_of_meta ~base meta) (R.Footnote_def { label; contents })
   | Cmarkit.Block.Link_reference_definition (definition, meta) ->
@@ -417,7 +437,7 @@ let parse source =
       let body = String.sub source body_start (String.length source - body_start) in
       let cmarkit = Cmarkit.Doc.of_string ~strict:false ~layout:true ~locs:true body in
       let blocks =
-        blocks_from_cmarkit ~base:body_start (Cmarkit.Doc.defs cmarkit)
+        blocks_from_cmarkit ~source ~base:body_start (Cmarkit.Doc.defs cmarkit)
         (Cmarkit.Doc.block cmarkit)
         |> List.map transform_obsidian_block
       in

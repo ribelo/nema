@@ -115,6 +115,26 @@ let test_obsidian_inline_extensions_in_text_nodes () =
       ()
   | _ -> Alcotest.fail "expected Obsidian inline extensions in rich paragraph"
 
+let test_obsidian_wikilink_uses_raw_source_escapes () =
+  let doc = parse "[[A\\|B]] [[A\\#B]] [[A#B\\|C]]\n" in
+  match doc.blocks with
+  | [
+   {
+     R.value =
+       Paragraph
+         [
+           { value = Wikilink { target = "A|B"; alias = None; _ }; _ };
+           { value = Text " "; _ };
+           { value = Wikilink { target = "A#B"; heading = None; _ }; _ };
+           { value = Text " "; _ };
+           { value = Wikilink { target = "A"; heading = Some "B|C"; _ }; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected escaped delimiters to stay inside wikilink fields"
+
 let test_obsidian_extensions_do_not_enter_code_spans () =
   let tick = String.make 1 (Char.chr 96) in
   let doc = parse (tick ^ "[[Not a link]] #tag ==mark==" ^ tick ^ "\n") in
@@ -166,6 +186,8 @@ let () =
             test_cmarkit_extensions_are_rich_nodes;
           Alcotest.test_case "obsidian inline extensions in text nodes" `Quick
             test_obsidian_inline_extensions_in_text_nodes;
+          Alcotest.test_case "obsidian wikilink uses raw source escapes" `Quick
+            test_obsidian_wikilink_uses_raw_source_escapes;
           Alcotest.test_case "obsidian extensions do not enter code spans" `Quick
             test_obsidian_extensions_do_not_enter_code_spans;
           Alcotest.test_case "obsidian block id and callout" `Quick
