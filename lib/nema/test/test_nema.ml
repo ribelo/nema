@@ -4127,6 +4127,77 @@ let test_autolink_keeps_backslashes_literal () =
   | Ok _ -> Alcotest.fail "expected autolink followed by literal >"
   | Error error -> Alcotest.failf "%a" Parse_error.pp error
 
+let paragraph_inlines source =
+  match Parser.parse source with
+  | Ok { Ast.blocks = [ { value = Paragraph inlines; _ } ]; _ } -> inlines
+  | Ok _ -> Alcotest.fail "expected single paragraph"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
+let check_single_autolink expected source =
+  match paragraph_inlines source with
+  | [ { value = Autolink actual; _ } ] ->
+      Alcotest.(check string) "destination" expected actual
+  | _ -> Alcotest.fail "expected single autolink"
+
+let test_autolink_accepts_absolute_uri_without_payload () =
+  match Parser.parse "<http://>\n" with
+  | Ok { Ast.blocks = [ { value = Paragraph [ { value = Autolink destination; _ } ]; _ } ]; _ } ->
+      Alcotest.(check string) "destination" "http://" destination
+  | Ok _ -> Alcotest.fail "expected CommonMark absolute URI autolink"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
+let test_autolink_accepts_commonmark_absolute_uri_schemes () =
+  check_single_autolink "irc://foo.bar:2233/baz" "<irc://foo.bar:2233/baz>\n";
+  check_single_autolink "file:///etc/hosts" "<file:///etc/hosts>\n";
+  check_single_autolink "SSH://git@example.com/repo" "<SSH://git@example.com/repo>\n"
+
+let test_autolink_accepts_commonmark_email_addresses () =
+  check_single_autolink "foo+special@Bar.baz-bar0.com"
+    "<foo+special@Bar.baz-bar0.com>\n"
+
+let test_autolink_rejects_angle_whitespace () =
+  match paragraph_inlines "<https://example.com/foo bar>\n" with
+  | [ { value = Text "<https://example.com/foo bar>"; _ } ] -> ()
+  | _ -> Alcotest.fail "expected literal text for autolink containing whitespace"
+
+let test_bare_url_autolink_excludes_trailing_punctuation () =
+  match paragraph_inlines "Read https://example.com/path.\n" with
+  | [ { value = Text "Read "; _ };
+      { value = Autolink "https://example.com/path"; _ };
+      { value = Text "."; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected bare URL autolink without trailing period"
+
+let test_bare_domain_url_autolink_excludes_trailing_period () =
+  match paragraph_inlines "Read https://example.com.\n" with
+  | [ { value = Text "Read "; _ };
+      { value = Autolink "https://example.com"; _ };
+      { value = Text "."; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected bare domain URL autolink without trailing period"
+
+let test_bare_email_autolink () =
+  match paragraph_inlines "Contact foo+tag@bar.baz\n" with
+  | [ { value = Text "Contact "; _ }; { value = Autolink "foo+tag@bar.baz"; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected bare email autolink"
+
+let test_angle_autolink_followed_by_tag () =
+  match paragraph_inlines "<ftp://example.com>#tag\n" with
+  | [ { value = Autolink "ftp://example.com"; _ }; { value = Tag "tag"; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected angle autolink followed by tag"
+
+let test_bare_url_fragment_then_tag () =
+  match paragraph_inlines "Look at https://example.com#section #tag.\n" with
+  | [ { value = Text "Look at "; _ };
+      { value = Autolink "https://example.com#section"; _ };
+      { value = Text " "; _ };
+      { value = Tag "tag"; _ };
+      { value = Text "."; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected bare URL fragment and separate tag"
+
 let test_link_destination_gt_roundtrip () =
   let document =
     {
@@ -4227,8 +4298,8 @@ let test_emitter_highlight_escapes_equals () =
   | Ok _ -> Alcotest.fail "unexpected reparsed shape"
 
 let test_emitter_html_inline_escapes_bracket () =
-  (* Inline HTML containing '[' must be escaped on emission so the re-parser
-     does not treat it as the start of a markdown link or image. *)
+  (* Inline HTML can contain '[' in a valid quoted attribute value without the
+     re-parser treating it as the start of a markdown link or image. *)
   let document =
     {
       Ast.position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
@@ -4245,7 +4316,7 @@ let test_emitter_html_inline_escapes_bracket () =
                 [
                   {
                     position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
-                    value = Ast.Html_inline "<span[attr]>";
+                    value = Ast.Html_inline "<span data-x=\"[attr]\">";
                   };
                 ];
           };
@@ -4254,7 +4325,7 @@ let test_emitter_html_inline_escapes_bracket () =
   in
   let emitted = Emitter.emit document in
   match Parser.parse emitted with
-  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Html_inline "<span[attr]>"; _ } ]; _ } ]; _ } ->
+  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Html_inline "<span data-x=\"[attr]\">"; _ } ]; _ } ]; _ } ->
       ()
   | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
       Alcotest.failf "reparsed as %d inlines" (List.length inlines)
@@ -4740,6 +4811,24 @@ let () =
             test_inline_link_destination_unescapes_backslashes;
           Alcotest.test_case "autolink keeps backslashes literal" `Quick
             test_autolink_keeps_backslashes_literal;
+          Alcotest.test_case "autolink accepts absolute URI without payload"
+            `Quick test_autolink_accepts_absolute_uri_without_payload;
+          Alcotest.test_case "autolink accepts CommonMark URI schemes" `Quick
+            test_autolink_accepts_commonmark_absolute_uri_schemes;
+          Alcotest.test_case "autolink accepts CommonMark email addresses" `Quick
+            test_autolink_accepts_commonmark_email_addresses;
+          Alcotest.test_case "autolink rejects angle whitespace" `Quick
+            test_autolink_rejects_angle_whitespace;
+          Alcotest.test_case "bare URL autolink excludes trailing punctuation"
+            `Quick test_bare_url_autolink_excludes_trailing_punctuation;
+          Alcotest.test_case
+            "bare domain URL autolink excludes trailing period" `Quick
+            test_bare_domain_url_autolink_excludes_trailing_period;
+          Alcotest.test_case "bare email autolink" `Quick test_bare_email_autolink;
+          Alcotest.test_case "angle autolink followed by tag" `Quick
+            test_angle_autolink_followed_by_tag;
+          Alcotest.test_case "bare URL fragment then tag" `Quick
+            test_bare_url_fragment_then_tag;
           Alcotest.test_case "link destination gt roundtrip" `Quick
             test_link_destination_gt_roundtrip;
           Alcotest.test_case "markdown link title trailing garbage not dropped" `Quick

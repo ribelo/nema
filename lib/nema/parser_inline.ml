@@ -294,6 +294,212 @@ let is_escapable = function
       true
   | _ -> false
 
+let is_ascii_alpha = function 'A' .. 'Z' | 'a' .. 'z' -> true | _ -> false
+let is_ascii_digit = function '0' .. '9' -> true | _ -> false
+let is_ascii_alnum ch = is_ascii_alpha ch || is_ascii_digit ch
+
+let is_control ch = Char.code ch <= 0x1f || Char.code ch = 0x7f
+
+let is_uri_scheme_char = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '+' | '.' | '-' -> true
+  | _ -> false
+
+let is_commonmark_uri_autolink text =
+  match String.index_opt text ':' with
+  | None -> false
+  | Some colon ->
+      colon >= 2 && colon <= 32 && is_ascii_alpha text.[0]
+      && String.for_all is_uri_scheme_char (String.sub text 1 (colon - 1))
+      && String.for_all
+           (fun ch ->
+             (not (is_space ch)) && not (is_control ch) && ch <> '<' && ch <> '>')
+           (String.sub text (colon + 1) (String.length text - colon - 1))
+
+let is_email_local_char = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '!' | '#' | '$' | '%' | '&'
+  | '\'' | '*' | '+' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|'
+  | '}' | '~' | '-' | '.' ->
+      true
+  | _ -> false
+
+let is_email_domain_char = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' -> true
+  | _ -> false
+
+let valid_email_domain_label label =
+  let len = String.length label in
+  len > 0 && len <= 63 && is_ascii_alnum label.[0]
+  && is_ascii_alnum label.[len - 1]
+  && String.for_all is_email_domain_char label
+
+let is_commonmark_email_autolink text =
+  match String.index_opt text '@' with
+  | None -> false
+  | Some at ->
+      at > 0 && at + 1 < String.length text
+      && String.for_all is_email_local_char (String.sub text 0 at)
+      && (String.split_on_char '.'
+            (String.sub text (at + 1) (String.length text - at - 1))
+         |> List.for_all valid_email_domain_label)
+
+let is_autolink text =
+  is_commonmark_uri_autolink text || is_commonmark_email_autolink text
+
+let is_html_tag_name_char = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' -> true
+  | _ -> false
+
+let is_html_inline_start text index close =
+  let len = String.length text in
+  if starts_with_at text index "<!--" then true
+  else if starts_with_at text index "<?" || starts_with_at text index "<!" then true
+  else
+    let start =
+      if index + 1 < len && text.[index + 1] = '/' then index + 2 else index + 1
+    in
+    if start >= close || not (is_ascii_alpha text.[start]) then false
+    else
+      let rec name_end i =
+        if i < close && is_html_tag_name_char text.[i] then name_end (i + 1)
+        else i
+      in
+      let stop = name_end (start + 1) in
+      if stop >= close then true
+      else
+        match text.[stop] with
+        | ' ' | '\t' | '\n' | '\r' | '>' | '/' -> true
+        | _ -> false
+
+let is_extended_autolink_boundary text index =
+  index = 0
+  ||
+  match text.[index - 1] with
+  | ' ' | '\t' | '\n' | '\r' | '*' | '_' | '~' | '(' -> true
+  | _ -> false
+
+let is_domain_segment_char = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' | '-' -> true
+  | _ -> false
+
+let valid_extended_domain text start =
+  let len = String.length text in
+  let rec segment i saw_dot segments =
+    let seg_start = i in
+    let rec chars j =
+      if j < len && is_domain_segment_char text.[j] then chars (j + 1) else j
+    in
+    let seg_stop = chars i in
+    if seg_stop = seg_start then None
+    else if seg_stop < len && text.[seg_stop] = '.' then
+      if seg_stop + 1 < len && is_domain_segment_char text.[seg_stop + 1] then
+        segment (seg_stop + 1) true
+          (String.sub text seg_start (seg_stop - seg_start) :: segments)
+      else if saw_dot then Some seg_stop
+      else None
+    else
+      let segments = String.sub text seg_start (seg_stop - seg_start) :: segments in
+      if not saw_dot then None
+      else
+        match segments with
+        | last :: penultimate :: _
+          when String.contains last '_' || String.contains penultimate '_' ->
+            None
+        | _ -> Some seg_stop
+  in
+  segment start false []
+
+let trim_extended_autolink_path text start stop =
+  let rec trim_punctuation stop =
+    if stop <= start then stop
+    else
+      match text.[stop - 1] with
+      | '?' | '!' | '.' | ',' | ':' | '*' | '_' | '~' -> trim_punctuation (stop - 1)
+      | _ -> stop
+  in
+  let rec trim_parens stop =
+    if stop <= start || text.[stop - 1] <> ')' then stop
+    else
+      let opens = ref 0 and closes = ref 0 in
+      for i = start to stop - 1 do
+        if text.[i] = '(' then incr opens else if text.[i] = ')' then incr closes
+      done;
+      if !closes > !opens then trim_parens (stop - 1) else stop
+  in
+  stop |> trim_punctuation |> trim_parens |> trim_punctuation
+
+let scan_extended_path text start =
+  let len = String.length text in
+  let rec loop i =
+    if i >= len then i
+    else
+      match text.[i] with
+      | ' ' | '\t' | '\n' | '\r' | '<' | '[' -> i
+      | _ -> loop (i + 1)
+  in
+  trim_extended_autolink_path text start (loop start)
+
+let scan_extended_email text start =
+  let len = String.length text in
+  let local_stop =
+    let rec loop i =
+      if i < len then
+        match text.[i] with
+        | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '.' | '-' | '_' | '+' -> loop (i + 1)
+        | _ -> i
+      else i
+    in
+    loop start
+  in
+  if local_stop = start || local_stop >= len || text.[local_stop] <> '@' then None
+  else
+    let domain_start = local_stop + 1 in
+    let rec domain i =
+      if i < len then
+        match text.[i] with
+        | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '.' | '-' | '_' -> domain (i + 1)
+        | _ -> i
+      else i
+    in
+    let stop = domain domain_start |> trim_extended_autolink_path text start in
+    let candidate = String.sub text start (stop - start) in
+    if String.contains candidate '@' then
+      let domain =
+        String.sub candidate (local_stop - start + 1)
+          (String.length candidate - (local_stop - start + 1))
+      in
+      if String.contains domain '.'
+         && String.length domain > 0
+         && (match domain.[String.length domain - 1] with '-' | '_' -> false | _ -> true)
+      then Some stop
+      else None
+    else None
+
+let bare_autolink_at text index =
+  let starts prefix = starts_with_at text index prefix in
+  if is_extended_autolink_boundary text index && (starts "http://" || starts "https://")
+  then
+    let domain_start = index + if starts "http://" then 7 else 8 in
+    match valid_extended_domain text domain_start with
+    | None -> None
+    | Some domain_stop ->
+        let stop = scan_extended_path text domain_stop in
+        if stop > index then Some (stop, String.sub text index (stop - index)) else None
+  else if is_extended_autolink_boundary text index && starts "www." then
+    match valid_extended_domain text index with
+    | None -> None
+    | Some domain_stop ->
+        let stop = scan_extended_path text domain_stop in
+        if stop > index then Some (stop, String.sub text index (stop - index)) else None
+  else if starts "mailto:" || starts "xmpp:" then
+    let prefix_len = if starts "mailto:" then 7 else 5 in
+    (match scan_extended_email text (index + prefix_len) with
+    | None -> None
+    | Some stop -> Some (stop, String.sub text index (stop - index)))
+  else
+    match scan_extended_email text index with
+    | Some stop when stop > index -> Some (stop, String.sub text index (stop - index))
+    | _ -> None
+
 (* Find the closing [==] for a highlight opened just before [start]. A nested
    [==] that can only open (whitespace before it) is treated as an inner pair
    and skipped, so the outer highlight wraps it as content rather than closing
@@ -383,17 +589,11 @@ let is_word_char = function
 let is_url_fragment text index =
   let rec scan i =
     if i < 2 then false
-    else if is_space text.[i] then false
+    else if is_space text.[i] || text.[i] = '<' || text.[i] = '>' then false
     else if text.[i - 2] = ':' && text.[i - 1] = '/' && text.[i] = '/' then true
     else scan (i - 1)
   in
   scan (index - 1)
-
-let is_autolink text =
-  (String.starts_with ~prefix:"http://" text
-  || String.starts_with ~prefix:"https://" text
-  || String.starts_with ~prefix:"mailto:" text)
-  && not (String.contains text ' ')
 
 let dataview_key text =
   let key = String.trim text in
@@ -476,6 +676,14 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true) ~base text =
   and loop index text_start acc =
     if index >= len then merge_text_inlines (List.rev (emit_text text_start len acc))
     else
+      match bare_autolink_at text index with
+      | Some (stop, destination) ->
+          let acc = emit_text text_start index acc in
+          let item =
+            inline (pos (base + index) (base + stop)) (Ast.Autolink destination)
+          in
+          loop stop stop (item :: acc)
+      | None ->
       match text.[index] with
       | '\\' when index + 1 < len && text.[index + 1] = '\n' ->
           let acc = emit_text text_start index acc in
@@ -715,14 +923,14 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true) ~base text =
               loop (close + 1) (close + 1) (item :: acc)
           | None -> (
               match find_html_close text (index + 1) with
-              | None -> loop (index + 1) text_start acc
-              | Some close ->
+              | Some close when is_html_inline_start text index close ->
                   let acc = emit_text text_start index acc in
                   let item =
                     inline (pos (base + index) (base + close + 1))
                       (Ast.Html_inline (String.sub text index (close - index + 1)))
                   in
-                  loop (close + 1) (close + 1) (item :: acc)))
+                  loop (close + 1) (close + 1) (item :: acc)
+              | _ -> loop (index + 1) text_start acc))
       | '\n' ->
           let hard = index >= 2 && text.[index - 1] = ' ' && text.[index - 2] = ' ' in
           let acc =
