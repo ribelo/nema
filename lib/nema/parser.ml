@@ -661,6 +661,7 @@ and parse_list ~references acc line rest =
     String.starts_with ~prefix:">" (String.trim text)
     || fence_marker text <> None
     || math_fence_length text <> None
+    || footnote_definition_prefix text <> None
     || is_thematic stripped
     || atx_heading stripped <> None
     || line_indent >= content_indent + 4
@@ -729,9 +730,24 @@ and parse_list ~references acc line rest =
             let line_text = line_text_without_newline next.text in
             let raw = String.sub line_text content_start (String.length line_text - content_start) in
             let checked, content, task_len = task_prefix raw in
-            let content, block_id =
-              parse_inlines ~references ~base:(next.start_offset + content_start + task_len) content
-              |> extract_trailing_block_id
+            let content_start = content_start + task_len in
+            let content_line =
+              {
+                next with
+                text = content;
+                start_offset = next.start_offset + content_start;
+              }
+            in
+            let content, block_id, blocks =
+              if checked = None && footnote_definition_prefix content <> None then
+                ([], None, parse_blocks ~references [] [ content_line ])
+              else
+                let content, block_id =
+                  parse_inlines ~references
+                    ~base:(next.start_offset + content_start) content
+                  |> extract_trailing_block_id
+                in
+                (content, block_id, [])
             in
             let item =
               {
@@ -741,7 +757,7 @@ and parse_list ~references acc line rest =
                 block_id;
                 content;
                 children = [];
-                blocks = [];
+                blocks;
               }
             in
             parse_items indent (item :: items) rest

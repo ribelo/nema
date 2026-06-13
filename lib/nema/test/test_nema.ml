@@ -190,6 +190,30 @@ let test_footnote_definition_label_and_block_id_normalization () =
       ()
   | _ -> Alcotest.fail "expected formatted footnote content with block id"
 
+let test_footnote_definition_inside_list_item () =
+  (match (parse_ok "- [^n]: text\n").blocks with
+  | [ { Ast.value = List [ { content = []; blocks = [ { value = Footnote_def { label = "n"; content = [ { value = Text "text"; _ } ]; _ }; _ } ]; _ } ]; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected marker-line footnote definition inside list item");
+  match (parse_ok "- item\n  [^n]: text\n").blocks with
+  | [
+   {
+     Ast.value =
+       List
+         [
+           {
+             content = [ { value = Text "item"; _ } ];
+             blocks =
+               [ { value = Footnote_def { label = "n"; content = [ { value = Text "text"; _ } ]; _ }; _ } ];
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected continuation footnote definition inside list item"
+
 let test_obsidian_embed_and_block_ids () =
   let document = parse_ok "Paragraph ![[Image#^asset]] ^para\n- item ^li\n" in
   match document.blocks with
@@ -4949,6 +4973,8 @@ let () =
             test_footnote_reference_label_normalization;
           Alcotest.test_case "footnote definition label and block id normalization" `Quick
             test_footnote_definition_label_and_block_id_normalization;
+          Alcotest.test_case "footnote definition inside list item" `Quick
+            test_footnote_definition_inside_list_item;
           Alcotest.test_case "obsidian embeds and block ids" `Quick
             test_obsidian_embed_and_block_ids;
           Alcotest.test_case "wikilink alias inline AST and block id" `Quick
