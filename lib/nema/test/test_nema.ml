@@ -4090,6 +4090,29 @@ let test_angle_link_destination_allows_paren () =
   | Ok _ -> Alcotest.fail "expected markdown link"
   | Error error -> Alcotest.failf "%a" Parse_error.pp error
 
+let test_angle_link_destination_rejects_newline () =
+  match Parser.parse "[x](<a\nb>)\n" with
+  | Ok
+      {
+        Ast.blocks =
+          [
+            {
+              value =
+                Paragraph
+                  [
+                    { value = Text "[x]("; _ };
+                    { value = Html_inline "<a\nb>"; _ };
+                    { value = Text ")"; _ };
+                  ];
+              _;
+            };
+          ];
+        _;
+      } ->
+      ()
+  | Ok _ -> Alcotest.fail "expected literal paragraph"
+  | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
 let test_inline_link_destination_unescapes_backslashes () =
   match Parser.parse "[x](a\\)b\\ c)\n" with
   | Ok { Ast.blocks = [ { value = Paragraph [ { value = Markdown_link { destination; _ }; _ } ]; _ } ]; _ } ->
@@ -4711,6 +4734,8 @@ let () =
             test_inline_link_escaped_quote_in_title;
           Alcotest.test_case "angle link destination allows paren" `Quick
             test_angle_link_destination_allows_paren;
+          Alcotest.test_case "angle link destination rejects newline" `Quick
+            test_angle_link_destination_rejects_newline;
           Alcotest.test_case "inline link destination unescapes backslashes" `Quick
             test_inline_link_destination_unescapes_backslashes;
           Alcotest.test_case "autolink keeps backslashes literal" `Quick

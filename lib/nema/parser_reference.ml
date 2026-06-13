@@ -108,8 +108,14 @@ let parse_target text =
     let dest_end =
       if text.[0] = '<' then
         match find_unescaped text 1 '>' with
-        | Some close -> close + 1
+        | Some close
+          when not
+                 (String.exists
+                    (function '\n' | '\r' -> true | _ -> false)
+                    (String.sub text 1 (close - 1))) ->
+            close + 1
         | None -> len
+        | Some _ -> len
       else
         let rec scan index =
           if index >= len then len
@@ -139,12 +145,27 @@ let parse_target_strict text =
   let text = String.trim text in
   let len = String.length text in
   if len = 0 then Some ("", None)
+  else if
+    text.[0] = '<'
+    &&
+    match find_unescaped text 1 '>' with
+    | Some close ->
+        String.exists
+          (function '\n' | '\r' -> true | _ -> false)
+          (String.sub text 1 (close - 1))
+    | None -> false
+  then None
   else
     let dest_end =
       if text.[0] = '<' then
         match find_unescaped text 1 '>' with
-        | Some close -> close + 1
-        | None -> len
+        | Some close
+          when not
+                 (String.exists
+                    (function '\n' | '\r' -> true | _ -> false)
+                    (String.sub text 1 (close - 1))) ->
+            close + 1
+        | Some _ | None -> len
       else
         let rec scan index =
           if index >= len then len
