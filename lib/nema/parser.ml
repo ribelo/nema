@@ -251,6 +251,16 @@ let fence_closes ~opening closing =
   && String.length closing > 0
   && String.for_all (Char.equal opening.[0]) closing
 
+type list_marker_kind = Bullet of char | Ordered of char
+
+type list_marker_info = {
+  list_indent : int;
+  list_marker_text : string;
+  list_content_start : int;
+  list_kind : list_marker_kind;
+  list_number : int option;
+}
+
 let list_marker text =
   let text = line_text_without_newline text in
   let rec leading_spaces index =
@@ -263,7 +273,15 @@ let list_marker text =
     if
       (marker = '-' || marker = '*' || marker = '+')
       && (text.[indent + 1] = ' ' || text.[indent + 1] = '\t')
-    then Some (indent, String.make 1 marker, indent + 2)
+    then
+      Some
+        {
+          list_indent = indent;
+          list_marker_text = String.make 1 marker;
+          list_content_start = indent + 2;
+          list_kind = Bullet marker;
+          list_number = None;
+        }
     else
       let rec digits index =
         if index < String.length text then
@@ -276,9 +294,30 @@ let list_marker text =
       if stop > indent && stop + 1 < String.length text
          && (text.[stop] = '.' || text.[stop] = ')')
          && (text.[stop + 1] = ' ' || text.[stop + 1] = '\t')
-      then Some (indent, String.sub text indent (stop - indent + 1), stop + 2)
+      then
+        let marker_text = String.sub text indent (stop - indent + 1) in
+        Some
+          {
+            list_indent = indent;
+            list_marker_text = marker_text;
+            list_content_start = stop + 2;
+            list_kind = Ordered text.[stop];
+            list_number =
+              Some (int_of_string (String.sub text indent (stop - indent)));
+          }
       else None
   else None
+
+let same_list_marker left right =
+  match (left, right) with
+  | Bullet a, Bullet b -> Char.equal a b
+  | Ordered a, Ordered b -> Char.equal a b
+  | (Bullet _ | Ordered _), _ -> false
+
+let list_marker_can_interrupt_paragraph marker =
+  match (marker.list_kind, marker.list_number) with
+  | Ordered _, Some number -> number = 1
+  | _ -> true
 
 let indented_code_line line =
   let text = line_text_without_newline line.text in
@@ -318,10 +357,14 @@ let leading_spaces text =
   loop 0
 
 let task_prefix text =
-  if String.length text >= 4 && text.[0] = '[' && text.[2] = ']' && text.[3] = ' ' then
+  if String.length text >= 3 && text.[0] = '[' && text.[2] = ']'
+     && (String.length text = 3 || text.[3] = ' ' || text.[3] = '\t')
+  then
+    let content_start = if String.length text = 3 then 3 else 4 in
     match text.[1] with
-    | ' ' -> (Some false, String.sub text 4 (String.length text - 4), 4)
-    | 'x' | 'X' -> (Some true, String.sub text 4 (String.length text - 4), 4)
+    | ' ' -> (Some false, String.sub text content_start (String.length text - content_start), content_start)
+    | 'x' | 'X' ->
+        (Some true, String.sub text content_start (String.length text - content_start), content_start)
     | _ -> (None, text, 0)
   else (None, text, 0)
 
@@ -692,11 +735,21 @@ and parse_list ~references acc line rest =
     || atx_heading stripped <> None
     || line_indent >= content_indent + 4
   in
+  let lazy_continuation line =
+    let text = line_text_without_newline line.text in
+    atx_heading line = None
+    && not (is_thematic line)
+    && fence_marker line.text = None
+    && math_fence_length line.text = None
+    && footnote_definition_prefix text = None
+    && not (is_html_block_start_line line)
+    && not (String.starts_with ~prefix:">" (String.trim text))
+  in
   let collect_block_continuation item_indent content_indent first rest =
     let rec collect acc = function
       | next :: tail -> (
           match list_marker next.text with
-          | Some (next_item_indent, _, _) when next_item_indent <= item_indent ->
+          | Some marker when marker.list_indent <= item_indent ->
               (List.rev acc, next :: tail)
           | _ when is_blank next || leading_spaces next.text > item_indent ->
               collect (strip_list_continuation content_indent next :: acc) tail
@@ -716,10 +769,15 @@ and parse_list ~references acc line rest =
     let continuation =
       parse_inlines ~references ~base:(line.start_offset + continuation_start) text
     in
+    let join =
+      match List.rev parent.Ast.content with
+      | [] -> []
+      | { Ast.value = Ast.Hard_break; _ } :: _ -> []
+      | _ -> [ inline (pos line.start_offset line.start_offset) Ast.Soft_break ]
+    in
     let content, block_id =
       parent.Ast.content
-      @ [ inline (pos line.start_offset line.start_offset) Ast.Soft_break ]
-      @ continuation
+      @ join @ continuation
       |> extract_trailing_block_id
     in
     {
@@ -730,16 +788,24 @@ and parse_list ~references acc line rest =
         pos (Position.start_offset parent.position) line.end_offset;
     }
   in
-  let rec parse_items indent items = function
+  let parse_item_inlines ~base content =
+    let source =
+      if String.ends_with ~suffix:"  " content then content ^ "\n" else content
+    in
+    parse_inlines ~references ~base source
+  in
+  let rec parse_items indent list_kind items = function
     | next :: rest -> (
         match list_marker next.text with
-        | Some (item_indent, _, _) when item_indent < indent ->
+        | Some marker when marker.list_indent < indent ->
             (List.rev items, next :: rest)
-        | Some (item_indent, _, _) when item_indent > indent -> (
+        | Some marker when marker.list_indent > indent -> (
             match items with
             | [] -> (List.rev items, next :: rest)
             | (parent : Ast.list_item) :: parents ->
-                let children, rest = parse_items item_indent [] (next :: rest) in
+                let children, rest =
+                  parse_items marker.list_indent marker.list_kind [] (next :: rest)
+                in
                 let end_offset =
                   match List.rev children with
                   | [] -> Position.end_offset parent.position
@@ -753,12 +819,17 @@ and parse_list ~references acc line rest =
                       pos (Position.start_offset parent.position) end_offset;
                   }
                 in
-                parse_items indent (parent :: parents) rest)
-        | Some (item_indent, marker, content_start) when item_indent = indent ->
+                parse_items indent list_kind (parent :: parents) rest)
+        | Some marker
+          when marker.list_indent = indent
+               && same_list_marker list_kind marker.list_kind ->
             let line_text = line_text_without_newline next.text in
-            let raw = String.sub line_text content_start (String.length line_text - content_start) in
+            let raw =
+              String.sub line_text marker.list_content_start
+                (String.length line_text - marker.list_content_start)
+            in
             let checked, content, task_len = task_prefix raw in
-            let content_start = content_start + task_len in
+            let content_start = marker.list_content_start + task_len in
             let content_line =
               {
                 next with
@@ -771,8 +842,7 @@ and parse_list ~references acc line rest =
                 ([], None, parse_blocks ~references [] [ content_line ])
               else
                 let content, block_id =
-                  parse_inlines ~references
-                    ~base:(next.start_offset + content_start) content
+                  parse_item_inlines ~base:(next.start_offset + content_start) content
                   |> extract_trailing_block_id
                 in
                 (content, block_id, [])
@@ -780,7 +850,7 @@ and parse_list ~references acc line rest =
             let item =
               {
                 Ast.position = pos next.start_offset next.end_offset;
-                marker;
+                marker = marker.list_marker_text;
                 checked;
                 block_id;
                 content;
@@ -788,8 +858,8 @@ and parse_list ~references acc line rest =
                 blocks;
               }
             in
-            parse_items indent (item :: items) rest
-        | Some (_, _, _) -> (List.rev items, next :: rest)
+            parse_items indent list_kind (item :: items) rest
+        | Some _ -> (List.rev items, next :: rest)
         | None ->
             let line_indent = leading_spaces next.text in
             if is_blank next then
@@ -797,23 +867,32 @@ and parse_list ~references acc line rest =
               | [] -> (List.rev items, next :: rest)
               | parent :: parents -> (
                   match rest with
-                  | following :: _ when leading_spaces following.text > indent ->
-                      let content_indent = continuation_indent indent parent.marker in
-                      let blocks, rest =
-                        collect_block_continuation indent content_indent next rest
-                      in
-                      let parent =
-                        {
-                          parent with
-                          Ast.blocks = parent.blocks @ blocks;
-                          position =
-                            pos (Position.start_offset parent.position)
-                              (item_end
-                                 { parent with blocks = parent.blocks @ blocks });
-                        }
-                      in
-                      parse_items indent (parent :: parents) rest
-                  | _ -> (List.rev items, next :: rest))
+                  | following :: tail -> (
+                      match list_marker following.text with
+                      | Some marker
+                        when marker.list_indent = indent
+                             && same_list_marker list_kind marker.list_kind ->
+                          parse_items indent list_kind items (following :: tail)
+                      | _ -> (
+                          match rest with
+                          | following :: _ when leading_spaces following.text > indent ->
+                              let content_indent = continuation_indent indent parent.marker in
+                              let blocks, rest =
+                                collect_block_continuation indent content_indent next rest
+                              in
+                              let parent =
+                                {
+                                  parent with
+                                  Ast.blocks = parent.blocks @ blocks;
+                                  position =
+                                    pos (Position.start_offset parent.position)
+                                      (item_end
+                                         { parent with blocks = parent.blocks @ blocks });
+                                }
+                              in
+                              parse_items indent list_kind (parent :: parents) rest
+                          | _ -> (List.rev items, next :: rest)))
+                  | [] -> (List.rev items, next :: rest))
             else if line_indent > indent then
               match items with
               | [] -> (List.rev items, next :: rest)
@@ -832,23 +911,31 @@ and parse_list ~references acc line rest =
                             (item_end { parent with blocks = parent.blocks @ blocks });
                       }
                     in
-                    parse_items indent (parent :: parents) rest
+                    parse_items indent list_kind (parent :: parents) rest
                   else
                     let parent =
                       append_continuation parent next
                         (min content_indent
                            (String.length (line_text_without_newline next.text)))
                     in
-                    parse_items indent (parent :: parents) rest
-            else (List.rev items, next :: rest))
+                    parse_items indent list_kind (parent :: parents) rest
+            else
+              match items with
+              | [] -> (List.rev items, next :: rest)
+              | parent :: parents when parent.blocks = [] && lazy_continuation next ->
+                  let parent = append_continuation parent next 0 in
+                  parse_items indent list_kind (parent :: parents) rest
+              | _ -> (List.rev items, next :: rest))
     | [] -> (List.rev items, [])
   in
-  let initial_indent =
+  let initial_marker =
     match list_marker line.text with
-    | Some (indent, _, _) -> indent
-    | None -> 0
+    | Some marker -> marker
+    | None -> assert false
   in
-  let items, rest = parse_items initial_indent [] (line :: rest) in
+  let items, rest =
+    parse_items initial_marker.list_indent initial_marker.list_kind [] (line :: rest)
+  in
   let position =
     match (items, List.rev items) with
     | first :: _, last :: _ ->
@@ -871,7 +958,9 @@ and parse_paragraph ~references acc first rest =
            && (not (is_footnote_definition_line next))
            && (not (is_html_block_start_line next))
            && (not (String.starts_with ~prefix:">" (String.trim (line_text_without_newline next.text))))
-           && list_marker next.text = None ->
+           && (match list_marker next.text with
+              | None -> true
+              | Some marker -> not (list_marker_can_interrupt_paragraph marker)) ->
         collect (next :: paragraph_lines) tail
     | rest -> (List.rev paragraph_lines, rest)
   in

@@ -439,10 +439,11 @@ let test_setext_and_ordered_lists () =
   match document.blocks with
   | [
    { Ast.value = Heading { level = 1; content = [ { value = Text "Setext"; _ } ] }; _ };
-   { value = List [ { marker = "1."; _ }; { marker = "2)"; _ } ]; _ };
+   { value = List [ { marker = "1."; _ } ]; _ };
+   { value = List [ { marker = "2)"; _ } ]; _ };
   ] ->
       ()
-  | _ -> Alcotest.fail "expected setext heading and ordered list"
+  | _ -> Alcotest.fail "expected setext heading and split ordered lists"
 
 let test_setext_does_not_steal_non_paragraph_blocks () =
   let document = parse_ok "- item\n---\n\n> quote\n---\n" in
@@ -641,6 +642,114 @@ let test_list_marker_accepts_tab_after_marker () =
       Alcotest.(check (list string)) "items" ["item"; "ordered"] texts
   | Ok _ -> Alcotest.fail "expected list blocks"
   | Error error -> Alcotest.failf "%a" Parse_error.pp error
+
+let test_list_marker_boundaries () =
+  let document = parse_ok "- a\n+ b\n\n1. c\n2) d\n" in
+  match document.blocks with
+  | [
+   { Ast.value = List [ { marker = "-"; content = [ { value = Text "a"; _ } ]; _ } ]; _ };
+   { value = List [ { marker = "+"; content = [ { value = Text "b"; _ } ]; _ } ]; _ };
+   { value = List [ { marker = "1."; content = [ { value = Text "c"; _ } ]; _ } ]; _ };
+   { value = List [ { marker = "2)"; content = [ { value = Text "d"; _ } ]; _ } ]; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected marker changes to split lists"
+
+let test_ordered_non_one_does_not_interrupt_paragraph () =
+  match (parse_ok "Paragraph\n2. not a list item\n").blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Text "Paragraph"; _ };
+           { value = Soft_break; _ };
+           { value = Text "2. not a list item"; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected non-1 ordered marker not to interrupt paragraph"
+
+let test_task_list_marker_edge_cases () =
+  let document = parse_ok "- [ ]\n- [x] \n  task\n- [x]\ttab\n" in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       List
+         [
+           { checked = Some false; content = []; _ };
+           { checked = Some true; content = [ { value = Text "task"; _ } ]; _ };
+           { checked = Some true; content = [ { value = Text "tab"; _ } ]; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected empty and tab-separated task markers"
+
+let test_list_lazy_blank_and_hard_break_continuations () =
+  let lazy_doc = parse_ok "- foo\nbar\n" in
+  (match lazy_doc.blocks with
+  | [
+   {
+     Ast.value =
+       List
+         [
+           {
+             content =
+               [
+                 { value = Text "foo"; _ };
+                 { value = Soft_break; _ };
+                 { value = Text "bar"; _ };
+               ];
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected lazy continuation in list item");
+  let loose_doc = parse_ok "- a\n\n- b\n" in
+  (match loose_doc.blocks with
+  | [
+   {
+     Ast.value =
+       List
+         [
+           { content = [ { value = Text "a"; _ } ]; _ };
+           { content = [ { value = Text "b"; _ } ]; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected blank line between sibling list items");
+  let hard_doc = parse_ok "- a  \n  b\n" in
+  match hard_doc.blocks with
+  | [
+   {
+     Ast.value =
+       List
+         [
+           {
+             content =
+               [
+                 { value = Text "a"; _ };
+                 { value = Hard_break; _ };
+                 { value = Text "b"; _ };
+               ];
+             _;
+           };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected hard break inside list item"
 
 let test_frontmatter_errors () =
   match Parser.parse "---\ntitle without separator\n---\n" with
@@ -5206,6 +5315,14 @@ let () =
             test_loose_list_item_continuation_block;
           Alcotest.test_case "list marker accepts tab after marker" `Quick
             test_list_marker_accepts_tab_after_marker;
+          Alcotest.test_case "list marker boundaries" `Quick
+            test_list_marker_boundaries;
+          Alcotest.test_case "ordered non-1 does not interrupt paragraph" `Quick
+            test_ordered_non_one_does_not_interrupt_paragraph;
+          Alcotest.test_case "task list marker edge cases" `Quick
+            test_task_list_marker_edge_cases;
+          Alcotest.test_case "list lazy blank and hard break continuations" `Quick
+            test_list_lazy_blank_and_hard_break_continuations;
           Alcotest.test_case "frontmatter errors" `Quick test_frontmatter_errors;
           Alcotest.test_case "frontmatter error position" `Quick
             test_frontmatter_error_position;
