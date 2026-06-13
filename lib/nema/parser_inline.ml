@@ -61,23 +61,42 @@ let unescape_scalar text =
     in
     loop 0
 
-(* Find the closing '>' of an inline HTML tag starting after '<', treating
-   single- and double-quoted attribute values as opaque so a '>' inside a
-   quoted attribute does not close the tag. *)
+let find_substring_from text start needle =
+  let len = String.length text in
+  let needle_len = String.length needle in
+  let rec loop index =
+    if index + needle_len > len then None
+    else if String.sub text index needle_len = needle then
+      Some (index + needle_len - 1)
+    else loop (index + 1)
+  in
+  loop start
+
+(* Find the closing byte of an inline HTML construct. Comments, processing
+   instructions, and CDATA use their full delimiters; normal tags treat quoted
+   attribute values as opaque and reject '<' in unquoted attribute text. *)
 let find_html_close text start =
   let len = String.length text in
-  let rec loop index quote =
-    if index >= len then None
-    else
-      match quote with
-      | Some q -> loop (index + 1) (if text.[index] = q then None else quote)
-      | None -> (
-          match text.[index] with
-          | '"' | '\'' -> loop (index + 1) (Some text.[index])
-          | '>' -> Some index
-          | _ -> loop (index + 1) None)
-  in
-  loop start None
+  if start > 0 && starts_with_at text (start - 1) "<!--" then
+    find_substring_from text (start + 3) "-->"
+  else if start > 0 && starts_with_at text (start - 1) "<?" then
+    find_substring_from text (start + 1) "?>"
+  else if start > 0 && starts_with_at text (start - 1) "<![CDATA[" then
+    find_substring_from text (start + 8) "]]>"
+  else
+    let rec loop index quote =
+      if index >= len then None
+      else
+        match quote with
+        | Some q -> loop (index + 1) (if text.[index] = q then None else quote)
+        | None -> (
+            match text.[index] with
+            | '"' | '\'' -> loop (index + 1) (Some text.[index])
+            | '<' -> None
+            | '>' -> Some index
+            | _ -> loop (index + 1) None)
+    in
+    loop start None
 
 let text_inline ~base text = inline (pos base (base + String.length text)) (Ast.Text text)
 
@@ -229,6 +248,34 @@ let valid_math_close text index =
   && (index = 0 || text.[index - 1] <> '$')
   && not (match text.[index - 1] with ' ' | '\t' | '\n' | '\r' -> true | _ -> false)
 
+let is_html_syntax_tag_name_char = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' -> true
+  | _ -> false
+
+let html_syntax_start text index close =
+  let len = String.length text in
+  if starts_with_at text index "<!--" then true
+  else if starts_with_at text index "<?" || starts_with_at text index "<!" then true
+  else
+    let start =
+      if index + 1 < len && text.[index + 1] = '/' then index + 2 else index + 1
+    in
+    if start >= close then false
+    else
+      match text.[start] with
+      | 'A' .. 'Z' | 'a' .. 'z' ->
+          let rec name_end i =
+            if i < close && is_html_syntax_tag_name_char text.[i] then name_end (i + 1)
+            else i
+          in
+          let stop = name_end (start + 1) in
+          if stop >= close then true
+          else (
+            match text.[stop] with
+            | ' ' | '\t' | '\n' | '\r' | '>' | '/' -> true
+            | _ -> false)
+      | _ -> false
+
 let syntax_skip text index =
   match text.[index] with
   | '`' -> (
@@ -263,6 +310,10 @@ let syntax_skip text index =
           match String.index_from_opt text (close + 2) ']' with
           | None -> index + 1
           | Some ref_close -> ref_close + 1)
+      | _ -> index + 1)
+  | '<' -> (
+      match find_html_close text (index + 1) with
+      | Some close when html_syntax_start text index close -> close + 1
       | _ -> index + 1)
   | _ -> index + 1
 

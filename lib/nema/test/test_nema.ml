@@ -1711,7 +1711,7 @@ let test_paragraph_stops_before_reference_definition () =
   | _ -> Alcotest.fail "expected reference definition outside paragraph"
 
 let test_html_block_termination () =
-  let document = parse_ok "<div>\nraw\n</div>\n# After\n<!-- note -->\nText\n" in
+  let document = parse_ok "<div>\nraw\n</div>\n\n# After\n<!-- note -->\nText\n" in
   match document.blocks with
   | [
    { Ast.value = Html_block "<div>\nraw\n</div>"; _ };
@@ -1721,6 +1721,27 @@ let test_html_block_termination () =
   ] ->
       ()
   | _ -> Alcotest.fail "expected HTML block termination"
+
+let test_html_block_commonmark_rules () =
+  (match (parse_ok "<div>\n\ncontent\n</div>\n").blocks with
+  | [
+   { Ast.value = Html_block "<div>"; _ };
+   { value = Paragraph [ { value = Text "content"; _ } ]; _ };
+   { value = Html_block "</div>"; _ };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected named HTML block to terminate at blank line");
+  (match (parse_ok "<script>\nvar s = \"</script>\";\n</script>\n").blocks with
+  | [ { Ast.value = Html_block "<script>\nvar s = \"</script>\";\n</script>"; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected script HTML block to close only at line start");
+  (match (parse_ok "<![CDATA[\na > b\n]]>\n").blocks with
+  | [ { Ast.value = Html_block "<![CDATA[\na > b\n]]>"; _ } ] -> ()
+  | _ -> Alcotest.fail "expected CDATA HTML block to close at ]]>");
+  match (parse_ok "<my-element>\ncontent\n</my-element>\n").blocks with
+  | [ { Ast.value = Html_block "<my-element>\ncontent\n</my-element>"; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "expected standalone custom tag line to start HTML block"
 
 let test_autolink_and_inline_html_at_line_start () =
   let document = parse_ok "<https://example.com>\n\n<span>inline</span>\n\n<divergent>\n" in
@@ -1736,11 +1757,11 @@ let test_autolink_and_inline_html_at_line_start () =
            { value = Html_inline "</span>"; _ };
          ];
      _;
-   };
-   { value = Paragraph [ { value = Html_inline "<divergent>"; _ } ]; _ };
-  ] ->
-      ()
-  | _ -> Alcotest.fail "expected line-start autolink and inline HTML paragraphs"
+	   };
+	   { value = Html_block "<divergent>"; _ };
+	  ] ->
+	      ()
+	  | _ -> Alcotest.fail "expected line-start autolink, inline HTML, and standalone HTML block"
 
 let test_inline_html_preserves_gt_in_quoted_attribute () =
   (* Inline HTML with '>' inside a quoted attribute must not be split at that
@@ -1757,8 +1778,57 @@ let test_inline_html_preserves_gt_in_quoted_attribute () =
           | Text t -> Printf.sprintf "Text(%S)" t
           | _ -> "other") |> String.concat ", "
       in
-      Alcotest.failf "parsed as %s" desc
-  | _ -> Alcotest.fail "unexpected reparsed shape"
+	      Alcotest.failf "parsed as %s" desc
+	  | _ -> Alcotest.fail "unexpected reparsed shape"
+
+let test_inline_html_special_delimiters () =
+  let document =
+    parse_ok "text <!-- a > b --> <?php if ($a > $b) ?> <![CDATA[ a > b ]]> more\n"
+  in
+  match document.blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           { value = Text "text "; _ };
+           { value = Html_inline "<!-- a > b -->"; _ };
+           { value = Text " "; _ };
+           { value = Html_inline "<?php if ($a > $b) ?>"; _ };
+           { value = Text " "; _ };
+           { value = Html_inline "<![CDATA[ a > b ]]>"; _ };
+           { value = Text " more"; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected inline HTML comments, PI, and CDATA to use full closers"
+
+let test_inline_html_is_opaque_for_emphasis () =
+  match (parse_ok "*a <span title=\"*\">b* c*\n").blocks with
+  | [
+   {
+     Ast.value =
+       Paragraph
+         [
+           {
+             value =
+               Emphasis
+                 [
+                   { value = Text "a "; _ };
+                   { value = Html_inline "<span title=\"*\">"; _ };
+                   { value = Text "b"; _ };
+                 ];
+             _;
+           };
+           { value = Text " c*"; _ };
+         ];
+     _;
+   };
+  ] ->
+      ()
+  | _ -> Alcotest.fail "expected delimiter scan to skip asterisk inside HTML attribute"
 
 let test_code_precedence_and_opaque_extensions () =
   let fence = String.make 3 (Char.chr 96) in
@@ -5063,11 +5133,15 @@ let test_emitter_html_inline_escapes_bracket () =
             position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
             block_id = None;
             value =
-              Paragraph
-                [
-                  {
-                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
-                    value = Ast.Html_inline "<span data-x=\"[attr]\">";
+	              Paragraph
+	                [
+	                  {
+	                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+	                    value = Ast.Text "x ";
+	                  };
+	                  {
+	                    position = Position.unsafe_make ~start_offset:0 ~end_offset:0;
+	                    value = Ast.Html_inline "<span data-x=\"[attr]\">";
                   };
                 ];
           };
@@ -5076,7 +5150,7 @@ let test_emitter_html_inline_escapes_bracket () =
   in
   let emitted = Emitter.emit document in
   match Parser.parse emitted with
-  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Html_inline "<span data-x=\"[attr]\">"; _ } ]; _ } ]; _ } ->
+	  | Ok { blocks = [ { Ast.value = Paragraph [ { value = Text "x "; _ }; { value = Html_inline "<span data-x=\"[attr]\">"; _ } ]; _ } ]; _ } ->
       ()
   | Ok { blocks = [ { Ast.value = Paragraph inlines; _ } ]; _ } ->
       Alcotest.failf "reparsed as %d inlines" (List.length inlines)
@@ -5476,10 +5550,16 @@ let () =
             test_paragraph_stops_before_reference_definition;
           Alcotest.test_case "html block termination" `Quick
             test_html_block_termination;
+          Alcotest.test_case "html block CommonMark rules" `Quick
+            test_html_block_commonmark_rules;
           Alcotest.test_case "autolink and inline HTML at line start" `Quick
             test_autolink_and_inline_html_at_line_start;
           Alcotest.test_case "inline HTML preserves gt in quoted attribute" `Quick
             test_inline_html_preserves_gt_in_quoted_attribute;
+          Alcotest.test_case "inline HTML special delimiters" `Quick
+            test_inline_html_special_delimiters;
+          Alcotest.test_case "inline HTML is opaque for emphasis" `Quick
+            test_inline_html_is_opaque_for_emphasis;
           Alcotest.test_case "code precedence and opaque extensions" `Quick
             test_code_precedence_and_opaque_extensions;
           Alcotest.test_case "inferred excalidraw code block roundtrip" `Quick

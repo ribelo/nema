@@ -198,26 +198,89 @@ let quoted_line line =
       }
   else None
 
+type html_block_end =
+  | Html_until of string
+  | Html_line_start_until of string
+  | Html_blank
+
+let html_tag_name text =
+  let text = String.trim text in
+  let len = String.length text in
+  if len < 3 || text.[0] <> '<' then None
+  else
+    let start = if text.[1] = '/' then 2 else 1 in
+    if start >= len then None
+    else
+      match text.[start] with
+      | 'A' .. 'Z' | 'a' .. 'z' ->
+          let rec name_end i =
+            if i < len then
+              match text.[i] with
+              | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' -> name_end (i + 1)
+              | _ -> i
+            else i
+          in
+          let stop = name_end (start + 1) in
+          if stop >= len then None
+          else (
+            match text.[stop] with
+            | ' ' | '\t' | '>' | '/' -> Some (String.sub text start (stop - start))
+            | _ -> None)
+      | _ -> None
+
+let html_standalone_tag_name text =
+  let text = String.trim text in
+  let len = String.length text in
+  let rec close index quote =
+    if index >= len then None
+    else
+      match quote with
+      | Some q -> close (index + 1) (if text.[index] = q then None else quote)
+      | None -> (
+          match text.[index] with
+          | '"' | '\'' -> close (index + 1) (Some text.[index])
+          | '>' -> Some index
+          | _ -> close (index + 1) None)
+  in
+  match html_tag_name text with
+  | None -> None
+  | Some tag -> (
+      match close 1 None with
+      | Some stop
+        when String.for_all
+               (function ' ' | '\t' -> true | _ -> false)
+               (String.sub text (stop + 1) (len - stop - 1)) ->
+          Some tag
+      | _ -> None)
+
+let html_named_block_tags =
+  [
+    "address"; "article"; "aside"; "base"; "basefont"; "blockquote"; "body";
+    "caption"; "center"; "col"; "colgroup"; "dd"; "details"; "dialog"; "dir";
+    "div"; "dl"; "dt"; "fieldset"; "figcaption"; "figure"; "footer"; "form";
+    "frame"; "frameset"; "h1"; "h2"; "h3"; "h4"; "h5"; "h6"; "head";
+    "header"; "hr"; "html"; "iframe"; "legend"; "li"; "link"; "main"; "menu";
+    "menuitem"; "nav"; "noframes"; "ol"; "optgroup"; "option"; "p"; "param";
+    "search"; "section"; "summary"; "table"; "tbody"; "td"; "tfoot"; "th";
+    "thead"; "title"; "tr"; "track"; "ul";
+  ]
+
 let html_block_closer opening =
   let opening = String.trim opening |> String.lowercase_ascii in
-  if String.starts_with ~prefix:"<!--" opening then Some "-->"
-  else if String.starts_with ~prefix:"<?" opening then Some "?>"
-  else if String.starts_with ~prefix:"<!" opening then Some ">"
+  if String.starts_with ~prefix:"<!--" opening then Some (Html_until "-->")
+  else if String.starts_with ~prefix:"<?" opening then Some (Html_until "?>")
+  else if String.starts_with ~prefix:"<![cdata[" opening then Some (Html_until "]]>")
+  else if String.starts_with ~prefix:"<!" opening then Some (Html_until ">")
   else
-    let paired =
-      [ "script"; "pre"; "style"; "div"; "table"; "section"; "article"; "nav" ]
-    in
-    paired
-    |> List.find_map (fun tag ->
-           let prefix = "<" ^ tag in
-           let prefix_len = String.length prefix in
-           if String.starts_with ~prefix opening
-              && (String.length opening = prefix_len
-                 || match opening.[prefix_len] with
-                    | ' ' | '\t' | '>' -> true
-                    | _ -> false)
-           then Some ("</" ^ tag ^ ">")
-           else None)
+    match html_tag_name opening with
+    | Some ("script" | "pre" | "style" as tag) ->
+        Some (Html_line_start_until ("</" ^ tag ^ ">"))
+    | Some tag when List.mem tag html_named_block_tags -> Some Html_blank
+    | Some _ -> (
+        match html_standalone_tag_name opening with
+        | Some _ -> Some Html_blank
+        | None -> None)
+    | None -> None
 
 let is_html_block_start text = html_block_closer text <> None
 
@@ -606,35 +669,39 @@ and parse_block_quote ~references acc line rest =
 
 and parse_html_block ~references acc line rest =
   let first_text = line_text_without_newline line.text in
-  let closer = html_block_closer first_text in
-  let rec collect_until_close lines = function
+  let rec collect_until_contains closer lines = function
     | [] -> (List.rev lines, [])
     | next :: tail ->
         let text = line_text_without_newline next.text |> String.lowercase_ascii in
         let lines = next :: lines in
-        if
-          match closer with
-          | None -> false
-          | Some closer -> String_util.contains_substring ~needle:closer text
-        then (List.rev lines, tail)
-        else collect_until_close lines tail
+        if String_util.contains_substring ~needle:closer text then (List.rev lines, tail)
+        else collect_until_contains closer lines tail
+  in
+  let rec collect_until_line_start closer lines = function
+    | [] -> (List.rev lines, [])
+    | next :: tail ->
+        let text = line_text_without_newline next.text |> String.trim |> String.lowercase_ascii in
+        let lines = next :: lines in
+        if String.starts_with ~prefix:closer text then (List.rev lines, tail)
+        else collect_until_line_start closer lines tail
   in
   let rec collect_until_blank lines = function
     | next :: tail when not (is_blank next) -> collect_until_blank (next :: lines) tail
     | rest -> (List.rev lines, rest)
   in
+  let contains closer text =
+    String_util.contains_substring ~needle:closer (String.lowercase_ascii text)
+  in
   let html_lines, rest =
-    if
-      match closer with
-      | Some closer ->
-          String_util.contains_substring ~needle:closer
-            (String.lowercase_ascii first_text)
-      | None -> false
-    then ([ line ], rest)
-    else
-      match closer with
-      | Some _ -> collect_until_close [ line ] rest
-      | None -> collect_until_blank [ line ] rest
+    match html_block_closer first_text with
+    | Some (Html_until closer) when contains closer first_text -> ([ line ], rest)
+    | Some (Html_until closer) -> collect_until_contains closer [ line ] rest
+    | Some (Html_line_start_until closer)
+      when String.starts_with ~prefix:closer
+             (String.trim first_text |> String.lowercase_ascii) ->
+        ([ line ], rest)
+    | Some (Html_line_start_until closer) -> collect_until_line_start closer [ line ] rest
+    | Some Html_blank | None -> collect_until_blank [ line ] rest
   in
   let contents =
     html_lines
