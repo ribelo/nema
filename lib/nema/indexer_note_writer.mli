@@ -5,8 +5,8 @@ type error =
     }
   | Duplicate_note_id of {
       id : string;
-      existing_relative : string;
-      new_relative : string;
+      existing_path : string;
+      new_path : string;
     }
   | Duplicate_block_id of {
       note_id : string;
@@ -17,7 +17,7 @@ type note = {
   id : string;
   kind : string;
   title : string;
-  relative_path : string;
+  path : string;
   filename : string;
   content_hash : string;
   mtime_ms : int64;
@@ -69,4 +69,4 @@ val persist : Db.Connection.t -> t -> (unit, error) result
 val cleanup_deleted_files : Db.Connection.t -> string list -> (bool, error) result
 
 val dependent_source_paths :
-  Db.Connection.t -> target_relative_paths:string list -> (string list, error) result
+  Db.Connection.t -> target_paths:string list -> (string list, error) result

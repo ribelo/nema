@@ -5,8 +5,8 @@ type error =
     }
   | Duplicate_note_id of {
       id : string;
-      existing_relative : string;
-      new_relative : string;
+      existing_path : string;
+      new_path : string;
     }
   | Duplicate_block_id of {
       note_id : string;
@@ -17,7 +17,7 @@ type note = {
   id : string;
   kind : string;
   title : string;
-  relative_path : string;
+  path : string;
   filename : string;
   content_hash : string;
   mtime_ms : int64;
@@ -88,34 +88,34 @@ let to_ladybug_error = function
   | Db_error { operation; cause } ->
       Eta_ladybug.Invalid_value
         (Format.asprintf "%s: %a" operation Eta_ladybug.pp_error cause)
-  | Duplicate_note_id { id; existing_relative; new_relative } ->
+  | Duplicate_note_id { id; existing_path; new_path } ->
       Eta_ladybug.Invalid_value
         (Printf.sprintf
-           "duplicate note id %S: already used by %S, cannot index %S; fix frontmatter id or delete/recreate the vault"
-           id existing_relative new_relative)
+           "duplicate note id %S: already used by %S, cannot index %S; fix frontmatter id or delete/recreate the workspace"
+           id existing_path new_path)
   | Duplicate_block_id { note_id; block_id } ->
       Eta_ladybug.Invalid_value
         (Printf.sprintf
            "duplicate block id %S in note %S; make block ids unique before indexing"
            block_id note_id)
 
-let existing_note_relative conn id =
+let existing_note_path conn id =
   let query =
     Db.Query.raw
       ~params:[ Db.Param.string "id" id ]
-      ~cypher:"MATCH (n:Note {id: $id}) RETURN n.relative_path"
-      ~decode:Db.Decode.(string "n.relative_path")
+      ~cypher:"MATCH (n:Note {id: $id}) RETURN n.path"
+      ~decode:Db.Decode.(string "n.path")
       ()
   in
   Db.Connection.query conn query |> db "check duplicate Note id"
 
 let create_note conn (note : note) ~state =
-  match existing_note_relative conn note.id with
+  match existing_note_path conn note.id with
   | Error _ as error -> error
-  | Ok (existing :: _) when existing <> "" && not (String.equal existing note.relative_path) ->
+  | Ok (existing :: _) when existing <> "" && not (String.equal existing note.path) ->
       Error
         (Duplicate_note_id
-           { id = note.id; existing_relative = existing; new_relative = note.relative_path })
+           { id = note.id; existing_path = existing; new_path = note.path })
   | Ok _ ->
       let alias_params, alias_set =
         match note.aliases with
@@ -130,7 +130,7 @@ let create_note conn (note : note) ~state =
             Db.Param.string "id" note.id;
             Db.Param.string "kind" note.kind;
             Db.Param.string "title" note.title;
-            Db.Param.string "relative_path" note.relative_path;
+            Db.Param.string "path" note.path;
             Db.Param.string "filename" note.filename;
             Db.Param.string "zk_id" note.id;
             Db.Param.string "content_hash" note.content_hash;
@@ -140,7 +140,7 @@ let create_note conn (note : note) ~state =
           ]
           @ alias_params)
         conn
-        ("MERGE (n:Note {id: $id}) SET n.kind = $kind, n.title = $title, n.relative_path = $relative_path, n.filename = $filename, n.zk_id = $zk_id, n.content_hash = $content_hash, n.mtime_ms = $mtime_ms, n.modified = CAST($modified, \"TIMESTAMP\"), "
+        ("MERGE (n:Note {id: $id}) SET n.kind = $kind, n.title = $title, n.path = $path, n.filename = $filename, n.zk_id = $zk_id, n.content_hash = $content_hash, n.mtime_ms = $mtime_ms, n.modified = CAST($modified, \"TIMESTAMP\"), "
         ^ alias_set ^ ", n.state = $state")
 
 let update_note_created conn (note : note) =
@@ -452,39 +452,39 @@ let incoming_block_links conn ~target_note =
   Db.Connection.query conn query |> db "read incoming Block fragment links"
 
 (* Capture note-level incoming links/embeds targeting whatever note currently
-   occupies [relative]. Keyed on relative_path (not note id) so that when a
-   file's canonical id changes, the edges pointing at the old id are recovered
+   occupies [path]. Keyed on the absolute source path (not note id) so that when
+   a file's canonical id changes, the edges pointing at the old id are recovered
    and can be redirected to the new id after it is recreated. Sources at the
-   same relative_path are excluded: a file's own self-links belong to the
-   outgoing path, not this incoming redirect. *)
-let old_note_id conn ~relative ~note_id =
+   same path are excluded: a file's own self-links belong to the outgoing path,
+   not this incoming redirect. *)
+let old_note_id conn ~path ~note_id =
   let query =
     Db.Query.raw
       ~params:
-        [ Db.Param.string "relative" relative; Db.Param.string "note_id" note_id ]
+        [ Db.Param.string "path" path; Db.Param.string "note_id" note_id ]
       ~cypher:
-        "MATCH (n:Note {relative_path: $relative, state: 'indexed'}) WHERE n.id <> $note_id RETURN n.id LIMIT 1"
+        "MATCH (n:Note {path: $path, state: 'indexed'}) WHERE n.id <> $note_id RETURN n.id LIMIT 1"
       ~decode:Db.Decode.(string "n.id")
       ()
   in
   Db.Connection.query conn query
-  |> db "read old Note id for relative path"
+  |> db "read old Note id for source path"
   |> Result.map (function [ id ] -> Some id | _ -> None)
 
-let incoming_note_links conn ~relative ~label =
+let incoming_note_links conn ~path ~label =
   let query =
     Db.Query.raw
-      ~params:[ Db.Param.string "relative" relative ]
+      ~params:[ Db.Param.string "path" path ]
       ~cypher:
         (Printf.sprintf
            "MATCH (source:Note {state: 'indexed'})-[:%s]->(t:Note \
-            {relative_path: $relative, state: 'indexed'}) WHERE \
-            source.relative_path <> $relative RETURN source.id"
+            {path: $path, state: 'indexed'}) WHERE source.path <> $path \
+            RETURN source.id"
            label)
       ~decode:Db.Decode.(string "source.id")
       ()
   in
-  Db.Connection.query conn query |> db "read incoming Note links for relative path"
+  Db.Connection.query conn query |> db "read incoming Note links for source path"
 
 let recreate_incoming_section_links conn ~target_note links =
   List.fold_left
@@ -665,7 +665,7 @@ let create_ghost_notes conn targets =
     exec "bulk create ghost Notes"
       ~params:[ Db.Param.rows "rows" rows ]
       conn
-      "UNWIND $rows AS r MERGE (n:Note {id: r.id}) SET n.kind = '', n.title = r.id, n.relative_path = '', n.filename = '', n.content_hash = '', n.state = 'unresolved'"
+      "UNWIND $rows AS r MERGE (n:Note {id: r.id}) SET n.kind = '', n.title = r.id, n.path = '', n.filename = '', n.content_hash = '', n.state = 'unresolved'"
 
 (* Multiple fragment links to the same target (e.g. [[t#A]] [[t#B]]) must not
    overwrite each other. We encode the collected heading and block_id values
@@ -787,16 +787,16 @@ let cleanup_note conn ~note_id =
             conn statement)
     (Ok ()) statements
 
-let delete_indexed_notes_for_relative_except conn ~relative ~note_id =
+let delete_indexed_notes_for_path_except conn ~path ~note_id =
   let query =
     Db.Query.raw
-      ~params:[ Db.Param.string "relative" relative; Db.Param.string "note_id" note_id ]
+      ~params:[ Db.Param.string "path" path; Db.Param.string "note_id" note_id ]
       ~cypher:
-        "MATCH (n:Note {relative_path: $relative, state: 'indexed'}) WHERE n.id <> $note_id RETURN n.id"
+        "MATCH (n:Note {path: $path, state: 'indexed'}) WHERE n.id <> $note_id RETURN n.id"
       ~decode:Db.Decode.(string "n.id")
       ()
   in
-  match Db.Connection.query conn query |> db "read stale Note ids for relative path" with
+  match Db.Connection.query conn query |> db "read stale Note ids for source path" with
   | Error _ as error -> error
   | Ok ids ->
       List.fold_left
@@ -804,7 +804,7 @@ let delete_indexed_notes_for_relative_except conn ~relative ~note_id =
           Result.bind result (fun () ->
               let ( let* ) = Result.bind in
               let* () = cleanup_note conn ~note_id:id in
-              exec "delete stale Note for relative path"
+              exec "delete stale Note for source path"
                 ~params:[ Db.Param.string "note_id" id ]
                 conn "MATCH (n:Note {id: $note_id}) DETACH DELETE n"))
         (Ok ()) ids
@@ -820,33 +820,33 @@ let indexed_note_paths conn =
   let query =
     Db.Query.raw
       ~cypher:
-        "MATCH (n:Note {state: 'indexed'}) RETURN n.id, n.relative_path"
-      ~decode:Db.Decode.(tuple2 (string "n.id") (string "n.relative_path"))
+        "MATCH (n:Note {state: 'indexed'}) RETURN n.id, n.path"
+      ~decode:Db.Decode.(tuple2 (string "n.id") (string "n.path"))
       ()
   in
   Db.Connection.query conn query |> db "read indexed Note paths"
 
-let cleanup_deleted_files conn current_relatives =
-  let current = Hashtbl.create (List.length current_relatives) in
-  List.iter (fun relative -> Hashtbl.replace current relative ()) current_relatives;
+let cleanup_deleted_files conn current_paths =
+  let current = Hashtbl.create (List.length current_paths) in
+  List.iter (fun path -> Hashtbl.replace current path ()) current_paths;
   match indexed_note_paths conn with
   | Error _ as error -> error
   | Ok rows ->
       List.fold_left
-        (fun result (id, relative) ->
+        (fun result (id, path) ->
           Result.bind result (fun deleted ->
-              if relative <> "" && not (Hashtbl.mem current relative) then
+              if path <> "" && not (Hashtbl.mem current path) then
                 delete_indexed_note conn ~note_id:id |> Result.map (fun () -> true)
               else Ok deleted))
         (Ok false) rows
 
-let dependent_source_paths conn ~target_relative_paths =
-  if target_relative_paths = [] then Ok []
+let dependent_source_paths conn ~target_paths =
+  if target_paths = [] then Ok []
   else
     let params =
       [
-        Db.Param.list "target_relatives"
-          (List.map (fun p -> Db.Value.String p) target_relative_paths);
+        Db.Param.list "target_paths"
+          (List.map (fun p -> Db.Value.String p) target_paths);
       ]
     in
     let note_rel_query label =
@@ -854,9 +854,9 @@ let dependent_source_paths conn ~target_relative_paths =
         ~params
         ~cypher:
           (Printf.sprintf
-             "MATCH (source:Note {state: 'indexed'})-[:%s]->(target:Note {state: 'indexed'}) WHERE target.relative_path IN $target_relatives RETURN source.relative_path"
+             "MATCH (source:Note {state: 'indexed'})-[:%s]->(target:Note {state: 'indexed'}) WHERE target.path IN $target_paths RETURN source.path"
              label)
-        ~decode:Db.Decode.(string "source.relative_path")
+        ~decode:Db.Decode.(string "source.path")
         ()
     in
     let section_query rel_kind =
@@ -864,9 +864,9 @@ let dependent_source_paths conn ~target_relative_paths =
         ~params
         ~cypher:
           (Printf.sprintf
-             "MATCH (source:Note {state: 'indexed'})-[:%s]->(s:Section)<-[:HasSection]-(target:Note {state: 'indexed'}) WHERE target.relative_path IN $target_relatives RETURN source.relative_path"
+             "MATCH (source:Note {state: 'indexed'})-[:%s]->(s:Section)<-[:HasSection]-(target:Note {state: 'indexed'}) WHERE target.path IN $target_paths RETURN source.path"
              rel_kind)
-        ~decode:Db.Decode.(string "source.relative_path")
+        ~decode:Db.Decode.(string "source.path")
         ()
     in
     let block_query rel_kind =
@@ -874,9 +874,9 @@ let dependent_source_paths conn ~target_relative_paths =
         ~params
         ~cypher:
           (Printf.sprintf
-             "MATCH (source:Note {state: 'indexed'})-[:%s]->(b:Block)<-[:HasBlock]-(target:Note {state: 'indexed'}) WHERE target.relative_path IN $target_relatives RETURN source.relative_path"
+             "MATCH (source:Note {state: 'indexed'})-[:%s]->(b:Block)<-[:HasBlock]-(target:Note {state: 'indexed'}) WHERE target.path IN $target_paths RETURN source.path"
              rel_kind)
-        ~decode:Db.Decode.(string "source.relative_path")
+        ~decode:Db.Decode.(string "source.path")
         ()
     in
     let ( let* ) = Result.bind in
@@ -910,7 +910,7 @@ let persist conn input =
         let* incoming_sections = incoming_section_links conn ~target_note:note.id in
         let* incoming_blocks = incoming_block_links conn ~target_note:note.id in
         let* incoming_old_id =
-          old_note_id conn ~relative:note.relative_path ~note_id:note.id
+          old_note_id conn ~path:note.path ~note_id:note.id
         in
         let* incoming_sections =
           match incoming_old_id with
@@ -929,14 +929,13 @@ let persist conn input =
                 (incoming_block_links conn ~target_note:old_id)
         in
         let* incoming_links =
-          incoming_note_links conn ~relative:note.relative_path ~label:"LinksTo"
+          incoming_note_links conn ~path:note.path ~label:"LinksTo"
         in
         let* incoming_embeds =
-          incoming_note_links conn ~relative:note.relative_path ~label:"Embeds"
+          incoming_note_links conn ~path:note.path ~label:"Embeds"
         in
         let* () =
-          delete_indexed_notes_for_relative_except conn
-            ~relative:note.relative_path ~note_id:note.id
+          delete_indexed_notes_for_path_except conn ~path:note.path ~note_id:note.id
         in
         let* () = cleanup_note conn ~note_id:note.id in
         let* () = create_note conn note ~state:"indexed" in

@@ -152,13 +152,12 @@ inv-g0ab — Required LadybugDB extensions are loaded on every connection open:
 fallback.
 
 inv-g0ac — The `Note` table has columns: `id STRING PRIMARY KEY`,
-`kind STRING`, `title STRING`, `relative_path STRING`, `filename STRING`,
+`kind STRING`, `title STRING`, `path STRING`, `filename STRING`,
 `zk_id STRING`, `created TIMESTAMP`, `modified TIMESTAMP`,
 `mtime_ms INT64`, `content_hash STRING`, `state STRING`,
 `aliases STRING[]`, `frontmatter JSON`, `inline_fields JSON`.
-`Note.relative_path` uses forward slashes and is taken from the workspace
-root without a leading separator. Absolute paths are computed at runtime as
-`workspace_root / relative_path`.
+`Note.path` is the canonical absolute filesystem path of the indexed
+markdown file. Ghost notes use `path = ""` because no source file exists yet.
 
 inv-g0ad — `Note.id` is the value of `frontmatter.id` if present, else the
 workspace-relative path without the `.md` extension. Re-keying a note's
@@ -237,9 +236,9 @@ inv-g8ow — `LinksTo`, `Embeds`, and `NoteRelation` always have a defined
 target node, including ghost `Note` nodes for unresolved targets.
 inv-g9px — A ghost `Note` carries `state = unresolved`; on file appearance the
 same row is promoted in place to `state = indexed` and gains content fields.
-inv-g9rz — Reindexing a file is identified by its `relative_path`, not its
-canonical `Note.id`. When a file's frontmatter `id` changes, the old `Note`
-row is replaced and incoming note-level `LinksTo`/`Embeds` edges are
+inv-g9rz — Reindexing a file is identified by its absolute `Note.path`, not
+its canonical `Note.id`. When a file's frontmatter `id` changes, the old
+`Note` row is replaced and incoming note-level `LinksTo`/`Embeds` edges are
 redirected to the new id, so links that resolved to the file by name are not
 lost without reindexing the linking files.
 

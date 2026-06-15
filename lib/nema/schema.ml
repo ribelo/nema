@@ -16,7 +16,7 @@ type index_def = {
   create_call : string;
 }
 
-let schema_version = 6
+let schema_version = 7
 
 let node_tables ~embedding_dimensions =
   [
@@ -28,7 +28,7 @@ let node_tables ~embedding_dimensions =
           ("id", "STRING");
           ("kind", "STRING");
           ("title", "STRING");
-          ("relative_path", "STRING");
+          ("path", "STRING");
           ("filename", "STRING");
           ("zk_id", "STRING");
           ("created", "TIMESTAMP");

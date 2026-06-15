@@ -8,8 +8,8 @@ type error =
   | Embedding_error of string
   | Duplicate_note_id of {
       id : string;
-      existing_relative : string;
-      new_relative : string;
+      existing_path : string;
+      new_path : string;
     }
   | Duplicate_block_id of {
       note_id : string;

@@ -975,7 +975,7 @@ let test_index_file_rejects_invalid_universal_keys () =
          "created must be a valid ISO 8601 date or datetime" error);
     close_conn conn
 
-let test_index_file_symlink_root_preserves_relative_path () =
+let test_index_file_symlink_root_stores_canonical_path () =
   if require_ladybug_available () then
     let real_root =
       Filename.concat (Filename.get_temp_dir_name ())
@@ -999,13 +999,19 @@ let test_index_file_symlink_root_preserves_relative_path () =
     in
     run_index_effect
       (Indexer.index_file conn ~vault:(vault_record link_root) ~path:note_path);
-    Alcotest.(check string) "relative path through symlink" "dir/note.md"
+    Alcotest.(check string) "canonical source path"
+      (Filename.concat real_root "dir/note.md")
       (string_query conn
-         "MATCH (n:Note {id: 'note'}) RETURN n.relative_path AS value");
+         "MATCH (n:Note {id: 'dir/note'}) RETURN n.path AS value");
     close_conn conn;
     Sys.remove note_path;
     Unix.rmdir note_dir;
-    Sys.remove db_path;
+    Sys.readdir real_root
+    |> Array.iter (fun name ->
+           let path = Filename.concat real_root name in
+           if not (Sys.is_directory path) then Sys.remove path);
+    Sys.remove (Filename.concat (Filename.concat real_root ".nema") "lock");
+    Unix.rmdir (Filename.concat real_root ".nema");
     Sys.remove link_root;
     Unix.rmdir real_root
 
@@ -1551,6 +1557,66 @@ let test_search_backlinks_include_note_relation () =
               hit.backlinks));
     close_conn conn
 
+let test_search_hits_use_absolute_note_paths () =
+  if require_ladybug_available () then
+    let workspace =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-search-paths-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    let docs = Filename.concat workspace "docs" in
+    mkdir_p docs;
+    let db_path = Filename.concat workspace "db" in
+    let readme_path = Filename.concat workspace "README.md" in
+    let guide_path = Filename.concat docs "guide.md" in
+    write_file readme_path "---\nkind: doc\n---\n# Readme\n";
+    write_file guide_path "---\nkind: doc\n---\n# Guide\n";
+    let doc_kind =
+      {
+        Config.name = "doc";
+        folder = ".";
+        template = None;
+        required = [];
+        extra_fields = true;
+        fields = [];
+      }
+    in
+    let config =
+      {
+        Config.default with
+        default_vault = "docs";
+        vaults = [ { Config.name = "docs"; path = "docs" } ];
+        index_files =
+          [ { Config.name = "readme"; path = "README.md"; kind = Some "doc" } ];
+        note_kinds = [ doc_kind ];
+        kindless_kind = Some "doc";
+      }
+    in
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    let workspace_record = ({ Vault.root = workspace; config } : Vault.t) in
+    let summary =
+      run_index_effect (Indexer.index_vault conn ~vault:workspace_record ~force:true)
+    in
+    Alcotest.(check int) "configured files indexed" 2 summary.files_indexed;
+    Alcotest.(check string) "README DB path" readme_path
+      (string_query conn
+         "MATCH (n:Note {id: 'README'}) RETURN n.path AS value");
+    Alcotest.(check string) "guide DB path" guide_path
+      (string_query conn
+         "MATCH (n:Note {id: 'docs/guide'}) RETURN n.path AS value");
+    let check_path section_id expected =
+      match Search.hydrate_hit conn ~backlinks_cap:0 ~section_id with
+      | Error error -> Alcotest.failf "hydrate_hit failed: %a" Search.pp_error error
+      | Ok None -> Alcotest.failf "missing section %s" section_id
+      | Ok (Some hit) -> Alcotest.(check string) section_id expected hit.note_path
+    in
+    check_path "README#1" readme_path;
+    check_path "docs/guide#1" guide_path;
+    close_conn conn
+
 let test_graph_query_helpers () =
   if require_ladybug_available () then
     let vault =
@@ -1889,8 +1955,8 @@ let () =
             test_index_file_rejects_parent_escape;
           Alcotest.test_case "index file rejects invalid universal keys" `Slow
             test_index_file_rejects_invalid_universal_keys;
-          Alcotest.test_case "index file symlink root preserves relative path" `Slow
-            test_index_file_symlink_root_preserves_relative_path;
+          Alcotest.test_case "index file symlink root stores canonical path" `Slow
+            test_index_file_symlink_root_stores_canonical_path;
 	          Alcotest.test_case "index vault freshness and parse error" `Slow
 	            test_index_vault_freshness_and_parse_error;
 	          Alcotest.test_case
@@ -1907,6 +1973,8 @@ let () =
             test_graph_query_helpers;
           Alcotest.test_case "search backlinks include note relation" `Slow
             test_search_backlinks_include_note_relation;
+          Alcotest.test_case "search hits use absolute note paths" `Slow
+            test_search_hits_use_absolute_note_paths;
           Alcotest.test_case "fragment edges created when target appears later"
             `Slow test_fragment_edges_created_when_target_appears_later;
           Alcotest.test_case "multiple late fragment links same target survive" `Slow

@@ -295,7 +295,7 @@ let section_ancestor_headings conn ~section_id =
 
 let hydrate_hit conn ~backlinks_cap ~section_id =
   let cypher =
-    "MATCH (s:Section {id: $section_id})<-[:HasSection]-(n:Note) RETURN s.id, n.id, n.title, n.relative_path, s.heading, s.byte_start + 0 AS byte_start, s.byte_end + 0 AS byte_end, s.text"
+    "MATCH (s:Section {id: $section_id})<-[:HasSection]-(n:Note) RETURN s.id, n.id, n.title, n.path, s.heading, s.byte_start + 0 AS byte_start, s.byte_end + 0 AS byte_end, s.text"
   in
   Db.Connection.query conn
     (Db.Query.raw ~cypher
@@ -304,7 +304,7 @@ let hydrate_hit conn ~backlinks_cap ~section_id =
          Db.Decode.(
            tuple3
              (tuple3 (string "s.id") (string "n.id") (string "n.title"))
-             (tuple3 (string "n.relative_path") (string "s.heading") (int "byte_start"))
+             (tuple3 (string "n.path") (string "s.heading") (int "byte_start"))
              (tuple2 (int "byte_end") (string "s.text")))
        ())
   |> db "hydrate search hit"

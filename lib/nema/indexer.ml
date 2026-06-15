@@ -8,8 +8,8 @@ type error =
   | Embedding_error of string
   | Duplicate_note_id of {
       id : string;
-      existing_relative : string;
-      new_relative : string;
+      existing_path : string;
+      new_path : string;
     }
   | Duplicate_block_id of {
       note_id : string;
@@ -22,10 +22,10 @@ let pp_error ppf = function
   | Db_error { operation; cause } ->
       Format.fprintf ppf "%s: %a" operation Eta_ladybug.pp_error cause
   | Embedding_error message -> Format.pp_print_string ppf message
-  | Duplicate_note_id { id; existing_relative; new_relative } ->
+  | Duplicate_note_id { id; existing_path; new_path } ->
       Format.fprintf ppf
-        "duplicate note id %S: already used by %S, cannot index %S; fix frontmatter id or delete/recreate the vault"
-        id existing_relative new_relative
+        "duplicate note id %S: already used by %S, cannot index %S; fix frontmatter id or delete/recreate the workspace"
+        id existing_path new_path
   | Duplicate_block_id { note_id; block_id } ->
       Format.fprintf ppf
         "duplicate block id %S in note %S; make block ids unique before indexing"
@@ -676,14 +676,14 @@ let h1_titles conn =
            rows;
          table)
 
-let query_note_candidates conn =
+let query_note_candidates conn ~workspace_root =
   let query =
     Db.Query.raw
-      ~cypher:"MATCH (n:Note) RETURN n.id, n.relative_path, n.filename, n.title, n.aliases"
+      ~cypher:"MATCH (n:Note) RETURN n.id, n.path, n.filename, n.title, n.aliases"
       ~decode:
         Db.Decode.(
           tuple3
-            (tuple3 (string "n.id") (string "n.relative_path") (string "n.filename"))
+            (tuple3 (string "n.id") (string "n.path") (string "n.filename"))
             (string "n.title") (value "n.aliases"))
       ()
   in
@@ -696,7 +696,10 @@ let query_note_candidates conn =
   | Ok rows, Ok h1_titles ->
       Ok
         (List.map
-           (fun (((id, relative_path, filename), _display_title, aliases)) ->
+           (fun (((id, path, filename), _display_title, aliases)) ->
+             let relative_path =
+               if path = "" then "" else relative_path ~root:workspace_root path
+             in
              {
                Indexer_link_resolver.id;
                relative_path;
@@ -784,8 +787,8 @@ let build_note_relations ~note_id ~kind_config ~candidates fields =
 let writer_error = function
   | Indexer_note_writer.Db_error { operation; cause } ->
       Db_error { operation; cause }
-  | Indexer_note_writer.Duplicate_note_id { id; existing_relative; new_relative } ->
-      Duplicate_note_id { id; existing_relative; new_relative }
+  | Indexer_note_writer.Duplicate_note_id { id; existing_path; new_path } ->
+      Duplicate_note_id { id; existing_path; new_path }
   | Indexer_note_writer.Duplicate_block_id { note_id; block_id } ->
       Duplicate_block_id { note_id; block_id }
 
@@ -925,7 +928,7 @@ let index_file_sync conn ~candidates ~(vault : Vault.t) ?(workspace_root = vault
                   id = note_id;
                   kind;
                   title;
-                  relative_path = relative;
+                  path;
                   filename = Filename.basename path;
                   content_hash = Digest.string source |> Digest.to_hex;
                   mtime_ms;
@@ -969,26 +972,25 @@ let index_file conn ~(vault : Vault.t) ~path =
             | resolved -> resolved
             | exception Unix.Unix_error _ -> vault.root
           in
-          match query_note_candidates conn with
+          match query_note_candidates conn ~workspace_root with
           | Error _ as error -> error
           | Ok candidates -> index_file_sync conn ~candidates ~vault ~workspace_root path)))
   |> Eta.Effect.bind Eta.Effect.from_result
 
-let existing_file_state conn relative =
+let existing_file_state conn path =
   let query =
     Db.Query.raw
-      ~params:[ Db.Param.string "relative_path" relative ]
-      ~cypher:"MATCH (n:Note {relative_path: $relative_path}) RETURN n.content_hash, n.mtime_ms"
+      ~params:[ Db.Param.string "path" path ]
+      ~cypher:"MATCH (n:Note {path: $path}) RETURN n.content_hash, n.mtime_ms"
       ~decode:Db.Decode.(tuple2 (string "n.content_hash") (int "n.mtime_ms"))
       ()
   in
   Db.Connection.query conn query |> db "read Note freshness state"
 
-let fresh conn ~workspace_root path =
-  let relative = relative_path ~root:workspace_root path in
+let fresh conn path =
   match
     ( Indexer_freshness.read_snapshot path |> Result.map_error freshness_error,
-      existing_file_state conn relative )
+      existing_file_state conn path )
   with
   | Ok { source; mtime_ms }, Ok [ (stored_hash, stored_mtime_ms) ] ->
       let hash = Digest.string source |> Digest.to_hex in
@@ -1002,13 +1004,15 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
   match Vault.walk_files vault with
   | Error err -> Error (File_error (Vault.show_error err))
   | Ok files ->
-  let parse_cache = Hashtbl.create (List.length files) in
-  let current_relatives =
-    List.map (fun path -> relative_path ~root:vault.root path) files
+  let workspace_root =
+    match Unix.realpath vault.root with
+    | resolved -> resolved
+    | exception Unix.Unix_error _ -> vault.root
   in
+  let parse_cache = Hashtbl.create (List.length files) in
   let summary =
     match
-      Indexer_note_writer.cleanup_deleted_files conn current_relatives
+      Indexer_note_writer.cleanup_deleted_files conn files
       |> Result.map_error writer_error
     with
     | Error error -> Error error
@@ -1016,10 +1020,10 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
         let planned_candidates =
           List.filter_map
             (note_candidate_of_file ~cache:parse_cache ~config:vault.config
-               ~workspace_root:vault.root)
+               ~workspace_root)
             files
         in
-        let existing_result = query_note_candidates conn in
+        let existing_result = query_note_candidates conn ~workspace_root in
         let candidates_result =
           existing_result
           |> Result.map (fun existing -> merge_note_candidates existing planned_candidates)
@@ -1037,7 +1041,7 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
             let summary = { summary with files_scanned = summary.files_scanned + 1 } in
             let should_index =
               if force then Ok true
-              else fresh conn ~workspace_root:vault.root path |> Result.map not
+              else fresh conn path |> Result.map not
             in
             match should_index with
             | Error error ->
@@ -1054,6 +1058,7 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                 | Ok candidates -> (
                     match
                       index_file_sync conn ~candidates ~vault
+                        ~workspace_root
                         ?parsed:(Result.to_option (read_parse_cached parse_cache path))
                         path
                     with
@@ -1067,29 +1072,22 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
           (Ok { files_scanned = 0; files_indexed = 0; files_skipped = 0; files_failed = 0 })
           files
         in
-        let reindexed_relatives =
-          List.map (relative_path ~root:vault.root) !indexed_files
-        in
         let dependent_result =
           Indexer_note_writer.dependent_source_paths conn
-            ~target_relative_paths:reindexed_relatives
+            ~target_paths:!indexed_files
           |> Result.map_error writer_error
         in
-        let relative_to_path = Hashtbl.create (List.length files) in
-        List.iter
-          (fun path ->
-            let relative = relative_path ~root:vault.root path in
-            Hashtbl.replace relative_to_path relative path)
-          files;
-        Result.bind dependent_result (fun dependent_relatives ->
+        let current_paths = Hashtbl.create (List.length files) in
+        List.iter (fun path -> Hashtbl.replace current_paths path path) files;
+        Result.bind dependent_result (fun dependent_source_paths ->
             let dependent_paths =
               List.filter_map
-                (fun relative -> Hashtbl.find_opt relative_to_path relative)
-                dependent_relatives
+                (fun path -> Hashtbl.find_opt current_paths path)
+                dependent_source_paths
             in
             let reconcile_paths = uniq (!indexed_files @ dependent_paths) in
             Result.bind index_result (fun summary ->
-                match query_note_candidates conn with
+                match query_note_candidates conn ~workspace_root with
                 | Error _ as error -> error
                 | Ok final_candidates ->
                     List.fold_left
@@ -1097,6 +1095,7 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                         Result.bind result (fun () ->
                             index_file_sync conn ~candidates:final_candidates
                               ~vault
+                              ~workspace_root
                               ?parsed:(Result.to_option (read_parse_cached parse_cache path))
                               path))
                       (Ok ()) reconcile_paths
