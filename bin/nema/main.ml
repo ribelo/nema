@@ -6,6 +6,8 @@ let exit_infos =
   [
     info (Output.Exit.code Ok) ~doc:"Command completed successfully.";
     info (Output.Exit.code Usage_error) ~doc:"Input file or markdown parse error.";
+    info (Output.Exit.code Needs_sync)
+      ~doc:"Check mode found stale derived state that needs sync.";
     info (Output.Exit.code Internal_error) ~doc:"Unexpected internal error or file I/O error.";
   ]
 
@@ -135,6 +137,26 @@ let json_input =
   let doc = "Read command input from JSON. Use '-' to read stdin." in
   Arg.(value & opt (some string) None & info [ "json" ] ~docv:"JSON" ~doc)
 
+let sync_after_note_write conn vault ~action ~path =
+  match
+    Scaffold.run_effect Indexer.pp_error
+      (Indexer.index_vault conn ~vault ~force:false)
+  with
+  | Error error ->
+      Error
+        (`Error
+          (Printf.sprintf "%s note but failed to sync index: path=%s error=%s"
+             action path error))
+  | Ok summary when summary.files_failed > 0 ->
+      Error
+        (`Error
+          (Printf.sprintf
+             "%s note but index sync failed for %d file(s): path=%s"
+             action summary.files_failed path))
+  | Ok _ ->
+      print_endline path;
+      Ok (Output.Exit.code Ok)
+
 let note_new vault_path global_vault kind edit frontmatter_flags json_input title =
   let input =
     match json_input with
@@ -164,20 +186,7 @@ let note_new vault_path global_vault kind edit frontmatter_flags json_input titl
               (Note.create ~vault ~kind ~title ~frontmatter ?body ~edit ())
           with
           | Error error -> Error (`Error error)
-          | Ok path ->
-              (match
-                 Scaffold.run_effect Indexer.pp_error
-                   (Indexer.index_file conn ~vault ~path)
-               with
-              | Error error ->
-                  Error
-                    (`Error
-                      (Printf.sprintf
-                         "created note but failed to index it: path=%s error=%s"
-                         path error))
-              | Ok () ->
-                  print_endline path;
-                  Ok (Output.Exit.code Ok)))
+          | Ok path -> sync_after_note_write conn vault ~action:"created" ~path)
 
 let note_show vault_path global_vault json pretty ref =
   Scaffold.with_vault vault_path global_vault (fun vault ->
@@ -213,20 +222,7 @@ let note_update vault_path global_vault frontmatter_flags json_input ref =
       Scaffold.with_vault_conn vault_path global_vault (fun vault conn ->
           match Note.update ~vault ~ref ~frontmatter ~body with
           | Error error -> Error (`Error (Note.show_error error))
-          | Ok path ->
-              (match
-                 Scaffold.run_effect Indexer.pp_error
-                   (Indexer.index_file conn ~vault ~path)
-               with
-              | Error error ->
-                  Error
-                    (`Error
-                      (Printf.sprintf
-                         "updated note but failed to index it: path=%s error=%s"
-                         path error))
-              | Ok () ->
-                  print_endline path;
-                  Ok (Output.Exit.code Ok)))
+          | Ok path -> sync_after_note_write conn vault ~action:"updated" ~path)
 
 let note_new_cmd =
   let doc = "Create a new note." in
@@ -263,6 +259,14 @@ let force =
   let doc = "Ignore freshness and reindex every markdown file." in
   Arg.(value & flag & info [ "force" ] ~doc)
 
+let check =
+  let doc = "Report whether configured sources are out of sync without mutating the database." in
+  Arg.(value & flag & info [ "check" ] ~doc)
+
+let embed =
+  let doc = "Refresh embeddings after structural sync, or include embedding drift in --check." in
+  Arg.(value & flag & info [ "embed" ] ~doc)
+
 let no_embed =
   let doc = "Skip the embedding phase." in
   Arg.(value & flag & info [ "no-embed" ] ~doc)
@@ -293,36 +297,106 @@ let run_structural_and_embed conn vault force no_embed =
                           ("summary", Cli_render.embedding_summary_json summary) ]));
                 Ok (Output.Exit.code Ok))
 
-let index_vault vault_path global_vault force no_embed =
-  Scaffold.with_vault vault_path global_vault (fun vault ->
-      let marker = Vault.marker_dir vault.Vault.root in
-      let database = Scaffold.db_path marker in
-      if not (Sys.file_exists database) then
-        Error
-          (`Exit
-            ( Output.Exit.code Usage_error,
-              "workspace is not initialized at " ^ marker ^ "; run nema init first" ))
-      else
-        (match
-           Scaffold.with_lock_file (Filename.concat marker "lock") (fun () ->
-               match
-                 Db.open_vault ~path:database
-                   ~embedding_config:(Embedding_config.of_config vault.Vault.config)
-                   ~index_rules_hash:(Config.index_rules_hash vault.Vault.config)
-               with
-               | Error (Db.Schema_mismatch message) ->
-                   Ok (Error (`Exit (Output.Exit.code Usage_error, message)))
-               | Error error -> Ok (Error (`Error (Db.show_error error)))
-               | Ok conn ->
-                   Ok
-                     (Scaffold.with_conn_close conn (fun () ->
-                          run_structural_and_embed conn vault force no_embed)))
-         with
-        | Error message ->
-            if Scaffold.is_lock_error message then
-              Error (`Exit (Output.Exit.code Usage_error, message))
-            else Error (`Error message)
-        | Ok result -> result))
+let format_drift (summary : Indexer.drift_summary) =
+  Printf.sprintf
+    "files_scanned=%d files_current=%d files_new=%d files_changed=%d files_deleted=%d files_failed=%d"
+    summary.Indexer.files_scanned summary.files_current summary.files_new
+    summary.files_changed summary.files_deleted summary.files_failed
+
+let format_summary (summary : Indexer.summary) =
+  Printf.sprintf
+    "files_scanned=%d files_indexed=%d files_skipped=%d files_failed=%d files_deleted=%d"
+    summary.Indexer.files_scanned summary.files_indexed summary.files_skipped
+    summary.files_failed summary.files_deleted
+
+let embedding_coverage conn vault =
+  Health.section_embedding_coverage conn (Embedding_config.of_config vault.Vault.config)
+  |> Result.map_error (fun _ -> "could not inspect embedding coverage")
+
+let embedding_stale = function None -> false | Some (total, valid) -> total <> valid
+
+let embedding_check_json = function
+  | None -> None
+  | Some (total, valid) -> Some (Cli_render.embedding_coverage_json ~total ~valid)
+
+let print_sync_check ~json ~pretty ~drift ~embedding =
+  let stale = Indexer.drift_stale drift || embedding_stale embedding in
+  let () =
+    if json || pretty then
+      Cli_render.sync_record ~mode:"check" ~stale ~drift
+        ?embedding:(embedding_check_json embedding) ()
+      |> Cli_render.render_json ~json ~pretty |> print_endline
+    else
+      let embedding_text =
+        match embedding with
+        | None -> ""
+        | Some (total, valid) ->
+            Printf.sprintf " sections_current=%d sections_total=%d" valid total
+      in
+      Printf.printf "sync check: stale=%b %s%s\n" stale (format_drift drift)
+        embedding_text
+  in
+  if stale then Output.Exit.code Needs_sync else Output.Exit.code Ok
+
+let print_sync_apply ~json ~pretty ~summary ~embedding =
+  let embedding = Option.map Cli_render.embedding_summary_json embedding in
+  let () =
+    if json || pretty then
+      Cli_render.sync_record ~mode:"apply"
+        ~summary:(Cli_render.summary_json summary) ?embedding ()
+      |> Cli_render.render_json ~json ~pretty |> print_endline
+    else Printf.printf "synced: %s\n" (format_summary summary)
+  in
+  if summary.files_failed > 0 then Output.Exit.code Internal_error else Output.Exit.code Ok
+
+let sync_vault vault_path global_vault check force embed json pretty =
+  if check && force then (
+    Output.Stderr.error "--check cannot be combined with --force";
+    Output.Exit.code Usage_error)
+  else
+    Scaffold.with_vault_conn vault_path global_vault (fun vault conn ->
+        if check then
+          match
+            Scaffold.run_effect Indexer.pp_error (Indexer.check_vault conn ~vault)
+          with
+          | Error message -> Error (`Error message)
+          | Ok drift ->
+              let embedding =
+                if embed then
+                  match embedding_coverage conn vault with
+                  | Error message -> Error (`Error message)
+                  | Ok value -> Ok (Some value)
+                else Ok None
+              in
+              Result.map
+                (fun embedding ->
+                  print_sync_check ~json ~pretty ~drift ~embedding)
+                embedding
+        else
+          match
+            Scaffold.run_effect Indexer.pp_error
+              (Indexer.index_vault conn ~vault ~force)
+          with
+          | Error message -> Error (`Error message)
+          | Ok summary ->
+              let embedding =
+                if embed then
+                  match Sys.getenv_opt "OPENROUTER_API_KEY" with
+                  | None | Some "" ->
+                      Error
+                        (`Exit
+                          ( Output.Exit.code Usage_error,
+                            "OPENROUTER_API_KEY is required for sync --embed" ))
+                  | Some key -> (
+                      match Scaffold.run_embedding_phase conn vault key with
+                      | Error message -> Error (`Error message)
+                      | Ok summary -> Ok (Some summary))
+                else Ok None
+              in
+              Result.map
+                (fun embedding ->
+                  print_sync_apply ~json ~pretty ~summary ~embedding)
+                embedding)
 
 let rebuild_vault vault_path global_vault no_embed =
   if (not no_embed) && Option.is_none (Sys.getenv_opt "OPENROUTER_API_KEY") then (
@@ -648,12 +722,18 @@ let doctor_vault vault_path global_vault strict online json pretty =
   if strict && !has_critical then Output.Exit.code Internal_error
   else Output.Exit.code Ok
 
+let sync_term =
+  Term.(
+    const sync_vault $ vault_path $ global_vault $ check $ force $ embed $ json
+    $ pretty)
+
+let sync_cmd =
+  let doc = "Synchronize configured markdown sources with derived index state." in
+  Cmd.v (Cmd.info "sync" ~doc ~exits:exit_infos) sync_term
+
 let index_cmd =
-  let doc = "Index configured markdown sources in a workspace." in
-  let term =
-    Term.(const index_vault $ vault_path $ global_vault $ force $ no_embed)
-  in
-  Cmd.v (Cmd.info "index" ~doc ~exits:exit_infos) term
+  let doc = "Alias for sync." in
+  Cmd.v (Cmd.info "index" ~doc ~exits:exit_infos) sync_term
 
 let rebuild_cmd =
   let doc = "Recreate Nema-owned derived index state." in
@@ -771,6 +851,7 @@ let cmd =
     [
       parse_cmd;
       init_cmd;
+      sync_cmd;
       index_cmd;
       rebuild_cmd;
       doctor_cmd;

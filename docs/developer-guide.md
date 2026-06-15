@@ -37,7 +37,7 @@ nix develop -c dune exec bin/nema/main.exe -- parse --pretty README.md
 nix develop -c dune exec bin/nema/main.exe -- parse --pretty docs/dogfooding.md
 ```
 
-Docs-only changes that affect indexed documentation also rebuild and search the
+Docs-only changes that affect indexed documentation also sync and search the
 workspace DB.
 
 ## TDD loop
@@ -72,8 +72,7 @@ the operator to rebuild.
 ## Documentation work
 
 Docs are Markdown source files. After editing docs, parse the changed files,
-rebuild the workspace DB when indexed docs changed, and search for the topic
-you changed.
+run `sync` when indexed docs changed, and search for the topic you changed.
 
 Example:
 

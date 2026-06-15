@@ -18,6 +18,18 @@ let summary_json (summary : Indexer.summary) =
       ("files_scanned", Int summary.files_scanned);
       ("files_indexed", Int summary.files_indexed);
       ("files_skipped", Int summary.files_skipped);
+      ("files_deleted", Int summary.files_deleted);
+      ("files_failed", Int summary.files_failed);
+    ]
+
+let drift_summary_json (summary : Indexer.drift_summary) =
+  Output.Json.Object
+    [
+      ("files_scanned", Int summary.files_scanned);
+      ("files_current", Int summary.files_current);
+      ("files_new", Int summary.files_new);
+      ("files_changed", Int summary.files_changed);
+      ("files_deleted", Int summary.files_deleted);
       ("files_failed", Int summary.files_failed);
     ]
 
@@ -29,6 +41,37 @@ let embedding_summary_json (summary : Indexer.embedding_summary) =
       ("sections_skipped", Int summary.sections_skipped);
       ("sections_failed", Int summary.sections_failed);
     ]
+
+let embedding_coverage_json ~total ~valid =
+  Output.Json.Object
+    [
+      ("sections_total", Int total);
+      ("sections_current", Int valid);
+      ("sections_stale", Int (max 0 (total - valid)));
+    ]
+
+let sync_record ~mode ?stale ?drift ?summary ?embedding () =
+  let fields =
+    [
+    ("kind", Output.Json.String "sync");
+    ("mode", String mode);
+    ]
+  in
+  let fields =
+    match stale with None -> fields | Some stale -> fields @ [ ("stale", Bool stale) ]
+  in
+  let fields =
+    match drift with None -> fields | Some drift -> fields @ [ ("drift", drift_summary_json drift) ]
+  in
+  let fields =
+    match summary with None -> fields | Some summary -> fields @ [ ("summary", summary) ]
+  in
+  let fields =
+    match embedding with
+    | None -> fields
+    | Some embedding -> fields @ [ ("embedding", embedding) ]
+  in
+  Output.Json.Object fields
 
 let search_hit_json score (hit : Search.hit) =
   Output.Json.Object

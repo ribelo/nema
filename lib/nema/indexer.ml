@@ -35,6 +35,16 @@ type summary = {
   files_scanned : int;
   files_indexed : int;
   files_skipped : int;
+  files_deleted : int;
+  files_failed : int;
+}
+
+type drift_summary = {
+  files_scanned : int;
+  files_current : int;
+  files_new : int;
+  files_changed : int;
+  files_deleted : int;
   files_failed : int;
 }
 
@@ -1000,6 +1010,72 @@ let fresh conn path =
   | Error _ as error, _ -> error
   | _, (Error _ as error) -> error
 
+let drift_stale summary =
+  summary.files_new > 0 || summary.files_changed > 0 || summary.files_deleted > 0
+  || summary.files_failed > 0
+
+let indexed_file_paths conn =
+  let query =
+    Db.Query.raw
+      ~cypher:"MATCH (n:Note {state: 'indexed'}) RETURN n.path"
+      ~decode:Db.Decode.(string "n.path")
+      ()
+  in
+  Db.Connection.query conn query |> db "read indexed Note paths"
+
+let path_table paths =
+  let table = Hashtbl.create (List.length paths) in
+  List.iter (fun path -> Hashtbl.replace table path ()) paths;
+  table
+
+let check_file_drift conn summary path =
+  let summary = { summary with files_scanned = summary.files_scanned + 1 } in
+  match
+    ( Indexer_freshness.read_snapshot path |> Result.map_error freshness_error,
+      existing_file_state conn path )
+  with
+  | Ok { source; mtime_ms }, Ok [ (stored_hash, stored_mtime_ms) ] ->
+      let hash = Digest.string source |> Digest.to_hex in
+      if String.equal hash stored_hash && mtime_ms <= stored_mtime_ms then
+        Ok { summary with files_current = summary.files_current + 1 }
+      else Ok { summary with files_changed = summary.files_changed + 1 }
+  | Ok _, Ok [] -> Ok { summary with files_new = summary.files_new + 1 }
+  | Ok _, Ok _ -> Ok { summary with files_changed = summary.files_changed + 1 }
+  | Error error, _ ->
+      Output.Stderr.error
+        (Format.asprintf "sync check failed for %s: %a" path pp_error error);
+      Ok { summary with files_failed = summary.files_failed + 1 }
+  | _, (Error _ as error) -> error
+
+let check_vault_sync conn ~(vault : Vault.t) =
+  match (Vault.walk_files vault, indexed_file_paths conn) with
+  | Error err, _ -> Error (File_error (Vault.show_error err))
+  | _, (Error _ as error) -> error
+  | Ok files, Ok indexed_paths ->
+      let current = path_table files in
+      let files_deleted =
+        indexed_paths
+        |> List.filter (fun path -> path <> "" && not (Hashtbl.mem current path))
+        |> uniq |> List.length
+      in
+      List.fold_left
+        (fun result path ->
+          Result.bind result (fun summary -> check_file_drift conn summary path))
+        (Ok
+           {
+             files_scanned = 0;
+             files_current = 0;
+             files_new = 0;
+             files_changed = 0;
+             files_deleted;
+             files_failed = 0;
+           })
+        files
+
+let check_vault conn ~vault =
+  Eta.Effect.sync (fun () -> check_vault_sync conn ~vault)
+  |> Eta.Effect.bind Eta.Effect.from_result
+
 let index_vault_sync conn ~(vault : Vault.t) ~force =
   match Vault.walk_files vault with
   | Error err -> Error (File_error (Vault.show_error err))
@@ -1029,14 +1105,22 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
           |> Result.map (fun existing -> merge_note_candidates existing planned_candidates)
         in
         let indexed_files = ref [] in
+        let initial_summary =
+          {
+            files_scanned = 0;
+            files_indexed = 0;
+            files_skipped = 0;
+            files_deleted = deleted_files;
+            files_failed = 0;
+          }
+        in
         let index_result =
         List.fold_left
           (fun result path ->
             let summary =
               match result with
               | Ok summary -> summary
-              | Error _ ->
-                  { files_scanned = 0; files_indexed = 0; files_skipped = 0; files_failed = 0 }
+              | Error _ -> initial_summary
             in
             let summary = { summary with files_scanned = summary.files_scanned + 1 } in
             let should_index =
@@ -1069,7 +1153,7 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                         Output.Stderr.error
                           (Format.asprintf "index failed for %s: %a" path pp_error error);
                         Ok { summary with files_failed = summary.files_failed + 1 })))
-          (Ok { files_scanned = 0; files_indexed = 0; files_skipped = 0; files_failed = 0 })
+          (Ok initial_summary)
           files
         in
         let dependent_result =
@@ -1100,12 +1184,12 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                               path))
                       (Ok ()) reconcile_paths
                     |> Result.map (fun () -> summary)))
-        |> Result.map (fun summary -> (summary, deleted_files))
   in
   match summary with
   | Error _ as error -> error
-  | Ok (summary, false) when summary.files_indexed = 0 -> Ok summary
-  | Ok (summary, _) -> (
+  | Ok summary when summary.files_indexed = 0 && summary.files_deleted = 0 ->
+      Ok summary
+  | Ok summary -> (
       match rebuild_fts_index conn with
       | Ok () -> Ok summary
       | Error _ as error -> error)

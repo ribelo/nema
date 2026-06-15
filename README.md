@@ -40,8 +40,8 @@ and `.spec/adr/0003-decouple-workspaces-vaults-and-index-sources.md`.
 
 ## Current limits
 
-- Vector search requires `OPENROUTER_API_KEY`; local docs checks use
-  `--no-embed` and BM25 search.
+- Vector search requires `OPENROUTER_API_KEY`; local docs checks use plain
+  `sync` and BM25 search.
 - LadybugDB is loaded through a shared library in local development. The docs
   commands set `LD_LIBRARY_PATH` to Dune's copied library directory.
 - `.nema/db*` and `.nema/lock` are derived state. They are not documentation.

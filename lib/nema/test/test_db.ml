@@ -929,6 +929,33 @@ let test_index_file_rejects_parent_escape () =
       (int_query conn "MATCH (n:Note) RETURN count(n) AS count");
     close_conn conn)
 
+let test_index_file_reindexes_changed_file () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-reindex-file-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = temp_path "reindex-file" in
+    let note_path = Filename.concat vault "note.md" in
+    write_file note_path (note "# Note\n\nold body\n");
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
+    write_file note_path (note "# Note\n\nnew body\n");
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
+    Alcotest.(check int64) "one note" 1L
+      (int_query conn "MATCH (n:Note {id:'note'}) RETURN count(n) AS count");
+    Alcotest.(check int64) "new section text" 1L
+      (int_query conn
+         "MATCH (s:Section {note_id:'note'}) WHERE s.text CONTAINS 'new body' RETURN count(s) AS count");
+    close_conn conn
+
 let test_index_file_rejects_invalid_universal_keys () =
   if require_ladybug_available () then
     let vault =
@@ -1110,6 +1137,44 @@ let test_index_vault_freshness_and_parse_error () =
     Alcotest.(check int64) "deleted file note cleaned" 0L
       (int_query conn
          "MATCH (n:Note {id: 'frontmatter-id'}) RETURN count(n) AS count");
+    close_conn conn
+
+let test_check_vault_reports_drift_without_mutating () =
+  if require_ladybug_available () then
+    let vault_root =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-vault-drift-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p (Filename.concat vault_root ".nema");
+    let db_path = Filename.concat (Filename.concat vault_root ".nema") "db" in
+    let a_path = Filename.concat vault_root "a.md" in
+    let b_path = Filename.concat vault_root "b.md" in
+    write_file a_path (note "# A\nBody A\n");
+    write_file b_path (note "# B\nBody B\n");
+    let conn =
+      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      |> ladybug_ok "open fresh"
+    in
+    let vault = ({ root = vault_root; config = Config.default } : Vault.t) in
+    let drift = run_index_effect (Indexer.check_vault conn ~vault) in
+    Alcotest.(check int) "initial scanned" 2 drift.files_scanned;
+    Alcotest.(check int) "initial new" 2 drift.files_new;
+    Alcotest.(check int) "initial stale" 0 drift.files_changed;
+    Alcotest.(check bool) "initial needs sync" true (Indexer.drift_stale drift);
+    ignore (run_index_effect (Indexer.index_vault conn ~vault ~force:false));
+    let clean = run_index_effect (Indexer.check_vault conn ~vault) in
+    Alcotest.(check int) "clean current" 2 clean.files_current;
+    Alcotest.(check bool) "clean needs no sync" false (Indexer.drift_stale clean);
+    write_file a_path (note "# A\nChanged body\n");
+    Sys.remove b_path;
+    let drift = run_index_effect (Indexer.check_vault conn ~vault) in
+    Alcotest.(check int) "changed scanned" 1 drift.files_scanned;
+    Alcotest.(check int) "changed files" 1 drift.files_changed;
+    Alcotest.(check int) "deleted files" 1 drift.files_deleted;
+    Alcotest.(check bool) "changed needs sync" true (Indexer.drift_stale drift);
+    Alcotest.(check int64) "check did not delete missing note" 1L
+      (int_query conn "MATCH (n:Note {id:'b'}) RETURN count(n) AS count");
     close_conn conn
 
 let test_embed_pending_stub_provider () =
@@ -1953,12 +2018,16 @@ let () =
             `Slow test_index_vault_incomplete_scan_preserves_notes;
           Alcotest.test_case "index file rejects parent escape" `Slow
             test_index_file_rejects_parent_escape;
+          Alcotest.test_case "index file reindexes changed file" `Slow
+            test_index_file_reindexes_changed_file;
           Alcotest.test_case "index file rejects invalid universal keys" `Slow
             test_index_file_rejects_invalid_universal_keys;
           Alcotest.test_case "index file symlink root stores canonical path" `Slow
             test_index_file_symlink_root_stores_canonical_path;
 	          Alcotest.test_case "index vault freshness and parse error" `Slow
 	            test_index_vault_freshness_and_parse_error;
+	          Alcotest.test_case "check vault reports drift without mutating"
+	            `Slow test_check_vault_reports_drift_without_mutating;
 	          Alcotest.test_case
 	            "embed pending recreates missing vector index when skipped" `Slow
 	            test_embed_pending_recreates_missing_vector_index_when_all_sections_skipped;

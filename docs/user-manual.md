@@ -38,15 +38,17 @@ nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
   dune exec bin/nema/main.exe -- rebuild --no-embed
 ```
 
-## Index Markdown
+## Sync Markdown
 
 ```sh
 nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- index --no-embed
+  dune exec bin/nema/main.exe -- sync
 ```
 
-`--no-embed` skips vector embedding and keeps the command local. Without
-`--no-embed`, `OPENROUTER_API_KEY` must be set.
+Plain `sync` performs local structural indexing only. Use `sync --check` to
+detect drift without mutating the database; it exits nonzero when the index is
+stale. Use `sync --embed` only when embeddings should be refreshed and
+`OPENROUTER_API_KEY` is set.
 
 ## Search
 
@@ -72,14 +74,14 @@ nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
   dune exec bin/nema/main.exe -- graph links README
 ```
 
-Graph commands read the derived index. Rebuild or index after changing files.
+Graph commands read the derived index. Run `sync` or `rebuild` after changing files.
 
 ## Failure modes
 
 | Failure | Cause | Fix |
 | --- | --- | --- |
 | `workspace is not initialized` | `.nema/db` is missing | Run `nema init` or `nema rebuild`. |
-| `OPENROUTER_API_KEY is required` | Embedding path was requested | Set the key or pass `--no-embed`. |
+| `OPENROUTER_API_KEY is required` | Embedding path was requested | Set the key, omit `sync --embed`, or pass `rebuild --no-embed`. |
 | schema/config mismatch | Config changed after DB creation | Run `nema rebuild`. |
 | parse error | Markdown/frontmatter violates parser contract | Fix the source file. |
 | `liblbug.dylib` missing | Local dev linker path is missing | Use the `LD_LIBRARY_PATH` form above. |
@@ -87,5 +89,5 @@ Graph commands read the derived index. Rebuild or index after changing files.
 ## Why this way
 
 Nema separates source files from derived state. Commands that mutate the index
-say so in their names: `init`, `index`, `rebuild`, and explicit `note` writes.
+say so in their names: `init`, `sync`, `rebuild`, and explicit `note` writes.
 Read commands serve the current index.

@@ -74,8 +74,9 @@ Target behavior: `nema rebuild --no-embed` deletes and recreates the derived
 workspace database, parses configured source files, writes graph rows, and
 creates the FTS index.
 
-`nema index --no-embed` updates the existing derived index from changed
-configured source files.
+`nema sync` updates the existing derived index from changed configured source
+files without network access. `nema sync --embed` additionally refreshes
+embeddings.
 
 `nema search QUERY` reads the current FTS index. It does not parse files or
 refresh the database.

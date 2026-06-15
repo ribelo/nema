@@ -108,11 +108,12 @@ module Stderr = struct
 end
 
 module Exit = struct
-  type t = Ok | Usage_error | Internal_error
+  type t = Ok | Usage_error | Needs_sync | Internal_error
 
   let code = function
     | Ok -> 0
     | Usage_error -> 64
+    | Needs_sync -> 65
     | Internal_error -> 70
 
   let exit_with status = Stdlib.exit (code status)

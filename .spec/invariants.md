@@ -17,7 +17,7 @@ Read-only `nema` CLI invocations such as `search`, `vsearch`, `query`, and
 `graph` serve the current derived index without refreshing file mtimes or
 mutating indexed content. Note-writing commands index the notes they write
 before reporting success.
-inv-d8wn — Nema is a parser, indexer, and query tool. It writes to user files only via explicit user-invoked commands (`note new`, future refactor verbs); `index`, `search`, and `graph` never modify indexed content. Nema owns no state outside its workspace `.nema/` directory and ephemeral CLI output.
+inv-d8wn — Nema is a parser, indexer, and query tool. It writes to user files only via explicit user-invoked commands (`note new`, `note update`, future refactor verbs); `sync`, `index`, `search`, and `graph` never modify indexed content. Nema owns no state outside its workspace `.nema/` directory and ephemeral CLI output.
 
 ## Workspace, vaults, and source discovery
 
@@ -356,6 +356,12 @@ inv-i1vd — Indexing has two phases: structural (synchronous, cheap) and
 embedding (queued, expensive).
 inv-i2we — The structural phase populates `Note`, `Tag`, `Section`, `Block`,
 all edges, and FTS columns; it does not call any embedding provider.
+inv-i2wf — `nema sync` is the normal drift-control command. Plain `sync`
+runs only the local structural phase. `sync --embed` additionally runs the
+embedding phase and may call the configured embedding provider. `sync --check`
+is non-mutating drift inspection and exits `65` when configured source files or
+requested embedding coverage are stale. `sync --force` structurally reindexes
+all configured source files. `nema index` is an alias for `nema sync`.
 inv-i3xf — The embedding phase computes a vector for every `Section` whose
 `(content_hash, embedding_config_hash)` pair is not already present in the
 cache.
@@ -385,8 +391,8 @@ together or roll back together.
 inv-iaem — Indexing acquires an exclusive `flock` on
 `<workspace>/.nema/lock`
 for the duration of structural and embedding write phases. A second
-concurrent `nema index` aborts with a structured stderr error naming the
-holding PID; it does not queue.
+concurrent `nema sync`/`nema index` aborts with a structured stderr error
+naming the holding PID; it does not queue.
 
 inv-ibfn — Read-only commands (`search`, `vsearch`, `query`, `graph`,
 `cypher`, `note show`) do not acquire any lock and tolerate concurrent
@@ -399,17 +405,17 @@ can never produce two files at the same path.
 
 inv-ibhb — `nema note update <ref>` acquires an exclusive `flock` on
 `<workspace>/.nema/notes-lock` for the read-modify-write window. The lock is
-separate from `<workspace>/.nema/lock` (which is held by `init` and `index`)
-so note edits do not block on indexing. The rewrite is atomic via
+separate from `<workspace>/.nema/lock` (which is held by `init`, `sync`,
+`index`, and `rebuild`) so note edits do not block on indexing. The rewrite is
+atomic via
 `<path>.tmp` + `Unix.rename`. A second concurrent `note update` waits on
 the lock; it does not abort.
 
 inv-ibic — `note new` and `note update` complete the filesystem write first,
-then index the written file into the workspace database before reporting
-success. The per-file index step uses the normal workspace index lock
-(`inv-iaem`). A write whose indexing step fails is reported as a failed
-command with the written path and indexing error; Nema does not silently
-leave newly written notes unindexed.
+then run the normal structural workspace sync before reporting success. The
+sync step uses the normal workspace index lock (`inv-iaem`). A write whose
+sync step fails is reported as a failed command with the written path and
+indexing error; Nema does not silently leave newly written notes unindexed.
 
 inv-icgp — Per-file parse errors are logged to stderr as structured records
 and indexing continues for remaining files. The whole batch never aborts on
@@ -466,7 +472,7 @@ CALL QUERY_FTS_INDEX or CALL QUERY_VECTOR_INDEX are accepted.
 Mutations exist only through markdown files on disk (`inv-fs9k`).
 
 inv-s8ir — `nema cypher` does not acquire the workspace lock (`inv-ibfn`) and
-is safe to run alongside `nema index`. The schema it queries is the
+is safe to run alongside `nema sync`. The schema it queries is the
 versioned contract pinned by `inv-g0ac`, `inv-g0ae`, `inv-g0ag`, `inv-g0ah`,
 `inv-g0ai`, `inv-g0aj`, `inv-g0al`; agents detect drift via
 `Meta.schema_version`.
@@ -592,8 +598,9 @@ one graph row, one note); records do not span lines.
 inv-o5tb — Logs, warnings, and progress reporting go to stderr. Stdout is
 reserved for results.
 
-inv-o6uc — Exit codes: `0` success, `64` user error (`EX_USAGE`), `70`
-internal error (`EX_SOFTWARE`). Other exit codes are reserved.
+inv-o6uc — Exit codes: `0` success, `64` user error (`EX_USAGE`), `65`
+sync required (`EX_DATAERR`) for stale `sync --check`, and `70` internal error
+(`EX_SOFTWARE`). Other exit codes are reserved.
 
 inv-o7vd — Each CLI invocation is short-lived. Nema has no daemon,
 watcher, or persistent process.

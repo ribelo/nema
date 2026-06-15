@@ -24,8 +24,9 @@ This reference describes the workspace/source contract from PRD 0001 and ADR
 | --- | --- | --- | --- |
 | `parse FILE` | Parse one Markdown file and print document JSON | No | No |
 | `init [PATH]` | Initialize a workspace database | Creates `.nema/` files | Yes |
+| `sync` | Synchronize configured sources with the index | No | Yes |
 | `rebuild` | Recreate derived index state | No | Yes |
-| `index` | Update index from Markdown files | No | Yes |
+| `index` | Alias for `sync` | No | Yes |
 | `search QUERY` | BM25 section search | No | No |
 | `vsearch QUERY` | Vector section search | No | No |
 | `query QUERY` | BM25/vector fusion | No | No |
@@ -59,8 +60,9 @@ output is selected. Use `--pretty` for readable JSON while debugging.
 
 ## Embeddings
 
-`index` and `rebuild` run structural indexing first. The embedding phase runs
-only when `--no-embed` is absent.
+`sync` runs structural indexing only by default and stays local. Use
+`sync --embed` when embeddings should also be refreshed. `rebuild` recreates
+derived state and embeds unless `--no-embed` is passed.
 
 Embedding requires:
 
@@ -68,8 +70,8 @@ Embedding requires:
 export OPENROUTER_API_KEY=...
 ```
 
-Local docs dogfooding uses `--no-embed` so the core parser/index/search loop is
-reproducible without network credentials.
+Local docs dogfooding uses plain `sync` or `rebuild --no-embed` so the core
+parser/index/search loop is reproducible without network credentials.
 
 ## Read-only Cypher
 
@@ -87,7 +89,7 @@ nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
 ## Footguns
 
 - `search`, `graph`, and `cypher` read the existing index. They do not notice
-  file edits until `index` or `rebuild` runs.
+  file edits until `sync` or `rebuild` runs.
 - `vsearch` and `query` require embeddings and a compatible embedding config.
 - `.nema/db*` is derived state; do not review it as documentation.
 - Local development commands that open LadybugDB need `LD_LIBRARY_PATH` pointed

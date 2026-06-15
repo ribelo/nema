@@ -22,6 +22,16 @@ type summary = {
   files_scanned : int;
   files_indexed : int;
   files_skipped : int;
+  files_deleted : int;
+  files_failed : int;
+}
+
+type drift_summary = {
+  files_scanned : int;
+  files_current : int;
+  files_new : int;
+  files_changed : int;
+  files_deleted : int;
   files_failed : int;
 }
 
@@ -40,6 +50,8 @@ type embedding_provider = {
 }
 
 val index_file : Db.Connection.t -> vault:Vault.t -> path:string -> (unit, error) Eta.Effect.t
+val check_vault : Db.Connection.t -> vault:Vault.t -> (drift_summary, error) Eta.Effect.t
+val drift_stale : drift_summary -> bool
 val index_vault : Db.Connection.t -> vault:Vault.t -> force:bool -> (summary, error) Eta.Effect.t
 val embed_pending :
   Db.Connection.t ->

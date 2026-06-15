@@ -66,7 +66,7 @@ type t = {
 }
 
 val persist : Db.Connection.t -> t -> (unit, error) result
-val cleanup_deleted_files : Db.Connection.t -> string list -> (bool, error) result
+val cleanup_deleted_files : Db.Connection.t -> string list -> (int, error) result
 
 val dependent_source_paths :
   Db.Connection.t -> target_paths:string list -> (string list, error) result

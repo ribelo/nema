@@ -836,9 +836,10 @@ let cleanup_deleted_files conn current_paths =
         (fun result (id, path) ->
           Result.bind result (fun deleted ->
               if path <> "" && not (Hashtbl.mem current path) then
-                delete_indexed_note conn ~note_id:id |> Result.map (fun () -> true)
+                delete_indexed_note conn ~note_id:id
+                |> Result.map (fun () -> deleted + 1)
               else Ok deleted))
-        (Ok false) rows
+        (Ok 0) rows
 
 let dependent_source_paths conn ~target_paths =
   if target_paths = [] then Ok []

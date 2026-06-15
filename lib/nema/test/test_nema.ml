@@ -2551,6 +2551,7 @@ let test_output_stderr_modes () =
 let test_output_exit_codes () =
   Alcotest.(check int) "ok" 0 (Output.Exit.code Ok);
   Alcotest.(check int) "usage" 64 (Output.Exit.code Usage_error);
+  Alcotest.(check int) "needs sync" 65 (Output.Exit.code Needs_sync);
   Alcotest.(check int) "internal" 70 (Output.Exit.code Internal_error)
 
 let json_field name fields =

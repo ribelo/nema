@@ -42,6 +42,22 @@ nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
 Expected result: one JSON line for the structural phase with indexed file and
 section counts.
 
+## Sync check
+
+The normal local documentation refresh is structural sync:
+
+```sh
+nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
+  dune exec bin/nema/main.exe -- sync
+```
+
+Use check mode before CI-style verification:
+
+```sh
+nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
+  dune exec bin/nema/main.exe -- sync --check --json
+```
+
 ## Search check
 
 ```sh
@@ -69,15 +85,15 @@ nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
   dune exec bin/nema/main.exe -- doctor --pretty
 ```
 
-With `--no-embed` indexing, vector health may report missing embeddings. BM25
-search and graph checks remain valid for local docs dogfooding.
+With plain `sync` or `rebuild --no-embed`, vector health may report missing
+embeddings. BM25 search and graph checks remain valid for local docs dogfooding.
 
 ## Failure modes
 
 | Symptom | Meaning | Action |
 | --- | --- | --- |
-| `workspace is not initialized` | `.nema/db` does not exist | Run rebuild. |
-| no search hits | Index is stale or query is wrong | Rebuild, then search a known title. |
+| `workspace is not initialized` | `.nema/db` does not exist | Run `nema init` or rebuild. |
+| no search hits | Index is stale or query is wrong | Run `sync`, then search a known title. |
 | parse error | A doc violates current parser/frontmatter rules | Fix the doc or update parser behavior intentionally. |
 | schema mismatch | Config or schema changed | Run rebuild. |
 | `liblbug.dylib` missing | Dev shell did not expose LadybugDB's shared library path | Use the documented `LD_LIBRARY_PATH` command form. |
