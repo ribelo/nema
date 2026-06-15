@@ -1,0 +1,10 @@
+[note]
+kindless_kind = "doc"
+
+[note.kinds.doc]
+folder = "."
+extra_fields = true
+
+[search]
+backlinks_cap = 8
+
