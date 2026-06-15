@@ -122,18 +122,73 @@ let find_mutating_call text =
   in
   loop 0
 
+let strip_comments text =
+  let len = String.length text in
+  let buf = Buffer.create len in
+  let rec loop index quote =
+    if index >= len then ()
+    else
+      match quote with
+      | Some q when Char.equal text.[index] q ->
+          Buffer.add_char buf text.[index];
+          loop (index + 1) None
+      | Some _ when text.[index] = '\\' && index + 1 < len ->
+          Buffer.add_char buf text.[index];
+          Buffer.add_char buf text.[index + 1];
+          loop (index + 2) quote
+      | Some _ ->
+          Buffer.add_char buf text.[index];
+          loop (index + 1) quote
+      | None when text.[index] = '\'' || text.[index] = '"' || text.[index] = '`' ->
+          Buffer.add_char buf text.[index];
+          loop (index + 1) (Some text.[index])
+      | None
+        when index + 1 < len && text.[index] = '/' && text.[index + 1] = '/' ->
+          (match String.index_from_opt text (index + 2) '\n' with
+          | None -> ()
+          | Some next ->
+              Buffer.add_char buf '\n';
+              loop (next + 1) None)
+      | None
+        when index + 1 < len && text.[index] = '/' && text.[index + 1] = '*' -> (
+          match find_substring text (index + 2) "*/" with
+          | None -> ()
+          | Some next -> loop (next + 2) None)
+      | None ->
+          Buffer.add_char buf text.[index];
+          loop (index + 1) None
+  in
+  loop 0 None;
+  Buffer.contents buf
+
+let leading_keyword cypher =
+  let cleaned = strip_comments cypher |> String.trim in
+  let len = String.length cleaned in
+  let rec read index =
+    if index < len && is_word cleaned.[index] then read (index + 1) else index
+  in
+  let stop = read 0 in
+  if stop = 0 then "" else String.uppercase_ascii (String.sub cleaned 0 stop)
+
+let read_only_leading_clauses =
+  [ "MATCH"; "OPTIONAL"; "WITH"; "UNWIND"; "RETURN"; "CALL" ]
+
 let validate_read_only cypher =
-  let keywords = [ "CREATE"; "MERGE"; "DELETE"; "SET"; "REMOVE"; "DROP"; "COPY" ] in
-  match
-    List.find_opt
-      (fun keyword -> find_keyword_outside_literals cypher keyword <> None)
-      keywords
-  with
-  | Some keyword -> Error (Mutating_keyword keyword)
-  | None -> (
-      match find_mutating_call cypher with
-      | Some proc -> Error (Mutating_keyword ("CALL " ^ proc))
-      | None -> Ok ())
+  let lead = leading_keyword cypher in
+  if lead <> "" && not (List.mem lead read_only_leading_clauses) then
+    Error (Mutating_keyword lead)
+  else
+    let keywords = [ "CREATE"; "MERGE"; "DELETE"; "SET"; "REMOVE"; "DROP"; "COPY" ] in
+    match
+      List.find_opt
+        (fun keyword -> find_keyword_outside_literals cypher keyword <> None)
+        keywords
+    with
+    | Some keyword -> Error (Mutating_keyword keyword)
+    | None -> (
+        match find_mutating_call cypher with
+        | Some proc -> Error (Mutating_keyword ("CALL " ^ proc))
+        | None -> Ok ())
 
 let split_top_level_commas text =
   let len = String.length text in
@@ -192,45 +247,6 @@ let simple_identifier text =
       in
       loop 1
   | _ -> false
-
-let strip_comments text =
-  let len = String.length text in
-  let buf = Buffer.create len in
-  let rec loop index quote =
-    if index >= len then ()
-    else
-      match quote with
-      | Some q when Char.equal text.[index] q ->
-          Buffer.add_char buf text.[index];
-          loop (index + 1) None
-      | Some _ when text.[index] = '\\' && index + 1 < len ->
-          Buffer.add_char buf text.[index];
-          Buffer.add_char buf text.[index + 1];
-          loop (index + 2) quote
-      | Some _ ->
-          Buffer.add_char buf text.[index];
-          loop (index + 1) quote
-      | None when text.[index] = '\'' || text.[index] = '"' || text.[index] = '`' ->
-          Buffer.add_char buf text.[index];
-          loop (index + 1) (Some text.[index])
-      | None
-        when index + 1 < len && text.[index] = '/' && text.[index + 1] = '/' ->
-          (match String.index_from_opt text (index + 2) '\n' with
-          | None -> ()
-          | Some next ->
-              Buffer.add_char buf '\n';
-              loop (next + 1) None)
-      | None
-        when index + 1 < len && text.[index] = '/' && text.[index + 1] = '*' -> (
-          match find_substring text (index + 2) "*/" with
-          | None -> ()
-          | Some next -> loop (next + 2) None)
-      | None ->
-          Buffer.add_char buf text.[index];
-          loop (index + 1) None
-  in
-  loop 0 None;
-  Buffer.contents buf
 
 let strip_alias item =
   let upper = String.uppercase_ascii item in
