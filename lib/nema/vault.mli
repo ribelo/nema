@@ -11,6 +11,7 @@ type selection =
 type error =
   | Config_error of Config.error
   | No_local_vault_marker
+  | Workspace_not_initialized of { cwd : string; cause : error }
   | Global_workspace_not_configured
   | Scan_failed of string
 

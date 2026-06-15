@@ -11,13 +11,18 @@ type selection =
 type error =
   | Config_error of Config.error
   | No_local_vault_marker
+  | Workspace_not_initialized of { cwd : string; cause : error }
   | Global_workspace_not_configured
   | Scan_failed of string
 
-let pp_error ppf = function
+let rec pp_error ppf = function
   | Config_error error -> Config.pp_error ppf error
   | No_local_vault_marker ->
       Format.pp_print_string ppf "no local vault marker found"
+  | Workspace_not_initialized { cwd; cause } ->
+      Format.fprintf ppf
+        "workspace is not initialized: no .nema directory found from %s upward; run `nema init PATH`, pass `--workspace PATH`, or configure `--global`; global workspace fallback failed: %a"
+        cwd pp_error cause
   | Global_workspace_not_configured ->
       Format.fprintf ppf
         "global workspace is not configured; set workspace_root in %s"
@@ -73,9 +78,15 @@ let resolve_global_root () =
   | Ok vault -> Ok vault.root
   | Error _ as error -> error
 
+let workspace_not_initialized cwd cause =
+  Error (Workspace_not_initialized { cwd; cause })
+
 let rec walk_up dir =
   match find_context dir with
-  | Error No_local_vault_marker -> resolve_global_root ()
+  | Error No_local_vault_marker -> (
+      match resolve_global_root () with
+      | Ok _ as ok -> ok
+      | Error cause -> workspace_not_initialized dir cause)
   | Error _ as error -> error
   | Ok context_root -> Ok context_root
 
@@ -83,8 +94,12 @@ let discover_root ~cwd =
   walk_up (normalize cwd)
 
 let resolve_auto cwd =
-  match find_context (normalize cwd) with
-  | Error No_local_vault_marker -> resolve_global ()
+  let cwd = normalize cwd in
+  match find_context cwd with
+  | Error No_local_vault_marker -> (
+      match resolve_global () with
+      | Ok _ as ok -> ok
+      | Error cause -> workspace_not_initialized cwd cause)
   | Error _ as error -> error
   | Ok context_root -> load_workspace context_root
 

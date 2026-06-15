@@ -3040,6 +3040,25 @@ let test_vault_discovery_falls_back_to_global_config () =
   | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok found -> Alcotest.(check string) "global fallback root" workspace found
 
+let test_auto_workspace_error_mentions_initialization () =
+  let root = temp_dir "auto-workspace-error" in
+  let cwd = Filename.concat root "uninitialized" in
+  let global_config = Filename.concat root "xdg/nema/config.toml" in
+  mkdir_p cwd;
+  write_file global_config "vault_root = \"/tmp/old-nema-config\"\n";
+  let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
+  putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
+  match Vault.resolve (Auto cwd) with
+  | Ok _ -> Alcotest.fail "auto workspace unexpectedly resolved"
+  | Error error ->
+      let message = Vault.show_error error in
+      Alcotest.(check bool) "mentions initialization" true
+        (string_contains_substring "workspace is not initialized" message);
+      Alcotest.(check bool) "mentions init command" true
+        (string_contains_substring "nema init" message);
+      Alcotest.(check bool) "keeps config detail" true
+        (string_contains_substring "unknown config key: vault_root" message)
+
 let test_config_rejects_bad_toml () =
   let root = temp_dir "bad-config" in
   let vault = Filename.concat root "vault" in
@@ -6056,6 +6075,8 @@ let () =
             test_global_workspace_requires_configured_root;
           Alcotest.test_case "discovery falls back to global config" `Quick
             test_vault_discovery_falls_back_to_global_config;
+          Alcotest.test_case "auto workspace error mentions initialization"
+            `Quick test_auto_workspace_error_mentions_initialization;
           Alcotest.test_case "rejects malformed TOML" `Quick
             test_config_rejects_bad_toml;
 	          Alcotest.test_case "rejects unknown and wrong type config" `Quick

@@ -138,7 +138,7 @@ let with_vault vault_path global_vault f =
     | Error error ->
         let message = Vault.show_error error in
         Output.Stderr.error message;
-        Output.Exit.code Internal_error
+        Output.Exit.code Usage_error
     | Ok vault -> (
         match f vault with
         | Error (`Exit (code, message)) ->

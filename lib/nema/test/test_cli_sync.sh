@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-exe="$1"
+exe="$(realpath "$1")"
 export LD_LIBRARY_PATH="$(dirname "$exe")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 workspace="$(mktemp -d "${TMPDIR:-/tmp}/nema-cli-sync.XXXXXX")"
-trap 'rm -rf "$workspace"' EXIT
+uninitialized="$(mktemp -d "${TMPDIR:-/tmp}/nema-cli-uninitialized.XXXXXX")"
+trap 'rm -rf "$workspace" "$uninitialized"' EXIT
 
 unset OPENROUTER_API_KEY
 
@@ -71,3 +72,19 @@ grep -q '"count":1' "$workspace/note-new.json"
 "$exe" note update --workspace "$workspace" --frontmatter "title=CLI Updated" "$note_path" >/dev/null
 "$exe" cypher --workspace "$workspace" --json "MATCH (n:Note) WHERE n.title = 'CLI Updated' RETURN count(n) AS count" >"$workspace/note-update.json"
 grep -q '"count":1' "$workspace/note-update.json"
+
+mkdir -p "$uninitialized/cwd" "$uninitialized/xdg/nema"
+printf 'vault_root = "/tmp/old-nema-config"\n' >"$uninitialized/xdg/nema/config.toml"
+
+set +e
+(
+  cd "$uninitialized/cwd"
+  XDG_CONFIG_HOME="$uninitialized/xdg" "$exe" search "missing workspace"
+) >"$workspace/uninitialized.out" 2>"$workspace/uninitialized.err"
+status="$?"
+set -e
+
+[ "$status" -eq 64 ]
+grep -q "workspace is not initialized" "$workspace/uninitialized.err"
+grep -q "nema init" "$workspace/uninitialized.err"
+grep -q "unknown config key: vault_root" "$workspace/uninitialized.err"
