@@ -20,8 +20,22 @@ type note_kind = {
   fields : (string * note_field) list;
 }
 
+type vault_source = {
+  name : string;
+  path : string;
+}
+
+type index_file = {
+  name : string;
+  path : string;
+  kind : string option;
+}
+
 type t = {
-  vault_root : string option;
+  workspace_root : string option;
+  default_vault : string;
+  vaults : vault_source list;
+  index_files : index_file list;
   note_kinds : note_kind list;
   kindless_kind : string option;
   max_file_size_bytes : int;
@@ -49,6 +63,7 @@ val global_template_dir : unit -> string
 val default_config_toml : string
 val index_rules_hash : t -> string
 val find_note_kind : t -> string -> note_kind option
+val find_vault : t -> string -> vault_source option
 val load_file : string -> (t, error) result
-val load : vault_root:string -> (t, error) result
+val load : workspace_root:string -> (t, error) result
 val load_global : unit -> (t, error) result

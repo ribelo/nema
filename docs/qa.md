@@ -13,9 +13,11 @@ for a full ADR.
 
 | Decision | Rationale |
 | --- | --- |
-| Docs live in `docs/` as a Nema vault. | Documentation should exercise the same parser/index/search path users rely on. |
+| Detailed docs live in `docs/` as a configured vault directory. | Documentation should exercise the same parser/index/search path users rely on. |
+| Public overview lives in root `README.md` as an explicit indexed file. | Repository conventions expect the README at project root without making cwd an implicit vault. |
 | Docs vault uses `kind = doc`. | Explicit frontmatter keeps indexing aligned with configured kind rules. |
 | Docs dogfooding uses `--no-embed` by default. | BM25 search is local and reproducible without API credentials. |
+| Workspace state lives in root `.nema/`. | There is one DB for all configured sources. |
 | `.nema/db*` is ignored. | The database is derived state and should not be reviewed as source. |
 | Documentation links use wikilinks. | Wikilinks exercise Obsidian-style graph extraction. |
 | Dev docs commands set `LD_LIBRARY_PATH`. | Current local CLI runs need LadybugDB's copied shared library path. |
@@ -33,13 +35,14 @@ for a full ADR.
 
 | Question | Current handling |
 | --- | --- |
-| Should root `README.md` be generated from `docs/README.md`? | Not yet. Keep one source of truth until a generator exists. |
+| Should root `README.md` be indexed as a standalone file? | Yes. PRD 0001 and ADR 0003 make this the target contract. |
 | Should docs include rendered API docs from `.mli` files? | Not yet. Add when public API docs become a maintained artifact. |
 | Should parser compliance have a matrix against CommonMark/GFM/Obsidian? | Yes, but the first checkpoint documents current contracts. |
 
 ## Workflow decisions
 
-- Every docs change runs `nema rebuild --vault docs --no-embed`.
+- Every docs change parses changed files and runs the dogfood rebuild when it
+  changes indexed documentation.
 - Search at least one changed topic after rebuilding.
 - Use the documented `LD_LIBRARY_PATH` command form for local DB-backed CLI
   checks.

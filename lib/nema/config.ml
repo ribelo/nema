@@ -20,8 +20,22 @@ type note_kind = {
   fields : (string * note_field) list;
 }
 
+type vault_source = {
+  name : string;
+  path : string;
+}
+
+type index_file = {
+  name : string;
+  path : string;
+  kind : string option;
+}
+
 type t = {
-  vault_root : string option;
+  workspace_root : string option;
+  default_vault : string;
+  vaults : vault_source list;
+  index_files : index_file list;
   note_kinds : note_kind list;
   kindless_kind : string option;
   max_file_size_bytes : int;
@@ -47,8 +61,22 @@ type kind_partial = {
   fields : field_partial list;
 }
 
+type vault_partial = {
+  name : string;
+  path : string option;
+}
+
+type index_file_partial = {
+  name : string;
+  path : string option;
+  kind : string option;
+}
+
 type partial = {
-  vault_root : string option;
+  workspace_root : string option;
+  default_vault : string option;
+  vaults : vault_partial list option;
+  index_files : index_file_partial list option;
   note_kinds : kind_partial list option;
   kindless_kind : string option;
   max_file_size_bytes : int option;
@@ -121,9 +149,14 @@ let default_epic_kind : note_kind =
 
 let default_note_kinds = [ default_note_kind; default_task_kind; default_epic_kind ]
 
+let default_vault_source : vault_source = { name = "root"; path = "." }
+
 let default : t =
   {
-    vault_root = None;
+    workspace_root = None;
+    default_vault = default_vault_source.name;
+    vaults = [ default_vault_source ];
+    index_files = [];
     note_kinds = default_note_kinds;
     kindless_kind = None;
     max_file_size_bytes = 10 * 1024 * 1024;
@@ -135,7 +168,10 @@ let default : t =
 
 let empty_partial =
   {
-    vault_root = None;
+    workspace_root = None;
+    default_vault = None;
+    vaults = None;
+    index_files = None;
     note_kinds = None;
     kindless_kind = None;
     max_file_size_bytes = None;
@@ -164,6 +200,11 @@ let global_template_dir () =
 let default_config_toml =
   String.concat "\n"
     [
+      "default_vault = \"root\"";
+      "";
+      "[vaults.root]";
+      "path = \".\"";
+      "";
       "[note.kinds.note]";
       "folder = \"notes\"";
       "extra_fields = true";
@@ -248,9 +289,14 @@ let contains_parent_segment path =
   |> String.split_on_char '/'
   |> List.exists (String.equal "..")
 
-let valid_relative_folder folder =
-  folder <> "" && Filename.is_relative folder
-  && not (String.contains folder '\000' || contains_parent_segment folder)
+let valid_relative_path path =
+  path <> "" && Filename.is_relative path
+  && not (String.contains path '\000' || contains_parent_segment path)
+
+let valid_relative_folder = valid_relative_path
+
+let markdown_file path =
+  Filename.check_suffix path ".md" || Filename.check_suffix path ".markdown"
 
 let valid_template_name name =
   name <> "" && not (String.contains name '\000')
@@ -258,9 +304,13 @@ let valid_template_name name =
   && not (String.equal name "." || String.equal name "..")
 
 let update_kind partial name f =
-  let kinds = Option.value partial.note_kinds ~default:[] in
+  let kinds : kind_partial list = Option.value partial.note_kinds ~default:[] in
   let existing =
-    match List.find_opt (fun kind -> String.equal kind.name name) kinds with
+    match
+      List.find_opt
+        (fun (kind : kind_partial) -> String.equal kind.name name)
+        kinds
+    with
     | Some kind -> kind
     | None ->
         {
@@ -273,8 +323,50 @@ let update_kind partial name f =
         }
   in
   let updated = f existing in
-  let kinds = List.filter (fun kind -> not (String.equal kind.name name)) kinds in
+  let kinds =
+    List.filter
+      (fun (kind : kind_partial) -> not (String.equal kind.name name))
+      kinds
+  in
   { partial with note_kinds = Some (kinds @ [ updated ]) }
+
+let update_vault partial name f =
+  let vaults = Option.value partial.vaults ~default:[] in
+  let existing =
+    match
+      List.find_opt
+        (fun (vault : vault_partial) -> String.equal vault.name name)
+        vaults
+    with
+    | Some vault -> vault
+    | None -> { name; path = None }
+  in
+  let updated = f existing in
+  let vaults =
+    List.filter
+      (fun (vault : vault_partial) -> not (String.equal vault.name name))
+      vaults
+  in
+  { partial with vaults = Some (vaults @ [ updated ]) }
+
+let update_index_file partial name f =
+  let files = Option.value partial.index_files ~default:[] in
+  let existing =
+    match
+      List.find_opt
+        (fun (file : index_file_partial) -> String.equal file.name name)
+        files
+    with
+    | Some file -> file
+    | None -> { name; path = None; kind = None }
+  in
+  let updated = f existing in
+  let files =
+    List.filter
+      (fun (file : index_file_partial) -> not (String.equal file.name name))
+      files
+  in
+  { partial with index_files = Some (files @ [ updated ]) }
 
 let update_field partial kind_name field_name f =
   update_kind partial kind_name (fun (kind : kind_partial) ->
@@ -337,11 +429,36 @@ let parse_note_kind_path partial path value =
                  { field with relation = Some relation }))
   | _ -> Error (Unknown_key path)
 
+let parse_vault_path partial path value =
+  match String.split_on_char '.' path with
+  | [ "vaults"; name; "path" ] ->
+      expect_string path value
+      |> Result.map (fun source_path ->
+             update_vault partial name (fun vault ->
+                 { vault with path = Some source_path }))
+  | _ -> Error (Unknown_key path)
+
+let parse_index_file_path partial path value =
+  match String.split_on_char '.' path with
+  | [ "index"; "files"; name; "path" ] ->
+      expect_string path value
+      |> Result.map (fun source_path ->
+             update_index_file partial name (fun file ->
+                 { file with path = Some source_path }))
+  | [ "index"; "files"; name; "kind" ] ->
+      expect_string path value
+      |> Result.map (fun kind ->
+             update_index_file partial name (fun file -> { file with kind = Some kind }))
+  | _ -> Error (Unknown_key path)
+
 let set partial path value =
   match path with
-  | "vault_root" ->
+  | "workspace_root" ->
       expect_string path value
-      |> Result.map (fun value -> { partial with vault_root = Some value })
+      |> Result.map (fun value -> { partial with workspace_root = Some value })
+  | "default_vault" ->
+      expect_string path value
+      |> Result.map (fun value -> { partial with default_vault = Some value })
   | "files.max_file_size_bytes" | "file.max_size_bytes" ->
       expect_int path value
       |> Result.map (fun value -> { partial with max_file_size_bytes = Some value })
@@ -378,6 +495,10 @@ let set partial path value =
       |> Result.map (fun value -> { partial with kindless_kind = Some value })
   | _ when String.starts_with ~prefix:"note.kinds." path ->
       parse_note_kind_path partial path value
+  | _ when String.starts_with ~prefix:"vaults." path ->
+      parse_vault_path partial path value
+  | _ when String.starts_with ~prefix:"index.files." path ->
+      parse_index_file_path partial path value
   | _ -> Error (Unknown_key path)
 
 let field_type_of_string path values relation = function
@@ -465,7 +586,7 @@ let final_field kind_name (field : field_partial) =
                  message = "is only valid for link and link_list fields";
                }))
 
-let final_kind kind =
+let final_kind (kind : kind_partial) =
   let path = "note.kinds." ^ kind.name in
   if kind.name = "" then
     Error (Invalid_value { key = "note.kinds"; message = "kind name must not be empty" })
@@ -530,6 +651,120 @@ let final_note_kinds = function
       in
       loop [] kinds
 
+let final_vault (vault : vault_partial) =
+  let path = "vaults." ^ vault.name in
+  if vault.name = "" then
+    Error (Invalid_value { key = "vaults"; message = "vault name must not be empty" })
+  else
+    match vault.path with
+    | None -> Error (Invalid_value { key = path ^ ".path"; message = "is required" })
+    | Some source_path when not (valid_relative_path source_path) ->
+        Error
+          (Invalid_value
+             { key = path ^ ".path"; message = "must be a workspace-relative path" })
+    | Some source_path -> Ok ({ name = vault.name; path = source_path } : vault_source)
+
+let final_vaults = function
+  | None -> Ok default.vaults
+  | Some [] ->
+      Error (Invalid_value { key = "vaults"; message = "must define at least one vault" })
+  | Some vaults ->
+      let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | vault :: rest -> (
+            match final_vault vault with
+            | Error _ as error -> error
+            | Ok vault ->
+                if
+                  List.exists
+                    (fun (existing : vault_source) ->
+                      String.equal existing.name vault.name)
+                    acc
+                then
+                  Error
+                    (Invalid_value
+                       {
+                         key = "vaults." ^ vault.name;
+                         message = "is defined more than once";
+                       })
+                else loop (vault :: acc) rest)
+      in
+      loop [] vaults
+
+let final_index_file note_kinds (file : index_file_partial) =
+  let path = "index.files." ^ file.name in
+  if file.name = "" then
+    Error
+      (Invalid_value { key = "index.files"; message = "file source name must not be empty" })
+  else
+    match file.path with
+    | None -> Error (Invalid_value { key = path ^ ".path"; message = "is required" })
+    | Some source_path when not (valid_relative_path source_path) ->
+        Error
+          (Invalid_value
+             { key = path ^ ".path"; message = "must be a workspace-relative file" })
+    | Some source_path when not (markdown_file source_path) ->
+        Error
+          (Invalid_value
+             { key = path ^ ".path"; message = "must name a markdown file" })
+    | Some source_path -> (
+        match file.kind with
+        | Some "" ->
+            Error
+              (Invalid_value { key = path ^ ".kind"; message = "must not be empty" })
+        | Some kind
+          when not
+                 (List.exists
+                    (fun (note_kind : note_kind) -> String.equal note_kind.name kind)
+                    note_kinds) ->
+            Error
+              (Invalid_value
+                 { key = path ^ ".kind"; message = "must name a configured note kind" })
+        | kind -> Ok ({ name = file.name; path = source_path; kind } : index_file))
+
+let final_index_files note_kinds = function
+  | None -> Ok default.index_files
+  | Some files ->
+      let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | file :: rest -> (
+            match final_index_file note_kinds file with
+            | Error _ as error -> error
+            | Ok file ->
+                if
+                  List.exists
+                    (fun (existing : index_file) -> String.equal existing.name file.name)
+                    acc
+                then
+                  Error
+                    (Invalid_value
+                       {
+                         key = "index.files." ^ file.name;
+                         message = "is defined more than once";
+                       })
+                else loop (file :: acc) rest)
+      in
+      loop [] files
+
+let final_default_vault vaults = function
+  | Some "" ->
+      Error (Invalid_value { key = "default_vault"; message = "must not be empty" })
+  | default_vault ->
+      let default_vault =
+        match default_vault with
+        | Some name -> name
+        | None -> default.default_vault
+      in
+      if
+        List.exists
+          (fun (vault : vault_source) -> String.equal vault.name default_vault)
+          vaults
+      then Ok default_vault
+      else
+        Error
+          (Invalid_value
+             { key = "default_vault"; message = "must name a configured vault" })
+
 let parse ?(source = "<string>") contents =
   match Toml.Parser.from_string contents with
   | `Error (message, location) -> Error (parse_error source message location)
@@ -550,17 +785,25 @@ let load_partial path =
     try In_channel.with_open_bin path In_channel.input_all |> parse ~source:path
     with Sys_error message -> Error (Io_error message)
 
-let has_parent_segment path =
-  path
-  |> String.map (function '\\' -> '/' | char -> char)
-  |> String.split_on_char '/'
-  |> List.exists (String.equal "..")
+let valid_workspace_root root =
+  root <> ""
+  && not (String.contains root '\000')
+  && (not (Filename.is_relative root) || not (contains_parent_segment root))
 
 let apply_partial partial =
   match final_note_kinds partial.note_kinds with
   | Error _ as error -> error
   | Ok note_kinds -> (
-      match partial.kindless_kind with
+      match final_vaults partial.vaults with
+      | Error _ as error -> error
+      | Ok vaults -> (
+          match final_default_vault vaults partial.default_vault with
+          | Error _ as error -> error
+          | Ok default_vault -> (
+              match final_index_files note_kinds partial.index_files with
+              | Error _ as error -> error
+              | Ok index_files -> (
+                  match partial.kindless_kind with
       | Some "" ->
           Error
             (Invalid_value
@@ -604,22 +847,24 @@ let apply_partial partial =
               (Invalid_value
                  { key = "embedding.model"; message = "must not be empty" })
           else if
-            (match partial.vault_root with
-            | Some root -> Filename.is_relative root && has_parent_segment root
-            | None -> false)
+            match partial.workspace_root with
+            | Some root -> not (valid_workspace_root root)
+            | None -> false
           then
             Error
               (Invalid_value
                  {
-                   key = "vault_root";
+                   key = "workspace_root";
                    message =
-                     "must not be a relative path that escapes the vault root \
-                      (contains '..')";
+                     "must be an absolute path or a relative path without '..'";
                  })
           else
             Ok
               ({
-                vault_root = partial.vault_root;
+                workspace_root = partial.workspace_root;
+                default_vault;
+                vaults;
+                index_files;
                 note_kinds;
                 kindless_kind;
                 max_file_size_bytes;
@@ -631,7 +876,7 @@ let apply_partial partial =
                 search_backlinks_cap =
                   Option.value partial.search_backlinks_cap
                     ~default:default.search_backlinks_cap;
-              } : t))
+              } : t)))))
 
 let load_file path = Result.bind (load_partial path) apply_partial
 
@@ -639,6 +884,11 @@ let find_note_kind (config : t) name =
   List.find_opt
     (fun (kind : note_kind) -> String.equal kind.name name)
     config.note_kinds
+
+let find_vault (config : t) name =
+  List.find_opt
+    (fun (vault : vault_source) -> String.equal vault.name name)
+    config.vaults
 
 let field_type_tag = function
   | Field_string -> "string"
@@ -673,6 +923,13 @@ let canonical_kind (kind : note_kind) =
       fields;
     ]
 
+let canonical_vault (vault : vault_source) =
+  String.concat "|" [ vault.name; vault.path ]
+
+let canonical_index_file (file : index_file) =
+  String.concat "|"
+    [ file.name; file.path; Option.value file.kind ~default:"" ]
+
 let index_rules_hash (config : t) =
   let kinds =
     config.note_kinds
@@ -680,13 +937,31 @@ let index_rules_hash (config : t) =
            String.compare left.name right.name)
     |> List.map canonical_kind
   in
-  ("kindless_kind=" ^ Option.value config.kindless_kind ~default:"") :: kinds
+  let vaults =
+    config.vaults
+    |> List.sort (fun (left : vault_source) (right : vault_source) ->
+           String.compare left.name right.name)
+    |> List.map canonical_vault
+  in
+  let files =
+    config.index_files
+    |> List.sort (fun (left : index_file) (right : index_file) ->
+           String.compare left.name right.name)
+    |> List.map canonical_index_file
+  in
+  [
+    "default_vault=" ^ config.default_vault;
+    "kindless_kind=" ^ Option.value config.kindless_kind ~default:"";
+    "vaults=" ^ String.concat ";" vaults;
+    "index_files=" ^ String.concat ";" files;
+  ]
+  @ kinds
   |> String.concat "\n"
   |> Digest.string |> Digest.to_hex
 
-let load ~vault_root =
+let load ~workspace_root =
   let vault_config_path =
-    Filename.concat (Filename.concat vault_root ".nema") "config.toml"
+    Filename.concat (Filename.concat workspace_root ".nema") "config.toml"
   in
   load_file vault_config_path
 

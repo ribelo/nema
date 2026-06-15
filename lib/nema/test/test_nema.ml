@@ -2838,7 +2838,7 @@ let test_config_rejects_negative_max_file_size () =
   mkdir_p (Filename.concat vault ".nema");
   write_file (Filename.concat vault ".nema/config.toml")
     (String.concat "\n" [ "[files]"; "max_file_size_bytes = -1"; "" ]);
-  match Config.load ~vault_root:vault with
+  match Config.load ~workspace_root:vault with
   | Ok _ -> Alcotest.fail "expected negative max_file_size_bytes to be rejected"
   | Error error ->
       let message = Config.show_error error in
@@ -2846,21 +2846,25 @@ let test_config_rejects_negative_max_file_size () =
         (string_contains_substring "non-negative" message
         || string_contains_substring "negative" message)
 
-let test_config_rejects_vault_root_traversal () =
-  (* vault_root must stay inside the context root; a relative path containing
-     '..' would place derived state outside the intended filesystem boundary. *)
-  let root = temp_dir "config-vault-traversal" in
-  let vault = Filename.concat root "vault" in
-  mkdir_p (Filename.concat vault ".nema");
-  write_file (Filename.concat vault ".nema/config.toml")
-    (String.concat "\n" [ "vault_root = \"../outside\""; "" ]);
-  match Config.load ~vault_root:vault with
-  | Ok _ -> Alcotest.fail "expected vault_root traversal to be rejected"
+let test_config_rejects_source_path_traversal () =
+  let root = temp_dir "config-source-traversal" in
+  let workspace = Filename.concat root "workspace" in
+  mkdir_p (Filename.concat workspace ".nema");
+  write_file (Filename.concat workspace ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "default_vault = \"docs\"";
+         "";
+         "[vaults.docs]";
+         "path = \"../outside\"";
+         "";
+       ]);
+  match Config.load ~workspace_root:workspace with
+  | Ok _ -> Alcotest.fail "expected source traversal to be rejected"
   | Error error ->
       let message = Config.show_error error in
       Alcotest.(check bool) "mentions traversal" true
-        (string_contains_substring "vault" message
-        && string_contains_substring "relative" message)
+        (string_contains_substring "workspace-relative" message)
 
 let test_config_rejects_values_on_non_enum_field () =
   let root = temp_dir "config-non-enum-values" in
@@ -2877,7 +2881,7 @@ let test_config_rejects_values_on_non_enum_field () =
          "values = [\"open\", \"closed\"]";
          "";
        ]);
-  match Config.load ~vault_root:vault with
+  match Config.load ~workspace_root:vault with
   | Error (Config.Invalid_value { key; _ }) ->
       Alcotest.(check string) "key"
         "note.kinds.note.fields.status.values" key
@@ -2892,7 +2896,7 @@ let test_default_config_loads_enum_fields () =
   write_file
     (Filename.concat vault ".nema/config.toml")
     Config.default_config_toml;
-  match Config.load ~vault_root:vault with
+  match Config.load ~workspace_root:vault with
   | Error e ->
       Alcotest.failf "default config failed to load: %a" Config.pp_error e
   | Ok config -> (
@@ -2913,7 +2917,7 @@ let test_config_rejects_negative_embedding_dimensions () =
   mkdir_p (Filename.concat vault ".nema");
   write_file (Filename.concat vault ".nema/config.toml")
     (String.concat "\n" [ "[embedding]"; "dimensions = -128"; "" ]);
-  match Config.load ~vault_root:vault with
+  match Config.load ~workspace_root:vault with
   | Ok _ -> Alcotest.fail "expected negative embedding.dimensions to be rejected"
   | Error error ->
       let message = Config.show_error error in
@@ -2929,7 +2933,7 @@ let test_config_rejects_zero_embedding_dimensions () =
   mkdir_p (Filename.concat vault ".nema");
   write_file (Filename.concat vault ".nema/config.toml")
     (String.concat "\n" [ "[embedding]"; "dimensions = 0"; "" ]);
-  match Config.load ~vault_root:vault with
+  match Config.load ~workspace_root:vault with
   | Ok _ -> Alcotest.fail "expected zero embedding.dimensions to be rejected"
   | Error error ->
       let message = Config.show_error error in
@@ -2944,7 +2948,7 @@ let test_config_rejects_empty_embedding_model () =
   write_file (Filename.concat vault ".nema/config.toml")
     (String.concat "\n"
        [ "[embedding]"; "model = \"\""; "dimensions = 128"; "" ]);
-  match Config.load ~vault_root:vault with
+  match Config.load ~workspace_root:vault with
   | Ok _ -> Alcotest.fail "expected empty embedding.model to be rejected"
   | Error (Config.Invalid_value { key; message }) ->
       Alcotest.(check string) "key" "embedding.model" key;
@@ -2976,7 +2980,7 @@ let test_config_context_isolation () =
        [ "[note.kinds.note]"; "folder = \"local-notes\""; "extra_fields = true"; "" ]);
   let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
   putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
-  match Config.load ~vault_root:vault with
+  match Config.load ~workspace_root:vault with
   | Error error -> Alcotest.fail (Config.show_error error)
   | Ok config ->
       Alcotest.(check string) "local note folder" "local-notes"
@@ -2988,50 +2992,52 @@ let test_config_context_isolation () =
       Alcotest.(check string) "default embedding model" "qwen/qwen3-embedding-4b"
         config.embedding_model
 
-let test_global_vault_resolution () =
-  let root = temp_dir "global-vault" in
+let test_global_workspace_resolution () =
+  let root = temp_dir "global-workspace" in
   let global_config = Filename.concat root "xdg/nema/config.toml" in
-  let vault = Filename.concat root "obsidian" in
-  mkdir_p (Filename.concat vault ".nema");
+  let workspace = Filename.concat root "workspace" in
+  mkdir_p (Filename.concat workspace ".nema");
   write_file global_config
-    ("vault_root = \"" ^ vault
-   ^ "\"\n[note.kinds.note]\nfolder = \"inbox\"\nextra_fields = true\n[files]\nmax_file_size_bytes = 12\n");
+    ("workspace_root = \"" ^ workspace ^ "\"\n");
+  write_file
+    (Filename.concat workspace ".nema/config.toml")
+    "[note.kinds.note]\nfolder = \"inbox\"\nextra_fields = true\n[files]\nmax_file_size_bytes = 12\n";
   let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
   putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
   match Vault.resolve Global with
   | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok resolved ->
-      Alcotest.(check string) "global vault root" vault resolved.root;
+      Alcotest.(check string) "global workspace root" workspace resolved.root;
       Alcotest.(check string) "global note folder" "inbox"
         (kind_folder "note" resolved.config);
       Alcotest.(check int) "global file limit" 12
         resolved.config.max_file_size_bytes
 
-let test_global_vault_requires_configured_root () =
+let test_global_workspace_requires_configured_root () =
   let root = temp_dir "global-missing" in
   let global_config = Filename.concat root "xdg/nema/config.toml" in
   write_file global_config Config.default_config_toml;
   let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
   putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
   match Vault.resolve Global with
-  | Ok _ -> Alcotest.fail "global vault unexpectedly resolved without vault_root"
+  | Ok _ -> Alcotest.fail "global workspace unexpectedly resolved without workspace_root"
   | Error error ->
       let message = Vault.show_error error in
-      Alcotest.(check bool) "mentions missing global vault" true
-        (string_contains_substring "global vault is not configured" message)
+      Alcotest.(check bool) "mentions missing global workspace" true
+        (string_contains_substring "global workspace is not configured" message)
 
 let test_vault_discovery_falls_back_to_global_config () =
   let root = temp_dir "global-fallback" in
   let global_config = Filename.concat root "xdg/nema/config.toml" in
-  let vault = Filename.concat root "obsidian" in
-  mkdir_p (Filename.concat vault ".nema");
+  let workspace = Filename.concat root "workspace" in
+  mkdir_p (Filename.concat workspace ".nema");
   write_file global_config
-    (String.concat "\n" [ "vault_root = \"" ^ vault ^ "\""; "" ]);
+    (String.concat "\n" [ "workspace_root = \"" ^ workspace ^ "\""; "" ]);
   let putenv = Unix.putenv [@@alert "-unsafe_multidomain"] in
   putenv "XDG_CONFIG_HOME" (Filename.concat root "xdg");
   match Vault.discover_root ~cwd:root with
   | Error error -> Alcotest.fail (Vault.show_error error)
-  | Ok found -> Alcotest.(check string) "global fallback root" vault found
+  | Ok found -> Alcotest.(check string) "global fallback root" workspace found
 
 let test_config_rejects_bad_toml () =
   let root = temp_dir "bad-config" in
@@ -3039,7 +3045,7 @@ let test_config_rejects_bad_toml () =
   mkdir_p (Filename.concat vault ".nema");
   write_file (Filename.concat vault ".nema/config.toml")
     "[note.kinds.note\nfolder = \"x\"\n";
-  match Config.load ~vault_root:vault with
+  match Config.load ~workspace_root:vault with
   | Ok _ -> Alcotest.fail "expected malformed TOML to fail"
   | Error error ->
       let message = Config.show_error error in
@@ -3055,13 +3061,13 @@ let test_config_rejects_unknown_and_wrong_type () =
   write_file (Filename.concat unknown ".nema/config.toml") "surprise = true\n";
   write_file (Filename.concat wrong ".nema/config.toml")
     (String.concat "\n" [ "[files]"; "max_file_size_bytes = \"large\""; "" ]);
-  (match Config.load ~vault_root:unknown with
+  (match Config.load ~workspace_root:unknown with
   | Ok _ -> Alcotest.fail "expected unknown config key to fail"
   | Error error ->
       let message = Config.show_error error in
       Alcotest.(check bool) "unknown key" true
         (string_contains_substring "unknown config key: surprise" message));
-  match Config.load ~vault_root:wrong with
+  match Config.load ~workspace_root:wrong with
   | Ok _ -> Alcotest.fail "expected wrong config type to fail"
 	  | Error error ->
 	      let message = Config.show_error error in
@@ -3095,7 +3101,7 @@ let test_config_kindless_kind () =
          "extra_fields = true";
          "";
        ]);
-  (match Config.load ~vault_root:valid with
+  (match Config.load ~workspace_root:valid with
   | Error error -> Alcotest.fail (Config.show_error error)
   | Ok config ->
       Alcotest.(check (option string)) "kindless kind" (Some "note")
@@ -3104,7 +3110,7 @@ let test_config_kindless_kind () =
         (not
            (String.equal (Config.index_rules_hash Config.default)
               (Config.index_rules_hash config))));
-  match Config.load ~vault_root:invalid with
+  match Config.load ~workspace_root:invalid with
   | Ok _ -> Alcotest.fail "unknown kindless kind unexpectedly accepted"
   | Error error ->
       Alcotest.(check bool) "unknown kindless kind" true
@@ -3122,12 +3128,12 @@ let test_config_embedding_provider () =
     "[embedding]\nprovider = \"openrouter\"\n";
   write_file (Filename.concat invalid ".nema/config.toml")
     "[embedding]\nprovider = \"local\"\n";
-  (match Config.load ~vault_root:valid with
+  (match Config.load ~workspace_root:valid with
   | Error error -> Alcotest.fail (Config.show_error error)
   | Ok config ->
       Alcotest.(check string) "provider" "openrouter"
         config.embedding_provider);
-  match Config.load ~vault_root:invalid with
+  match Config.load ~workspace_root:invalid with
   | Ok _ -> Alcotest.fail "unsupported provider unexpectedly accepted"
   | Error error ->
       let message = Config.show_error error in
@@ -3141,7 +3147,7 @@ let test_config_search_backlinks_cap () =
   mkdir_p (Filename.concat vault ".nema");
   write_file (Filename.concat vault ".nema/config.toml")
     (String.concat "\n" [ "[search]"; "backlinks_cap = 2"; "" ]);
-  match Config.load ~vault_root:vault with
+  match Config.load ~workspace_root:vault with
   | Error error -> Alcotest.fail (Config.show_error error)
   | Ok config ->
       Alcotest.(check int) "backlinks cap" 2 config.search_backlinks_cap
@@ -3172,14 +3178,21 @@ let test_vault_discovery_and_repo_root_config () =
   let vault = Filename.concat repo "notes" in
   let nested = Filename.concat vault "a/b" in
   mkdir_p (Filename.concat repo ".nema");
-  mkdir_p (Filename.concat vault ".nema");
   mkdir_p nested;
-  write_file (Filename.concat repo ".nema/config.toml") "vault_root = \"notes\"\n";
+  write_file (Filename.concat repo ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "default_vault = \"notes\"";
+         "";
+         "[vaults.notes]";
+         "path = \"notes\"";
+         "";
+       ]);
   (match Vault.discover_root ~cwd:repo with
-  | Ok found -> Alcotest.(check string) "repo root marker" vault found
+  | Ok found -> Alcotest.(check string) "repo workspace marker" repo found
   | Error error -> Alcotest.fail (Vault.show_error error));
   match Vault.discover_root ~cwd:nested with
-  | Ok found -> Alcotest.(check string) "nested marker" vault found
+  | Ok found -> Alcotest.(check string) "nested workspace marker" repo found
   | Error error -> Alcotest.fail (Vault.show_error error)
 
 let test_vault_walker_scope () =
@@ -3219,6 +3232,52 @@ let test_vault_walker_scope () =
       in
       Alcotest.(check (list string)) "scoped markdown files"
         [ "a.md"; "b.markdown"; "max.md" ] names
+
+let test_workspace_sources_include_vault_and_file () =
+  let workspace = temp_dir "workspace-sources" in
+  mkdir_p (Filename.concat workspace ".nema");
+  mkdir_p (Filename.concat workspace "docs");
+  mkdir_p (Filename.concat workspace "plans");
+  write_file (Filename.concat workspace "README.md") "---\nkind: doc\n---\n# README\n";
+  write_file (Filename.concat workspace "docs/architecture.md")
+    "---\nkind: doc\n---\n# Architecture\n";
+  write_file (Filename.concat workspace "plans/ignored.md")
+    "---\nkind: doc\n---\n# Ignored\n";
+  write_file
+    (Filename.concat workspace ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "default_vault = \"docs\"";
+         "";
+         "[vaults.docs]";
+         "path = \"docs\"";
+         "";
+         "[index.files.readme]";
+         "path = \"README.md\"";
+         "";
+         "[note.kinds.doc]";
+         "folder = \".\"";
+         "extra_fields = true";
+         "";
+       ]);
+  match Vault.resolve (Explicit workspace) with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok vault ->
+      let files =
+        match Vault.walk_files vault with
+        | Error error -> Alcotest.fail (Vault.show_error error)
+        | Ok files ->
+            files
+            |> List.map (fun path ->
+                   let prefix = workspace ^ Filename.dir_sep in
+                   if String.starts_with ~prefix path then
+                     String.sub path (String.length prefix)
+                       (String.length path - String.length prefix)
+                   else path)
+            |> List.sort String.compare
+      in
+      Alcotest.(check (list string)) "configured sources"
+        [ "README.md"; "docs/architecture.md" ] files
 
 let local_time year month day hour minute second =
   let tm =
@@ -3493,6 +3552,42 @@ let test_note_create_routes_by_kind () =
       | Error error -> Alcotest.fail error
       | Ok path ->
           Alcotest.(check string) "kind folder" "tasks"
+            (Filename.basename (Filename.dirname path)))
+
+let test_note_create_uses_default_configured_vault () =
+  let root = temp_dir "note-default-configured-vault" in
+  let workspace = Filename.concat root "workspace" in
+  mkdir_p (Filename.concat workspace ".nema");
+  mkdir_p (Filename.concat workspace "docs");
+  write_file (Filename.concat workspace ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "default_vault = \"docs\"";
+         "";
+         "[vaults.docs]";
+         "path = \"docs\"";
+         "";
+         "[note.kinds.note]";
+         "folder = \"zettelkasten\"";
+         "extra_fields = true";
+         "";
+       ]);
+  match Vault.resolve (Explicit workspace) with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok vault -> (
+      let now = local_time 2026 5 27 12 34 0 in
+      match
+        run_note_effect
+          (Note.create ~now ~uuid:"00000000-0000-4000-8000-000000000000"
+             ~vault ~kind:"note" ~title:"In Docs" ~edit:false ())
+      with
+      | Error error -> Alcotest.fail error
+      | Ok path ->
+          Alcotest.(check string) "workspace parent" workspace
+            (Filename.dirname (Filename.dirname (Filename.dirname path)));
+          Alcotest.(check string) "default vault dir" "docs"
+            (Filename.basename (Filename.dirname (Filename.dirname path)));
+          Alcotest.(check string) "kind folder" "zettelkasten"
             (Filename.basename (Filename.dirname path)))
 
 let test_note_create_validates_kind_fields () =
@@ -4789,6 +4884,36 @@ let test_note_resolve_ref_vault_relative_path () =
   | Ok resolved -> Alcotest.(check string) "path" path resolved
   | Error error -> Alcotest.fail (Note.show_error error)
 
+let test_note_resolve_ref_uses_configured_sources () =
+  let root = temp_dir "note-ref-configured-sources" in
+  let workspace = Filename.concat root "workspace" in
+  mkdir_p (Filename.concat workspace ".nema");
+  mkdir_p (Filename.concat workspace "docs");
+  mkdir_p (Filename.concat workspace "plans");
+  let docs_path = Filename.concat workspace "docs/foo.md" in
+  let ignored_path = Filename.concat workspace "plans/ignored.md" in
+  write_file docs_path "Docs\n";
+  write_file ignored_path "Ignored\n";
+  write_file (Filename.concat workspace ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "default_vault = \"docs\"";
+         "";
+         "[vaults.docs]";
+         "path = \"docs\"";
+         "";
+       ]);
+  match Vault.resolve (Explicit workspace) with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok vault ->
+      (match Note.resolve_ref ~vault ~ref:"docs/foo" with
+      | Ok resolved -> Alcotest.(check string) "configured path" docs_path resolved
+      | Error error -> Alcotest.fail (Note.show_error error));
+      (match Note.resolve_ref ~vault ~ref:"plans/ignored" with
+      | Error (Note.Note_ref_not_found "plans/ignored") -> ()
+      | Error error -> Alcotest.failf "unexpected error: %s" (Note.show_error error)
+      | Ok path -> Alcotest.failf "resolved unconfigured path: %s" path)
+
 let test_note_resolve_ref_skips_symlinked_directories () =
   let vault = note_vault "note-symlink-loop-ref" in
   Unix.symlink vault.Vault.root (Filename.concat vault.root "loop");
@@ -5924,10 +6049,10 @@ let () =
         [
           Alcotest.test_case "config context isolation" `Quick
             test_config_context_isolation;
-          Alcotest.test_case "global vault resolution" `Quick
-            test_global_vault_resolution;
-          Alcotest.test_case "global vault requires configured root" `Quick
-            test_global_vault_requires_configured_root;
+          Alcotest.test_case "global workspace resolution" `Quick
+            test_global_workspace_resolution;
+          Alcotest.test_case "global workspace requires configured root" `Quick
+            test_global_workspace_requires_configured_root;
           Alcotest.test_case "discovery falls back to global config" `Quick
             test_vault_discovery_falls_back_to_global_config;
           Alcotest.test_case "rejects malformed TOML" `Quick
@@ -5944,8 +6069,8 @@ let () =
             test_config_search_backlinks_cap;
           Alcotest.test_case "rejects negative max file size" `Quick
             test_config_rejects_negative_max_file_size;
-          Alcotest.test_case "rejects vault root traversal" `Quick
-            test_config_rejects_vault_root_traversal;
+          Alcotest.test_case "rejects source path traversal" `Quick
+            test_config_rejects_source_path_traversal;
           Alcotest.test_case "rejects values on non-enum field" `Quick
             test_config_rejects_values_on_non_enum_field;
           Alcotest.test_case "default config loads enum fields" `Quick
@@ -5965,6 +6090,8 @@ let () =
           Alcotest.test_case "resolve within rejects parent escape" `Quick
             test_vault_resolve_within_rejects_parent_escape;
           Alcotest.test_case "walker scope" `Quick test_vault_walker_scope;
+          Alcotest.test_case "workspace sources include vault and file" `Quick
+            test_workspace_sources_include_vault_and_file;
         ] );
       ( "note",
         [
@@ -5990,6 +6117,8 @@ let () =
             test_note_create_requires_configured_folder;
           Alcotest.test_case "kind routes folder" `Quick
             test_note_create_routes_by_kind;
+          Alcotest.test_case "create uses default configured vault" `Quick
+            test_note_create_uses_default_configured_vault;
           Alcotest.test_case "create validates kind fields" `Quick
             test_note_create_validates_kind_fields;
           Alcotest.test_case "template substitution" `Quick
@@ -6027,6 +6156,8 @@ let () =
             test_note_resolve_ref_markdown_extension;
           Alcotest.test_case "resolve ref vault-relative path" `Quick
             test_note_resolve_ref_vault_relative_path;
+          Alcotest.test_case "resolve ref uses configured sources" `Quick
+            test_note_resolve_ref_uses_configured_sources;
           Alcotest.test_case "resolve ref skips symlinked directories" `Quick
             test_note_resolve_ref_skips_symlinked_directories;
         ] );

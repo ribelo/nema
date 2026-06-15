@@ -27,7 +27,7 @@ let read_lock_holder path =
   with Sys_error _ -> "unknown"
 
 let is_lock_error message =
-  String.starts_with ~prefix:"vault is locked by another nema process" message
+  String.starts_with ~prefix:"workspace is locked by another nema process" message
 
 let with_lock_file path f =
   let fd = Unix.openfile path [ Unix.O_CREAT; Unix.O_RDWR ] 0o644 in
@@ -39,7 +39,7 @@ let with_lock_file path f =
       | exception Unix.Unix_error (Unix.EAGAIN, _, _) ->
           Error
             (Printf.sprintf
-               "vault is locked by another nema process: %s (pid %s)" path
+               "workspace is locked by another nema process: %s (pid %s)" path
                (read_lock_holder path))
       | exception Unix.Unix_error (_, _, message) -> Error message
       | () ->
@@ -93,20 +93,20 @@ let resolve_init_root vault_path global_vault positional =
       match Vault.resolve Global with
       | Ok vault -> Ok vault.Vault.root
       | Error error -> Error (Vault.show_error error))
-  | true, _, _ -> Error "--global cannot be combined with --vault or PATH"
-  | false, Some _, Some _ -> Error "--vault cannot be combined with PATH"
+  | true, _, _ -> Error "--global cannot be combined with --workspace or PATH"
+  | false, Some _, Some _ -> Error "--workspace cannot be combined with PATH"
   | false, Some path, None | false, None, Some path -> Ok (normalize_path path)
   | false, None, None ->
-      Error "vault root is required; pass PATH, --vault PATH, or --global"
+      Error "workspace root is required; pass PATH, --workspace PATH, or --global"
 
 let open_vault_conn vault =
   let marker = Vault.marker_dir vault.Vault.root in
   let database = db_path marker in
   if not (Sys.file_exists database) then
-    Error
-      (`Exit
-        ( Output.Exit.code Usage_error,
-          "vault is not initialized at " ^ marker ^ "; run nema init first" ))
+        Error
+          (`Exit
+            ( Output.Exit.code Usage_error,
+              "workspace is not initialized at " ^ marker ^ "; run nema init first" ))
   else
     match
       Db.open_vault ~path:database
@@ -211,7 +211,7 @@ let with_embedded_conn vault_path global_vault query f =
 let run_embedding_phase conn vault key =
   let api_key = Eta_ai.api_key key in
   run_effect_with_http Indexer.pp_error (fun client ->
-      Indexer.embed_pending conn ~vault_root:vault.Vault.root (embedding_provider client vault api_key) ())
+      Indexer.embed_pending conn ~workspace_root:vault.Vault.root (embedding_provider client vault api_key) ())
 
 let validate_search_args query top =
   if String.trim query = "" then Error "search query must not be empty"

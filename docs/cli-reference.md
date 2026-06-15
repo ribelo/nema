@@ -15,12 +15,15 @@ nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
 
 Installed builds expose the same commands as `nema COMMAND`.
 
+This reference describes the workspace/source contract from PRD 0001 and ADR
+0003.
+
 ## Commands
 
 | Command | Purpose | Mutates files | Mutates index |
 | --- | --- | --- | --- |
 | `parse FILE` | Parse one Markdown file and print document JSON | No | No |
-| `init [PATH]` | Initialize a vault database | Creates `.nema/` files | Yes |
+| `init [PATH]` | Initialize a workspace database | Creates `.nema/` files | Yes |
 | `rebuild` | Recreate derived index state | No | Yes |
 | `index` | Update index from Markdown files | No | Yes |
 | `search QUERY` | BM25 section search | No | No |
@@ -28,24 +31,25 @@ Installed builds expose the same commands as `nema COMMAND`.
 | `query QUERY` | BM25/vector fusion | No | No |
 | `graph ...` | Query indexed graph edges | No | No |
 | `cypher QUERY` | Run validated read-only Cypher | No | No |
-| `doctor` | Report vault health | No | No |
+| `doctor` | Report workspace health | No | No |
 | `note new` | Create a note | Yes | Yes |
 | `note show` | Show note frontmatter and body | No | No |
 | `note update` | Update note frontmatter/body | Yes | Yes |
 
-## Vault selection
+## Workspace And Vault Selection
 
-| Option | Meaning |
+| Concept | Meaning |
 | --- | --- |
-| `--vault PATH` | Use an explicit vault root. |
-| `--global` | Use the vault declared by global config. |
-| no option | Discover the nearest ancestor containing `.nema/`. |
+| workspace | The control root containing `.nema/`, config, locks, templates, and DB. |
+| vault | A configured markdown directory source inside the workspace. |
+| indexed file | A configured individual markdown file inside the workspace. |
+| default vault | The configured vault used by note creation unless another vault is selected. |
 
-For repository docs, prefer explicit selection:
+For repository docs, the target source set is `README.md` plus `docs/`:
 
 ```sh
 nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- search --vault docs parser
+  dune exec bin/nema/main.exe -- search parser
 ```
 
 ## Output
@@ -76,7 +80,7 @@ Example:
 
 ```sh
 nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- cypher --vault docs \
+  dune exec bin/nema/main.exe -- cypher \
   'MATCH (n:Note) RETURN n.id AS id, n.title AS title'
 ```
 

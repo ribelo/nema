@@ -1,0 +1,15 @@
+default_vault = "docs"
+
+[vaults.docs]
+path = "docs"
+
+[index.files.readme]
+path = "README.md"
+kind = "doc"
+
+[note]
+kindless_kind = "doc"
+
+[note.kinds.doc]
+folder = "."
+extra_fields = true

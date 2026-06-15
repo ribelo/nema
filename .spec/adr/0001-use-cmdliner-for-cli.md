@@ -8,7 +8,7 @@
 
 Nema needs an argv parser. The full verb surface as currently planned:
 `init`, `index`, `search`, `graph` (with sub-verbs), `note new`,
-`parse`, `doctor`, plus cross-cutting flags like `--vault PATH`, `--global`,
+`parse`, `doctor`, plus cross-cutting flags like `--workspace PATH`, `--global`,
 `--json`, `--pretty`, `--input-type`. That's roughly ten verbs, several
 sub-verbs, and a dozen flags.
 
@@ -29,7 +29,7 @@ Nema uses cmdliner for argv parsing and verb dispatch.
 
 The CLI scaffold lives in `bin/nema/main.ml` as a `Cmd.group` named
 `nema` dispatching to sub-commands. Cross-cutting flags (`--json`,
-`--pretty`, `--vault`, `--global`) are defined as cmdliner Terms shared
+`--pretty`, `--workspace`, `--global`) are defined as cmdliner Terms shared
 across verbs. Each verb's body consumes parsed values, invokes library
 code in `lib/nema/`, and exits via `Output.Exit.exit_with`.
 

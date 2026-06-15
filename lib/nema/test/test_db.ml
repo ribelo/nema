@@ -1135,7 +1135,7 @@ let test_embed_pending_stub_provider () =
 	                 payloads));
       }
     in
-	    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
+	    let summary = run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ()) in
 		    Alcotest.(check int) "sections scanned" 1 summary.sections_scanned;
 		    Alcotest.(check int) "sections embedded" 1 summary.sections_embedded;
 	    Alcotest.(check int) "provider calls" 1 !calls;
@@ -1149,12 +1149,12 @@ let test_embed_pending_stub_provider () =
 		    Alcotest.(check string) "config hash stored" (config_with_dimensions 4).hash
 		      (string_query conn
 			         "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_config_hash AS value");
-		    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
+		    let summary = run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ()) in
 			    Alcotest.(check int) "sections skipped" 1 summary.sections_skipped;
 		    Alcotest.(check int) "provider not recalled" 1 !calls;
 		    write_file note_path (note "# Heading\nChanged body\n");
 		    run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
-		    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
+		    let summary = run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ()) in
 		    Alcotest.(check int) "changed section embedded" 1 summary.sections_embedded;
 		    Alcotest.(check int) "provider recalled after text change" 2 !calls;
 		    Alcotest.(check int64) "embedding cache row" 1L
@@ -1193,14 +1193,14 @@ let test_embed_pending_recreates_missing_vector_index_when_all_sections_skipped 
       }
     in
     let first =
-      run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ())
+      run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ())
     in
     Alcotest.(check int) "initial embedded" 1 first.sections_embedded;
     Db.Connection.exec conn
       "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')"
     |> eta_ok "drop Section vector index";
     let second =
-      run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ())
+      run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ())
     in
     Alcotest.(check int) "rerun skipped" 1 second.sections_skipped;
     Alcotest.(check int) "provider not recalled" 1 !calls;
@@ -1244,7 +1244,7 @@ let test_health_embedding_coverage_excludes_empty_synthetic_sections () =
       }
     in
     let summary =
-      run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ())
+      run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ())
     in
     Alcotest.(check int) "sections scanned" 0 summary.sections_scanned;
     let total, current =
@@ -1281,7 +1281,7 @@ let test_embedding_wrong_vector_count_is_atomic_per_batch () =
     in
     Alcotest.(check bool) "wrong vector count fails loudly" true
       (run_index_exits_with_error
-         (Indexer.embed_pending conn ~vault_root:vault provider ~batch_size:2 ()));
+         (Indexer.embed_pending conn ~workspace_root:vault provider ~batch_size:2 ()));
     Alcotest.(check int64) "no partial section embeddings" 0L
       (int_query conn
          "MATCH (s:Section) WHERE s.embedding IS NOT NULL RETURN count(s) AS count");
@@ -1366,7 +1366,7 @@ let index_search_fixture conn vault =
       run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path))
     files
 
-let embed_search_fixture conn ~vault_root =
+let embed_search_fixture conn ~workspace_root =
   let provider : Indexer.embedding_provider =
     {
       model_id = "stub-model";
@@ -1385,7 +1385,7 @@ let embed_search_fixture conn ~vault_root =
                payloads));
     }
   in
-  ignore (run_index_effect (Indexer.embed_pending conn ~vault_root provider ()))
+  ignore (run_index_effect (Indexer.embed_pending conn ~workspace_root provider ()))
 
 let test_cypher_helpers () =
   (match Cypher.validate_read_only "MATCH (n:Note) CREATE (:Note {id: 'x'}) RETURN n.id" with
@@ -1428,6 +1428,36 @@ let test_cypher_helpers () =
   | Error (Cypher.Mutating_keyword "CALL DB.CREATE_THING") -> ()
   | Error error -> Alcotest.failf "unexpected mutating call error: %a" Cypher.pp_error error
   | Ok () -> Alcotest.fail "dotted mutating procedure was accepted");
+  List.iter
+    (fun (query, expected) ->
+      match Cypher.validate_read_only query with
+      | Error (Cypher.Mutating_keyword keyword) when keyword = expected -> ()
+      | Error error ->
+          Alcotest.failf "unexpected error for %S: %a" query Cypher.pp_error error
+      | Ok () -> Alcotest.failf "non-read-only statement accepted: %S" query)
+    [
+      ("ATTACH '/tmp/x.db' AS x (dbtype duckdb)", "ATTACH");
+      ("DETACH x", "DETACH");
+      ("INSTALL fts", "INSTALL");
+      ("LOAD fts", "LOAD");
+      ("UNINSTALL fts", "UNINSTALL");
+      ("USE x", "USE");
+      ("EXPORT DATABASE '/tmp/out'", "EXPORT");
+      ("IMPORT DATABASE '/tmp/out'", "IMPORT");
+    ];
+  List.iter
+    (fun query ->
+      match Cypher.validate_read_only query with
+      | Ok () -> ()
+      | Error error ->
+          Alcotest.failf "read-only query rejected: %S: %a" query
+            Cypher.pp_error error)
+    [
+      "MATCH (n:Note) RETURN n.id AS id";
+      "OPTIONAL MATCH (n:Note) RETURN n.id AS id";
+      "CALL QUERY_FTS_INDEX('Section', 'fts_section_text', 'word') YIELD node, \
+       score RETURN node.id AS id, score";
+    ];
   Alcotest.(check (list string)) "cypher return columns"
     [ "id"; "title" ]
     (Cypher.return_columns
@@ -1590,7 +1620,7 @@ let test_graph_query_helpers () =
     in
     Alcotest.(check (list (pair string int))) "missing neighborhood" []
       missing_neighborhood;
-    embed_search_fixture conn ~vault_root:vault;
+    embed_search_fixture conn ~workspace_root:vault;
     let bm25 =
       Search.bm25 conn ~query:"Apple" ~top_k:1
       |> Result.fold ~ok:Fun.id ~error:(fun error ->

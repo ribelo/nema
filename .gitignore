@@ -8,3 +8,9 @@ result
 scratch/*.cmi
 scratch/*.cmx
 scratch/*.o
+
+# Derived LadybugDB index state and runtime locks (inv-q3xt: rebuildable, not source)
+**/.nema/db
+**/.nema/db.*
+**/.nema/lock
+**/.nema/notes-lock

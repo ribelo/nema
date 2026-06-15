@@ -18,7 +18,8 @@ the Nix shell.
 | `lib/nema/test/` | Alcotest suites. |
 | `.spec/invariants.md` | Stable behavior contract. |
 | `.spec/adr/` | Architecture decision records. |
-| `docs/` | Dogfooded documentation vault. |
+| `docs/` | Dogfooded documentation vault directory. |
+| `README.md` | Dogfooded explicit file source. |
 | `.reference/` | Prior art and local reference implementations. |
 
 ## Quality gate
@@ -29,14 +30,15 @@ Run the full gate before handing off changes:
 nix develop -c dune runtest --force
 ```
 
-For docs-only changes, also run:
+For docs-only changes today, also run parser checks:
 
 ```sh
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- rebuild --vault docs --no-embed
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- search --vault docs docs --top 5
+nix develop -c dune exec bin/nema/main.exe -- parse --pretty README.md
+nix develop -c dune exec bin/nema/main.exe -- parse --pretty docs/dogfooding.md
 ```
+
+Docs-only changes that affect indexed documentation also rebuild and search the
+workspace DB.
 
 ## TDD loop
 
@@ -69,16 +71,14 @@ the operator to rebuild.
 
 ## Documentation work
 
-Docs are Markdown source files. After editing docs, rebuild the docs vault and
-search for the topic you changed.
+Docs are Markdown source files. After editing docs, parse the changed files,
+rebuild the workspace DB when indexed docs changed, and search for the topic
+you changed.
 
 Example:
 
 ```sh
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- rebuild --vault docs --no-embed
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- search --vault docs "frontmatter" --top 5
+nix develop -c dune exec bin/nema/main.exe -- parse --pretty docs/parser-and-markdown.md
 ```
 
 ## Footguns

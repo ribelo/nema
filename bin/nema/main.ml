@@ -22,11 +22,11 @@ let command_help_default cmd_name =
   Term.ret (Term.const (`Help (`Pager, Some cmd_name)))
 
 let vault_path =
-  let doc = "Use PATH as the vault root instead of discovering one from the current directory." in
-  Arg.(value & opt (some string) None & info [ "vault" ] ~docv:"PATH" ~doc)
+  let doc = "Use PATH as the workspace root instead of discovering one from the current directory." in
+  Arg.(value & opt (some string) None & info [ "workspace" ] ~docv:"PATH" ~doc)
 
 let global_vault =
-  let doc = "Use the global Nema vault instead of local discovery." in
+  let doc = "Use the global Nema workspace instead of local discovery." in
   Arg.(value & flag & info [ "global" ] ~doc)
 
 let file =
@@ -58,7 +58,7 @@ let parse_cmd =
   Cmd.v (Cmd.info "parse" ~doc ~exits:exit_infos) term
 
 let init_path =
-  let doc = "Vault root to initialize." in
+  let doc = "Workspace root to initialize." in
   Arg.(value & pos 0 (some string) None & info [] ~docv:"PATH" ~doc)
 
 let init_vault vault_path global_vault positional =
@@ -76,13 +76,10 @@ let init_vault vault_path global_vault positional =
         let database = Scaffold.db_path marker in
         if Sys.file_exists database then (
           Output.Stderr.error
-            ("vault already initialized at " ^ marker ^ "; delete .nema/ to recreate");
+            ("workspace already initialized at " ^ marker ^ "; delete .nema/ to recreate");
           Output.Exit.code Usage_error)
         else
-          let config =
-            if global_vault then Config.load_global ()
-            else Config.load ~vault_root:root
-          in
+          let config = Config.load ~workspace_root:root in
           Scaffold.with_lock_file (Filename.concat marker "lock") (fun () ->
               match config with
               | Error error -> Error (Config.show_error error)
@@ -110,7 +107,7 @@ let init_vault vault_path global_vault positional =
     Output.Exit.code Internal_error
 
 let init_cmd =
-  let doc = "Initialize an Nema vault database." in
+  let doc = "Initialize a Nema workspace database." in
   let term = Term.(const init_vault $ vault_path $ global_vault $ init_path) in
   Cmd.v (Cmd.info "init" ~doc ~exits:exit_infos) term
 
@@ -304,7 +301,7 @@ let index_vault vault_path global_vault force no_embed =
         Error
           (`Exit
             ( Output.Exit.code Usage_error,
-              "vault is not initialized at " ^ marker ^ "; run nema init first" ))
+              "workspace is not initialized at " ^ marker ^ "; run nema init first" ))
       else
         (match
            Scaffold.with_lock_file (Filename.concat marker "lock") (fun () ->
@@ -551,17 +548,17 @@ let doctor_vault vault_path global_vault strict online json pretty =
     | Error error ->
         let message = Vault.show_error error in
         add_key_check () |> ignore;
-        add ~id:"vault" ~status:`Unhealthy ~severity:`Critical ~message
+        add ~id:"workspace" ~status:`Unhealthy ~severity:`Critical ~message
           ~remediation:
-            "run from a configured vault context, pass --vault PATH, or configure --global"
+            "run from a configured workspace context, pass --workspace PATH, or configure --global"
     | Ok vault ->
         (match Vault.config_path selection with
         | Error _ -> ()
         | Ok path ->
             add ~id:"config_path" ~status:`Healthy ~severity:`Info
               ~message:("config path: " ^ path) ~remediation:"");
-        add ~id:"vault" ~status:`Healthy ~severity:`Info
-          ~message:("vault root: " ^ vault.root) ~remediation:"";
+        add ~id:"workspace" ~status:`Healthy ~severity:`Info
+          ~message:("workspace root: " ^ vault.root) ~remediation:"";
         let config = Embedding_config.of_config vault.config in
         add ~id:"config" ~status:`Healthy ~severity:`Info
           ~message:("embedding config hash: " ^ config.hash) ~remediation:"";
@@ -571,7 +568,7 @@ let doctor_vault vault_path global_vault strict online json pretty =
           add ~id:"database" ~status:`Unhealthy ~severity:`Critical
             ~message:("database is missing: " ^ database)
             ~remediation:
-              "run nema init, or nema rebuild for an initialized vault"
+              "run nema init, or nema rebuild for an initialized workspace"
         else
           match
             Db.open_vault ~path:database ~embedding_config:config
@@ -652,7 +649,7 @@ let doctor_vault vault_path global_vault strict online json pretty =
   else Output.Exit.code Ok
 
 let index_cmd =
-  let doc = "Index markdown files in a vault." in
+  let doc = "Index configured markdown sources in a workspace." in
   let term =
     Term.(const index_vault $ vault_path $ global_vault $ force $ no_embed)
   in
@@ -664,7 +661,7 @@ let rebuild_cmd =
   Cmd.v (Cmd.info "rebuild" ~doc ~exits:exit_infos) term
 
 let doctor_cmd =
-  let doc = "Report Nema vault health." in
+  let doc = "Report Nema workspace health." in
   let term =
     Term.(
       const doctor_vault $ vault_path $ global_vault $ strict $ online $ json

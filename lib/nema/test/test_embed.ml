@@ -125,7 +125,7 @@ let test_embed_pending_stub_provider () =
               (List.map (fun _ -> [ 0.1; 0.2; 0.3; 0.4 ]) payloads));
       }
     in
-    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
+    let summary = run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ()) in
     Alcotest.(check int) "sections scanned" 1 summary.sections_scanned;
     Alcotest.(check int) "sections embedded" 1 summary.sections_embedded;
     Alcotest.(check int) "provider calls" 1 !calls;
@@ -139,12 +139,12 @@ let test_embed_pending_stub_provider () =
     Alcotest.(check string) "config hash stored" (config_with_dimensions 4).hash
       (string_query conn
          "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_config_hash AS value");
-    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
+    let summary = run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ()) in
     Alcotest.(check int) "sections skipped" 1 summary.sections_skipped;
     Alcotest.(check int) "provider not recalled" 1 !calls;
     write_file note_path "---\nkind: note\n---\n# Heading\nChanged body\n";
     run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
-    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
+    let summary = run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ()) in
     Alcotest.(check int) "changed section embedded" 1 summary.sections_embedded;
     Alcotest.(check int) "provider recalled after text change" 2 !calls;
     Alcotest.(check int64) "embedding cache rows" 2L
@@ -152,7 +152,7 @@ let test_embed_pending_stub_provider () =
          "MATCH (c:EmbeddingCache) RETURN count(c) AS count");
     run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
     exec_ok conn "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')";
-    let summary = run_index_effect (Indexer.embed_pending conn ~vault_root:vault provider ()) in
+    let summary = run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ()) in
     Alcotest.(check int) "cache hit section embedded" 1 summary.sections_embedded;
     Alcotest.(check int) "provider not recalled for cache hit" 2 !calls;
     (match
@@ -194,7 +194,7 @@ let test_embed_pending_rejects_non_positive_batch_size () =
       }
     in
     expect_index_error "batch_size must be positive"
-      (Indexer.embed_pending conn ~vault_root:vault provider ~batch_size:0 ());
+      (Indexer.embed_pending conn ~workspace_root:vault provider ~batch_size:0 ());
     close_conn conn
 
 let () =

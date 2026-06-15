@@ -70,15 +70,15 @@ LadybugDB graph + FTS + vector columns
 
 ## Data flow
 
-`nema rebuild --vault docs --no-embed` deletes and recreates the derived
-database for the docs vault, parses Markdown files, writes graph rows, and
+Target behavior: `nema rebuild --no-embed` deletes and recreates the derived
+workspace database, parses configured source files, writes graph rows, and
 creates the FTS index.
 
-`nema index --vault docs --no-embed` updates the existing derived index from
-changed Markdown files.
+`nema index --no-embed` updates the existing derived index from changed
+configured source files.
 
-`nema search --vault docs QUERY` reads the current FTS index. It does not parse
-files or refresh the database.
+`nema search QUERY` reads the current FTS index. It does not parse files or
+refresh the database.
 
 ## Error model
 
@@ -97,11 +97,12 @@ External data is untrusted:
 
 | Path | Meaning |
 | --- | --- |
-| `docs/.nema/config.toml` | Docs vault configuration. |
-| `docs/.nema/db` | Derived LadybugDB index. |
-| `docs/.nema/lock` | Runtime lock. |
+| `.nema/config.toml` | Workspace configuration. |
+| `.nema/db` | Derived LadybugDB index. |
+| `.nema/lock` | Runtime lock. |
+| `README.md` | Explicit indexed file source. |
+| `docs/` | Configured vault directory source. |
 | `.spec/invariants.md` | Authoritative behavior contract. |
 | `.spec/adr/` | Architecture decision records. |
 
-Use `nema doctor --vault docs` to inspect the docs vault health.
-
+Use `nema doctor` to inspect workspace health.

@@ -43,7 +43,7 @@ val index_file : Db.Connection.t -> vault:Vault.t -> path:string -> (unit, error
 val index_vault : Db.Connection.t -> vault:Vault.t -> force:bool -> (summary, error) Eta.Effect.t
 val embed_pending :
   Db.Connection.t ->
-  vault_root:string ->
+  workspace_root:string ->
   embedding_provider ->
   ?batch_size:int ->
   unit ->

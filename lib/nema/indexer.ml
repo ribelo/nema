@@ -465,10 +465,10 @@ let write_lock_holder fd =
   Unix.ftruncate fd 0;
   ignore (Unix.write_substring fd pid 0 (String.length pid))
 
-let with_vault_lock_sync ~vault_root f =
-  let lock_path = Filename.concat (Vault.marker_dir vault_root) "lock" in
+let with_workspace_lock_sync ~workspace_root f =
+  let lock_path = Filename.concat (Vault.marker_dir workspace_root) "lock" in
   try
-    match ensure_dir (Vault.marker_dir vault_root) with
+    match ensure_dir (Vault.marker_dir workspace_root) with
     | Error _ as error -> error
     | Ok () ->
     let fd = Unix.openfile lock_path [ Unix.O_RDWR; Unix.O_CREAT ] 0o644 in
@@ -489,10 +489,10 @@ let with_vault_lock_sync ~vault_root f =
   | Unix.Unix_error (_, _, message) -> Error (File_error message)
   | Sys_error message -> Error (File_error message)
 
-let acquire_vault_lock_sync ~vault_root =
-  let lock_path = Filename.concat (Vault.marker_dir vault_root) "lock" in
+let acquire_workspace_lock_sync ~workspace_root =
+  let lock_path = Filename.concat (Vault.marker_dir workspace_root) "lock" in
   try
-    match ensure_dir (Vault.marker_dir vault_root) with
+    match ensure_dir (Vault.marker_dir workspace_root) with
     | Error _ as error -> error
     | Ok () ->
     let fd = Unix.openfile lock_path [ Unix.O_RDWR; Unix.O_CREAT ] 0o644 in
@@ -597,17 +597,36 @@ let extract_note_metadata ~relative_path ~filename (document : Document.t) =
     frontmatter_tags;
   }
 
-let note_candidate_of_file ~config ~vault_root path =
-  try
-    let source = In_channel.with_open_bin path In_channel.input_all in
-    match Parser.parse source with
-    | Error error ->
-        Output.Stderr.error
-          (Format.asprintf "candidate parse failed for %s: %a" path
-             Parse_error.pp error);
-        None
-    | Ok document -> (
-        let relative = relative_path ~root:vault_root path in
+(* Per-run parse cache keyed by file path. A single short-lived index run holds
+   the vault lock (inv-iaem) and the file bytes cannot change under it, so a
+   file parsed in the candidate pass is reused verbatim by later passes. *)
+type parsed_file = { source : string; mtime_ms : int64; document : Document.t }
+
+let read_parse_cached cache path =
+  match Hashtbl.find_opt cache path with
+  | Some result -> result
+  | None ->
+      let result =
+        match
+          Indexer_freshness.read_snapshot path |> Result.map_error freshness_error
+        with
+        | Error _ as error -> error
+        | Ok { source; mtime_ms } -> (
+            match Parser.parse source with
+            | Error error -> Error (Parse_error error)
+            | Ok document -> Ok { source; mtime_ms; document })
+      in
+      Hashtbl.replace cache path result;
+      result
+
+let note_candidate_of_file ~cache ~config ~workspace_root path =
+  match read_parse_cached cache path with
+  | Error error ->
+      Output.Stderr.error
+        (Format.asprintf "candidate load failed for %s: %a" path pp_error error);
+      None
+  | Ok { document; _ } -> (
+        let relative = relative_path ~root:workspace_root path in
         match validate_frontmatter ~path ~config document.frontmatter with
         | Error error ->
             Output.Stderr.error
@@ -627,10 +646,6 @@ let note_candidate_of_file ~config ~vault_root path =
                 title = metadata.h1_title;
                 aliases = metadata.aliases;
               })
-  with Sys_error message ->
-    Output.Stderr.error
-      (Printf.sprintf "candidate read failed for %s: %s" path message);
-    None
 
 let merge_note_candidates existing planned =
   let table = Hashtbl.create (List.length existing + List.length planned) in
@@ -811,14 +826,25 @@ let rebuild_fts_index conn =
   | Ok () -> Db.Connection.exec conn Schema.fts_index.create_call)
   |> db "rebuild Section FTS index"
 
-let index_file_sync conn ~candidates ~(vault : Vault.t) ?(vault_root = vault.root) path =
-  match Indexer_freshness.read_snapshot path |> Result.map_error freshness_error with
+let index_file_sync conn ~candidates ~(vault : Vault.t) ?(workspace_root = vault.root)
+    ?parsed path =
+  let loaded =
+    match parsed with
+    | Some parsed -> Ok parsed
+    | None -> (
+        match
+          Indexer_freshness.read_snapshot path |> Result.map_error freshness_error
+        with
+        | Error _ as error -> error
+        | Ok { source; mtime_ms } -> (
+            match Parser.parse source with
+            | Error error -> Error (Parse_error error)
+            | Ok document -> Ok { source; mtime_ms; document }))
+  in
+  match loaded with
   | Error _ as error -> error
-  | Ok { source; mtime_ms } -> (
-      match Parser.parse source with
-      | Error error -> Error (Parse_error error)
-      | Ok document ->
-          let relative = relative_path ~root:vault_root path in
+  | Ok { source; mtime_ms; document } ->
+      let relative = relative_path ~root:workspace_root path in
           let metadata =
             extract_note_metadata ~relative_path:relative
               ~filename:(Filename.basename path) document
@@ -927,25 +953,25 @@ let index_file_sync conn ~candidates ~(vault : Vault.t) ?(vault_root = vault.roo
               embeds_with_target;
             }
           in
-          Indexer_note_writer.persist conn write |> Result.map_error writer_error)
+          Indexer_note_writer.persist conn write |> Result.map_error writer_error
 
 let index_file conn ~(vault : Vault.t) ~path =
   Eta.Effect.sync (fun () ->
-      with_vault_lock_sync ~vault_root:vault.root (fun () ->
+      with_workspace_lock_sync ~workspace_root:vault.root (fun () ->
       (* Canonicalise at the boundary so '..' segments and symlinks cannot index
          a file outside the vault (inv-f6fx). The canonical path is used
          downstream so the derived relative path is clean. *)
       match Vault.resolve_within vault path with
       | Error message -> Error (File_error message)
       | Ok path -> (
-          let vault_root =
+          let workspace_root =
             match Unix.realpath vault.root with
             | resolved -> resolved
             | exception Unix.Unix_error _ -> vault.root
           in
           match query_note_candidates conn with
           | Error _ as error -> error
-          | Ok candidates -> index_file_sync conn ~candidates ~vault ~vault_root path)))
+          | Ok candidates -> index_file_sync conn ~candidates ~vault ~workspace_root path)))
   |> Eta.Effect.bind Eta.Effect.from_result
 
 let existing_file_state conn relative =
@@ -958,8 +984,8 @@ let existing_file_state conn relative =
   in
   Db.Connection.query conn query |> db "read Note freshness state"
 
-let fresh conn ~vault_root path =
-  let relative = relative_path ~root:vault_root path in
+let fresh conn ~workspace_root path =
+  let relative = relative_path ~root:workspace_root path in
   match
     ( Indexer_freshness.read_snapshot path |> Result.map_error freshness_error,
       existing_file_state conn relative )
@@ -976,6 +1002,7 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
   match Vault.walk_files vault with
   | Error err -> Error (File_error (Vault.show_error err))
   | Ok files ->
+  let parse_cache = Hashtbl.create (List.length files) in
   let current_relatives =
     List.map (fun path -> relative_path ~root:vault.root path) files
   in
@@ -988,7 +1015,8 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
     | Ok deleted_files ->
         let planned_candidates =
           List.filter_map
-            (note_candidate_of_file ~config:vault.config ~vault_root:vault.root)
+            (note_candidate_of_file ~cache:parse_cache ~config:vault.config
+               ~workspace_root:vault.root)
             files
         in
         let existing_result = query_note_candidates conn in
@@ -1009,7 +1037,7 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
             let summary = { summary with files_scanned = summary.files_scanned + 1 } in
             let should_index =
               if force then Ok true
-              else fresh conn ~vault_root:vault.root path |> Result.map not
+              else fresh conn ~workspace_root:vault.root path |> Result.map not
             in
             match should_index with
             | Error error ->
@@ -1024,7 +1052,11 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                       (Format.asprintf "index failed for %s: %a" path pp_error error);
                     Ok { summary with files_failed = summary.files_failed + 1 }
                 | Ok candidates -> (
-                    match index_file_sync conn ~candidates ~vault path with
+                    match
+                      index_file_sync conn ~candidates ~vault
+                        ?parsed:(Result.to_option (read_parse_cached parse_cache path))
+                        path
+                    with
                     | Ok () ->
                         indexed_files := path :: !indexed_files;
                         Ok { summary with files_indexed = summary.files_indexed + 1 }
@@ -1064,7 +1096,9 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                       (fun result path ->
                         Result.bind result (fun () ->
                             index_file_sync conn ~candidates:final_candidates
-                              ~vault path))
+                              ~vault
+                              ?parsed:(Result.to_option (read_parse_cached parse_cache path))
+                              path))
                       (Ok ()) reconcile_paths
                     |> Result.map (fun () -> summary)))
         |> Result.map (fun summary -> (summary, deleted_files))
@@ -1079,7 +1113,7 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
 
 let index_vault conn ~vault ~force =
   Eta.Effect.sync (fun () ->
-      with_vault_lock_sync ~vault_root:vault.Vault.root (fun () ->
+      with_workspace_lock_sync ~workspace_root:vault.Vault.root (fun () ->
           index_vault_sync conn ~vault ~force))
   |> Eta.Effect.bind Eta.Effect.from_result
 
@@ -1261,13 +1295,13 @@ let rec par_map f = function
 let result_sync f =
   Eta.Effect.sync f |> Eta.Effect.bind Eta.Effect.from_result
 
-let embed_pending conn ~vault_root provider ?(batch_size = 16) () =
+let embed_pending conn ~workspace_root provider ?(batch_size = 16) () =
   let concurrency = default_embedding_concurrency in
   let open Eta.Effect in
   if batch_size <= 0 then
     from_result (Error (Embedding_error "batch_size must be positive"))
   else
-  result_sync (fun () -> acquire_vault_lock_sync ~vault_root)
+  result_sync (fun () -> acquire_workspace_lock_sync ~workspace_root:workspace_root)
   |> bind (fun lock_fd ->
   from_result (sections conn)
   |> bind (fun all_sections ->

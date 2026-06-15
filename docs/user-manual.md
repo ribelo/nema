@@ -6,9 +6,14 @@ tags: [docs, usage]
 
 # User manual
 
-Use Nema from a vault root or pass `--vault PATH` explicitly.
+Use Nema from a workspace root or select a workspace explicitly.
 
-For this repository, the dogfood vault is `docs/`.
+For this repository, the intended dogfood workspace is the repository root.
+The source set is `README.md` plus the configured `docs/` vault directory.
+
+This page describes the target workspace/source contract from PRD 0001 and
+ADR 0003. Current parser commands are available today; DB-backed commands need
+the workspace/source implementation before they are the dogfood gate.
 
 ## Build
 
@@ -16,28 +21,28 @@ For this repository, the dogfood vault is `docs/`.
 nix develop -c dune build
 ```
 
-## Initialize a vault
+## Initialize a workspace
 
 ```sh
 nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- init docs
+  dune exec bin/nema/main.exe -- init .
 ```
 
-The command creates `docs/.nema/`, writes a default config if one is missing,
+The command creates `.nema/`, writes a default config if one is missing,
 and creates the database.
 
 If the database already exists, use rebuild instead:
 
 ```sh
 nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- rebuild --vault docs --no-embed
+  dune exec bin/nema/main.exe -- rebuild --no-embed
 ```
 
 ## Index Markdown
 
 ```sh
 nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- index --vault docs --no-embed
+  dune exec bin/nema/main.exe -- index --no-embed
 ```
 
 `--no-embed` skips vector embedding and keeps the command local. Without
@@ -47,7 +52,7 @@ nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
 
 ```sh
 nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- search --vault docs architecture --top 5
+  dune exec bin/nema/main.exe -- search architecture --top 5
 ```
 
 Search returns JSONL records. Each record describes one ranked section hit.
@@ -64,7 +69,7 @@ Use this when parser behavior is the thing under test.
 
 ```sh
 nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- graph links --vault docs README
+  dune exec bin/nema/main.exe -- graph links README
 ```
 
 Graph commands read the derived index. Rebuild or index after changing files.
@@ -73,7 +78,7 @@ Graph commands read the derived index. Rebuild or index after changing files.
 
 | Failure | Cause | Fix |
 | --- | --- | --- |
-| `vault is not initialized` | `.nema/db` is missing | Run `nema init` or `nema rebuild`. |
+| `workspace is not initialized` | `.nema/db` is missing | Run `nema init` or `nema rebuild`. |
 | `OPENROUTER_API_KEY is required` | Embedding path was requested | Set the key or pass `--no-embed`. |
 | schema/config mismatch | Config changed after DB creation | Run `nema rebuild`. |
 | parse error | Markdown/frontmatter violates parser contract | Fix the source file. |

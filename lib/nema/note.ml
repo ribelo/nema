@@ -643,8 +643,31 @@ let validate_frontmatter_for_kind (kind_config : Config.note_kind) frontmatter =
   | Error _ as error -> error
   | Ok () -> validate_fields frontmatter
 
+let source_path workspace_root relative =
+  if String.equal relative "." then workspace_root
+  else Filename.concat workspace_root relative
+
+let default_vault_source vault =
+  match Config.find_vault vault.Vault.config vault.config.default_vault with
+  | Some source -> Ok source
+  | None ->
+      Error
+        (Invalid_value
+           ("default vault is not configured: " ^ vault.config.default_vault))
+
 let note_dir vault (kind : Config.note_kind) =
-  Ok (Filename.concat vault.Vault.root kind.folder)
+  match default_vault_source vault with
+  | Error _ as error -> error
+  | Ok source ->
+      let source_root = source_path vault.Vault.root source.path in
+      (match Vault.resolve_within vault source_root with
+      | Error message -> Error (Invalid_value message)
+      | Ok _ ->
+          let dir = Filename.concat source_root kind.folder in
+          Result.map_error
+            (fun message -> Invalid_value message)
+            (Vault.resolve_within vault dir)
+          |> Result.map (fun _ -> dir))
 
 let open_available_path dir base =
   let rec loop suffix =
@@ -793,19 +816,25 @@ let path_candidates path =
   if has_md_suffix path then [ path ]
   else path :: List.map (fun ext -> path ^ ext) markdown_extensions
 
-let resolve_existing_path ~vault ref =
+let resolve_existing_path ~vault ~files ref =
   let path =
     if Filename.is_relative ref then Filename.concat vault.Vault.root ref else ref
   in
   path_candidates path
-  |> List.find_opt (fun path -> Sys.file_exists path && not (Sys.is_directory path))
+  |> List.filter (fun path -> Sys.file_exists path && not (Sys.is_directory path))
+  |> List.find_map (fun path ->
+         match Unix.realpath path with
+         | path -> Some (path, List.exists (String.equal path) files)
+         | exception Unix.Unix_error _ -> Some (path, false))
   |> function
   | None -> Ok None
-  | Some path ->
-      (* A ref that names an existing path must still resolve inside the vault;
+  | Some (path, configured) ->
+      (* A ref that names an existing path must still resolve inside the workspace;
          reading or writing outside it is a boundary violation (inv-f6fx). *)
-      if Result.is_ok (Vault.resolve_within vault path) then Ok (Some path)
-      else Error (Note_ref_outside_vault ref)
+      if Result.is_error (Vault.resolve_within vault path) then
+        Error (Note_ref_outside_vault ref)
+      else if configured then Ok (Some path)
+      else Ok None
 
 let collect_markdown_files root =
   let rec loop acc dir =
@@ -830,12 +859,17 @@ let collect_markdown_files root =
   loop [] root
 
 let resolve_ref ~vault ~ref =
-  match resolve_existing_path ~vault ref with
+  let files =
+    Vault.walk_files vault |> Result.map_error (fun error -> Io_error (Vault.show_error error))
+  in
+  match files with
+  | Error _ as error -> error
+  | Ok files -> (
+  match resolve_existing_path ~vault ~files ref with
   | Error _ as error -> error
   | Ok (Some path) -> Ok path
   | Ok None ->
       let stem = if has_md_suffix ref then chop_md_suffix ref else ref in
-      Result.bind (collect_markdown_files vault.Vault.root) (fun files ->
       let matches =
         files
         |> List.filter (fun path ->
