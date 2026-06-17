@@ -14,3 +14,7 @@ scratch/*.o
 **/.nema/db.*
 **/.nema/lock
 **/.nema/notes-lock
+
+# Generated AI-review dumps (not source)
+gpt-pro-review*.md
+.repomix/

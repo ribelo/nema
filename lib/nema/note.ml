@@ -836,28 +836,6 @@ let resolve_existing_path ~vault ~files ref =
       else if configured then Ok (Some path)
       else Ok None
 
-let collect_markdown_files root =
-  let rec loop acc dir =
-    match Sys.readdir dir with
-    | exception Sys_error message -> Error (Io_error message)
-    | names ->
-        Array.fold_left
-          (fun result name ->
-            Result.bind result (fun acc ->
-                let path = Filename.concat dir name in
-                if name = ".nema" then Ok acc
-                else
-                  match Unix.lstat path with
-                  | exception Unix.Unix_error (_, _, message) ->
-                      Error (Io_error message)
-                  | { Unix.st_kind = Unix.S_DIR; _ } -> loop acc path
-                  | { st_kind = S_REG; _ } when has_md_suffix path ->
-                      Ok (path :: acc)
-                  | _ -> Ok acc))
-          (Ok acc) names
-  in
-  loop [] root
-
 let resolve_ref ~vault ~ref =
   let files =
     Vault.walk_files vault |> Result.map_error (fun error -> Io_error (Vault.show_error error))

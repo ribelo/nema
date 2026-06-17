@@ -839,8 +839,8 @@ let rebuild_fts_index conn =
   | Ok () -> Db.Connection.exec conn Schema.fts_index.create_call)
   |> db "rebuild Section FTS index"
 
-let index_file_sync conn ~candidates ~(vault : Vault.t) ?(workspace_root = vault.root)
-    ?parsed path =
+let index_file_sync conn ~candidates ~candidate_index ~(vault : Vault.t)
+    ?(workspace_root = vault.root) ?parsed path =
   let loaded =
     match parsed with
     | Some parsed -> Ok parsed
@@ -877,7 +877,6 @@ let index_file_sync conn ~candidates ~(vault : Vault.t) ?(workspace_root = vault
             Indexer_sections.build ~body_start:document.body_start ~note_id ~source
               document.blocks
           in
-          let candidate_index = Indexer_link_resolver.build candidates in
           let relation_result =
             match (validation, document.frontmatter) with
             | Error _ as error, _ -> error
@@ -984,7 +983,10 @@ let index_file conn ~(vault : Vault.t) ~path =
           in
           match query_note_candidates conn ~workspace_root with
           | Error _ as error -> error
-          | Ok candidates -> index_file_sync conn ~candidates ~vault ~workspace_root path)))
+          | Ok candidates ->
+              let candidate_index = Indexer_link_resolver.build candidates in
+              index_file_sync conn ~candidates ~candidate_index ~vault
+                ~workspace_root path)))
   |> Eta.Effect.flatten_result
 
 let existing_file_state conn path =
@@ -1104,6 +1106,9 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
           existing_result
           |> Result.map (fun existing -> merge_note_candidates existing planned_candidates)
         in
+        let candidate_index_result =
+          Result.map Indexer_link_resolver.build candidates_result
+        in
         let indexed_files = ref [] in
         let initial_summary =
           {
@@ -1134,14 +1139,14 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                 Ok { summary with files_failed = summary.files_failed + 1 }
             | Ok false -> Ok { summary with files_skipped = summary.files_skipped + 1 }
             | Ok true -> (
-                match candidates_result with
-                | Error error ->
+                match (candidates_result, candidate_index_result) with
+                | Error error, _ | _, Error error ->
                     Output.Stderr.error
                       (Format.asprintf "index failed for %s: %a" path pp_error error);
                     Ok { summary with files_failed = summary.files_failed + 1 }
-                | Ok candidates -> (
+                | Ok candidates, Ok candidate_index -> (
                     match
-                      index_file_sync conn ~candidates ~vault
+                      index_file_sync conn ~candidates ~candidate_index ~vault
                         ~workspace_root
                         ?parsed:(Result.to_option (read_parse_cached parse_cache path))
                         path
@@ -1174,10 +1179,14 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
                 match query_note_candidates conn ~workspace_root with
                 | Error _ as error -> error
                 | Ok final_candidates ->
+                    let final_candidate_index =
+                      Indexer_link_resolver.build final_candidates
+                    in
                     List.fold_left
                       (fun result path ->
                         Result.bind result (fun () ->
                             index_file_sync conn ~candidates:final_candidates
+                              ~candidate_index:final_candidate_index
                               ~vault
                               ~workspace_root
                               ?parsed:(Result.to_option (read_parse_cached parse_cache path))

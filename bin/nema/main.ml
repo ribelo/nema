@@ -435,6 +435,12 @@ let search_query =
   let doc = "Search query text." in
   Arg.(required & pos 0 (some string) None & info [] ~docv:"QUERY" ~doc)
 
+let search_error_exit error =
+  Output.Stderr.error (Search.show_error error);
+  match error with
+  | Search.Invalid_value _ -> Output.Exit.code Usage_error
+  | Search.Db_error _ | Search.Schema_error _ -> Output.Exit.code Internal_error
+
 let search_vault vault_path global_vault top json pretty query =
   match Scaffold.validate_search_args query top with
   | Error message ->
@@ -443,9 +449,7 @@ let search_vault vault_path global_vault top json pretty query =
   | Ok () ->
       Scaffold.with_vault_conn vault_path global_vault (fun vault conn ->
           match Search.bm25 conn ~query ~top_k:top with
-          | Error error ->
-              Output.Stderr.error (Search.show_error error);
-              Ok (Output.Exit.code Internal_error)
+          | Error error -> Ok (search_error_exit error)
           | Ok bm25 ->
               Ok
                 (Scaffold.output_ranked_hits conn
@@ -465,9 +469,7 @@ let vsearch_vault vault_path global_vault top json pretty query =
               ~embedding_config:(Embedding_config.of_config vault.Vault.config)
               ~query_vec ~top_k:top
           with
-          | Error error ->
-              Output.Stderr.error (Search.show_error error);
-              Ok (Output.Exit.code Internal_error)
+          | Error error -> Ok (search_error_exit error)
           | Ok vector ->
               Ok
                 (Scaffold.output_ranked_hits conn
@@ -484,16 +486,12 @@ let query_vault vault_path global_vault top json pretty query =
         (fun vault conn query_vec ->
           let config = Embedding_config.of_config vault.Vault.config in
           match Search.bm25 conn ~query ~top_k:top with
-          | Error error ->
-              Output.Stderr.error (Search.show_error error);
-              Ok (Output.Exit.code Internal_error)
+          | Error error -> Ok (search_error_exit error)
           | Ok bm25 -> (
               match
                 Search.vector conn ~embedding_config:config ~query_vec ~top_k:top
               with
-              | Error error ->
-                  Output.Stderr.error (Search.show_error error);
-                  Ok (Output.Exit.code Internal_error)
+              | Error error -> Ok (search_error_exit error)
               | Ok vector ->
                   let fused = Search.rrf ~bm25 ~vector ~top_k:top () in
                   Ok
