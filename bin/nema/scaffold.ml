@@ -181,8 +181,9 @@ let run_effect pp_error eff =
 let run_effect_with_http pp_error f =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
-  let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
-  let client = Eta_http_eio.Client.make ~sw ~net:(Eio.Stdenv.net env) () in
+  let clock = Eio.Stdenv.clock env in
+  let rt = Eta_eio.Runtime.create ~sw ~clock () in
+  let client = Eta_http_eio.Client.make ~sw ~net:(Eio.Stdenv.net env) ~clock () in
   match Eta.Runtime.run rt (f client) with
   | Eta.Exit.Ok value -> Ok value
   | Eta.Exit.Error error -> Error (Format.asprintf "%a" (Eta.Cause.pp pp_error) error)
