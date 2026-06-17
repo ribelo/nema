@@ -985,7 +985,7 @@ let index_file conn ~(vault : Vault.t) ~path =
           match query_note_candidates conn ~workspace_root with
           | Error _ as error -> error
           | Ok candidates -> index_file_sync conn ~candidates ~vault ~workspace_root path)))
-  |> Eta.Effect.bind Eta.Effect.from_result
+  |> Eta.Effect.flatten_result
 
 let existing_file_state conn path =
   let query =
@@ -1074,7 +1074,7 @@ let check_vault_sync conn ~(vault : Vault.t) =
 
 let check_vault conn ~vault =
   Eta.Effect.sync (fun () -> check_vault_sync conn ~vault)
-  |> Eta.Effect.bind Eta.Effect.from_result
+  |> Eta.Effect.flatten_result
 
 let index_vault_sync conn ~(vault : Vault.t) ~force =
   match Vault.walk_files vault with
@@ -1198,7 +1198,7 @@ let index_vault conn ~vault ~force =
   Eta.Effect.sync (fun () ->
       with_workspace_lock_sync ~workspace_root:vault.Vault.root (fun () ->
           index_vault_sync conn ~vault ~force))
-  |> Eta.Effect.bind Eta.Effect.from_result
+  |> Eta.Effect.flatten_result
 
 let sections conn : (Indexer_embedding_queue.section list, error) result =
   let query =
@@ -1376,7 +1376,7 @@ let rec par_map f = function
       |> Eta.Effect.map (fun (value, values) -> value :: values)
 
 let result_sync f =
-  Eta.Effect.sync f |> Eta.Effect.bind Eta.Effect.from_result
+  Eta.Effect.sync f |> Eta.Effect.flatten_result
 
 let embed_pending conn ~workspace_root provider ?(batch_size = 16) () =
   let concurrency = default_embedding_concurrency in

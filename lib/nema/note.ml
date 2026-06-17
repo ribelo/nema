@@ -781,7 +781,7 @@ let create ?now ?uuid ?editor ?frontmatter ?body ~vault ~kind ~title ~edit () =
   Eta.Effect.sync (fun () ->
       create_sync ?now ?uuid ?editor ?frontmatter ?body ~vault ~kind ~title
         ~edit ())
-  |> Eta.Effect.bind Eta.Effect.from_result
+  |> Eta.Effect.flatten_result
 
 let read_file path =
   try Ok (In_channel.with_open_bin path In_channel.input_all)
