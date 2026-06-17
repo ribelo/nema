@@ -1269,6 +1269,30 @@ let test_markdown_link_destination_unbalanced_paren_roundtrips () =
   | Ok _ -> Alcotest.fail "destination with ')' did not roundtrip"
   | Error error -> Alcotest.failf "%a" Parse_error.pp error
 
+let test_markdown_note_links_are_collected_for_graph () =
+  let document =
+    parse_ok
+      "[note](target.md) [heading](target.md#Heading) [block](target.md#^b) [same](#Local) [external](https://example.com) [asset](image.png)\n"
+  in
+  let collected = Nema.Private.Indexer_ast_collect.blocks document.blocks in
+  let has_link target heading block =
+    List.exists
+      (fun link ->
+        String.equal link.Ast.target target
+        && link.heading = heading && link.block = block)
+      collected.markdown_links
+  in
+  Alcotest.(check bool) "target md" true
+    (has_link "target.md" None None);
+  Alcotest.(check bool) "heading fragment" true
+    (has_link "target.md" (Some "Heading") None);
+  Alcotest.(check bool) "block fragment" true
+    (has_link "target.md" None (Some "b"));
+  Alcotest.(check bool) "same-note fragment" true
+    (has_link "" (Some "Local") None);
+  Alcotest.(check int) "only local markdown note links" 4
+    (List.length collected.markdown_links)
+
 let test_markdown_link_angle_destination_with_title_roundtrip () =
   let document = parse_ok "[x](<a b> \"t\")\n" in
   let emitted = Emitter.emit document in
@@ -5969,6 +5993,8 @@ let () =
             test_emitter_markdown_link_destination_escapes_paren;
           Alcotest.test_case "markdown link destination unbalanced paren roundtrips" `Quick
             test_markdown_link_destination_unbalanced_paren_roundtrips;
+          Alcotest.test_case "markdown note links are collected for graph" `Quick
+            test_markdown_note_links_are_collected_for_graph;
           Alcotest.test_case
             "markdown link angle destination with title roundtrip" `Quick
             test_markdown_link_angle_destination_with_title_roundtrip;

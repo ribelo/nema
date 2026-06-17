@@ -255,19 +255,42 @@ let rrf ~bm25 ~vector ~top_k ?(k = 60) () =
 let backlinks conn ~note_id ~cap =
   if cap <= 0 then Ok []
   else
-    let cypher =
-      "MATCH (src:Note)-[r:LinksTo|Embeds|NoteRelation]->(dst:Note {id: $note_id}) RETURN DISTINCT src.id, src.title ORDER BY src.title ASC, src.id ASC LIMIT $cap"
+    let query operation cypher =
+      Db.Connection.query conn
+        (Db.Query.raw ~cypher
+           ~params:[ Db.Param.string "note_id" note_id ]
+           ~decode:Db.Decode.(tuple2 (string "src.id") (string "src.title"))
+           ())
+      |> db operation
     in
-    Db.Connection.query conn
-      (Db.Query.raw ~cypher
-         ~params:
-           [
-             Db.Param.string "note_id" note_id;
-             Db.Param.int "cap" (Int64.of_int cap);
-           ]
-         ~decode:Db.Decode.(tuple2 (string "src.id") (string "src.title"))
-         ())
-    |> db "hydrate search hit backlinks"
+    let queries =
+      [
+        ( "hydrate search hit note backlinks",
+          "MATCH (src:Note)-[r:LinksTo|Embeds|NoteRelation]->(dst:Note {id: $note_id}) RETURN DISTINCT src.id, src.title" );
+        ( "hydrate search hit section backlinks",
+          "MATCH (src:Note)-[:LinksToSection]->(:Section {note_id: $note_id}) RETURN DISTINCT src.id, src.title" );
+        ( "hydrate search hit block backlinks",
+          "MATCH (src:Note)-[:LinksToBlock]->(:Block {note_id: $note_id}) RETURN DISTINCT src.id, src.title" );
+      ]
+    in
+    let rec loop acc = function
+      | [] -> Ok acc
+      | (operation, cypher) :: rest ->
+          Result.bind (query operation cypher) (fun rows ->
+              loop (List.rev_append rows acc) rest)
+    in
+    loop [] queries
+    |> Result.map (fun rows ->
+           rows
+           |> List.sort_uniq (fun (left_id, left_title) (right_id, right_title) ->
+                  match String.compare left_id right_id with
+                  | 0 -> String.compare left_title right_title
+                  | order -> order)
+           |> List.sort (fun (left_id, left_title) (right_id, right_title) ->
+                  match String.compare left_title right_title with
+                  | 0 -> String.compare left_id right_id
+                  | order -> order)
+           |> List.to_seq |> Seq.take cap |> List.of_seq)
 
 let heading_breadcrumb ancestors heading =
   ancestors @ [ heading ]

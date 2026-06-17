@@ -454,37 +454,49 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
     mkdir_p vault;
 	    let db_path = Filename.concat vault "db" in
 	    let target_path = Filename.concat vault "target.md" in
+	    let markdown_target_path = Filename.concat vault "markdown-only.md" in
 	    let source_path = Filename.concat vault "source.md" in
+	    let nested_source_path = Filename.concat vault "nested/source.md" in
 	    mkdir_p (Filename.concat vault "folder");
 	    mkdir_p (Filename.concat vault "longer");
 	    mkdir_p (Filename.concat vault "scoped");
+	    mkdir_p (Filename.concat vault "nested");
 	    write_file target_path
 	      (note_with_frontmatter "id: target-id\ntitle: Frontmatter Display Title\n"
 	         "# Heading\nTarget body ^tb\n## Heading\nDuplicate heading\n");
+	    write_file markdown_target_path
+	      (note "# Md Heading\nMarkdown-only body ^mb\n");
 	    write_file (Filename.concat vault "list.md") (note "- item ^li\n");
 	    write_file (Filename.concat vault "Alias.md") (note "# Filename Wins\nBody\n");
 	    write_file (Filename.concat vault "aliased.md")
 	      (note_with_frontmatter "aliases: [alias]\n" "# Alias Note\nBody\n");
 	    write_file (Filename.concat vault "scoped/path.md")
 	      (note_with_frontmatter "aliases: [Path Alias]\n" "# Path Title\nBody\n");
+	    write_file (Filename.concat vault "nested/sibling.md")
+	      (note "# Nested Sibling\nBody\n");
 	    write_file (Filename.concat vault "longer/note.md") (note "# Long Note\nBody\n");
 	    write_file (Filename.concat vault "folder/note.md") (note "# Folder Note\nBody\n");
 	    write_file (Filename.concat vault "Case.md") (note "# Case Note\nBody\n");
 	    write_file source_path
-		      (note "# Source\nSelf block ^self\n\nSee [[target]] [[Heading]] [[Frontmatter Display Title]] [[target#Heading]] [[target#^tb]] [[#Source]] [[#^self]] [[list#^li]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[scoped/Path Alias]] [[scoped/Path Title]] [[../etc/passwd]] [[/tmp/outside]] [[C:\\\\outside]] [[\\\\\\\\server\\\\share]]\n");
+		      (note "# Source\nSelf block ^self\n\nSee [[target]] [[Heading]] [[Frontmatter Display Title]] [[target#Heading]] [[target#^tb]] [[#Source]] [[#^self]] [[list#^li]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[scoped/Path Alias]] [[scoped/Path Title]] [[../etc/passwd]] [[/tmp/outside]] [[C:\\\\outside]] [[\\\\\\\\server\\\\share]] [md](markdown-only.md) [md section](markdown-only.md#Md Heading) [md block](markdown-only.md#^mb) [self md section](#Source) [external](https://example.com) [asset](image.png)\n");
+	    write_file nested_source_path
+	      (note "# Nested Source\n[sibling](sibling.md) [dot](./sibling.md) [parent](../markdown-only.md) [escape](../../outside.md)\n");
 	    let conn = open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
 	    List.iter
 	      (fun path -> run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path))
 	      [
 	        target_path;
+	        markdown_target_path;
 	        Filename.concat vault "list.md";
 	        Filename.concat vault "Alias.md";
 	        Filename.concat vault "aliased.md";
 	        Filename.concat vault "scoped/path.md";
+	        Filename.concat vault "nested/sibling.md";
 	        Filename.concat vault "longer/note.md";
 	        Filename.concat vault "folder/note.md";
 	        Filename.concat vault "Case.md";
 	        source_path;
+	        nested_source_path;
 	      ];
     Alcotest.(check int64) "link resolved to target id" 1L
       (int_query conn
@@ -531,6 +543,33 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	    Alcotest.(check int64) "path-scoped alias and title match use basename" 1L
 	      (int_query conn
 	         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'scoped/path'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "markdown link resolves to note edge" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'markdown-only'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "markdown heading fragment resolves to section edge" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksToSection]->(:Section {id: 'markdown-only#1'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "markdown block fragment resolves to block edge" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksToBlock]->(:Block {id: 'markdown-only^mb'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "same-note markdown fragment resolves to source section" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksToSection]->(:Section {id: 'source#1'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "external markdown link does not create ghost" 0L
+	      (int_query conn
+	         "MATCH (n:Note {id: 'https://example.com', state: 'unresolved'}) RETURN count(n) AS count");
+	    Alcotest.(check int64) "asset markdown link does not create ghost" 0L
+	      (int_query conn
+	         "MATCH (n:Note {id: 'image.png', state: 'unresolved'}) RETURN count(n) AS count");
+	    Alcotest.(check int64) "markdown sibling link resolves relative to source" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'nested/source'})-[r:LinksTo]->(:Note {id: 'nested/sibling'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "markdown parent link resolves inside workspace" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'nested/source'})-[r:LinksTo]->(:Note {id: 'markdown-only'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "escaping markdown link does not create ghost" 0L
+	      (int_query conn
+	         "MATCH (n:Note {id: '../../outside', state: 'unresolved'}) RETURN count(n) AS count");
 	    Alcotest.(check int64) "relative escape ghost rejected" 0L
 	      (int_query conn
 	         "MATCH (n:Note {id: '../etc/passwd'}) RETURN count(n) AS count");
@@ -1424,6 +1463,8 @@ let index_search_fixture conn vault =
       ("b.md", note "# Beta\nBanana carrot ^bb\n");
       ("c.md", note "# C\nEmbedded\n");
       ("d.md", note "# Delta\n[[b]]\n");
+      ("e.md", note "# Echo\n[[b#Beta]]\n");
+      ("f.md", note "# Foxtrot\n[[b#^bb]]\n");
       ("z.md", note "# Zulu\n[[b]]\n");
       ( "a.md",
         note "# Alpha\nApple banana #fruit [[b]] [[b#Beta]] [[b#^bb]] ![[c]]\n" );
@@ -1720,6 +1761,19 @@ let test_graph_query_helpers () =
           hit.text;
         Alcotest.(check (list (pair string string))) "search backlinks capped sorted"
           [ ("a", "Alpha"); ("d", "Delta") ] hit.backlinks);
+    (match Search.hydrate_hit conn ~backlinks_cap:10 ~section_id:"b#1" with
+    | Error error -> Alcotest.failf "hydrate section/block backlinks failed: %a" Search.pp_error error
+    | Ok None -> Alcotest.fail "missing b section"
+    | Ok (Some hit) ->
+        Alcotest.(check bool) "search backlinks include section source" true
+          (List.exists
+             (fun (id, title) -> String.equal id "e" && String.equal title "Echo")
+             hit.backlinks);
+        Alcotest.(check bool) "search backlinks include block source" true
+          (List.exists
+             (fun (id, title) ->
+               String.equal id "f" && String.equal title "Foxtrot")
+             hit.backlinks));
     (match Search.hydrate_hit conn ~backlinks_cap:5 ~section_id:"orphan#1" with
     | Error error -> Alcotest.failf "hydrate empty backlinks failed: %a" Search.pp_error error
     | Ok None -> Alcotest.fail "missing orphan section"

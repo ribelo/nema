@@ -725,6 +725,47 @@ let warn_unsafe_wikilink ~note_id target =
        "wikilink target rejected outside vault: note_id=%s target=%s action=fix-or-remove-link"
        note_id target)
 
+let warn_unsafe_markdown_link ~note_id target =
+  Output.Stderr.warn
+    (Printf.sprintf
+       "markdown link target rejected outside vault: note_id=%s target=%s action=fix-or-remove-link"
+       note_id target)
+
+let normalize_relative_segments path =
+  let rec loop acc = function
+    | [] -> Ok (String.concat "/" (List.rev acc))
+    | ("" | ".") :: rest -> loop acc rest
+    | ".." :: rest -> (
+        match acc with
+        | [] -> Error path
+        | _ :: acc -> loop acc rest)
+    | part :: rest -> loop (part :: acc) rest
+  in
+  path |> String.map (function '\\' -> '/' | char -> char)
+  |> String.split_on_char '/' |> loop []
+
+let normalize_markdown_link_target ~source_relative target =
+  if target = "" then Ok target
+  else if (not (Filename.is_relative target)) || windows_absolute_target target
+  then Error target
+  else
+    let source_dir =
+      source_relative |> String.map (function '\\' -> '/' | char -> char)
+      |> Filename.dirname
+    in
+    let path =
+      if source_dir = "." || source_dir = "" then target
+      else source_dir ^ "/" ^ target
+    in
+    normalize_relative_segments path
+
+let normalize_markdown_link ~note_id ~source_relative link =
+  match normalize_markdown_link_target ~source_relative link.Ast.target with
+  | Ok target -> Some { link with Ast.target = target }
+  | Error target ->
+      warn_unsafe_markdown_link ~note_id target;
+      None
+
 let resolve_one_link_target ~note_id ~candidates link =
   let target = drop_markdown_extension link.Ast.target in
   if target = "" then Some note_id
@@ -896,7 +937,14 @@ let index_file_sync conn ~candidates ~candidate_index ~(vault : Vault.t)
                   (resolve_one_link_target ~note_id ~candidates:candidate_index link))
               xs
           in
-          let links_with_target = resolve_pairs collected.links in
+          let markdown_links =
+            List.filter_map
+              (normalize_markdown_link ~note_id ~source_relative:relative)
+              collected.markdown_links
+          in
+          let links_with_target =
+            resolve_pairs (collected.links @ markdown_links)
+          in
           let embeds_with_target = resolve_pairs collected.embeds in
           let link_targets = List.map snd links_with_target in
           let embed_targets = List.map snd embeds_with_target in

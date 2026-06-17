@@ -95,10 +95,10 @@ notes.
 
 inv-f6fx — Nema reads/indexes only configured source files under the active
 workspace root. Note-writing commands write only inside configured vault
-directories. Wikilinks that resolve outside configured indexed sources produce
-a structured warning and unresolved graph target; filesystem paths handed to
-indexing or note operations are canonicalised with realpath and refused when
-they escape the workspace root.
+directories. Path-shaped wikilinks and local markdown-note links that escape
+the workspace are rejected with a structured warning; filesystem paths handed
+to indexing or note operations are canonicalised with realpath and refused
+when they escape the workspace root.
 
 ## Parser
 
@@ -198,6 +198,16 @@ distinguishing 'frontmatter' / 'inline'), `HasField` (Note→NoteField),
 `HasSection` (Note→Section), `HasBlock` (Note→Block),
 `ParentSection` (Section→Section).
 
+inv-g0ao — `LinksTo` is the note-reference edge for both Obsidian wikilinks
+and normal Markdown links whose destination clearly names markdown note
+content: `*.md`, `*.markdown`, or a same-note fragment. Markdown note-link
+paths are resolved relative to the source note's workspace-relative directory;
+`.` and `..` path segments are normalized, and paths that escape the workspace
+are rejected. Markdown links to external URLs and non-markdown assets do not
+create note graph edges. Markdown fragments reuse wikilink fragment semantics:
+`#Heading` resolves to `LinksToSection`, and `#^block` resolves to
+`LinksToBlock`.
+
 inv-g0ak — Frontmatter and Dataview inline fields are persisted as the JSON
 columns `Note.frontmatter` and `Note.inline_fields` respectively. Frontmatter
 also populates `NoteField` rows and configured relation fields populate
@@ -223,7 +233,7 @@ body and headingless notes occupy a synthetic Section with `level = 0`,
 inv-g1hp — Node tables are `Note`, `NoteField`, `Section`, `Block`,
 `Tag`, `Meta`, and `EmbeddingCache`.
 inv-g2iq — A `Note` row exists for every parsed markdown file in the configured source set,
-plus ghost rows for unresolved wikilink targets.
+plus ghost rows for unresolved wikilink and local markdown-note link targets.
 inv-g3jr — A `Section` row exists for every heading-section in a `Note`.
 inv-g4ks — A `Block` row exists for every block carrying an explicit `^id`.
 inv-g5lt — A `Tag` row exists for every unique tag string used in the configured source set.

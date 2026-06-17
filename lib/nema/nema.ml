@@ -26,6 +26,7 @@ module Unicode_string = Unicode_string
 module Private = struct
   module Slug = Slug
   module Indexer_sections = Indexer_sections
+  module Indexer_ast_collect = Indexer_ast_collect
   module Indexer_link_resolver = Indexer_link_resolver
   module Indexer_embedding_queue = Indexer_embedding_queue
   module Indexer_freshness = Indexer_freshness

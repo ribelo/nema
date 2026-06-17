@@ -25,13 +25,67 @@ let inline_text inlines =
 type t = {
   links : Ast.wikilink list;
   embeds : Ast.wikilink list;
+  markdown_links : Ast.wikilink list;
   tags : string list;
   block_ids : (string * Position.t) list;
   inline_fields : (string * string) list;
 }
 
 let empty =
-  { links = []; embeds = []; tags = []; block_ids = []; inline_fields = [] }
+  {
+    links = [];
+    embeds = [];
+    markdown_links = [];
+    tags = [];
+    block_ids = [];
+    inline_fields = [];
+  }
+
+let has_markdown_suffix path =
+  Filename.check_suffix path ".md" || Filename.check_suffix path ".markdown"
+
+let uri_scheme destination =
+  match String.index_opt destination ':' with
+  | None -> false
+  | Some 0 -> false
+  | Some colon ->
+      String.for_all
+        (function
+          | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '+' | '-' | '.' -> true
+          | _ -> false)
+        (String.sub destination 0 colon)
+
+let split_fragment destination =
+  match String.index_opt destination '#' with
+  | None -> (destination, None)
+  | Some index ->
+      let path = String.sub destination 0 index in
+      let fragment =
+        String.sub destination (index + 1)
+          (String.length destination - index - 1)
+      in
+      (path, if fragment = "" then None else Some fragment)
+
+let markdown_link_target destination =
+  if destination = "" || uri_scheme destination
+     || String.starts_with ~prefix:"//" destination
+  then None
+  else
+    let path, fragment = split_fragment destination in
+    let is_same_note_fragment = path = "" && Option.is_some fragment in
+    let is_markdown_path = path <> "" && has_markdown_suffix path in
+    if not (is_same_note_fragment || is_markdown_path) then None
+    else
+      let heading, block =
+        match fragment with
+        | Some fragment
+          when String.starts_with ~prefix:"^" fragment
+               && String.length fragment > 1 ->
+            (None, Some (String.sub fragment 1 (String.length fragment - 1)))
+        | Some fragment -> (Some fragment, None)
+        | None -> (None, None)
+      in
+      Some { Ast.target = path; heading; block; alias = None }
 
 let rec inline acc ({ Ast.value; _ } : Ast.inline) =
   match value with
@@ -42,8 +96,15 @@ let rec inline acc ({ Ast.value; _ } : Ast.inline) =
       let acc = { acc with embeds = link :: acc.embeds } in
       (match link.alias with None -> acc | Some alias -> List.fold_left inline acc alias)
   | Tag tag -> { acc with tags = tag :: acc.tags }
+  | Markdown_link { label = children; destination; _ } ->
+      let acc =
+        match markdown_link_target destination with
+        | None -> acc
+        | Some link -> { acc with markdown_links = link :: acc.markdown_links }
+      in
+      List.fold_left inline acc children
   | Emphasis children | Strong children | Highlight children
-  | Markdown_link { label = children; _ } | Image { alt = children; _ } ->
+  | Image { alt = children; _ } ->
       List.fold_left inline acc children
   | Dataview_field { key; value = children } ->
       let acc =
