@@ -164,11 +164,21 @@ let require_api_key () =
       Error (Output.Exit.code Usage_error, "OPENROUTER_API_KEY is required for search embeddings")
   | Some key -> Ok key
 
+let require_embeddings_enabled vault action =
+  if vault.Vault.config.embedding_enabled then Ok ()
+  else
+    Error
+      ( Output.Exit.code Usage_error,
+        action ^ " requires embeddings; set embedding.enabled = true and rebuild with embeddings" )
+
 let with_vault_and_key vault_path global_vault f =
   with_vault vault_path global_vault (fun vault ->
-      match require_api_key () with
+      match require_embeddings_enabled vault "this command" with
       | Error (code, message) -> Error (`Exit (code, message))
-      | Ok key -> f vault key)
+      | Ok () -> (
+          match require_api_key () with
+          | Error (code, message) -> Error (`Exit (code, message))
+          | Ok key -> f vault key))
 
 let run_effect pp_error eff =
   Eio_main.run @@ fun env ->

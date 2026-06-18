@@ -65,6 +65,26 @@ grep -q '"files_deleted":1' "$workspace/sync-apply.json"
 "$exe" sync --workspace "$workspace" --check --json >"$workspace/check-after.json"
 grep -q '"stale":false' "$workspace/check-after.json"
 
+"$exe" doctor --workspace "$workspace" --json >"$workspace/doctor-disabled.json"
+grep -q '"id":"embedding_config"' "$workspace/doctor-disabled.json"
+grep -q '"status":"skipped"' "$workspace/doctor-disabled.json"
+grep -q '"embeddings are disabled in config"' "$workspace/doctor-disabled.json"
+! grep -q '"id":"openrouter_key"' "$workspace/doctor-disabled.json"
+
+set +e
+"$exe" search --workspace "$workspace" $'bad\001query' >"$workspace/search-invalid.out" 2>"$workspace/search-invalid.err"
+status="$?"
+set -e
+[ "$status" -eq 64 ]
+grep -q "control characters" "$workspace/search-invalid.err"
+
+set +e
+"$exe" vsearch --workspace "$workspace" alpha >"$workspace/vsearch-disabled.out" 2>"$workspace/vsearch-disabled.err"
+status="$?"
+set -e
+[ "$status" -eq 64 ]
+grep -q "requires embeddings" "$workspace/vsearch-disabled.err"
+
 note_path="$("$exe" note new --workspace "$workspace" --kind note "CLI Note")"
 "$exe" cypher --workspace "$workspace" --json "MATCH (n:Note) WHERE n.title = 'CLI Note' RETURN count(n) AS count" >"$workspace/note-new.json"
 grep -q '"count":1' "$workspace/note-new.json"

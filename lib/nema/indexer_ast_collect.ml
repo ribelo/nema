@@ -66,14 +66,47 @@ let split_fragment destination =
       in
       (path, if fragment = "" then None else Some fragment)
 
+let hex_value = function
+  | '0' .. '9' as char -> Some (Char.code char - Char.code '0')
+  | 'a' .. 'f' as char -> Some (10 + Char.code char - Char.code 'a')
+  | 'A' .. 'F' as char -> Some (10 + Char.code char - Char.code 'A')
+  | _ -> None
+
+let percent_decode text =
+  let len = String.length text in
+  let buffer = Buffer.create len in
+  let rec loop index =
+    if index >= len then Buffer.contents buffer
+    else
+      match text.[index] with
+      | '%' when index + 2 < len -> (
+          match (hex_value text.[index + 1], hex_value text.[index + 2]) with
+          | Some hi, Some lo ->
+              Buffer.add_char buffer (Char.chr ((hi lsl 4) + lo));
+              loop (index + 3)
+          | _ ->
+              Buffer.add_char buffer text.[index];
+              loop (index + 1))
+      | char ->
+          Buffer.add_char buffer char;
+          loop (index + 1)
+  in
+  loop 0
+
 let markdown_link_target destination =
   if destination = "" || uri_scheme destination
      || String.starts_with ~prefix:"//" destination
   then None
   else
     let path, fragment = split_fragment destination in
+    let path = percent_decode path in
+    let fragment = Option.map percent_decode fragment in
     let is_same_note_fragment = path = "" && Option.is_some fragment in
-    let is_markdown_path = path <> "" && has_markdown_suffix path in
+    let is_markdown_path =
+      path <> "" && (not (uri_scheme path))
+      && not (String.starts_with ~prefix:"//" path)
+      && has_markdown_suffix path
+    in
     if not (is_same_note_fragment || is_markdown_path) then None
     else
       let heading, block =

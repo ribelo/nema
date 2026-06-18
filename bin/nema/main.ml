@@ -279,7 +279,7 @@ let run_structural_and_embed conn vault force no_embed =
         (Output.Json.to_string
            (Output.Json.Object
               [ ("phase", String "structural"); ("summary", Cli_render.summary_json summary) ]));
-      if no_embed then Ok (Output.Exit.code Ok)
+      if no_embed || not vault.Vault.config.embedding_enabled then Ok (Output.Exit.code Ok)
       else
         match Sys.getenv_opt "OPENROUTER_API_KEY" with
         | None | Some "" ->
@@ -353,34 +353,31 @@ let sync_vault vault_path global_vault check force embed json pretty =
   if check && force then (
     Output.Stderr.error "--check cannot be combined with --force";
     Output.Exit.code Usage_error)
-  else
+  else if embed then
     Scaffold.with_vault_conn vault_path global_vault (fun vault conn ->
-        if check then
-          match
-            Scaffold.run_effect Indexer.pp_error (Indexer.check_vault conn ~vault)
-          with
-          | Error message -> Error (`Error message)
-          | Ok drift ->
-              let embedding =
-                if embed then
+        match Scaffold.require_embeddings_enabled vault "sync --embed" with
+        | Error (code, message) -> Error (`Exit (code, message))
+        | Ok () ->
+            if check then
+              match
+                Scaffold.run_effect Indexer.pp_error
+                  (Indexer.check_vault conn ~vault)
+              with
+              | Error message -> Error (`Error message)
+              | Ok drift -> (
                   match embedding_coverage conn vault with
                   | Error message -> Error (`Error message)
-                  | Ok value -> Ok (Some value)
-                else Ok None
-              in
-              Result.map
-                (fun embedding ->
-                  print_sync_check ~json ~pretty ~drift ~embedding)
-                embedding
-        else
-          match
-            Scaffold.run_effect Indexer.pp_error
-              (Indexer.index_vault conn ~vault ~force)
-          with
-          | Error message -> Error (`Error message)
-          | Ok summary ->
-              let embedding =
-                if embed then
+                  | Ok embedding ->
+                      Ok
+                        (print_sync_check ~json ~pretty ~drift
+                           ~embedding:(Some embedding)))
+            else
+              match
+                Scaffold.run_effect Indexer.pp_error
+                  (Indexer.index_vault conn ~vault ~force)
+              with
+              | Error message -> Error (`Error message)
+              | Ok summary -> (
                   match Sys.getenv_opt "OPENROUTER_API_KEY" with
                   | None | Some "" ->
                       Error
@@ -390,20 +387,39 @@ let sync_vault vault_path global_vault check force embed json pretty =
                   | Some key -> (
                       match Scaffold.run_embedding_phase conn vault key with
                       | Error message -> Error (`Error message)
-                      | Ok summary -> Ok (Some summary))
-                else Ok None
-              in
-              Result.map
-                (fun embedding ->
-                  print_sync_apply ~json ~pretty ~summary ~embedding)
-                embedding)
+                      | Ok embedding ->
+                          Ok
+                            (print_sync_apply ~json ~pretty ~summary
+                               ~embedding:(Some embedding)))))
+  else
+    Scaffold.with_vault_conn vault_path global_vault (fun vault conn ->
+        if check then
+          match
+            Scaffold.run_effect Indexer.pp_error (Indexer.check_vault conn ~vault)
+          with
+          | Error message -> Error (`Error message)
+          | Ok drift ->
+              Ok (print_sync_check ~json ~pretty ~drift ~embedding:None)
+        else
+          match
+            Scaffold.run_effect Indexer.pp_error
+              (Indexer.index_vault conn ~vault ~force)
+          with
+          | Error message -> Error (`Error message)
+          | Ok summary ->
+              Ok (print_sync_apply ~json ~pretty ~summary ~embedding:None))
 
 let rebuild_vault vault_path global_vault no_embed =
-  if (not no_embed) && Option.is_none (Sys.getenv_opt "OPENROUTER_API_KEY") then (
-    Output.Stderr.error "OPENROUTER_API_KEY is required for rebuild embeddings; use --no-embed to skip";
-    Output.Exit.code Usage_error)
-  else
-    Scaffold.with_vault vault_path global_vault (fun vault ->
+  Scaffold.with_vault vault_path global_vault (fun vault ->
+      if
+        (not no_embed) && vault.Vault.config.embedding_enabled
+        && Option.is_none (Sys.getenv_opt "OPENROUTER_API_KEY")
+      then
+        Error
+          (`Exit
+            ( Output.Exit.code Usage_error,
+              "OPENROUTER_API_KEY is required for rebuild embeddings; use --no-embed to skip" ))
+      else
         let marker = Vault.marker_dir vault.Vault.root in
         let database = Scaffold.db_path marker in
         Scaffold.mkdir_p marker;
@@ -425,7 +441,8 @@ let rebuild_vault vault_path global_vault no_embed =
             if Scaffold.is_lock_error message then
               Error (`Exit (Output.Exit.code Usage_error, message))
             else Error (`Error message)
-        | Ok result -> result))
+        | Ok result -> result)
+    )
 
 let top =
   let doc = "Maximum number of search hits to return." in
@@ -659,41 +676,53 @@ let doctor_vault vault_path global_vault strict online json pretty =
               Scaffold.with_conn_close conn (fun () ->
                   add ~id:"schema" ~status:`Healthy ~severity:`Info
                     ~message:"schema is compatible" ~remediation:"";
-                  (match Search.check_embedding_config conn ~embedding_config:config with
-                  | Ok () ->
-                      add ~id:"embedding_config" ~status:`Healthy ~severity:`Info
-                        ~message:"indexed embedding config matches live config"
-                        ~remediation:""
-                  | Error error ->
-                      add ~id:"embedding_config" ~status:`Unhealthy
-                        ~severity:`Critical ~message:(Search.show_error error)
-                        ~remediation:"run nema rebuild");
-                  (match Health.section_embedding_coverage conn config with
-                  | Ok (total, valid) ->
-                      if total = valid then
-                        add ~id:"embedding_coverage" ~status:`Healthy ~severity:`Info
-                          ~message:
-                            (Printf.sprintf
-                               "%d/%d sections have current embeddings" valid total)
+                  if vault.config.embedding_enabled then begin
+                    (match Search.check_embedding_config conn ~embedding_config:config with
+                    | Ok () ->
+                        add ~id:"embedding_config" ~status:`Healthy ~severity:`Info
+                          ~message:"indexed embedding config matches live config"
                           ~remediation:""
-                      else
+                    | Error error ->
+                        add ~id:"embedding_config" ~status:`Unhealthy
+                          ~severity:`Critical ~message:(Search.show_error error)
+                          ~remediation:"run nema rebuild");
+                    (match Health.section_embedding_coverage conn config with
+                    | Ok (total, valid) ->
+                        if total = valid then
+                          add ~id:"embedding_coverage" ~status:`Healthy ~severity:`Info
+                            ~message:
+                              (Printf.sprintf
+                                 "%d/%d sections have current embeddings" valid total)
+                            ~remediation:""
+                        else
+                          add ~id:"embedding_coverage" ~status:`Unhealthy
+                            ~severity:`Critical
+                            ~message:
+                              (Printf.sprintf
+                                 "%d/%d sections have current embeddings" valid total)
+                            ~remediation:"run nema rebuild"
+                    | Error _ ->
                         add ~id:"embedding_coverage" ~status:`Unhealthy
-                          ~severity:`Critical
-                          ~message:
-                            (Printf.sprintf
-                               "%d/%d sections have current embeddings" valid total)
-                          ~remediation:"run nema rebuild"
-                  | Error _ ->
-                      add ~id:"embedding_coverage" ~status:`Unhealthy
-                        ~severity:`Warning
-                        ~message:"could not inspect embedding coverage"
-                        ~remediation:"inspect database logs or rebuild");
+                          ~severity:`Warning
+                          ~message:"could not inspect embedding coverage"
+                          ~remediation:"inspect database logs or rebuild")
+                  end
+                  else begin
+                    add ~id:"embedding_config" ~status:`Skipped ~severity:`Info
+                      ~message:"embeddings are disabled in config"
+                      ~remediation:"set embedding.enabled = true and rebuild with embeddings";
+                    add ~id:"embedding_coverage" ~status:`Skipped ~severity:`Info
+                      ~message:"embedding coverage is not required while embeddings are disabled"
+                      ~remediation:""
+                  end;
                   add ~id:"indexes" ~status:`Healthy ~severity:`Info
                     ~message:
                       "FTS is rebuilt after structural indexing; vector index is rebuilt after embeddings"
                     ~remediation:"");
-              let key_present = add_key_check () in
-              if online then
+              let key_present =
+                if vault.config.embedding_enabled then add_key_check () else false
+              in
+              if online && vault.config.embedding_enabled then
                 if not key_present then
                   add ~id:"openrouter_online" ~status:`Skipped ~severity:`Warning
                     ~message:

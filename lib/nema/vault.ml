@@ -193,6 +193,86 @@ let source_path workspace_root relative =
   if String.equal relative "." then workspace_root
   else Filename.concat workspace_root relative
 
+type ignore_rule = {
+  pattern : string;
+  directory_only : bool;
+  anchored : bool;
+  ignored : bool;
+}
+
+let trim_gitignore_pattern line =
+  let line = String.trim line in
+  if String.length line > 0 && line.[String.length line - 1] = '/' then
+    (String.sub line 0 (String.length line - 1), true)
+  else (line, false)
+
+let load_gitignore root enabled =
+  if not enabled then []
+  else
+    let path = Filename.concat root ".gitignore" in
+    if not (Sys.file_exists path) then []
+    else
+      try
+        In_channel.with_open_bin path In_channel.input_all
+        |> String.split_on_char '\n'
+        |> List.filter_map (fun line ->
+               let line = String.trim line in
+               if line = "" || line.[0] = '#' then None
+               else
+                 let ignored, line =
+                   if line.[0] = '!' then
+                     (false, String.sub line 1 (String.length line - 1))
+                   else (true, line)
+                 in
+                 let pattern, directory_only = trim_gitignore_pattern line in
+                 if pattern = "" then None
+                 else
+                   let anchored = pattern.[0] = '/' in
+                   let pattern =
+                     if anchored then String.sub pattern 1 (String.length pattern - 1)
+                     else pattern
+                   in
+                   Some { pattern; directory_only; anchored; ignored })
+      with Sys_error message ->
+        Output.Stderr.warn ("could not read .gitignore: " ^ message);
+        []
+
+let rec glob_match pattern text =
+  let plen = String.length pattern and tlen = String.length text in
+  let rec loop pi ti =
+    if pi = plen then ti = tlen
+    else
+      match pattern.[pi] with
+      | '*' ->
+          loop (pi + 1) ti || (ti < tlen && loop pi (ti + 1))
+      | '?' -> ti < tlen && loop (pi + 1) (ti + 1)
+      | char -> ti < tlen && Char.equal char text.[ti] && loop (pi + 1) (ti + 1)
+  in
+  loop 0 0
+
+let path_segments path =
+  path |> String.split_on_char Filename.dir_sep.[0] |> List.filter (( <> ) "")
+
+let rule_matches rule ~is_dir relative =
+  let relative = String.map (function '\\' -> '/' | char -> char) relative in
+  let pattern = String.map (function '\\' -> '/' | char -> char) rule.pattern in
+  let candidate_matches candidate =
+    if rule.directory_only then
+      is_dir && glob_match pattern candidate
+      || String.starts_with ~prefix:(pattern ^ "/") candidate
+    else glob_match pattern candidate
+  in
+  if String.contains pattern '/' || rule.anchored then candidate_matches relative
+  else
+    relative |> path_segments
+    |> List.exists (fun segment -> glob_match pattern segment)
+
+let ignored_by_rules rules ~is_dir relative =
+  List.fold_left
+    (fun ignored rule ->
+      if rule_matches rule ~is_dir relative then rule.ignored else ignored)
+    false rules
+
 let sort_unique paths =
   let rec loop acc = function
     | [] -> List.rev acc
@@ -222,6 +302,25 @@ let walk_files vault =
                     "configured source escapes workspace: workspace=%s source=%s"
                     root path)))
   in
+  let ignore_rules =
+    match workspace_root with
+    | Error _ -> []
+    | Ok root -> load_gitignore root vault.config.respect_gitignore
+  in
+  let relative_to_workspace path =
+    match workspace_root with
+    | Error _ -> path
+    | Ok root ->
+        if String.equal path root then "."
+        else if String.starts_with ~prefix:(root ^ Filename.dir_sep) path then
+          String.sub path
+            (String.length root + String.length Filename.dir_sep)
+            (String.length path - String.length root - String.length Filename.dir_sep)
+        else path
+  in
+  let ignored_path ~is_dir path =
+    ignored_by_rules ignore_rules ~is_dir (relative_to_workspace path)
+  in
   let rec loop dir acc =
     match Sys.readdir dir with
     | exception Sys_error message ->
@@ -244,12 +343,14 @@ let walk_files vault =
                        Output.Stderr.warn
                          ("skipping symlink in workspace walk: " ^ path);
                        Ok acc
+                   | Some Unix.S_DIR when ignored_path ~is_dir:true path -> Ok acc
                    | Some Unix.S_DIR when excluded_dir name -> Ok acc
                    | Some Unix.S_DIR -> loop path acc
                    | Some Unix.S_REG
                      when markdown_file name
                           && not (String.length name > 0 && name.[0] = '.') -> (
-                       match file_size path with
+                       if ignored_path ~is_dir:false path then Ok acc
+                       else match file_size path with
                        | Some size when size > vault.config.max_file_size_bytes ->
                            Output.Stderr.warn
                              (Printf.sprintf
@@ -290,7 +391,8 @@ let walk_files vault =
         | Ok path -> (
             match Unix.stat path with
             | { Unix.st_kind = Unix.S_REG; _ } -> (
-                match file_size path with
+                if ignored_path ~is_dir:false path then Ok acc
+                else match file_size path with
                 | Some size when size > vault.config.max_file_size_bytes ->
                     Output.Stderr.warn
                       (Printf.sprintf

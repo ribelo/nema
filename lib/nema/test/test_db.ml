@@ -455,6 +455,7 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	    let db_path = Filename.concat vault "db" in
 	    let target_path = Filename.concat vault "target.md" in
 	    let markdown_target_path = Filename.concat vault "markdown-only.md" in
+	    let encoded_target_path = Filename.concat vault "My Note.md" in
 	    let source_path = Filename.concat vault "source.md" in
 	    let nested_source_path = Filename.concat vault "nested/source.md" in
 	    mkdir_p (Filename.concat vault "folder");
@@ -466,6 +467,8 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	         "# Heading\nTarget body ^tb\n## Heading\nDuplicate heading\n");
 	    write_file markdown_target_path
 	      (note "# Md Heading\nMarkdown-only body ^mb\n");
+	    write_file encoded_target_path
+	      (note "# Encoded Heading\nEncoded target body ^space-id\n");
 	    write_file (Filename.concat vault "list.md") (note "- item ^li\n");
 	    write_file (Filename.concat vault "Alias.md") (note "# Filename Wins\nBody\n");
 	    write_file (Filename.concat vault "aliased.md")
@@ -478,7 +481,7 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	    write_file (Filename.concat vault "folder/note.md") (note "# Folder Note\nBody\n");
 	    write_file (Filename.concat vault "Case.md") (note "# Case Note\nBody\n");
 	    write_file source_path
-		      (note "# Source\nSelf block ^self\n\nSee [[target]] [[Heading]] [[Frontmatter Display Title]] [[target#Heading]] [[target#^tb]] [[#Source]] [[#^self]] [[list#^li]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[scoped/Path Alias]] [[scoped/Path Title]] [[../etc/passwd]] [[/tmp/outside]] [[C:\\\\outside]] [[\\\\\\\\server\\\\share]] [md](markdown-only.md) [md section](markdown-only.md#Md Heading) [md block](markdown-only.md#^mb) [self md section](#Source) [external](https://example.com) [asset](image.png)\n");
+		      (note "# Source\nSelf block ^self\n\nSee [[target]] [[Heading]] [[Frontmatter Display Title]] [[target#Heading]] [[target#^tb]] [[#Source]] [[#^self]] [[list#^li]] [[alias]] [[note]] [[folder/note]] [[longer/note]] [[case]] [[scoped/Path Alias]] [[scoped/Path Title]] [[../etc/passwd]] [[/tmp/outside]] [[C:\\\\outside]] [[\\\\\\\\server\\\\share]] [md](markdown-only.md) [md section](markdown-only.md#Md Heading) [md block](markdown-only.md#^mb) [encoded](My%20Note.md) [encoded section](My%20Note.md#Encoded%20Heading) [encoded block](My%20Note.md#^space%2Did) [self md section](#Source) [external](https://example.com) [asset](image.png)\n");
 	    write_file nested_source_path
 	      (note "# Nested Source\n[sibling](sibling.md) [dot](./sibling.md) [parent](../markdown-only.md) [escape](../../outside.md)\n");
 	    let conn = open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
@@ -487,6 +490,7 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	      [
 	        target_path;
 	        markdown_target_path;
+	        encoded_target_path;
 	        Filename.concat vault "list.md";
 	        Filename.concat vault "Alias.md";
 	        Filename.concat vault "aliased.md";
@@ -552,6 +556,18 @@ let test_wikilinks_resolve_frontmatter_id_targets () =
 	    Alcotest.(check int64) "markdown block fragment resolves to block edge" 1L
 	      (int_query conn
 	         "MATCH (:Note {id: 'source'})-[r:LinksToBlock]->(:Block {id: 'markdown-only^mb'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "percent-encoded markdown link resolves to note edge" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksTo]->(:Note {id: 'My Note'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "percent-encoded markdown heading resolves to section edge" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksToSection]->(:Section {id: 'My Note#1'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "percent-encoded markdown block resolves to block edge" 1L
+	      (int_query conn
+	         "MATCH (:Note {id: 'source'})-[r:LinksToBlock]->(:Block {id: 'My Note^space-id'}) RETURN count(r) AS count");
+	    Alcotest.(check int64) "percent-encoded markdown link does not leave ghost" 0L
+	      (int_query conn
+	         "MATCH (n:Note {id: 'My%20Note', state: 'unresolved'}) RETURN count(n) AS count");
 	    Alcotest.(check int64) "same-note markdown fragment resolves to source section" 1L
 	      (int_query conn
 	         "MATCH (:Note {id: 'source'})-[r:LinksToSection]->(:Section {id: 'source#1'}) RETURN count(r) AS count");

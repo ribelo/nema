@@ -1272,7 +1272,7 @@ let test_markdown_link_destination_unbalanced_paren_roundtrips () =
 let test_markdown_note_links_are_collected_for_graph () =
   let document =
     parse_ok
-      "[note](target.md) [heading](target.md#Heading) [block](target.md#^b) [same](#Local) [external](https://example.com) [asset](image.png)\n"
+      "[note](target.md) [heading](target.md#Heading) [block](target.md#^b) [same](#Local) [encoded](My%20Note.md) [encoded heading](My%20Note.md#Encoded%20Heading) [encoded block](My%20Note.md#^space%2Did) [external](https://example.com) [asset](image.png)\n"
   in
   let collected = Nema.Private.Indexer_ast_collect.blocks document.blocks in
   let has_link target heading block =
@@ -1290,7 +1290,13 @@ let test_markdown_note_links_are_collected_for_graph () =
     (has_link "target.md" None (Some "b"));
   Alcotest.(check bool) "same-note fragment" true
     (has_link "" (Some "Local") None);
-  Alcotest.(check int) "only local markdown note links" 4
+  Alcotest.(check bool) "percent-encoded target" true
+    (has_link "My Note.md" None None);
+  Alcotest.(check bool) "percent-encoded heading" true
+    (has_link "My Note.md" (Some "Encoded Heading") None);
+  Alcotest.(check bool) "percent-encoded block" true
+    (has_link "My Note.md" None (Some "space-id"));
+  Alcotest.(check int) "local markdown note links with decoded targets" 7
     (List.length collected.markdown_links)
 
 let test_markdown_link_angle_destination_with_title_roundtrip () =
@@ -3185,6 +3191,26 @@ let test_config_embedding_provider () =
         (string_contains_substring
            "embedding.provider must be \"openrouter\"" message)
 
+let test_config_embeddings_default_disabled () =
+  let root = temp_dir "embedding-disabled-config" in
+  let defaulted = Filename.concat root "defaulted" in
+  let enabled = Filename.concat root "enabled" in
+  mkdir_p (Filename.concat defaulted ".nema");
+  mkdir_p (Filename.concat enabled ".nema");
+  write_file (Filename.concat defaulted ".nema/config.toml") "";
+  write_file (Filename.concat enabled ".nema/config.toml")
+    "[embedding]\nenabled = true\n";
+  (match Config.load ~workspace_root:defaulted with
+  | Error error -> Alcotest.fail (Config.show_error error)
+  | Ok config ->
+      Alcotest.(check bool) "default disabled" false
+        config.embedding_enabled);
+  match Config.load ~workspace_root:enabled with
+  | Error error -> Alcotest.fail (Config.show_error error)
+  | Ok config ->
+      Alcotest.(check bool) "explicit enabled" true
+        config.embedding_enabled
+
 let test_config_search_backlinks_cap () =
   let root = temp_dir "config-backlinks" in
   let vault = Filename.concat root "vault" in
@@ -3322,6 +3348,47 @@ let test_workspace_sources_include_vault_and_file () =
       in
       Alcotest.(check (list string)) "configured sources"
         [ "README.md"; "docs/architecture.md" ] files
+
+let test_vault_walker_respects_gitignore () =
+  let workspace = temp_dir "walk-gitignore" in
+  mkdir_p (Filename.concat workspace ".nema");
+  mkdir_p (Filename.concat workspace "ignored-dir");
+  write_file (Filename.concat workspace ".gitignore")
+    (String.concat "\n" [ "ignored.md"; "ignored-dir/"; "*.tmp.md"; "" ]);
+  write_file (Filename.concat workspace ".nema/config.toml") "";
+  write_file (Filename.concat workspace "visible.md") "ok";
+  write_file (Filename.concat workspace "ignored.md") "skip";
+  write_file (Filename.concat workspace "match.tmp.md") "skip";
+  write_file (Filename.concat workspace "ignored-dir/nested.md") "skip";
+  match Vault.resolve (Explicit workspace) with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok vault ->
+      let names =
+        match Vault.walk_files vault with
+        | Error error -> Alcotest.fail (Vault.show_error error)
+        | Ok files -> List.map Filename.basename files
+      in
+      Alcotest.(check (list string)) "gitignored files excluded"
+        [ "visible.md" ] names
+
+let test_vault_walker_gitignore_can_be_disabled () =
+  let workspace = temp_dir "walk-gitignore-disabled" in
+  mkdir_p (Filename.concat workspace ".nema");
+  write_file (Filename.concat workspace ".gitignore") "ignored.md\n";
+  write_file (Filename.concat workspace ".nema/config.toml")
+    "[files]\nrespect_gitignore = false\n";
+  write_file (Filename.concat workspace "visible.md") "ok";
+  write_file (Filename.concat workspace "ignored.md") "included";
+  match Vault.resolve (Explicit workspace) with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok vault ->
+      let names =
+        match Vault.walk_files vault with
+        | Error error -> Alcotest.fail (Vault.show_error error)
+        | Ok files -> List.map Filename.basename files
+      in
+      Alcotest.(check (list string)) "gitignore disabled"
+        [ "ignored.md"; "visible.md" ] names
 
 let local_time year month day hour minute second =
   let tm =
@@ -6111,6 +6178,8 @@ let () =
             test_config_kindless_kind;
           Alcotest.test_case "embedding provider config" `Quick
             test_config_embedding_provider;
+          Alcotest.test_case "embeddings default disabled" `Quick
+            test_config_embeddings_default_disabled;
           Alcotest.test_case "embedding config hash" `Quick
             test_embedding_config_hash;
           Alcotest.test_case "search backlinks cap config" `Quick
@@ -6133,6 +6202,10 @@ let () =
             test_vault_discovery_and_repo_root_config;
           Alcotest.test_case "walker skips dotfiles" `Quick
             test_vault_walker_skips_dotfiles;
+          Alcotest.test_case "walker respects gitignore" `Quick
+            test_vault_walker_respects_gitignore;
+          Alcotest.test_case "walker gitignore can be disabled" `Quick
+            test_vault_walker_gitignore_can_be_disabled;
           Alcotest.test_case "walker fails on unreadable dir" `Quick
             test_vault_walker_fails_on_unreadable_dir;
           Alcotest.test_case "resolve within rejects parent escape" `Quick

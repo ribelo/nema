@@ -75,8 +75,9 @@ workspace database, parses configured source files, writes graph rows, and
 creates the FTS index.
 
 `nema sync` updates the existing derived index from changed configured source
-files without network access. `nema sync --embed` additionally refreshes
-embeddings.
+files without network access. Configured directory sources respect the
+workspace root `.gitignore` by default. `nema sync --embed` additionally
+refreshes embeddings when embeddings are enabled in config.
 
 `nema search QUERY` reads the current FTS index. It does not parse files or
 refresh the database.
@@ -107,3 +108,6 @@ External data is untrusted:
 | `.spec/adr/` | Architecture decision records. |
 
 Use `nema doctor` to inspect workspace health.
+
+`rebuild` and mutating `sync` hold the DB lock. Do not start `doctor`,
+`search`, `cypher`, or another index command until the writer exits.

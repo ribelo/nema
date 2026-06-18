@@ -39,6 +39,8 @@ type t = {
   note_kinds : note_kind list;
   kindless_kind : string option;
   max_file_size_bytes : int;
+  respect_gitignore : bool;
+  embedding_enabled : bool;
   embedding_provider : string;
   embedding_model : string;
   embedding_dimensions : int;

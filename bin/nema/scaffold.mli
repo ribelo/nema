@@ -37,6 +37,8 @@ val with_vault_conn :
   bool ->
   (Vault.t -> Db.Connection.t -> (int, vault_error) result) ->
   int
+val require_embeddings_enabled :
+  Vault.t -> string -> (unit, int * string) result
 val with_embedded_conn :
   string option ->
   bool ->

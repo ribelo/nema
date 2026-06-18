@@ -18,6 +18,10 @@ Installed builds expose the same commands as `nema COMMAND`.
 This reference describes the workspace/source contract from PRD 0001 and ADR
 0003.
 
+Configured directory sources respect the workspace root `.gitignore` by
+default. Set `[files] respect_gitignore = false` only when ignored Markdown is
+deliberately part of the Nema source set.
+
 ## Commands
 
 | Command | Purpose | Mutates files | Mutates index |
@@ -60,9 +64,17 @@ output is selected. Use `--pretty` for readable JSON while debugging.
 
 ## Embeddings
 
-`sync` runs structural indexing only by default and stays local. Use
-`sync --embed` when embeddings should also be refreshed. `rebuild` recreates
-derived state and embeds unless `--no-embed` is passed.
+Embeddings are optional and disabled by default:
+
+```toml
+[embedding]
+enabled = false
+```
+
+`sync` runs structural indexing only by default and stays local. Set
+`embedding.enabled = true` and use `sync --embed` when embeddings should also
+be refreshed. `rebuild` recreates derived state; it embeds only when
+embeddings are enabled and `--no-embed` is not passed.
 
 Embedding requires:
 
@@ -88,9 +100,12 @@ nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
 
 ## Footguns
 
+- `rebuild` and mutating `sync` hold the workspace DB lock. Wait for them to
+  exit before running `doctor`, `search`, `cypher`, or another indexing command.
 - `search`, `graph`, and `cypher` read the existing index. They do not notice
   file edits until `sync` or `rebuild` runs.
-- `vsearch` and `query` require embeddings and a compatible embedding config.
+- `vsearch` and `query` require `embedding.enabled = true`, embeddings in the
+  index, and a compatible embedding config.
 - `.nema/db*` is derived state; do not review it as documentation.
 - Local development commands that open LadybugDB need `LD_LIBRARY_PATH` pointed
   at `_build/default/bin/nema` after `dune build` has copied `liblbug` there.

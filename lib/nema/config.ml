@@ -39,6 +39,8 @@ type t = {
   note_kinds : note_kind list;
   kindless_kind : string option;
   max_file_size_bytes : int;
+  respect_gitignore : bool;
+  embedding_enabled : bool;
   embedding_provider : string;
   embedding_model : string;
   embedding_dimensions : int;
@@ -80,6 +82,8 @@ type partial = {
   note_kinds : kind_partial list option;
   kindless_kind : string option;
   max_file_size_bytes : int option;
+  respect_gitignore : bool option;
+  embedding_enabled : bool option;
   embedding_provider : string option;
   embedding_model : string option;
   embedding_dimensions : int option;
@@ -160,6 +164,8 @@ let default : t =
     note_kinds = default_note_kinds;
     kindless_kind = None;
     max_file_size_bytes = 10 * 1024 * 1024;
+    respect_gitignore = true;
+    embedding_enabled = false;
     embedding_provider = "openrouter";
     embedding_model = "qwen/qwen3-embedding-4b";
     embedding_dimensions = 2560;
@@ -175,6 +181,8 @@ let empty_partial =
     note_kinds = None;
     kindless_kind = None;
     max_file_size_bytes = None;
+    respect_gitignore = None;
+    embedding_enabled = None;
     embedding_provider = None;
     embedding_model = None;
     embedding_dimensions = None;
@@ -201,6 +209,12 @@ let default_config_toml =
   String.concat "\n"
     [
       "default_vault = \"root\"";
+      "";
+      "[files]";
+      "respect_gitignore = true";
+      "";
+      "[embedding]";
+      "enabled = false";
       "";
       "[vaults.root]";
       "path = \".\"";
@@ -462,6 +476,12 @@ let set partial path value =
   | "files.max_file_size_bytes" | "file.max_size_bytes" ->
       expect_int path value
       |> Result.map (fun value -> { partial with max_file_size_bytes = Some value })
+  | "files.respect_gitignore" ->
+      expect_bool path value
+      |> Result.map (fun value -> { partial with respect_gitignore = Some value })
+  | "embedding.enabled" ->
+      expect_bool path value
+      |> Result.map (fun value -> { partial with embedding_enabled = Some value })
   | "embedding.provider" -> (
       match expect_string path value with
       | Error _ as error -> error
@@ -824,6 +844,14 @@ let apply_partial partial =
             Option.value partial.max_file_size_bytes
               ~default:default.max_file_size_bytes
           in
+          let respect_gitignore =
+            Option.value partial.respect_gitignore
+              ~default:default.respect_gitignore
+          in
+          let embedding_enabled =
+            Option.value partial.embedding_enabled
+              ~default:default.embedding_enabled
+          in
           let embedding_dimensions =
             Option.value partial.embedding_dimensions
               ~default:default.embedding_dimensions
@@ -868,6 +896,8 @@ let apply_partial partial =
                 note_kinds;
                 kindless_kind;
                 max_file_size_bytes;
+                respect_gitignore;
+                embedding_enabled;
                 embedding_provider =
                   Option.value partial.embedding_provider
                     ~default:default.embedding_provider;
@@ -952,6 +982,7 @@ let index_rules_hash (config : t) =
   [
     "default_vault=" ^ config.default_vault;
     "kindless_kind=" ^ Option.value config.kindless_kind ~default:"";
+    "respect_gitignore=" ^ string_of_bool config.respect_gitignore;
     "vaults=" ^ String.concat ";" vaults;
     "index_files=" ^ String.concat ";" files;
   ]
