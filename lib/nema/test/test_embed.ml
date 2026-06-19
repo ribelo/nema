@@ -95,6 +95,14 @@ let int_query conn cypher =
 let exec_ok conn cypher =
   Db.Connection.exec conn cypher |> eta_ok cypher
 
+let vector dimensions =
+  List.init dimensions (fun index -> float_of_int (index + 1) /. 1000.0)
+
+let real_like_vector dimensions =
+  List.init dimensions (fun index ->
+      let value = float_of_int (index + 1) /. 1_000_000.0 in
+      if index mod 2 = 0 then value else -.value)
+
 let test_embed_pending_stub_provider () =
   if require_ladybug_available () then
     let vault =
@@ -135,10 +143,10 @@ let test_embed_pending_stub_provider () =
          !seen_payloads);
     Alcotest.(check string) "model stored" "stub-model"
       (string_query conn
-         "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_model_id AS value");
+         "MATCH (e:SectionEmbedding {id: 'note#1'}) RETURN e.embedding_model_id AS value");
     Alcotest.(check string) "config hash stored" (config_with_dimensions 4).hash
       (string_query conn
-         "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_config_hash AS value");
+         "MATCH (e:SectionEmbedding {id: 'note#1'}) RETURN e.embedding_config_hash AS value");
     let summary = run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ()) in
     Alcotest.(check int) "sections skipped" 1 summary.sections_skipped;
     Alcotest.(check int) "provider not recalled" 1 !calls;
@@ -147,14 +155,12 @@ let test_embed_pending_stub_provider () =
     let summary = run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ()) in
     Alcotest.(check int) "changed section embedded" 1 summary.sections_embedded;
     Alcotest.(check int) "provider recalled after text change" 2 !calls;
-    Alcotest.(check int64) "embedding cache rows" 2L
-      (int_query conn
-         "MATCH (c:EmbeddingCache) RETURN count(c) AS count");
     run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
-    exec_ok conn "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')";
+    exec_ok conn
+      "CALL DROP_VECTOR_INDEX('SectionEmbedding', 'hnsw_section_embedding')";
     let summary = run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ()) in
-    Alcotest.(check int) "cache hit section embedded" 1 summary.sections_embedded;
-    Alcotest.(check int) "provider not recalled for cache hit" 2 !calls;
+    Alcotest.(check int) "reindexed section skipped" 1 summary.sections_skipped;
+    Alcotest.(check int) "provider not recalled for unchanged reindex" 2 !calls;
     (match
        Search.vector conn ~embedding_config:(config_with_dimensions 4)
          ~query_vec:[| 0.1; 0.2; 0.3; 0.4 |] ~top_k:1
@@ -164,8 +170,134 @@ let test_embed_pending_stub_provider () =
         Alcotest.failf "unexpected vector rows: %s"
           (String.concat ", " (List.map fst rows))
     | Error error ->
-        Alcotest.failf "cache-only embedding did not rebuild vector index: %a"
+        Alcotest.failf "re-embedding did not rebuild vector index: %a"
           Search.pp_error error);
+    close_conn conn
+
+let test_embed_pending_persists_configured_dimension_vector () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-embed-dim-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let note_path = Filename.concat vault "note.md" in
+    write_file note_path "---\nkind: note\n---\n# Heading\nBody\n";
+    let dimensions = Config.default.embedding_dimensions in
+    let embedding_config = config_with_dimensions dimensions in
+    let conn =
+      open_fresh ~path:db_path ~embedding_config |> ladybug_ok "open fresh"
+    in
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
+    let provider : Indexer.embedding_provider =
+      {
+        model_id = "stub-model";
+        dimensions;
+        config_hash = embedding_config.hash;
+        embed = (fun payloads -> Eta.Effect.pure (List.map (fun _ -> vector dimensions) payloads));
+      }
+    in
+    let summary =
+      run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ())
+    in
+    Alcotest.(check int) "section embedded" 1 summary.sections_embedded;
+    Alcotest.(check string) "model stored" "stub-model"
+      (string_query conn
+         "MATCH (e:SectionEmbedding {id: 'note#1'}) RETURN e.embedding_model_id AS value");
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
+    let summary =
+      run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ())
+    in
+    Alcotest.(check int) "reindexed section skipped" 1 summary.sections_skipped;
+    close_conn conn
+
+let test_embed_pending_persists_reindexed_multi_section_vectors () =
+  if require_ladybug_available () then
+    let vault =
+      Filename.concat (Filename.get_temp_dir_name ())
+        (Printf.sprintf "nema-embed-multi-%d-%f" (Unix.getpid ())
+           (Unix.gettimeofday ()))
+    in
+    mkdir_p vault;
+    let db_path = Filename.concat vault "db" in
+    let note_path = Filename.concat vault "decision-log.md" in
+    let initial_note =
+      String.concat "\n"
+        [
+          "---";
+          "kind: note";
+          "---";
+          "";
+          "# Portfolio Journal";
+          "";
+          "Record every meaningful trade.";
+          "";
+          "## Purpose";
+          "";
+          "Remember why the decision happened.";
+          "";
+          "## Format";
+          "";
+          "- Date";
+          "- Action";
+          "- Symbol";
+          "";
+          "## 2026-05-09";
+          "";
+          "| Date | Action | Symbol |";
+          "| --- | --- | --- |";
+          "| 2026-05-09 | EXIT | MSFT |";
+          "";
+          "## 2026-05-11";
+          "";
+          "| Date | Action | Symbol |";
+          "| --- | --- | --- |";
+          "| 2026-05-11 | BUY | SOL.MI |";
+          "";
+        ]
+    in
+    let changed_note = initial_note ^ "Follow-up note.\n" in
+    write_file note_path initial_note;
+    let dimensions = Config.default.embedding_dimensions in
+    let embedding_config = config_with_dimensions dimensions in
+    let conn =
+      open_fresh ~path:db_path ~embedding_config |> ladybug_ok "open fresh"
+    in
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
+    let provider : Indexer.embedding_provider =
+      {
+        model_id = "stub-model";
+        dimensions;
+        config_hash = embedding_config.hash;
+        embed =
+          (fun payloads ->
+            Eta.Effect.pure
+              (List.map (fun _ -> real_like_vector dimensions) payloads));
+      }
+    in
+    let summary =
+      run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ())
+    in
+    Alcotest.(check int) "initial sections embedded" 6 summary.sections_embedded;
+    write_file note_path changed_note;
+    run_index_effect
+      (Indexer.index_file conn ~vault:(vault_record vault) ~path:note_path);
+    let summary =
+      run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ())
+    in
+    Alcotest.(check int) "changed section embedded" 1 summary.sections_embedded;
+    Alcotest.(check int64) "current embeddings"
+      6L
+      (int_query conn
+         ("MATCH (e:SectionEmbedding) WHERE e.embedding_model_id = 'stub-model' "
+        ^ "AND e.embedding_config_hash = '"
+        ^ embedding_config.hash
+        ^ "' RETURN count(e) AS count"));
     close_conn conn
 
 let test_embed_pending_rejects_non_positive_batch_size () =
@@ -204,6 +336,12 @@ let () =
         [
           Alcotest.test_case "embed pending stub provider" `Slow
             test_embed_pending_stub_provider;
+          Alcotest.test_case
+            "embed pending persists configured dimension vector" `Slow
+            test_embed_pending_persists_configured_dimension_vector;
+          Alcotest.test_case
+            "embed pending persists reindexed multi-section vectors" `Slow
+            test_embed_pending_persists_reindexed_multi_section_vectors;
           Alcotest.test_case "embed pending rejects non-positive batch size"
             `Slow test_embed_pending_rejects_non_positive_batch_size;
         ] );

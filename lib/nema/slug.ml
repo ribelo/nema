@@ -28,3 +28,21 @@ let filename text =
   | slug -> slug
 
 let heading text = word_slug text
+
+(* inv-n9xe: a leading Zettelkasten timestamp (`YYYYMMDDHHMM-`, per inv-n1go) is
+   filesystem-only ordering, not note identity. `clean_stem` strips it from a
+   filename stem so a note stored as `202606191451-nbis.md` has the canonical id
+   `nbis` and resolves `[[nbis]]`. Any `-<n>` disambiguation suffix survives. *)
+let is_zettel_timestamp_prefix name =
+  String.length name >= 13
+  &&
+  let rec digits i =
+    if i >= 12 then true
+    else match name.[i] with '0' .. '9' -> digits (i + 1) | _ -> false
+  in
+  digits 0 && name.[12] = '-'
+
+let clean_stem name =
+  if is_zettel_timestamp_prefix name then
+    String.sub name 13 (String.length name - 13)
+  else name

@@ -61,7 +61,7 @@ Document AST
 Indexer
   |
   v
-LadybugDB graph + FTS + vector columns
+LadybugDB graph + FTS + SectionEmbedding vector table
   |
   +--> search / vsearch / query
   +--> graph commands
@@ -70,14 +70,15 @@ LadybugDB graph + FTS + vector columns
 
 ## Data flow
 
-Target behavior: `nema rebuild --no-embed` deletes and recreates the derived
-workspace database, parses configured source files, writes graph rows, and
-creates the FTS index.
+Target behavior: `nema rebuild` deletes and recreates the derived workspace
+database, parses configured source files, writes graph rows, and creates the
+FTS index. When `embedding.enabled = true`, it also runs the embedding phase
+after structural indexing.
 
 `nema sync` updates the existing derived index from changed configured source
-files without network access. Configured directory sources respect the
-workspace root `.gitignore` by default. `nema sync --embed` additionally
-refreshes embeddings when embeddings are enabled in config.
+files. Configured directory sources respect the workspace root `.gitignore` by
+default. When embeddings are enabled in config, `sync` also refreshes
+embeddings after structural indexing.
 
 `nema search QUERY` reads the current FTS index. It does not parse files or
 refresh the database.

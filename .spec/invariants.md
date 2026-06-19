@@ -160,7 +160,10 @@ inv-g0ac — The `Note` table has columns: `id STRING PRIMARY KEY`,
 markdown file. Ghost notes use `path = ""` because no source file exists yet.
 
 inv-g0ad — `Note.id` is the value of `frontmatter.id` if present, else the
-workspace-relative path without the `.md` extension. Re-keying a note's
+workspace-relative path without the `.md` extension with any leading
+Zettelkasten timestamp (`YYYYMMDDHHMM-`, see inv-n9xe) stripped from the
+filename stem. The timestamp is filesystem ordering only, never identity, so
+`kb/tickers/202606191451-nbis.md` has id `kb/tickers/nbis`. Re-keying a note's
 `id` requires a re-index of every edge that references it.
 
 inv-g0ae — The `Section` table has columns: `id STRING PRIMARY KEY`,
@@ -291,8 +294,11 @@ enum status values `open`, `blocked`, `done`, `dropped`, a
 
 ## Link resolution
 
-inv-l1qy — Wikilink targets match against filename (without `.md`), frontmatter
-`aliases`, or H1 text, case-insensitively, in that priority order.
+inv-l1qy — Wikilink targets match against the clean filename stem (without
+`.md` and with a leading `YYYYMMDDHHMM-` timestamp stripped per inv-n9xe), the
+raw filename stem, frontmatter `aliases`, or H1 text, case-insensitively, in
+that priority order. So `[[nbis]]` resolves a note stored as
+`202606191451-nbis.md`.
 inv-l2rz — On multiple candidate matches, the shortest-unique-path candidate
 wins; alphabetical order breaks remaining ties.
 inv-l3sa — `[[note#Heading]]` resolves to the first `Section` node in document
@@ -521,6 +527,13 @@ exists, `nema note new` appends the smallest positive integer `n ≥ 2` as
 `YYYYMMDDHHMM-<slug>-<n>.md` until the path is free. Generated filenames
 (stems) are therefore unique within the selected configured vault by
 construction.
+inv-n9xe — A leading Zettelkasten timestamp on a filename stem
+(`YYYYMMDDHHMM-`, the pattern from inv-n1go) is filesystem ordering only, not
+note identity. `Slug.clean_stem` strips it when deriving `Note.id` and when
+resolving wikilink/ref targets. Identity, linking, and Cypher note ids use the
+clean stem; the on-disk filename keeps the timestamp. Two notes that share a
+clean stem but differ only in timestamp collide on id and are disambiguated by
+the resolver's tie-break (inv-l2rz); rename to resolve.
 inv-n1gn — `nema note new` resolves exactly one target vault per invocation.
 It first resolves a workspace, then uses the workspace's default vault unless
 the caller explicitly selects another configured vault by name. The selected
@@ -546,12 +559,12 @@ file must lie within the workspace root and, for writes, inside a configured
 vault directory after canonicalisation (realpath, so `..` and symlinks cannot
 escape); a ref resolving outside the workspace is refused and never read or
 written.
-inv-n2hp — Every new note carries frontmatter `id` (the unique filename stem
-per `inv-n1go`, i.e. `YYYYMMDDHHMM-<slug>` with any disambiguating `-<n>`
-suffix), `kind`, `created` (ISO 8601), and `aliases: [<original title>]`. The
-`id` is therefore unique across notes created in the same minute and equals
-the path-derived id of `inv-g0ad`. User-supplied frontmatter may not include
-`kind`; it is set only from the explicit kind selection.
+inv-n2hp — Every new note carries frontmatter `id` (the clean filename stem
+per inv-n9xe: the stem chosen in inv-n1go with the `YYYYMMDDHHMM-` timestamp
+removed, keeping any disambiguating `-<n>` suffix), `kind`, `created` (ISO
+8601), and `aliases: [<original title>]`. The on-disk filename keeps the
+timestamp prefix (inv-n1go); only the `id` is clean. User-supplied frontmatter
+may not include `kind`; it is set only from the explicit kind selection.
 inv-n3iq — Every new note begins with an H1 line matching the original title.
 inv-n4jr — Templates are plain markdown files in
 `<workspace>/.nema/templates/<name>.md` or `$XDG_CONFIG_HOME/nema/templates/<name>.md`.

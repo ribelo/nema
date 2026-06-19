@@ -180,23 +180,178 @@ let with_vault_and_key vault_path global_vault f =
           | Error (code, message) -> Error (`Exit (code, message))
           | Ok key -> f vault key))
 
-let run_effect pp_error eff =
-  Eio_main.run @@ fun env ->
-  Eio.Switch.run @@ fun sw ->
-  let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
-  match Eta.Runtime.run rt eff with
-  | Eta.Exit.Ok value -> Ok value
-  | Eta.Exit.Error error -> Error (Format.asprintf "%a" (Eta.Cause.pp pp_error) error)
+type otlp_endpoint = {
+  host : string;
+  port : int;
+  path : string;
+}
 
-let run_effect_with_http pp_error f =
+type otlp_config = {
+  endpoint : otlp_endpoint;
+  traces_path : string;
+  logs_path : string;
+  metrics_path : string;
+  service_name : string;
+}
+
+let getenv_nonempty name =
+  match Sys.getenv_opt name with
+  | Some value when String.trim value <> "" -> Some (String.trim value)
+  | _ -> None
+
+let rec strip_trailing_slash path =
+  let length = String.length path in
+  if length > 1 && path.[length - 1] = '/' then
+    strip_trailing_slash (String.sub path 0 (length - 1))
+  else path
+
+let join_otlp_path base suffix =
+  match strip_trailing_slash base with
+  | "" | "/" -> suffix
+  | base -> base ^ suffix
+
+let parse_otlp_host_port env host_port =
+  if host_port = "" then Error (env ^ " must include a host")
+  else
+    match String.rindex_opt host_port ':' with
+    | None -> Ok (host_port, 4318)
+    | Some index ->
+        let host = String.sub host_port 0 index in
+        let port_text =
+          String.sub host_port (index + 1)
+            (String.length host_port - index - 1)
+        in
+        if host = "" then Error (env ^ " must include a host")
+        else
+          match int_of_string_opt port_text with
+          | Some port when port > 0 && port <= 65535 -> Ok (host, port)
+          | _ -> Error (env ^ " has invalid port " ^ port_text)
+
+let parse_otlp_endpoint env raw =
+  let prefix = "http://" in
+  if String.starts_with ~prefix:"https://" raw then
+    Error (env ^ " uses https://, but eta_otel currently supports OTLP/HTTP only")
+  else if not (String.starts_with ~prefix raw) then
+    Error (env ^ " must be an http:// OTLP endpoint")
+  else
+    let rest =
+      String.sub raw (String.length prefix)
+        (String.length raw - String.length prefix)
+    in
+    let host_port, path =
+      match String.index_opt rest '/' with
+      | None -> (rest, "")
+      | Some index ->
+          ( String.sub rest 0 index,
+            String.sub rest index (String.length rest - index) )
+    in
+    match parse_otlp_host_port env host_port with
+    | Error _ as error -> error
+    | Ok (host, port) -> Ok { host; port; path }
+
+let parse_otlp_env env =
+  match getenv_nonempty env with
+  | None -> Ok None
+  | Some raw -> parse_otlp_endpoint env raw |> Result.map (fun value -> Some value)
+
+let same_otlp_endpoint left right =
+  String.equal left.host right.host && left.port = right.port
+
+let path_or_default endpoint default =
+  match endpoint with
+  | Some { path; _ } when path <> "" && path <> "/" -> path
+  | _ -> default
+
+let otlp_config_from_env () =
+  let ( let* ) = Result.bind in
+  let* base = parse_otlp_env "OTEL_EXPORTER_OTLP_ENDPOINT" in
+  let* traces = parse_otlp_env "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" in
+  let* logs = parse_otlp_env "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT" in
+  let* metrics = parse_otlp_env "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT" in
+  match List.filter_map Fun.id [ traces; logs; metrics; base ] with
+  | [] -> Ok None
+  | endpoint :: rest ->
+      if not (List.for_all (same_otlp_endpoint endpoint) rest) then
+        Error
+          "Nema OTLP exporter requires traces, logs, and metrics endpoints to use the same host and port"
+      else
+        let base_path =
+          match base with Some endpoint -> endpoint.path | None -> ""
+        in
+        let signal_default suffix = join_otlp_path base_path suffix in
+        let service_name =
+          getenv_nonempty "OTEL_SERVICE_NAME" |> Option.value ~default:"nema"
+        in
+        Ok
+          (Some
+             {
+               endpoint;
+               traces_path =
+                 path_or_default traces (signal_default "/v1/traces");
+               logs_path = path_or_default logs (signal_default "/v1/logs");
+               metrics_path =
+                 path_or_default metrics (signal_default "/v1/metrics");
+               service_name;
+             })
+
+let now_ms clock () = int_of_float (Eio.Time.now clock *. 1000.0)
+
+let create_otlp_exporter ~sw ~net ~clock config =
+  let runtime_factory tracer = Eta_eio.Runtime.create ~sw ~clock ~tracer () in
+  let http_client = Eta_http_eio.Client.make_h1 ~sw ~net () in
+  Eta_otel.create ~runtime_factory ~http_client ~clock:(Eta_eio.clock clock)
+    ~now_ms:(now_ms clock) ~host:config.endpoint.host
+    ~port:config.endpoint.port ~traces_path:config.traces_path
+    ~logs_path:config.logs_path ~metrics_path:config.metrics_path
+    ~disable_self_metrics:true ~service_name:config.service_name
+    ~service_version:version ~scope_name:"nema" ()
+
+let command_name () =
+  if Array.length Sys.argv > 1 then Sys.argv.(1) else "unknown"
+
+let command_span pp_error eff =
+  eff
+  |> Eta.Effect.annotate ~key:"nema.command" ~value:(command_name ())
+  |> Eta.Effect.named
+       ~error_renderer:(fun error -> Format.asprintf "%a" pp_error error)
+       "nema.command"
+
+let run_eta pp_error f =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let clock = Eio.Stdenv.clock env in
-  let rt = Eta_eio.Runtime.create ~sw ~clock () in
-  let client = Eta_http_eio.Client.make ~sw ~net:(Eio.Stdenv.net env) ~clock () in
-  match Eta.Runtime.run rt (f client) with
-  | Eta.Exit.Ok value -> Ok value
-  | Eta.Exit.Error error -> Error (Format.asprintf "%a" (Eta.Cause.pp pp_error) error)
+  let net = Eio.Stdenv.net env in
+  match otlp_config_from_env () with
+  | Error message -> Error message
+  | Ok config ->
+      let exporter =
+        Option.map (create_otlp_exporter ~sw ~net ~clock) config
+      in
+      let rt =
+        match exporter with
+        | None -> Eta_eio.Runtime.create ~sw ~clock ()
+        | Some exporter ->
+            Eta_eio.Runtime.create ~sw ~clock
+              ~tracer:(Eta_otel.tracer exporter)
+              ~logger:(Eta_otel.logger exporter) ~meter:(Eta_otel.meter exporter)
+              ()
+      in
+      Fun.protect
+        ~finally:(fun () ->
+          Option.iter (Eta_otel.shutdown ~timeout_s:2.0) exporter)
+        (fun () ->
+          match Eta.Runtime.run rt (command_span pp_error (f ~sw ~net ~clock)) with
+          | Eta.Exit.Ok value -> Ok value
+          | Eta.Exit.Error error ->
+              Error (Format.asprintf "%a" (Eta.Cause.pp pp_error) error))
+
+let run_effect pp_error eff =
+  run_eta pp_error (fun ~sw:_ ~net:_ ~clock:_ -> eff)
+
+let run_effect_with_http pp_error f =
+  run_eta pp_error (fun ~sw ~net ~clock ->
+      let client = Eta_http_eio.Client.make ~sw ~net ~clock () in
+      f client)
 
 let embedding_provider client vault api_key =
   Indexer.openrouter_embedding_provider client ~api_key
@@ -222,7 +377,10 @@ let with_embedded_conn vault_path global_vault query f =
 let run_embedding_phase conn vault key =
   let api_key = Eta_ai.api_key key in
   run_effect_with_http Indexer.pp_error (fun client ->
-      Indexer.embed_pending conn ~workspace_root:vault.Vault.root (embedding_provider client vault api_key) ())
+      Indexer.embed_pending conn ~workspace_root:vault.Vault.root
+        (embedding_provider client vault api_key)
+        ~batch_size:vault.Vault.config.embedding_batch_size
+        ~concurrency:vault.Vault.config.embedding_concurrency ())
 
 let validate_search_args query top =
   if String.trim query = "" then Error "search query must not be empty"

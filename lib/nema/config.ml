@@ -44,6 +44,8 @@ type t = {
   embedding_provider : string;
   embedding_model : string;
   embedding_dimensions : int;
+  embedding_batch_size : int;
+  embedding_concurrency : int;
   search_backlinks_cap : int;
 }
 
@@ -87,6 +89,8 @@ type partial = {
   embedding_provider : string option;
   embedding_model : string option;
   embedding_dimensions : int option;
+  embedding_batch_size : int option;
+  embedding_concurrency : int option;
   search_backlinks_cap : int option;
 }
 
@@ -169,6 +173,8 @@ let default : t =
     embedding_provider = "openrouter";
     embedding_model = "qwen/qwen3-embedding-4b";
     embedding_dimensions = 2560;
+    embedding_batch_size = 16;
+    embedding_concurrency = 4;
     search_backlinks_cap = 5;
   }
 
@@ -186,6 +192,8 @@ let empty_partial =
     embedding_provider = None;
     embedding_model = None;
     embedding_dimensions = None;
+    embedding_batch_size = None;
+    embedding_concurrency = None;
     search_backlinks_cap = None;
   }
 
@@ -215,6 +223,8 @@ let default_config_toml =
       "";
       "[embedding]";
       "enabled = false";
+      "batch_size = 16";
+      "concurrency = 4";
       "";
       "[vaults.root]";
       "path = \".\"";
@@ -501,6 +511,12 @@ let set partial path value =
   | "embedding.dimensions" ->
       expect_int path value
       |> Result.map (fun value -> { partial with embedding_dimensions = Some value })
+  | "embedding.batch_size" ->
+      expect_int path value
+      |> Result.map (fun value -> { partial with embedding_batch_size = Some value })
+  | "embedding.concurrency" ->
+      expect_int path value
+      |> Result.map (fun value -> { partial with embedding_concurrency = Some value })
   | "search.backlinks_cap" -> (
       match expect_int path value with
       | Error _ as error -> error
@@ -859,6 +875,14 @@ let apply_partial partial =
           let embedding_model =
             Option.value partial.embedding_model ~default:default.embedding_model
           in
+          let embedding_batch_size =
+            Option.value partial.embedding_batch_size
+              ~default:default.embedding_batch_size
+          in
+          let embedding_concurrency =
+            Option.value partial.embedding_concurrency
+              ~default:default.embedding_concurrency
+          in
           if max_file_size_bytes < 0 then
             Error
               (Invalid_value
@@ -870,6 +894,14 @@ let apply_partial partial =
             Error
               (Invalid_value
                  { key = "embedding.dimensions"; message = "must be positive" })
+          else if embedding_batch_size <= 0 then
+            Error
+              (Invalid_value
+                 { key = "embedding.batch_size"; message = "must be positive" })
+          else if embedding_concurrency <= 0 then
+            Error
+              (Invalid_value
+                 { key = "embedding.concurrency"; message = "must be positive" })
           else if String.equal embedding_model "" then
             Error
               (Invalid_value
@@ -903,6 +935,8 @@ let apply_partial partial =
                     ~default:default.embedding_provider;
                 embedding_model;
                 embedding_dimensions;
+                embedding_batch_size;
+                embedding_concurrency;
                 search_backlinks_cap =
                   Option.value partial.search_backlinks_cap
                     ~default:default.search_backlinks_cap;

@@ -6,7 +6,8 @@ export LD_LIBRARY_PATH="$(dirname "$exe")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 workspace="$(mktemp -d "${TMPDIR:-/tmp}/nema-cli-sync.XXXXXX")"
 uninitialized="$(mktemp -d "${TMPDIR:-/tmp}/nema-cli-uninitialized.XXXXXX")"
-trap 'rm -rf "$workspace" "$uninitialized"' EXIT
+structural_failure_workspace="$(mktemp -d "${TMPDIR:-/tmp}/nema-cli-sync-fail.XXXXXX")"
+trap 'rm -rf "$workspace" "$uninitialized" "$structural_failure_workspace"' EXIT
 
 unset OPENROUTER_API_KEY
 
@@ -70,6 +71,29 @@ grep -q '"id":"embedding_config"' "$workspace/doctor-disabled.json"
 grep -q '"status":"skipped"' "$workspace/doctor-disabled.json"
 grep -q '"embeddings are disabled in config"' "$workspace/doctor-disabled.json"
 ! grep -q '"id":"openrouter_key"' "$workspace/doctor-disabled.json"
+
+"$exe" init "$structural_failure_workspace" >/dev/null
+sed -i 's/enabled = false/enabled = true/' "$structural_failure_workspace/.nema/config.toml"
+cat >"$structural_failure_workspace/bad.md" <<'MD'
+---
+kind: missing-kind
+---
+# Bad
+
+body
+MD
+
+set +e
+"$exe" sync --workspace "$structural_failure_workspace" --json \
+  >"$structural_failure_workspace/sync-structural-failure.out" \
+  2>"$structural_failure_workspace/sync-structural-failure.err"
+status="$?"
+set -e
+[ "$status" -eq 70 ]
+grep -q '"files_failed":1' "$structural_failure_workspace/sync-structural-failure.out"
+grep -q "unknown kind" "$structural_failure_workspace/sync-structural-failure.err"
+! grep -q "OPENROUTER_API_KEY" "$structural_failure_workspace/sync-structural-failure.err"
+! grep -q '"phase":"embedding"' "$structural_failure_workspace/sync-structural-failure.out"
 
 set +e
 "$exe" search --workspace "$workspace" $'bad\001query' >"$workspace/search-invalid.out" 2>"$workspace/search-invalid.err"

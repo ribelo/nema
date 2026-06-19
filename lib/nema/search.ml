@@ -52,6 +52,64 @@ let embedding_meta conn =
   | Ok [] -> Error (Schema_error "missing Meta row; delete .nema/ and re-init")
   | Ok _ -> Error (Schema_error "multiple Meta rows; delete .nema/ and re-init")
 
+let current_sections conn =
+  let query =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (s:Section) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.id AS id, s.content_hash AS content_hash"
+      ~decode:Db.Decode.(tuple2 (string "id") (string "content_hash"))
+      ()
+  in
+  Db.Connection.query conn query |> db "read current Sections"
+
+let section_embedding_rows conn =
+  let query =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (e:SectionEmbedding) RETURN e.id, e.content_hash, e.embedding_config_hash, e.embedding"
+      ~decode:
+        Db.Decode.(
+          tuple2 (string "e.id")
+            (tuple3 (value "e.content_hash") (value "e.embedding_config_hash")
+               (value "e.embedding")))
+      ()
+  in
+  Db.Connection.query conn query |> db "read SectionEmbedding coverage"
+
+let embedding_present = function Db.Value.Null -> false | _ -> true
+
+let current_embedding_coverage conn ~(embedding_config : Embedding_config.t) =
+  let ( let* ) = Result.bind in
+  let* section_rows = current_sections conn in
+  let* rows = section_embedding_rows conn in
+  let sections = Hashtbl.create (List.length section_rows) in
+  List.iter (fun (id, content_hash) -> Hashtbl.replace sections id content_hash) section_rows;
+  let embeddings = Hashtbl.create (List.length rows) in
+  List.iter
+    (fun (id, (content_hash, config_hash, embedding)) ->
+      Hashtbl.replace embeddings id (content_hash, config_hash, embedding))
+    rows;
+  let current =
+    section_rows
+    |> List.filter (fun (id, content_hash) ->
+           match Hashtbl.find_opt embeddings id with
+           | Some
+               ( Db.Value.String embedding_content_hash,
+                 Db.Value.String hash,
+                 embedding ) ->
+               String.equal embedding_content_hash content_hash
+               && String.equal hash embedding_config.hash
+               && embedding_present embedding
+           | _ -> false)
+    |> List.length
+  in
+  let orphaned =
+    rows
+    |> List.filter (fun (id, _) -> not (Hashtbl.mem sections id))
+    |> List.length
+  in
+  Ok (List.length section_rows, current, orphaned)
+
 let query_separator = function
   | ' ' | '\t' | '\n' | '\r' -> true
   | _ -> false
@@ -129,24 +187,9 @@ let check_embedding_config conn ~(embedding_config : Embedding_config.t) =
           (Schema_error
              "embedding config changed since this vault was indexed; run nema rebuild")
       else
-        let query =
-          Db.Query.raw
-            ~cypher:"MATCH (s:Section) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.embedding_config_hash, s.embedding"
-            ~decode:Db.Decode.(tuple2 (value "s.embedding_config_hash") (value "s.embedding"))
-            ()
-        in
-        match
-          Db.Connection.query conn query |> db "read Section embedding coverage"
-        with
+        match current_embedding_coverage conn ~embedding_config with
         | Error _ as error -> error
-        | Ok rows
-          when List.for_all
-                 (function
-                   | Db.Value.String _, Db.Value.Null -> false
-                   | Db.Value.String hash, _ ->
-                       String.equal hash embedding_config.hash
-                   | _ -> false)
-                 rows ->
+        | Ok (total, current, 0) when total = current ->
             Ok ()
         | Ok _ ->
             Error
@@ -154,18 +197,9 @@ let check_embedding_config conn ~(embedding_config : Embedding_config.t) =
                 "section embeddings are missing or stale; run nema rebuild")
 
 let embedded_section_count conn ~(embedding_config : Embedding_config.t) =
-  let query =
-    Db.Query.raw
-      ~params:[ Db.Param.string "config_hash" embedding_config.hash ]
-      ~cypher:
-        "MATCH (s:Section) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') AND s.embedding_config_hash = $config_hash RETURN count(s) AS count"
-      ~decode:Db.Decode.(int "count")
-      ()
-  in
-  match Db.Connection.query conn query |> db "count embedded Sections" with
+  match current_embedding_coverage conn ~embedding_config with
   | Error _ as error -> error
-  | Ok [ count ] -> Ok (Int64.to_int count)
-  | Ok _ -> Error (Schema_error "unexpected embedded Section count result")
+  | Ok (_, current, _) -> Ok current
 
 let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
   if top_k <= 0 then Ok []
@@ -196,7 +230,7 @@ let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
                      If LadybugDB ever supports parameterized proc-call arguments,
                      switch to Db.Param.list here. *)
                   let cypher =
-                    "CALL QUERY_VECTOR_INDEX('Section', 'hnsw_section_embedding', "
+                    "CALL QUERY_VECTOR_INDEX('SectionEmbedding', 'hnsw_section_embedding', "
                     ^ literal
                     ^ ", $top_k) RETURN node.id, distance"
                   in
@@ -207,13 +241,13 @@ let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
                          ~decode:
                            Db.Decode.(tuple2 (string "node.id") (float "distance"))
                          ())
-                    |> db "query Section vector index"
+                    |> db "query SectionEmbedding vector index"
                   in
                   match vector_result with
                   | Error (Db_error { cause = Eta_ladybug.Driver_error { message; _ }; _ })
                     when String_util.contains_substring
                            ~needle:"hnsw_section_embedding" message ->
-                      Error (Schema_error "query Section vector index failed; expected indexes from inv-i7bj")
+                      Error (Schema_error "query SectionEmbedding vector index failed; expected indexes from inv-i7bj")
                   | Error _ as error -> error
                   | Ok rows ->
                       Ok

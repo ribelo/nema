@@ -4,7 +4,7 @@
  (package nema)
  (link_flags
   (-cclib -Wl,--disable-new-dtags -cclib -Wl,-rpath,$ORIGIN/../lib/nema))
- (libraries nema cmdliner eta eta_ai eta_ai_openrouter eta_http eta_http_eio eta_eio eio_main))
+ (libraries nema cmdliner eta eta_ai eta_ai_openrouter eta_http eta_http_eio eta_eio eta_otel eio_main))
 
 ; Ladybug's C stub dlopen()s liblbug.so by basename. Copy the shared object
 ; from the system package into Nema's lib dir and add a relative ($ORIGIN)
@@ -13,7 +13,7 @@
 (rule
  (targets liblbug.so liblbug.dylib)
  (action
-  (bash "cp -L /run/current-system/sw/lib/liblbug.so liblbug.so && cp -L /run/current-system/sw/lib/liblbug.so liblbug.dylib")))
+  (bash "lib=%{env:ETA_LADYBUG_LIBRARY=/run/current-system/sw/lib/liblbug.so}; cp -L \"$lib\" liblbug.so && cp -L \"$lib\" liblbug.dylib")))
 
 (install
  (section lib)

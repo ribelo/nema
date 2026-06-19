@@ -263,15 +263,28 @@ let check =
   let doc = "Report whether configured sources are out of sync without mutating the database." in
   Arg.(value & flag & info [ "check" ] ~doc)
 
-let embed =
-  let doc = "Refresh embeddings after structural sync, or include embedding drift in --check." in
-  Arg.(value & flag & info [ "embed" ] ~doc)
+(* The embedding decision is config-driven only. With [embedding] enabled in
+   config, [sync] and [rebuild] always run the embedding phase after structural
+   indexing; with it disabled, they never do. There is no flag to force or skip
+   it, so the structural index and section embeddings cannot drift out of sync. *)
+type embed_outcome =
+  | Embeddings_disabled
+  | Embeddings_done of Indexer.embedding_summary
+  | Embeddings_error of string
 
-let no_embed =
-  let doc = "Skip the embedding phase." in
-  Arg.(value & flag & info [ "no-embed" ] ~doc)
+let embedding_outcome conn vault =
+  if not vault.Vault.config.embedding_enabled then Embeddings_disabled
+  else
+    match Sys.getenv_opt "OPENROUTER_API_KEY" with
+    | None | Some "" ->
+        Embeddings_error
+          "OPENROUTER_API_KEY is required for embeddings; disable embeddings in config to skip"
+    | Some key -> (
+        match Scaffold.run_embedding_phase conn vault key with
+        | Error message -> Embeddings_error message
+        | Ok summary -> Embeddings_done summary)
 
-let run_structural_and_embed conn vault force no_embed =
+let run_structural_and_embed conn vault force =
   match Scaffold.run_effect Indexer.pp_error (Indexer.index_vault conn ~vault ~force) with
   | Error message -> Error (`Error message)
   | Ok summary ->
@@ -279,23 +292,20 @@ let run_structural_and_embed conn vault force no_embed =
         (Output.Json.to_string
            (Output.Json.Object
               [ ("phase", String "structural"); ("summary", Cli_render.summary_json summary) ]));
-      if no_embed || not vault.Vault.config.embedding_enabled then Ok (Output.Exit.code Ok)
+      if summary.Indexer.files_failed > 0 then Ok (Output.Exit.code Internal_error)
       else
-        match Sys.getenv_opt "OPENROUTER_API_KEY" with
-        | None | Some "" ->
-            Output.Stderr.error
-              "OPENROUTER_API_KEY is required for embeddings; use --no-embed to skip";
-            Ok (Output.Exit.code Usage_error)
-        | Some key -> (
-            match Scaffold.run_embedding_phase conn vault key with
-            | Error message -> Error (`Error message)
-            | Ok summary ->
-                print_endline
-                  (Output.Json.to_string
-                     (Output.Json.Object
-                        [ ("phase", String "embedding");
-                          ("summary", Cli_render.embedding_summary_json summary) ]));
-                Ok (Output.Exit.code Ok))
+      match embedding_outcome conn vault with
+      | Embeddings_disabled -> Ok (Output.Exit.code Ok)
+      | Embeddings_done embedding ->
+          print_endline
+            (Output.Json.to_string
+               (Output.Json.Object
+                  [ ("phase", String "embedding");
+                    ("summary", Cli_render.embedding_summary_json embedding) ]));
+          Ok (Output.Exit.code Ok)
+      | Embeddings_error message ->
+          Output.Stderr.error message;
+          Ok (Output.Exit.code Usage_error)
 
 let format_drift (summary : Indexer.drift_summary) =
   Printf.sprintf
@@ -349,48 +359,10 @@ let print_sync_apply ~json ~pretty ~summary ~embedding =
   in
   if summary.files_failed > 0 then Output.Exit.code Internal_error else Output.Exit.code Ok
 
-let sync_vault vault_path global_vault check force embed json pretty =
+let sync_vault vault_path global_vault check force json pretty =
   if check && force then (
     Output.Stderr.error "--check cannot be combined with --force";
     Output.Exit.code Usage_error)
-  else if embed then
-    Scaffold.with_vault_conn vault_path global_vault (fun vault conn ->
-        match Scaffold.require_embeddings_enabled vault "sync --embed" with
-        | Error (code, message) -> Error (`Exit (code, message))
-        | Ok () ->
-            if check then
-              match
-                Scaffold.run_effect Indexer.pp_error
-                  (Indexer.check_vault conn ~vault)
-              with
-              | Error message -> Error (`Error message)
-              | Ok drift -> (
-                  match embedding_coverage conn vault with
-                  | Error message -> Error (`Error message)
-                  | Ok embedding ->
-                      Ok
-                        (print_sync_check ~json ~pretty ~drift
-                           ~embedding:(Some embedding)))
-            else
-              match
-                Scaffold.run_effect Indexer.pp_error
-                  (Indexer.index_vault conn ~vault ~force)
-              with
-              | Error message -> Error (`Error message)
-              | Ok summary -> (
-                  match Sys.getenv_opt "OPENROUTER_API_KEY" with
-                  | None | Some "" ->
-                      Error
-                        (`Exit
-                          ( Output.Exit.code Usage_error,
-                            "OPENROUTER_API_KEY is required for sync --embed" ))
-                  | Some key -> (
-                      match Scaffold.run_embedding_phase conn vault key with
-                      | Error message -> Error (`Error message)
-                      | Ok embedding ->
-                          Ok
-                            (print_sync_apply ~json ~pretty ~summary
-                               ~embedding:(Some embedding)))))
   else
     Scaffold.with_vault_conn vault_path global_vault (fun vault conn ->
         if check then
@@ -399,26 +371,45 @@ let sync_vault vault_path global_vault check force embed json pretty =
           with
           | Error message -> Error (`Error message)
           | Ok drift ->
-              Ok (print_sync_check ~json ~pretty ~drift ~embedding:None)
+              (* With embeddings enabled, --check reports embedding drift too, so
+                 a plain `nema sync --check` is a complete staleness picture.
+                 Disabled config reports structural drift only. *)
+              if not vault.Vault.config.embedding_enabled then
+                Ok (print_sync_check ~json ~pretty ~drift ~embedding:None)
+              else
+                match embedding_coverage conn vault with
+                | Error message -> Error (`Error message)
+                | Ok embedding ->
+                    Ok
+                      (print_sync_check ~json ~pretty ~drift ~embedding:(Some embedding))
         else
           match
             Scaffold.run_effect Indexer.pp_error
               (Indexer.index_vault conn ~vault ~force)
           with
           | Error message -> Error (`Error message)
-          | Ok summary ->
-              Ok (print_sync_apply ~json ~pretty ~summary ~embedding:None))
+          | Ok summary -> (
+              if summary.Indexer.files_failed > 0 then
+                Ok (print_sync_apply ~json ~pretty ~summary ~embedding:None)
+              else
+              match embedding_outcome conn vault with
+              | Embeddings_disabled ->
+                  Ok (print_sync_apply ~json ~pretty ~summary ~embedding:None)
+              | Embeddings_done embedding ->
+                  Ok (print_sync_apply ~json ~pretty ~summary ~embedding:(Some embedding))
+              | Embeddings_error message ->
+                  Error (`Exit (Output.Exit.code Usage_error, message))))
 
-let rebuild_vault vault_path global_vault no_embed =
+let rebuild_vault vault_path global_vault =
   Scaffold.with_vault vault_path global_vault (fun vault ->
       if
-        (not no_embed) && vault.Vault.config.embedding_enabled
+        vault.Vault.config.embedding_enabled
         && Option.is_none (Sys.getenv_opt "OPENROUTER_API_KEY")
       then
         Error
           (`Exit
             ( Output.Exit.code Usage_error,
-              "OPENROUTER_API_KEY is required for rebuild embeddings; use --no-embed to skip" ))
+              "OPENROUTER_API_KEY is required for rebuild embeddings; disable embeddings in config to skip" ))
       else
         let marker = Vault.marker_dir vault.Vault.root in
         let database = Scaffold.db_path marker in
@@ -435,7 +426,7 @@ let rebuild_vault vault_path global_vault no_embed =
                | Ok conn ->
                    Ok
                      (Scaffold.with_conn_close conn (fun () ->
-                          run_structural_and_embed conn vault true no_embed)))
+                          run_structural_and_embed conn vault true)))
          with
         | Error message ->
             if Scaffold.is_lock_error message then
@@ -628,7 +619,7 @@ let doctor_vault vault_path global_vault strict online json pretty =
         add ~id:"openrouter_key" ~status:`Unhealthy ~severity:`Warning
           ~message:"OPENROUTER_API_KEY is not set"
           ~remediation:
-            "set OPENROUTER_API_KEY before running embedding, vsearch, query, or rebuild";
+          "set OPENROUTER_API_KEY before running sync, rebuild, vsearch, query, or embedding";
         false
   in
   begin
@@ -751,8 +742,7 @@ let doctor_vault vault_path global_vault strict online json pretty =
 
 let sync_term =
   Term.(
-    const sync_vault $ vault_path $ global_vault $ check $ force $ embed $ json
-    $ pretty)
+    const sync_vault $ vault_path $ global_vault $ check $ force $ json $ pretty)
 
 let sync_cmd =
   let doc = "Synchronize configured markdown sources with derived index state." in
@@ -764,7 +754,7 @@ let index_cmd =
 
 let rebuild_cmd =
   let doc = "Recreate Nema-owned derived index state." in
-  let term = Term.(const rebuild_vault $ vault_path $ global_vault $ no_embed) in
+  let term = Term.(const rebuild_vault $ vault_path $ global_vault) in
   Cmd.v (Cmd.info "rebuild" ~doc ~exits:exit_infos) term
 
 let doctor_cmd =

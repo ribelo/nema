@@ -46,18 +46,39 @@ let int_query_result conn cypher =
   |> Result.map (function [ value ] -> Some (Int64.to_int value) | _ -> None)
 
 let section_embedding_coverage conn (config : Embedding_config.t) =
-  Db.Connection.query conn
-    (Db.Query.raw
-       ~cypher:
-         "MATCH (s:Section) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.embedding_config_hash"
-       ~decode:Db.Decode.(value "s.embedding_config_hash")
-       ())
-  |> Result.map (fun hashes ->
-         let valid =
-           hashes
-           |> List.filter (function
-                | Db.Value.String hash -> String.equal hash config.hash
-                | _ -> false)
-           |> List.length
-         in
-         (List.length hashes, valid))
+  let ( let* ) = Result.bind in
+  let* section_rows =
+    Db.Connection.query conn
+      (Db.Query.raw
+         ~cypher:
+           "MATCH (s:Section) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.id AS id, s.content_hash AS content_hash"
+         ~decode:Db.Decode.(tuple2 (string "id") (string "content_hash"))
+         ())
+  in
+  let* rows =
+    Db.Connection.query conn
+      (Db.Query.raw
+         ~cypher:
+           "MATCH (e:SectionEmbedding) RETURN e.id, e.content_hash, e.embedding_config_hash"
+         ~decode:
+           Db.Decode.(
+             tuple2 (string "e.id")
+               (tuple2 (value "e.content_hash")
+                  (value "e.embedding_config_hash")))
+         ())
+  in
+  let embeddings = Hashtbl.create (List.length rows) in
+  List.iter
+    (fun (id, metadata) -> Hashtbl.replace embeddings id metadata)
+    rows;
+  let valid =
+    section_rows
+    |> List.filter (fun (id, content_hash) ->
+           match Hashtbl.find_opt embeddings id with
+           | Some (Db.Value.String embedding_content_hash, Db.Value.String hash) ->
+               String.equal embedding_content_hash content_hash
+               && String.equal hash config.hash
+           | _ -> false)
+    |> List.length
+  in
+  Ok (List.length section_rows, valid)

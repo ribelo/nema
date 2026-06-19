@@ -50,7 +50,7 @@ If the database already exists, use rebuild instead:
 
 ```sh
 nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- rebuild --no-embed
+  dune exec bin/nema/main.exe -- rebuild
 ```
 
 ## Sync Markdown
@@ -60,10 +60,11 @@ nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
   dune exec bin/nema/main.exe -- sync
 ```
 
-Plain `sync` performs local structural indexing only. Use `sync --check` to
-detect drift without mutating the database; it exits nonzero when the index is
-stale. Use `sync --embed` only when embeddings should be refreshed and
-`embedding.enabled = true` and `OPENROUTER_API_KEY` are set.
+Use `sync --check` to detect drift without mutating the database; it exits
+nonzero when the index is stale. Embedding refresh is config-driven: with
+`embedding.enabled = false`, `sync` and `rebuild` stay local and structural;
+with `embedding.enabled = true`, both commands run the embedding phase and
+require `OPENROUTER_API_KEY`.
 
 `sync` and `rebuild` hold the workspace DB lock while they mutate derived
 state. Wait for them to exit before starting `doctor`, `search`, `cypher`, or
@@ -100,8 +101,8 @@ Graph commands read the derived index. Run `sync` or `rebuild` after changing fi
 | Failure | Cause | Fix |
 | --- | --- | --- |
 | `workspace is not initialized` | `.nema/db` is missing | Run `nema init` or `nema rebuild`. |
-| `OPENROUTER_API_KEY is required` | Enabled embedding path was requested | Set the key, omit `sync --embed`, or pass `rebuild --no-embed`. |
-| `requires embeddings` | `vsearch`, `query`, or `sync --embed` ran while embeddings are disabled | Set `embedding.enabled = true` and rebuild with embeddings. |
+| `OPENROUTER_API_KEY is required` | `embedding.enabled = true` but no key is set | Set the key or set `embedding.enabled = false` for structural-only sync/rebuild. |
+| `requires embeddings` | `vsearch` or `query` ran while embeddings are disabled | Set `embedding.enabled = true` and rebuild with embeddings. |
 | `workspace is locked` | Another `sync` or `rebuild` is still mutating the DB | Wait for that process to exit, then retry. |
 | schema/config mismatch | Config changed after DB creation | Run `nema rebuild`. |
 | parse error | Markdown/frontmatter violates parser contract | Fix the source file. |

@@ -71,10 +71,9 @@ Embeddings are optional and disabled by default:
 enabled = false
 ```
 
-`sync` runs structural indexing only by default and stays local. Set
-`embedding.enabled = true` and use `sync --embed` when embeddings should also
-be refreshed. `rebuild` recreates derived state; it embeds only when
-embeddings are enabled and `--no-embed` is not passed.
+`sync` and `rebuild` are config-driven. With `embedding.enabled = false`, they
+stay local and structural. With `embedding.enabled = true`, they also refresh
+embeddings after structural indexing.
 
 Embedding requires:
 
@@ -82,7 +81,7 @@ Embedding requires:
 export OPENROUTER_API_KEY=...
 ```
 
-Local docs dogfooding uses plain `sync` or `rebuild --no-embed` so the core
+Local docs dogfooding keeps `embedding.enabled = false` so the core
 parser/index/search loop is reproducible without network credentials.
 
 ## Read-only Cypher

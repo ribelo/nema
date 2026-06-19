@@ -44,6 +44,8 @@ type t = {
   embedding_provider : string;
   embedding_model : string;
   embedding_dimensions : int;
+  embedding_batch_size : int;
+  embedding_concurrency : int;
   search_backlinks_cap : int;
 }
 

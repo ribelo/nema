@@ -16,7 +16,7 @@ type index_def = {
   create_call : string;
 }
 
-let schema_version = 7
+let schema_version = 8
 
 let node_tables ~embedding_dimensions =
   [
@@ -72,10 +72,20 @@ let node_tables ~embedding_dimensions =
           ("byte_start", "INT64");
           ("byte_end", "INT64");
           ("content_hash", "STRING");
+          ("text", "STRING");
+        ];
+    };
+    {
+      name = "SectionEmbedding";
+      primary_key = Some "id";
+      columns =
+        [
+          ("id", "STRING");
+          ("note_id", "STRING");
+          ("content_hash", "STRING");
           ("embedding", Printf.sprintf "FLOAT[%d]" embedding_dimensions);
           ("embedding_model_id", "STRING");
           ("embedding_config_hash", "STRING");
-          ("text", "STRING");
         ];
     };
     {
@@ -110,17 +120,6 @@ let node_tables ~embedding_dimensions =
           ("embedding_payload_version", "INT64");
           ("embedding_config_hash", "STRING");
           ("index_rules_hash", "STRING");
-        ];
-    };
-    {
-      name = "EmbeddingCache";
-      primary_key = Some "id";
-      columns =
-        [
-          ("id", "STRING");
-          ("content_hash", "STRING");
-          ("embedding_config_hash", "STRING");
-          ("embedding", "STRING");
         ];
     };
   ]
@@ -220,7 +219,7 @@ let vector_index =
   {
     name = "hnsw_section_embedding";
     create_call =
-      "CALL CREATE_VECTOR_INDEX('Section', 'hnsw_section_embedding', 'embedding')";
+      "CALL CREATE_VECTOR_INDEX('SectionEmbedding', 'hnsw_section_embedding', 'embedding')";
   }
 
 let indexes ~embedding_dimensions:_ = [ fts_index ]

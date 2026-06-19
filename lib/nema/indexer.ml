@@ -551,14 +551,27 @@ let first_h1_title blocks =
       | _ -> None)
     blocks
 
+(* Canonical Note.id for a workspace-relative path: the path without `.md`, then
+   with any leading Zettelkasten timestamp (`YYYYMMDDHHMM-`, see Slug.clean_stem)
+   stripped from the filename stem. Identity is the logical name, not the
+   filesystem ordering prefix. *)
+let clean_relative_id relative_path =
+  let dir = Filename.dirname relative_path in
+  let stem =
+    Filename.basename relative_path
+    |> drop_markdown_extension
+    |> Slug.clean_stem
+  in
+  if String.equal dir "." then stem else Filename.concat dir stem
+
 let extract_note_metadata ~relative_path ~filename (document : Document.t) =
   let note_id =
     match document.frontmatter with
     | Some frontmatter -> (
         match yaml_string "id" frontmatter.fields with
         | Some id -> id
-        | None -> drop_markdown_extension relative_path)
-    | None -> drop_markdown_extension relative_path
+        | None -> clean_relative_id relative_path)
+    | None -> clean_relative_id relative_path
   in
   let kind =
     match document.frontmatter with
@@ -976,7 +989,11 @@ let index_file_sync conn ~candidates ~candidate_index ~(vault : Vault.t)
             t
           in
           let ghost_ids =
-            List.filter (fun id -> not (Hashtbl.mem candidate_table id)) all_targets
+            List.filter
+              (fun id ->
+                (not (String.equal id note_id))
+                && not (Hashtbl.mem candidate_table id))
+              all_targets
           in
           let write : Indexer_note_writer.t =
             {
@@ -1257,28 +1274,137 @@ let index_vault conn ~vault ~force =
           index_vault_sync conn ~vault ~force))
   |> Eta.Effect.flatten_result
 
-let sections conn : (Indexer_embedding_queue.section list, error) result =
+type section_meta = {
+  meta_section_id : string;
+  meta_note_id : string;
+  meta_note_title : string;
+  meta_content_hash : string;
+  meta_level : int;
+  meta_heading : string;
+  meta_byte_start : int;
+  meta_embedding_content_hash : Db.Value.t;
+  meta_embedding_model_id : Db.Value.t;
+  meta_embedding_config_hash : Db.Value.t;
+}
+
+let section_embedding_metadata conn =
   let query =
     Db.Query.raw
       ~cypher:
-        "MATCH (s:Section)<-[:HasSection]-(n:Note) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.id, s.note_id, s.text, s.content_hash, s.embedding_model_id, s.embedding_config_hash, s.level + 0 AS level, s.heading, s.byte_start, n.title"
+        "MATCH (e:SectionEmbedding) RETURN e.id, e.content_hash, e.embedding_model_id, e.embedding_config_hash"
+      ~decode:
+        Db.Decode.(
+          tuple2 (string "e.id")
+            (tuple3 (value "e.content_hash") (value "e.embedding_model_id")
+               (value "e.embedding_config_hash")))
+      ()
+  in
+  Db.Connection.query conn query |> db "read SectionEmbedding metadata"
+
+let section_embedding_map rows =
+  let table = Hashtbl.create (List.length rows) in
+  List.iter
+    (fun (id, (content_hash, model_id, config_hash)) ->
+      Hashtbl.replace table id (content_hash, model_id, config_hash))
+    rows;
+  table
+
+let section_embedding_values embeddings id =
+  Hashtbl.find_opt embeddings id
+  |> Option.value ~default:(Db.Value.Null, Db.Value.Null, Db.Value.Null)
+
+let section_meta_needs_embedding provider meta =
+  match
+    ( meta.meta_embedding_content_hash,
+      meta.meta_embedding_model_id,
+      meta.meta_embedding_config_hash )
+  with
+  | Db.Value.String content_hash, Db.Value.String model_id, Db.Value.String config_hash ->
+      (not (String.equal content_hash meta.meta_content_hash))
+      || (not (String.equal model_id provider.Indexer_embedding_queue.model_id))
+      || not (String.equal config_hash provider.config_hash)
+  | _ -> true
+
+let section_metadata conn : (section_meta list, error) result =
+  let query =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (s:Section)<-[:HasSection]-(n:Note) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.id, s.note_id, s.content_hash, s.level + 0 AS level, s.heading, s.byte_start, n.title"
       ~decode:
         Db.Decode.(
           tuple3
-            (tuple3 (string "s.id") (string "s.note_id") (string "s.text"))
-            (tuple3
-               (tuple3 (string "s.content_hash") (value "s.embedding_model_id")
-                  (value "s.embedding_config_hash"))
-               (int "level") (string "s.heading"))
+            (tuple2 (string "s.id") (string "s.note_id"))
+            (tuple2
+               (tuple2 (string "s.content_hash") (int "level"))
+               (string "s.heading"))
             (tuple2 (int "s.byte_start") (string "n.title")))
       ()
   in
-  Db.Connection.query conn query |> db "read Sections for embedding"
-  |> Result.map
-       (fun rows ->
-         rows
+  let ( let* ) = Result.bind in
+  let* rows = Db.Connection.query conn query |> db "read Sections for embedding" in
+  let* embeddings = section_embedding_metadata conn in
+  let embeddings = section_embedding_map embeddings in
+  Ok
+    (rows
+     |> List.map
+          (fun ((section_id, note_id), ((content_hash, level), heading), (byte_start, note_title)) ->
+            let ( embedding_content_hash,
+                  embedding_model_id,
+                  embedding_config_hash ) =
+              section_embedding_values embeddings section_id
+            in
+            {
+              meta_section_id = section_id;
+              meta_note_id = note_id;
+              meta_note_title = note_title;
+              meta_content_hash = content_hash;
+              meta_level = Int64.to_int level;
+              meta_heading = heading;
+              meta_byte_start = Int64.to_int byte_start;
+              meta_embedding_content_hash = embedding_content_hash;
+              meta_embedding_model_id = embedding_model_id;
+              meta_embedding_config_hash = embedding_config_hash;
+            }))
+
+let sections_for_notes conn note_ids :
+    (Indexer_embedding_queue.section list, error) result =
+  match note_ids with
+  | [] -> Ok []
+  | _ ->
+      let query =
+        Db.Query.raw
+          ~params:
+            [
+              Db.Param.list "note_ids"
+                (List.map (fun id -> Db.Value.String id) note_ids);
+            ]
+          ~cypher:
+            "MATCH (s:Section)<-[:HasSection]-(n:Note) WHERE n.id IN $note_ids AND NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.id, s.note_id, s.text, s.content_hash, s.level + 0 AS level, s.heading, s.byte_start, n.title"
+          ~decode:
+            Db.Decode.(
+              tuple3
+                (tuple3 (string "s.id") (string "s.note_id") (string "s.text"))
+                (tuple2
+                   (tuple2 (string "s.content_hash") (int "level"))
+                   (string "s.heading"))
+                (tuple2 (int "s.byte_start") (string "n.title")))
+          ()
+      in
+      let ( let* ) = Result.bind in
+      let* rows =
+        Db.Connection.query conn query |> db "read pending Sections for embedding"
+      in
+      let* embeddings = section_embedding_metadata conn in
+      let embeddings = section_embedding_map embeddings in
+      Ok
+        (rows
          |> List.map
-              (fun ((section_id, note_id, section_text), ((content_hash, embedding_model_id, embedding_config_hash), level, heading), (byte_start, note_title)) ->
+              (fun ((section_id, note_id, section_text), ((content_hash, level), heading), (byte_start, note_title)) ->
+                let ( embedding_content_hash,
+                      embedding_model_id,
+                      embedding_config_hash ) =
+                  section_embedding_values embeddings section_id
+                in
                 {
                   Indexer_embedding_queue.section_id;
                   note_id;
@@ -1289,10 +1415,65 @@ let sections conn : (Indexer_embedding_queue.section list, error) result =
                   level = Int64.to_int level;
                   heading;
                   byte_start = Int64.to_int byte_start;
+                  embedding_content_hash;
                   embedding_model_id;
                   embedding_config_hash;
                 })
          |> Indexer_embedding_queue.attach_payloads)
+
+let embedding_queue conn provider :
+    (int * int * Indexer_embedding_queue.section list, error) result =
+  let ( let* ) = Result.bind in
+  let* metas = section_metadata conn in
+  let pending_meta, skipped_meta =
+    List.partition (section_meta_needs_embedding provider) metas
+  in
+  let note_ids =
+    pending_meta
+    |> List.map (fun meta -> meta.meta_note_id)
+    |> List.sort_uniq String.compare
+  in
+  let* note_sections = sections_for_notes conn note_ids in
+  let pending_sections =
+    List.filter (Indexer_embedding_queue.needs_embedding provider) note_sections
+  in
+  if List.length pending_sections = List.length pending_meta then
+    Ok (List.length metas, List.length skipped_meta, pending_sections)
+  else
+      Error
+        (Embedding_error
+         (Printf.sprintf
+            "embedding queue metadata/payload mismatch: %d stale metadata row(s), %d payload row(s)"
+            (List.length pending_meta) (List.length pending_sections)))
+
+let query_string_list conn ~operation ~cypher =
+  Db.Connection.query conn
+    (Db.Query.raw ~cypher ~decode:Db.Decode.(string "id") ())
+  |> db operation
+
+let delete_section_embedding conn section_id =
+  exec "delete SectionEmbedding"
+    ~params:[ Db.Param.string "id" section_id ]
+    conn "MATCH (e:SectionEmbedding {id: $id}) DELETE e"
+
+let cleanup_orphan_section_embeddings conn =
+  let ( let* ) = Result.bind in
+  let* section_ids =
+    query_string_list conn ~operation:"read Section ids"
+      ~cypher:"MATCH (s:Section) RETURN s.id AS id"
+  in
+  let* embedding_ids =
+    query_string_list conn ~operation:"read SectionEmbedding ids"
+      ~cypher:"MATCH (e:SectionEmbedding) RETURN e.id AS id"
+  in
+  let sections = Hashtbl.create (List.length section_ids) in
+  List.iter (fun id -> Hashtbl.replace sections id ()) section_ids;
+  embedding_ids
+  |> List.filter (fun id -> not (Hashtbl.mem sections id))
+  |> List.fold_left
+       (fun result id ->
+         Result.bind result (fun () -> delete_section_embedding conn id))
+       (Ok ())
 
 let update_embedding conn provider (section : Indexer_embedding_queue.section) vector =
   if List.length vector <> provider.dimensions then
@@ -1302,82 +1483,24 @@ let update_embedding conn provider (section : Indexer_embedding_queue.section) v
             "embedding dimension mismatch for %s: got %d, expected %d"
             section.section_id (List.length vector) provider.dimensions))
   else
-    exec "update Section embedding"
-      ~params:
-        [
-          Db.Param.string "id" section.section_id;
-          Db.Param.list "embedding" (List.map (fun v -> Db.Value.Float v) vector);
-          Db.Param.string "model_id" provider.model_id;
-          Db.Param.string "config_hash" provider.config_hash;
-        ]
-      conn
-      "MATCH (s:Section {id: $id}) SET s.embedding = $embedding, s.embedding_model_id = $model_id, s.embedding_config_hash = $config_hash"
-
-let cache_id ~content_hash ~config_hash = content_hash ^ ":" ^ config_hash
-
-let vector_json vector =
-  Output.Json.List (List.map (fun value -> Output.Json.Float value) vector)
-  |> Output.Json.to_string
-
-let vector_of_json text =
-  match Output.Json.parse text with
-  | Ok (Output.Json.List values) ->
-      let rec loop acc = function
-        | [] -> Some (List.rev acc)
-        | Output.Json.Float value :: rest -> loop (value :: acc) rest
-        | Output.Json.Int value :: rest -> loop (float_of_int value :: acc) rest
-        | _ -> None
-      in
-      loop [] values
-  | _ -> None
-
-let vector_of_db_value = function
-  | Db.Value.String text -> vector_of_json text
-  | _ -> None
-
-let cached_embedding conn provider (section : Indexer_embedding_queue.section) =
-  let query =
-    Db.Query.raw
-      ~params:
-        [
-          Db.Param.string "id"
-            (cache_id ~content_hash:section.content_hash
-               ~config_hash:provider.config_hash);
-        ]
-      ~cypher:"MATCH (c:EmbeddingCache {id: $id}) RETURN c.embedding"
-      ~decode:Db.Decode.(value "c.embedding")
-      ()
-  in
-  match Db.Connection.query conn query |> db "read EmbeddingCache" with
-  | Error _ as error -> error
-  | Ok [] -> Ok None
-  | Ok [ value ] -> (
-      match vector_of_db_value value with
-      | Some vector -> Ok (Some vector)
-      | None ->
-          Error
-            (Embedding_error
-               (Printf.sprintf "cached embedding has invalid vector value for %s: %s"
-                  section.section_id
-                  (Db.value_to_json value |> Output.Json.to_string))))
-  | Ok _ ->
-      Error
-        (Embedding_error
-           ("duplicate cached embedding for " ^ section.section_id))
-
-let write_embedding_cache conn provider (section : Indexer_embedding_queue.section) vector =
-  exec "write EmbeddingCache"
-    ~params:
-      [
-        Db.Param.string "id"
-          (cache_id ~content_hash:section.content_hash
-             ~config_hash:provider.config_hash);
-        Db.Param.string "content_hash" section.content_hash;
-        Db.Param.string "config_hash" provider.config_hash;
-        Db.Param.string "embedding" (vector_json vector);
-      ]
-    conn
-    "MERGE (c:EmbeddingCache {id: $id}) SET c.content_hash = $content_hash, c.embedding_config_hash = $config_hash, c.embedding = $embedding"
+    match Db.vector_literal vector with
+    | Error message -> Error (Embedding_error message)
+    | Ok embedding ->
+        let ( let* ) = Result.bind in
+        let* () = delete_section_embedding conn section.section_id in
+        exec "create SectionEmbedding"
+          ~params:
+            [
+              Db.Param.string "id" section.section_id;
+              Db.Param.string "note_id" section.note_id;
+              Db.Param.string "content_hash" section.content_hash;
+              Db.Param.string "model_id" provider.model_id;
+              Db.Param.string "config_hash" provider.config_hash;
+            ]
+          conn
+          ("CREATE (:SectionEmbedding {id: $id, note_id: $note_id, content_hash: $content_hash, embedding: "
+          ^ embedding
+          ^ ", embedding_model_id: $model_id, embedding_config_hash: $config_hash})")
 
 let apply_batch conn provider sections vectors =
   if List.length sections <> List.length vectors then
@@ -1388,9 +1511,7 @@ let apply_batch conn provider sections vectors =
     | [], [] -> Ok summary
     | section :: sections, vector :: vectors -> (
         match
-          let ( let* ) = Result.bind in
-          let* () = update_embedding conn provider section vector in
-          write_embedding_cache conn provider section vector
+          update_embedding conn provider section vector
         with
         | Ok () ->
             loop
@@ -1409,12 +1530,12 @@ let apply_batch conn provider sections vectors =
     sections vectors
 
 let drop_vector_index conn =
-  exec "drop Section vector index" conn
-    "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')"
-  |> ignore_missing_index_drop "Section vector index"
+  exec "drop SectionEmbedding vector index" conn
+    "CALL DROP_VECTOR_INDEX('SectionEmbedding', 'hnsw_section_embedding')"
+  |> ignore_missing_index_drop "SectionEmbedding vector index"
 
 let create_vector_index conn =
-  exec "create Section vector index" conn Schema.vector_index.create_call
+  exec "create SectionEmbedding vector index" conn Schema.vector_index.create_call
 
 let merge_embedding_summary left right =
   {
@@ -1435,92 +1556,207 @@ let rec par_map f = function
 let result_sync f =
   Eta.Effect.sync f |> Eta.Effect.flatten_result
 
-let embed_pending conn ~workspace_root provider ?(batch_size = 16) () =
-  let concurrency = default_embedding_concurrency in
-  let open Eta.Effect in
-  if batch_size <= 0 then
-    from_result (Error (Embedding_error "batch_size must be positive"))
+let require_embedding_success summary =
+  if summary.sections_failed = 0 then Eta.Effect.pure summary
   else
-  result_sync (fun () -> acquire_workspace_lock_sync ~workspace_root:workspace_root)
-  |> bind (fun lock_fd ->
-  from_result (sections conn)
-  |> bind (fun all_sections ->
-         let queue_provider =
-           {
-             Indexer_embedding_queue.model_id = provider.model_id;
-             config_hash = provider.config_hash;
-           }
-         in
-         let needs_provider, skipped =
-           List.partition
-             (Indexer_embedding_queue.needs_embedding queue_provider)
-             all_sections
-         in
-         let cached_result =
-           List.fold_left
-             (fun result section ->
-               Result.bind result (fun (cached_count, pending) ->
-                   match cached_embedding conn provider section with
-                   | Error _ as error -> error
-                   | Ok None -> Ok (cached_count, section :: pending)
-                   | Ok (Some vector) ->
-                       update_embedding conn provider section vector
-                       |> Result.map (fun () -> (cached_count + 1, pending))))
-             (Ok (0, [])) needs_provider
-         in
-         from_result cached_result |> bind (fun (cached_count, pending_rev) ->
-         let pending = List.rev pending_rev in
-         let initial =
-           {
-             sections_scanned = List.length all_sections;
-             sections_embedded = cached_count;
-             sections_skipped = List.length skipped;
-             sections_failed = 0;
-           }
-         in
-         let fetch (batch : Indexer_embedding_queue.section list) =
-           let payloads =
-             List.map
-               (fun (section : Indexer_embedding_queue.section) ->
-                 Indexer_embedding_queue.truncate_payload
-                   ~section_id:section.section_id section.section_payload)
-               batch
-           in
-           provider.embed payloads |> map (fun vectors -> (batch, vectors))
-         in
-         let apply_window fetched =
-           let rec loop summary = function
-             | [] -> pure summary
-             | (batch, vectors) :: rest ->
-                 result_sync (fun () -> apply_batch conn provider batch vectors)
-                 |> bind (fun batch_summary ->
-                        loop (merge_embedding_summary summary batch_summary)
-                          rest)
-           in
-           loop
-             { sections_scanned = 0; sections_embedded = 0; sections_skipped = 0; sections_failed = 0 }
-             fetched
-         in
-         let rec run summary batches =
-           match Indexer_embedding_queue.take concurrency batches with
-           | [], [] -> pure summary
-           | window, rest ->
-               par_map fetch window
-               |> bind apply_window
-               |> bind (fun window_summary ->
-                      run (merge_embedding_summary summary window_summary) rest)
-         in
-         match pending with
-         | [] ->
-             result_sync (fun () -> drop_vector_index conn)
-             |> bind (fun () -> pure initial)
-             |> finally (result_sync (fun () -> create_vector_index conn))
-         | _ ->
-             result_sync (fun () -> drop_vector_index conn)
-             |> bind (fun () ->
-                    run initial (Indexer_embedding_queue.batches batch_size pending))
-             |> finally (result_sync (fun () -> create_vector_index conn))))
-  |> finally (result_sync (fun () -> release_vault_lock_sync lock_fd)))
+    Eta.Effect.from_result
+      (Error
+         (Embedding_error
+            (Printf.sprintf "embedding failed for %d section(s)"
+               summary.sections_failed)))
+
+let embedding_summary_attrs summary =
+  [
+    ("nema.embedding.sections.scanned", string_of_int summary.sections_scanned);
+    ("nema.embedding.sections.embedded", string_of_int summary.sections_embedded);
+    ("nema.embedding.sections.skipped", string_of_int summary.sections_skipped);
+    ("nema.embedding.sections.failed", string_of_int summary.sections_failed);
+  ]
+
+let embedding_error_attrs error =
+  [ ("nema.error", Format.asprintf "%a" pp_error error) ]
+
+let embedding_batch_attrs sections =
+  let first_section_id =
+    match sections with
+    | [] -> ""
+    | section :: _ -> section.Indexer_embedding_queue.section_id
+  in
+  [
+    ("nema.embedding.batch.sections", string_of_int (List.length sections));
+    ("nema.embedding.batch.first_section_id", first_section_id);
+  ]
+
+let log_embedding_checkpoint message attrs =
+  Eta.Effect.log ~level:Eta.Capabilities.Info ~attrs message
+
+let embed_pending conn ~workspace_root provider ?(batch_size = 16)
+    ?(concurrency = default_embedding_concurrency) () =
+  let open Eta.Effect in
+  let body =
+    if batch_size <= 0 then
+      from_result (Error (Embedding_error "batch_size must be positive"))
+    else if concurrency <= 0 then
+      from_result (Error (Embedding_error "concurrency must be positive"))
+    else
+      result_sync (fun () ->
+          acquire_workspace_lock_sync ~workspace_root:workspace_root)
+      |> bind (fun lock_fd ->
+             let queue_provider =
+               {
+                 Indexer_embedding_queue.model_id = provider.model_id;
+                 config_hash = provider.config_hash;
+               }
+             in
+             let work =
+               from_result (embedding_queue conn queue_provider)
+               |> bind (fun (sections_total, sections_skipped, pending) ->
+                      let initial =
+                        {
+                          sections_scanned = sections_total;
+                          sections_embedded = 0;
+                          sections_skipped;
+                          sections_failed = 0;
+                        }
+                      in
+                      let fetch (batch : Indexer_embedding_queue.section list) =
+                        let attrs = embedding_batch_attrs batch in
+                        let payloads =
+                          List.map
+                            (fun (section : Indexer_embedding_queue.section) ->
+                              Indexer_embedding_queue.truncate_payload
+                                ~section_id:section.section_id
+                                section.section_payload)
+                            batch
+                        in
+                        log_embedding_checkpoint
+                          "nema.embedding.fetch_batch.start" attrs
+                        |> bind (fun () ->
+                               provider.embed payloads
+                               |> bind (fun vectors ->
+                                      log_embedding_checkpoint
+                                        "nema.embedding.fetch_batch.done"
+                                        (attrs
+                                        @ [
+                                            ( "nema.embedding.batch.vectors",
+                                              string_of_int
+                                                (List.length vectors) );
+                                          ])
+                                      |> map (fun () -> (batch, vectors))))
+                        |> annotate_all attrs
+                        |> named_kind ~kind:Eta.Capabilities.Client
+                             "nema.embedding.fetch_batch"
+                      in
+                      let apply_window fetched =
+                        let rec loop summary = function
+                          | [] -> pure summary
+                          | (batch, vectors) :: rest ->
+                              let attrs =
+                                embedding_batch_attrs batch
+                                @ [
+                                    ( "nema.embedding.batch.vectors",
+                                      string_of_int (List.length vectors) );
+                                  ]
+                              in
+                              log_embedding_checkpoint
+                                "nema.embedding.apply_batch.start" attrs
+                              |> bind (fun () ->
+                                     result_sync (fun () ->
+                                         apply_batch conn provider batch vectors)
+                                     |> with_result_attrs
+                                          ~ok_attrs:embedding_summary_attrs
+                                          ~err_attrs:embedding_error_attrs
+                                     |> named "nema.embedding.apply_batch")
+                              |> bind (fun batch_summary ->
+                                     log_embedding_checkpoint
+                                       "nema.embedding.apply_batch.done"
+                                       (attrs
+                                       @ embedding_summary_attrs batch_summary)
+                                     |> bind (fun () ->
+                                            loop
+                                              (merge_embedding_summary summary
+                                                 batch_summary)
+                                              rest))
+                        in
+                        loop
+                          {
+                            sections_scanned = 0;
+                            sections_embedded = 0;
+                            sections_skipped = 0;
+                            sections_failed = 0;
+                          }
+                          fetched
+                      in
+                      let rec run summary batches =
+                        match Indexer_embedding_queue.take concurrency batches with
+                        | [], [] -> pure summary
+                        | window, rest ->
+                            par_map fetch window
+                            |> bind apply_window
+                            |> bind (fun window_summary ->
+                                   run
+                                     (merge_embedding_summary summary
+                                        window_summary)
+                                     rest)
+                      in
+                      let batches =
+                        Indexer_embedding_queue.batches batch_size pending
+                      in
+                      log_embedding_checkpoint "nema.embedding.queue.ready"
+                        [
+                          ( "nema.embedding.sections.total",
+                            string_of_int sections_total );
+                          ( "nema.embedding.sections.pending",
+                            string_of_int (List.length pending) );
+                          ( "nema.embedding.sections.skipped",
+                            string_of_int sections_skipped );
+                          ( "nema.embedding.batches",
+                            string_of_int (List.length batches) );
+                        ]
+                      |> bind (fun () ->
+                             log_embedding_checkpoint
+                               "nema.embedding.vector_index.drop.start" []
+                             |> bind (fun () ->
+                                    result_sync (fun () ->
+                                        drop_vector_index conn)
+                                    |> named
+                                         "nema.embedding.drop_vector_index")
+                             |> bind (fun () ->
+                                    log_embedding_checkpoint
+                                      "nema.embedding.cleanup_orphans.start" []
+                                    |> bind (fun () ->
+                                           result_sync (fun () ->
+                                               cleanup_orphan_section_embeddings
+                                                 conn)
+                                           |> named
+                                                "nema.embedding.cleanup_orphans"))
+                             |> bind (fun () -> run initial batches)
+                             |> finally
+                                  (log_embedding_checkpoint
+                                     "nema.embedding.vector_index.create.start"
+                                     []
+                                  |> bind (fun () ->
+                                         result_sync (fun () ->
+                                             create_vector_index conn)
+                                         |> named
+                                              "nema.embedding.create_vector_index"))
+                             |> bind require_embedding_success))
+             in
+             work
+             |> finally
+                  (result_sync (fun () -> release_vault_lock_sync lock_fd)))
+  in
+  body
+  |> annotate_all
+       [
+         ("nema.embedding.model_id", provider.model_id);
+         ("nema.embedding.dimensions", string_of_int provider.dimensions);
+         ("nema.embedding.batch_size", string_of_int batch_size);
+         ("nema.embedding.concurrency", string_of_int concurrency);
+       ]
+  |> with_result_attrs ~ok_attrs:embedding_summary_attrs
+       ~err_attrs:embedding_error_attrs
+  |> named "nema.embedding.embed_pending"
 
 let vectors_of_response (response : Eta_ai.Embedding.response) =
   let vectors =
@@ -1547,17 +1783,52 @@ let openrouter_embedding_provider client ~api_key ~model_id ~dimensions =
     config_hash = embedding_config.hash;
     embed =
       (fun payloads ->
+        let attrs =
+          [
+            ("nema.embedding.provider", "openrouter");
+            ("nema.embedding.model_id", model_id);
+            ("nema.embedding.dimensions", string_of_int dimensions);
+            ("nema.embedding.input.count", string_of_int (List.length payloads));
+          ]
+        in
         let request =
           Embedding.request ~model:model_id ~dimensions
             ~input:(Eta_ai.Embedding.Texts payloads)
         in
-        Eta_ai_openrouter.Embeddings.run_with_routing client ~api_key
-          ~input_type:embedding_config.document_input_type request
-        |> Eta.Effect.map_error (fun error ->
-               Embedding_error (Embedding.error_to_string error))
-        |> Eta.Effect.timeout_as (Eta.Duration.seconds 120)
-             ~on_timeout:
-               (Embedding_error "embedding provider timed out after 120 seconds")
-        |> Eta.Effect.bind (fun response ->
-               Eta.Effect.from_result (vectors_of_response response)));
+        Eta.Effect.log ~level:Eta.Capabilities.Info ~attrs
+          "nema.embedding.provider.request.start"
+        |> Eta.Effect.bind (fun () ->
+               Eta_ai_openrouter.Embeddings.run_with_routing client ~api_key
+                 ~input_type:embedding_config.document_input_type request
+               |> Eta.Effect.map_error (fun error ->
+                      Embedding_error (Embedding.error_to_string error))
+               |> Eta.Effect.timeout_as (Eta.Duration.seconds 120)
+                    ~on_timeout:
+                      (Embedding_error
+                         "embedding provider timed out after 120 seconds")
+               |> Eta.Effect.bind (fun response ->
+                      let response_attrs =
+                        ( "nema.embedding.response.count",
+                          string_of_int
+                            (List.length response.Eta_ai.Embedding.embeddings)
+                        )
+                        :: attrs
+                      in
+                      Eta.Effect.log ~level:Eta.Capabilities.Info
+                        ~attrs:response_attrs
+                        "nema.embedding.provider.response.received"
+                      |> Eta.Effect.bind (fun () ->
+                             Eta.Effect.from_result
+                               (vectors_of_response response)
+                             |> Eta.Effect.bind (fun vectors ->
+                                    let vector_attrs =
+                                      ( "nema.embedding.vector.count",
+                                        string_of_int (List.length vectors) )
+                                      :: response_attrs
+                                    in
+                                    Eta.Effect.log
+                                      ~level:Eta.Capabilities.Info
+                                      ~attrs:vector_attrs
+                                      "nema.embedding.provider.vectors.decoded"
+                                    |> Eta.Effect.map (fun () -> vectors))))));
   }

@@ -13,6 +13,7 @@ type section = {
   level : int;
   heading : string;
   byte_start : int;
+  embedding_content_hash : Db.Value.t;
   embedding_model_id : Db.Value.t;
   embedding_config_hash : Db.Value.t;
 }

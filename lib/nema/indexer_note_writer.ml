@@ -659,13 +659,38 @@ let resolve_incoming_fragment_links conn ~note_id =
   Ok ()
 
 let create_ghost_notes conn targets =
-  let rows = List.map (fun target -> [ ("id", Db.Value.String target) ]) targets in
-  if rows = [] then Ok ()
+  let targets = targets |> List.filter (fun id -> id <> "") |> uniq in
+  if targets = [] then Ok ()
   else
-    exec "bulk create ghost Notes"
-      ~params:[ Db.Param.rows "rows" rows ]
-      conn
-      "UNWIND $rows AS r MERGE (n:Note {id: r.id}) SET n.kind = '', n.title = r.id, n.path = '', n.filename = '', n.content_hash = '', n.state = 'unresolved'"
+    let ids_param =
+      Db.Param.list "ids" (List.map (fun id -> Db.Value.String id) targets)
+    in
+    let existing =
+      Db.Connection.query conn
+        (Db.Query.raw
+           ~params:[ ids_param ]
+           ~cypher:"MATCH (n:Note) WHERE list_contains($ids, n.id) RETURN n.id"
+           ~decode:Db.Decode.(string "n.id")
+           ())
+      |> db "read existing ghost Note ids"
+    in
+    match existing with
+    | Error _ as error -> error
+    | Ok existing ->
+        let missing =
+          List.filter
+            (fun target -> not (List.exists (String.equal target) existing))
+            targets
+        in
+        let rows =
+          List.map (fun target -> [ ("id", Db.Value.String target) ]) missing
+        in
+        if rows = [] then Ok ()
+        else
+          exec "bulk create ghost Notes"
+            ~params:[ Db.Param.rows "rows" rows ]
+            conn
+            "UNWIND $rows AS r CREATE (n:Note {id: r.id}) SET n.kind = '', n.title = r.id, n.path = '', n.filename = '', n.content_hash = '', n.state = 'unresolved'"
 
 (* Multiple fragment links to the same target (e.g. [[t#A]] [[t#B]]) must not
    overwrite each other. We encode the collected heading and block_id values

@@ -36,11 +36,11 @@ The dogfood rebuild indexes `README.md` and `docs/` into one workspace DB:
 
 ```sh
 nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- rebuild --no-embed
+  dune exec bin/nema/main.exe -- rebuild
 ```
 
 Expected result: one JSON line for the structural phase with indexed file and
-section counts.
+section counts when `embedding.enabled = false`.
 
 ## Sync check
 
@@ -85,8 +85,8 @@ nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
   dune exec bin/nema/main.exe -- doctor --pretty
 ```
 
-With plain `sync` or `rebuild --no-embed`, vector health may report missing
-embeddings. BM25 search and graph checks remain valid for local docs dogfooding.
+With `embedding.enabled = false`, vector health is skipped and BM25 search plus
+graph checks remain valid for local docs dogfooding.
 
 ## Failure modes
 

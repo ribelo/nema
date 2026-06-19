@@ -160,10 +160,31 @@ let index_unescaped_opt text ch =
   loop 0
 
 let lookup_reference = Parser_reference.lookup
+
+let local_markdown_fragment_destination text =
+  let text = String.trim text in
+  match index_unescaped_opt text '#' with
+  | None -> None
+  | Some hash ->
+      let path = String.sub text 0 hash in
+      let fragment =
+        String.sub text (hash + 1) (String.length text - hash - 1)
+      in
+      let has_space =
+        String.exists (function ' ' | '\t' -> true | _ -> false) fragment
+      in
+      let local_markdown_path =
+        path = "" || Filename.check_suffix path ".md"
+        || Filename.check_suffix path ".markdown"
+      in
+      if has_space && local_markdown_path then
+        Some (Parser_reference.strip_angle_destination text, None)
+      else None
+
 let parse_link_target text =
   match Parser_reference.parse_target_strict text with
   | Some (destination, title) -> Some (Parser_reference.strip_angle_destination destination, title)
-  | None -> None
+  | None -> local_markdown_fragment_destination text
 
 let find_closing_label text open_index =
   let len = String.length text in

@@ -30,23 +30,36 @@
               pkgs.zlib
             ]
           );
+          ladybugdb = pkgs.ladybugdb.overrideAttrs (finalAttrs: _previousAttrs: {
+            version = "0.17.1";
+            src = pkgs.fetchFromGitHub {
+              owner = "LadybugDB";
+              repo = "ladybug";
+              tag = "v${finalAttrs.version}";
+              hash = "sha256-3d0gsSLkO5Np6P4l8AEfEPvzMlkf2wYMCluAtDrwEDc=";
+            };
+          });
+          ladybugLibraryPath =
+            "${ladybugdb.lib}/lib/liblbug${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
           oxCamlSetup = pkgs.writeShellApplication {
             name = "nema-oxcaml-init";
             runtimeInputs = [
               pkgs.autoconf
               pkgs.git
               pkgs.gnumake
-              pkgs.ladybugdb.lib
+              ladybugdb.lib
               pkgs.m4
               pkgs.opam
               pkgs.patch
               pkgs.pkg-config
               pkgs.python3
             ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+              pkgs.gdb
               pkgs.gmp
               pkgs.libev
               pkgs.libffi
               pkgs.openssl
+              pkgs.valgrind
               pkgs.zlib
             ];
             text = ''
@@ -56,6 +69,7 @@
 
               export OPAMROOT="''${OPAMROOT:-${oxCamlOpamRoot}}"
               export OPAMYES=1
+              export ETA_LADYBUG_LIBRARY="${ladybugLibraryPath}"
               export PKG_CONFIG_PATH="${nativePkgConfigPath}:''${PKG_CONFIG_PATH:-}"
               if [ ! -d "$OPAMROOT" ]; then
                 opam init --bare --disable-sandboxing --no-setup --yes
@@ -103,7 +117,7 @@
               pkgs.gnumake
               pkgs.m4
               pkgs.opam
-              pkgs.ladybugdb.lib
+              ladybugdb.lib
               pkgs.patch
               pkgs.pkg-config
               pkgs.unzip
@@ -112,6 +126,7 @@
 
             shellHook = ''
               export OPAMROOT="''${OPAMROOT:-${oxCamlOpamRoot}}"
+              export ETA_LADYBUG_LIBRARY="${ladybugLibraryPath}"
               export PKG_CONFIG_PATH="${nativePkgConfigPath}:''${PKG_CONFIG_PATH:-}"
               if [ -d "$OPAMROOT/${oxCamlSwitch}" ]; then
                 export OPAMSWITCH="${oxCamlSwitch}"
@@ -127,7 +142,7 @@
               pkgs.cacert
               pkgs.git
               pkgs.gnumake
-              pkgs.ladybugdb.lib
+              ladybugdb.lib
               pkgs.m4
               pkgs.opam
               pkgs.patch
@@ -136,15 +151,18 @@
               pkgs.which
               oxCamlSetup
             ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+              pkgs.gdb
               pkgs.gmp
               pkgs.libev
               pkgs.libffi
               pkgs.openssl
+              pkgs.valgrind
               pkgs.zlib
             ];
 
             shellHook = ''
               export OPAMROOT="''${OPAMROOT:-${oxCamlOpamRoot}}"
+              export ETA_LADYBUG_LIBRARY="${ladybugLibraryPath}"
               export PKG_CONFIG_PATH="${nativePkgConfigPath}:''${PKG_CONFIG_PATH:-}"
               if [ -d "$OPAMROOT/${oxCamlSwitch}" ]; then
                 export OPAMSWITCH="${oxCamlSwitch}"

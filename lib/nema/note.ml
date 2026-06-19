@@ -748,11 +748,16 @@ let create_sync ?now ?uuid ?editor ?(frontmatter = []) ?body ~vault ~kind
                 | Ok value -> value
                 | Error error -> raise (Sys_error (show_error error))
               in
-              (* The note id is the unique filename stem chosen above (which
-                 carries a -N suffix on collision), not the bare minute-
-                 precision timestamp. This keeps ids unique for notes created in
-                 the same minute and matches the path-derived id in inv-g0ad. *)
-              let id = Filename.remove_extension (Filename.basename path) in
+              (* inv-n9xe: the filesystem stem carries the Zettelkasten timestamp
+                 (and a -N suffix on same-minute collision), but the note id is
+                 the logical name with the timestamp stripped. A same-minute
+                 collision keeps its -N suffix, so ids stay unique there; two
+                 genuinely same-named notes created at different times share an
+                 id and the resolver disambiguates (inv-l2rz). *)
+              let id =
+                Filename.remove_extension (Filename.basename path)
+                |> Slug.clean_stem
+              in
               let contents =
                 render ~tm ~id ~uuid ~kind:kind_config.name ~title ?body
                   ~frontmatter template

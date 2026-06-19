@@ -1271,10 +1271,10 @@ let test_embed_pending_stub_provider () =
 	         !seen_payloads);
 		    Alcotest.(check string) "model stored" "stub-model"
 		      (string_query conn
-			         "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_model_id AS value");
+			         "MATCH (e:SectionEmbedding {id: 'note#1'}) RETURN e.embedding_model_id AS value");
 		    Alcotest.(check string) "config hash stored" (config_with_dimensions 4).hash
 		      (string_query conn
-			         "MATCH (s:Section {id: 'note#1'}) RETURN s.embedding_config_hash AS value");
+			         "MATCH (e:SectionEmbedding {id: 'note#1'}) RETURN e.embedding_config_hash AS value");
 		    let summary = run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ()) in
 			    Alcotest.(check int) "sections skipped" 1 summary.sections_skipped;
 		    Alcotest.(check int) "provider not recalled" 1 !calls;
@@ -1283,9 +1283,6 @@ let test_embed_pending_stub_provider () =
 		    let summary = run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ()) in
 		    Alcotest.(check int) "changed section embedded" 1 summary.sections_embedded;
 		    Alcotest.(check int) "provider recalled after text change" 2 !calls;
-		    Alcotest.(check int64) "embedding cache row" 1L
-		      (int_query conn
-		         "MATCH (c:EmbeddingCache) RETURN count(c) AS count");
 		    close_conn conn
 
 let test_embed_pending_recreates_missing_vector_index_when_all_sections_skipped () =
@@ -1323,8 +1320,8 @@ let test_embed_pending_recreates_missing_vector_index_when_all_sections_skipped 
     in
     Alcotest.(check int) "initial embedded" 1 first.sections_embedded;
     Db.Connection.exec conn
-      "CALL DROP_VECTOR_INDEX('Section', 'hnsw_section_embedding')"
-    |> eta_ok "drop Section vector index";
+      "CALL DROP_VECTOR_INDEX('SectionEmbedding', 'hnsw_section_embedding')"
+    |> eta_ok "drop SectionEmbedding vector index";
     let second =
       run_index_effect (Indexer.embed_pending conn ~workspace_root:vault provider ())
     in
@@ -1410,7 +1407,7 @@ let test_embedding_wrong_vector_count_is_atomic_per_batch () =
          (Indexer.embed_pending conn ~workspace_root:vault provider ~batch_size:2 ()));
     Alcotest.(check int64) "no partial section embeddings" 0L
       (int_query conn
-         "MATCH (s:Section) WHERE s.embedding IS NOT NULL RETURN count(s) AS count");
+         "MATCH (e:SectionEmbedding) RETURN count(e) AS count");
     close_conn conn
 
 let test_search_rrf () =
@@ -2013,7 +2010,7 @@ let test_schema_ddl_shape () =
         (List.exists
            (fun (table : Schema.node_table) -> String.equal table.name name)
            (Schema.node_tables ~embedding_dimensions:4)))
-	    [ "Note"; "NoteField"; "Section"; "Block"; "Tag"; "Meta"; "EmbeddingCache" ];
+	    [ "Note"; "NoteField"; "Section"; "SectionEmbedding"; "Block"; "Tag"; "Meta" ];
   List.iter
     (fun name ->
       Alcotest.(check bool) (name ^ " rel") true

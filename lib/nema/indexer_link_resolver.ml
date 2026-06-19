@@ -96,6 +96,9 @@ let build candidates =
     (fun candidate ->
       Hashtbl.replace sort_keys candidate.id (candidate_sort_key candidates candidate);
       add_candidate by_filename (filename_stem candidate.filename) candidate;
+      (* inv-n9xe: the clean (timestamp-stripped) stem also resolves, so
+         `[[nbis]]` reaches a note stored as `202606191451-nbis.md`. *)
+      add_candidate by_filename (Slug.clean_stem (filename_stem candidate.filename)) candidate;
       add_candidate by_title candidate.title candidate;
       List.iter (fun alias -> add_candidate by_alias alias candidate) candidate.aliases)
     candidates;

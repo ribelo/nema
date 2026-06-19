@@ -13,6 +13,7 @@ type section = {
   level : int;
   heading : string;
   byte_start : int;
+  embedding_content_hash : Db.Value.t;
   embedding_model_id : Db.Value.t;
   embedding_config_hash : Db.Value.t;
 }
@@ -56,9 +57,14 @@ let attach_payloads rows =
   run "" [] [] sorted
 
 let needs_embedding provider section =
-  match (section.embedding_model_id, section.embedding_config_hash) with
-  | Db.Value.String model_id, Db.Value.String config_hash ->
-      (not (String.equal model_id provider.model_id))
+  match
+    ( section.embedding_content_hash,
+      section.embedding_model_id,
+      section.embedding_config_hash )
+  with
+  | Db.Value.String content_hash, Db.Value.String model_id, Db.Value.String config_hash ->
+      (not (String.equal content_hash section.content_hash))
+      || (not (String.equal model_id provider.model_id))
       || not (String.equal config_hash provider.config_hash)
   | _ -> true
 

@@ -1272,7 +1272,7 @@ let test_markdown_link_destination_unbalanced_paren_roundtrips () =
 let test_markdown_note_links_are_collected_for_graph () =
   let document =
     parse_ok
-      "[note](target.md) [heading](target.md#Heading) [block](target.md#^b) [same](#Local) [encoded](My%20Note.md) [encoded heading](My%20Note.md#Encoded%20Heading) [encoded block](My%20Note.md#^space%2Did) [external](https://example.com) [asset](image.png)\n"
+      "[note](target.md) [heading](target.md#Heading) [spaced heading](target.md#Heading With Space) [block](target.md#^b) [same](#Local) [encoded](My%20Note.md) [encoded heading](My%20Note.md#Encoded%20Heading) [encoded block](My%20Note.md#^space%2Did) [external](https://example.com) [asset](image.png)\n"
   in
   let collected = Nema.Private.Indexer_ast_collect.blocks document.blocks in
   let has_link target heading block =
@@ -1286,6 +1286,8 @@ let test_markdown_note_links_are_collected_for_graph () =
     (has_link "target.md" None None);
   Alcotest.(check bool) "heading fragment" true
     (has_link "target.md" (Some "Heading") None);
+  Alcotest.(check bool) "spaced heading fragment" true
+    (has_link "target.md" (Some "Heading With Space") None);
   Alcotest.(check bool) "block fragment" true
     (has_link "target.md" None (Some "b"));
   Alcotest.(check bool) "same-note fragment" true
@@ -1296,7 +1298,7 @@ let test_markdown_note_links_are_collected_for_graph () =
     (has_link "My Note.md" (Some "Encoded Heading") None);
   Alcotest.(check bool) "percent-encoded block" true
     (has_link "My Note.md" None (Some "space-id"));
-  Alcotest.(check int) "local markdown note links with decoded targets" 7
+  Alcotest.(check int) "local markdown note links with decoded targets" 8
     (List.length collected.markdown_links)
 
 let test_markdown_link_angle_destination_with_title_roundtrip () =
@@ -2783,6 +2785,26 @@ let test_indexer_resolves_unicode_case_insensitively () =
   Alcotest.(check (option string)) "title" (Some "unicode")
     (Private.Indexer_link_resolver.resolve_candidate candidates "straße")
 
+let test_indexer_resolves_zettel_timestamp_stem () =
+  (* A note stored as 202606191451-nbis.md resolves [[nbis]] via the clean stem
+     (inv-n9xe); the raw timestamped stem still resolves too. *)
+  let candidates =
+    [
+      {
+        Private.Indexer_link_resolver.id = "nbis";
+        relative_path = "tickers/202606191451-nbis.md";
+        filename = "202606191451-nbis.md";
+        title = "Nebius Group";
+        aliases = [];
+      };
+    ]
+  in
+  Alcotest.(check (option string)) "clean stem resolves" (Some "nbis")
+    (Private.Indexer_link_resolver.resolve_candidate candidates "nbis");
+  Alcotest.(check (option string)) "raw timestamped stem resolves"
+    (Some "nbis")
+    (Private.Indexer_link_resolver.resolve_candidate candidates "202606191451-nbis")
+
 let test_display_width_counts_cells_not_bytes () =
   Alcotest.(check int) "ascii" 3 (Nema.Unicode_string.display_width "abc");
   Alcotest.(check int) "acute e" 1 (Nema.Unicode_string.display_width "\195\169");
@@ -3211,6 +3233,42 @@ let test_config_embeddings_default_disabled () =
       Alcotest.(check bool) "explicit enabled" true
         config.embedding_enabled
 
+let test_config_embedding_runtime_settings () =
+  let root = temp_dir "embedding-runtime-config" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml")
+    (String.concat "\n"
+       [ "[embedding]"; "batch_size = 8"; "concurrency = 3"; "" ]);
+  match Config.load ~workspace_root:vault with
+  | Error error -> Alcotest.fail (Config.show_error error)
+  | Ok config ->
+      Alcotest.(check int) "batch size" 8 config.embedding_batch_size;
+      Alcotest.(check int) "concurrency" 3 config.embedding_concurrency
+
+let test_config_rejects_invalid_embedding_runtime_settings () =
+  let root = temp_dir "embedding-runtime-invalid-config" in
+  let batch = Filename.concat root "batch" in
+  let concurrency = Filename.concat root "concurrency" in
+  mkdir_p (Filename.concat batch ".nema");
+  mkdir_p (Filename.concat concurrency ".nema");
+  write_file (Filename.concat batch ".nema/config.toml")
+    "[embedding]\nbatch_size = 0\n";
+  write_file (Filename.concat concurrency ".nema/config.toml")
+    "[embedding]\nconcurrency = 0\n";
+  (match Config.load ~workspace_root:batch with
+  | Ok _ -> Alcotest.fail "expected zero embedding.batch_size to be rejected"
+  | Error error ->
+      Alcotest.(check bool) "batch size rejected" true
+        (string_contains_substring "embedding.batch_size must be positive"
+           (Config.show_error error)));
+  match Config.load ~workspace_root:concurrency with
+  | Ok _ -> Alcotest.fail "expected zero embedding.concurrency to be rejected"
+  | Error error ->
+      Alcotest.(check bool) "concurrency rejected" true
+        (string_contains_substring "embedding.concurrency must be positive"
+           (Config.show_error error))
+
 let test_config_search_backlinks_cap () =
   let root = temp_dir "config-backlinks" in
   let vault = Filename.concat root "vault" in
@@ -3453,6 +3511,21 @@ let test_slug_policies () =
   Alcotest.(check string) "Unicode heading punctuation as separator" "hello-world"
     (Private.Slug.heading "Hello—World 🙂")
 
+let test_clean_stem_strips_zettel_timestamp () =
+  Alcotest.(check string) "strips 12-digit timestamp prefix"
+    "nbis" (Private.Slug.clean_stem "202606191451-nbis");
+  Alcotest.(check string) "keeps disambiguation suffix"
+    "nbis-2" (Private.Slug.clean_stem "202606191451-nbis-2");
+  Alcotest.(check string) "untouched without timestamp"
+    "citrini-let-there-be-light"
+    (Private.Slug.clean_stem "citrini-let-there-be-light");
+  Alcotest.(check string) "does not strip 11-digit prefix"
+    "20260619145-nbis"
+    (Private.Slug.clean_stem "20260619145-nbis");
+  Alcotest.(check string) "does not strip digits inside the name"
+    "202606191451"
+    (Private.Slug.clean_stem "202606191451")
+
 let test_vault_walker_skips_dotfiles () =
   (* walk_files must exclude files starting with '.' (dotfiles) at the vault
      root, consistent with how dot-directories are already excluded. *)
@@ -3567,7 +3640,7 @@ let test_note_create_default_and_collision () =
           Alcotest.(check bool) "canonical frontmatter" true
             (String.starts_with
                ~prefix:
-                 "---\nid: 202605271234-my-title\nkind: note\ncreated: 2026-05-27T12:34:00\naliases: [\"My Title\"]\n---\n# My Title\n"
+                 "---\nid: my-title\nkind: note\ncreated: 2026-05-27T12:34:00\naliases: [\"My Title\"]\n---\n# My Title\n"
                contents);
           match
             run_note_effect
@@ -6121,6 +6194,8 @@ let () =
             test_nested_headings_are_indexed_as_sections;
           Alcotest.test_case "indexer resolves Unicode case-insensitively"
             `Quick test_indexer_resolves_unicode_case_insensitively;
+            Alcotest.test_case "resolves zettel timestamp stem" `Quick
+              test_indexer_resolves_zettel_timestamp_stem;
           Alcotest.test_case "display width counts cells not bytes" `Quick
             test_display_width_counts_cells_not_bytes;
           Alcotest.test_case "link resolution normalizes unicode" `Quick
@@ -6180,6 +6255,10 @@ let () =
             test_config_embedding_provider;
           Alcotest.test_case "embeddings default disabled" `Quick
             test_config_embeddings_default_disabled;
+          Alcotest.test_case "embedding runtime settings" `Quick
+            test_config_embedding_runtime_settings;
+          Alcotest.test_case "rejects invalid embedding runtime settings"
+            `Quick test_config_rejects_invalid_embedding_runtime_settings;
           Alcotest.test_case "embedding config hash" `Quick
             test_embedding_config_hash;
           Alcotest.test_case "search backlinks cap config" `Quick
@@ -6222,6 +6301,8 @@ let () =
           Alcotest.test_case "parse frontmatter flag hex literal" `Quick
             test_note_parse_frontmatter_flag_hex_literal;
           Alcotest.test_case "slug policies" `Quick test_slug_policies;
+          Alcotest.test_case "clean stem strips zettel timestamp" `Quick
+            test_clean_stem_strips_zettel_timestamp;
           Alcotest.test_case "create default and collision" `Quick
             test_note_create_default_and_collision;
           Alcotest.test_case "create distinct ids same minute" `Quick

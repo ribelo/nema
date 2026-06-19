@@ -58,6 +58,7 @@ val embed_pending :
   workspace_root:string ->
   embedding_provider ->
   ?batch_size:int ->
+  ?concurrency:int ->
   unit ->
   (embedding_summary, error) Eta.Effect.t
 
