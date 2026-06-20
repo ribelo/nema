@@ -387,19 +387,19 @@ let validate_search_args query top =
   else if top <= 0 then Error "--top must be positive"
   else Ok ()
 
-let hydrate_hits conn ~backlinks_cap fused =
+let hydrate_hits conn ~relation_names ~backlinks_cap fused =
   let rec loop acc = function
     | [] -> Ok (List.rev acc)
     | (section_id, score) :: rest -> (
-        match Search.hydrate_hit conn ~backlinks_cap ~section_id with
+        match Search.hydrate_hit conn ~relation_names ~backlinks_cap ~section_id with
         | Error error -> Error (Search.show_error error)
         | Ok None -> loop acc rest
         | Ok (Some hit) -> loop ((score, hit) :: acc) rest)
   in
   loop [] fused
 
-let output_ranked_hits conn ~backlinks_cap ~json ~pretty ranked =
-  match hydrate_hits conn ~backlinks_cap ranked with
+let output_ranked_hits conn ~relation_names ~backlinks_cap ~json ~pretty ranked =
+  match hydrate_hits conn ~relation_names ~backlinks_cap ranked with
   | Error message ->
       Output.Stderr.error message;
       Output.Exit.code Internal_error

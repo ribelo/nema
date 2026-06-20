@@ -176,7 +176,7 @@ let frontmatter_tags fields =
   |> List.filter (fun tag -> tag <> "")
 
 let universal_frontmatter_keys =
-  [ "kind"; "id"; "title"; "created"; "aliases"; "tags"; "tag" ]
+  [ "kind"; "id"; "title"; "created"; "modified"; "aliases"; "tags"; "tag" ]
 
 let is_string_scalar = function
   | Ast.Yaml_string _ | Yaml_date _ | Yaml_number _ -> true
@@ -406,7 +406,12 @@ let note_field_row ~note_id ~key ~path ~id_path ~ordinal value =
     json_value = Json_view.yaml value |> json_for_db;
   }
 
-let build_note_fields ~note_id fields =
+let build_note_fields ~note_id ~kind_config fields =
+  let declared_fields = List.map fst kind_config.Config.fields in
+  let is_projected_elsewhere key =
+    List.exists (String.equal key) universal_frontmatter_keys
+    || List.exists (String.equal key) declared_fields
+  in
   let rec flatten acc ~key ~path ~id_path ~ordinal value =
     match value with
     | Ast.Yaml_list [] | Yaml_object [] ->
@@ -436,10 +441,75 @@ let build_note_fields ~note_id fields =
   fields
   |> List.fold_left
        (fun acc (key, value) ->
-         flatten acc ~key ~path:key ~id_path:(escape_for_id key) ~ordinal:0
-           value)
+         if is_projected_elsewhere key then acc
+         else
+           flatten acc ~key ~path:key ~id_path:(escape_for_id key) ~ordinal:0
+             value)
        []
   |> List.rev
+
+let scalar_null = function
+  | Config.Field_string | Config.Field_enum _ ->
+      Indexer_note_writer.Scalar_string None
+  | Config.Field_number -> Indexer_note_writer.Scalar_number None
+  | Config.Field_bool -> Indexer_note_writer.Scalar_bool None
+  | Config.Field_link | Config.Field_link_list ->
+      invalid_arg "link fields are not scalar columns"
+
+let scalar_value field_name field_type value =
+  match field_type with
+  | Config.Field_string -> (
+      match value with
+      | Ast.Yaml_string text | Yaml_date text ->
+          Ok (Indexer_note_writer.Scalar_string (Some text))
+      | _ -> Error (field_name ^ " must be a string"))
+  | Config.Field_enum _ -> (
+      match frontmatter_scalar_text value with
+      | Some text -> Ok (Indexer_note_writer.Scalar_string (Some text))
+      | None -> Error (field_name ^ " must be a scalar enum value"))
+  | Config.Field_number -> (
+      match value with
+      | Ast.Yaml_number text -> (
+          match float_of_string_opt text with
+          | Some number -> Ok (Indexer_note_writer.Scalar_number (Some number))
+          | None -> Error (field_name ^ " must be a number"))
+      | _ -> Error (field_name ^ " must be a number"))
+  | Config.Field_bool -> (
+      match value with
+      | Ast.Yaml_bool value -> Ok (Indexer_note_writer.Scalar_bool (Some value))
+      | _ -> Error (field_name ^ " must be a bool"))
+  | Config.Field_link | Config.Field_link_list ->
+      invalid_arg "link fields are not scalar columns"
+
+let build_note_scalars ~config ~kind_config fields =
+  let kind_field name = List.assoc_opt name kind_config.Config.fields in
+  Config.declared_scalar_fields config
+  |> List.fold_left
+       (fun result (column, global_type) ->
+         Result.bind result (fun acc ->
+             match kind_field column with
+             | Some rule -> (
+                 match List.assoc_opt column fields with
+                 | None ->
+                     Ok
+                       ({
+                          Indexer_note_writer.column;
+                          value = scalar_null rule.field_type;
+                        }
+                       :: acc)
+                 | Some value ->
+                     scalar_value column rule.field_type value
+                     |> Result.map (fun value ->
+                            { Indexer_note_writer.column; value } :: acc))
+             | None ->
+                 Ok
+                   ({
+                      Indexer_note_writer.column;
+                      value = scalar_null global_type;
+                    }
+                   :: acc)))
+       (Ok [])
+  |> Result.map List.rev
 
 let exec operation ?params conn statement =
   Db.Connection.exec ?params conn statement |> db operation
@@ -944,6 +1014,25 @@ let index_file_sync conn ~candidates ~candidate_index ~(vault : Vault.t)
                             message))
             | Ok _, None -> Ok []
           in
+          let scalar_result =
+            match (validation, document.frontmatter) with
+            | Error _ as error, _ -> error
+            | Ok (_kind, kind_config), Some frontmatter ->
+                build_note_scalars ~config:vault.config ~kind_config
+                  frontmatter.fields
+                |> Result.map_error (fun message ->
+                       File_error
+                         (Printf.sprintf
+                            "frontmatter validation failed for %s: %s" path
+                            message))
+            | Ok (_kind, kind_config), None ->
+                build_note_scalars ~config:vault.config ~kind_config []
+                |> Result.map_error (fun message ->
+                       File_error
+                         (Printf.sprintf
+                            "frontmatter validation failed for %s: %s" path
+                            message))
+          in
           let resolve_pairs xs =
             List.filter_map (fun link ->
                 Option.map (fun target -> (link, target))
@@ -961,9 +1050,12 @@ let index_file_sync conn ~candidates ~candidate_index ~(vault : Vault.t)
           let embeds_with_target = resolve_pairs collected.embeds in
           let link_targets = List.map snd links_with_target in
           let embed_targets = List.map snd embeds_with_target in
-          match (validation, relation_result) with
-          | Error _ as error, _ | _, (Error _ as error) -> error
-          | Ok (kind, _kind_config), Ok relations ->
+          match (validation, relation_result, scalar_result) with
+          | Error _ as error, _, _
+          | _, (Error _ as error), _
+          | _, _, (Error _ as error) ->
+              error
+          | Ok (kind, kind_config), Ok relations, Ok scalars ->
           let relation_targets = List.map (fun r -> r.Indexer_note_writer.target) relations in
           let all_targets = link_targets @ embed_targets @ relation_targets |> uniq in
           let canonical text =
@@ -1017,8 +1109,10 @@ let index_file_sync conn ~candidates ~candidate_index ~(vault : Vault.t)
                 (match document.frontmatter with
                 | None -> []
                 | Some frontmatter ->
-                    build_note_fields ~note_id frontmatter.fields);
+                    build_note_fields ~note_id ~kind_config frontmatter.fields);
+              scalars;
               relations;
+              relation_names = Config.relation_names vault.config;
               block_ids = collected.block_ids;
               inline_tags = collected.tags;
               frontmatter_tags;
@@ -1152,10 +1246,11 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
     | resolved -> resolved
     | exception Unix.Unix_error _ -> vault.root
   in
+  let relation_names = Config.relation_names vault.config in
   let parse_cache = Hashtbl.create (List.length files) in
   let summary =
     match
-      Indexer_note_writer.cleanup_deleted_files conn files
+      Indexer_note_writer.cleanup_deleted_files conn ~relation_names files
       |> Result.map_error writer_error
     with
     | Error error -> Error error
@@ -1228,6 +1323,7 @@ let index_vault_sync conn ~(vault : Vault.t) ~force =
         in
         let dependent_result =
           Indexer_note_writer.dependent_source_paths conn
+            ~relation_names
             ~target_paths:!indexed_files
           |> Result.map_error writer_error
         in

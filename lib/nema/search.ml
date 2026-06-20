@@ -286,7 +286,10 @@ let rrf ~bm25 ~vector ~top_k ?(k = 60) () =
            | value -> value)
     |> List.to_seq |> Seq.take top_k |> List.of_seq
 
-let backlinks conn ~note_id ~cap =
+let relation_union relation_names =
+  "LinksTo" :: "Embeds" :: relation_names |> String.concat "|"
+
+let backlinks conn ~relation_names ~note_id ~cap =
   if cap <= 0 then Ok []
   else
     let query operation cypher =
@@ -300,7 +303,9 @@ let backlinks conn ~note_id ~cap =
     let queries =
       [
         ( "hydrate search hit note backlinks",
-          "MATCH (src:Note)-[r:LinksTo|Embeds|NoteRelation]->(dst:Note {id: $note_id}) RETURN DISTINCT src.id, src.title" );
+          "MATCH (src:Note)-[r:"
+          ^ relation_union relation_names
+          ^ "]->(dst:Note {id: $note_id}) RETURN DISTINCT src.id, src.title" );
         ( "hydrate search hit section backlinks",
           "MATCH (src:Note)-[:LinksToSection]->(:Section {note_id: $note_id}) RETURN DISTINCT src.id, src.title" );
         ( "hydrate search hit block backlinks",
@@ -350,7 +355,7 @@ let section_ancestor_headings conn ~section_id =
                 let heading = String.trim heading in
                 if heading = "" then None else Some heading))
 
-let hydrate_hit conn ~backlinks_cap ~section_id =
+let hydrate_hit conn ~relation_names ~backlinks_cap ~section_id =
   let cypher =
     "MATCH (s:Section {id: $section_id})<-[:HasSection]-(n:Note) RETURN s.id, n.id, n.title, n.path, s.heading, s.byte_start + 0 AS byte_start, s.byte_end + 0 AS byte_end, s.text"
   in
@@ -375,7 +380,7 @@ let hydrate_hit conn ~backlinks_cap ~section_id =
           (byte_end, text) );
       ] ->
       (match
-         ( backlinks conn ~note_id ~cap:backlinks_cap,
+         ( backlinks conn ~relation_names ~note_id ~cap:backlinks_cap,
            section_ancestor_headings conn ~section_id )
        with
       | Error _ as error, _ | _, (Error _ as error) -> error

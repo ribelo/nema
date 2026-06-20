@@ -54,6 +54,7 @@ val embed_query : Vault.t -> string -> string -> (float array, string) result
 val validate_search_args : string -> int -> (unit, string) result
 val output_ranked_hits :
   Db.Connection.t ->
+  relation_names:string list ->
   backlinks_cap:int ->
   json:bool ->
   pretty:bool ->

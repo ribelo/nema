@@ -16,30 +16,41 @@ type index_def = {
   create_call : string;
 }
 
-let schema_version = 8
+let schema_version = 9
 
-let node_tables ~embedding_dimensions =
+let scalar_column_type = function
+  | Config.Field_string | Config.Field_enum _ -> "STRING"
+  | Field_number -> "FLOAT"
+  | Field_bool -> "BOOL"
+  | Config.Field_link | Config.Field_link_list ->
+      invalid_arg "link fields are not Note columns"
+
+let note_columns config =
+  [
+    ("id", "STRING");
+    ("kind", "STRING");
+    ("title", "STRING");
+    ("path", "STRING");
+    ("filename", "STRING");
+    ("zk_id", "STRING");
+    ("created", "TIMESTAMP");
+    ("modified", "TIMESTAMP");
+    ("mtime_ms", "INT64");
+    ("content_hash", "STRING");
+    ("state", "STRING");
+    ("aliases", "STRING[]");
+    ("frontmatter", "JSON");
+    ("inline_fields", "JSON");
+  ]
+  @ (config |> Config.declared_scalar_fields
+    |> List.map (fun (name, field_type) -> (name, scalar_column_type field_type)))
+
+let node_tables ~config ~embedding_dimensions =
   [
     {
       name = "Note";
       primary_key = Some "id";
-      columns =
-        [
-          ("id", "STRING");
-          ("kind", "STRING");
-          ("title", "STRING");
-          ("path", "STRING");
-          ("filename", "STRING");
-          ("zk_id", "STRING");
-          ("created", "TIMESTAMP");
-          ("modified", "TIMESTAMP");
-          ("mtime_ms", "INT64");
-          ("content_hash", "STRING");
-          ("state", "STRING");
-          ("aliases", "STRING[]");
-          ("frontmatter", "JSON");
-          ("inline_fields", "JSON");
-        ];
+      columns = note_columns config;
     };
     {
       name = "NoteField";
@@ -124,8 +135,24 @@ let node_tables ~embedding_dimensions =
     };
   ]
 
-let rel_tables =
-  [
+let configured_relation_table name =
+  {
+    name;
+    from_table = "Note";
+    to_table = "Note";
+    properties =
+      [
+        ("source", "STRING");
+        ("field", "STRING");
+        ("path", "STRING");
+        ("field_id", "STRING");
+        ("ordinal", "INT64");
+      ];
+  }
+
+let rel_tables config =
+  let built_in =
+    [
     {
       name = "LinksTo";
       from_table = "Note";
@@ -163,20 +190,6 @@ let rel_tables =
       properties = [];
     };
     {
-      name = "NoteRelation";
-      from_table = "Note";
-      to_table = "Note";
-      properties =
-        [
-          ("source", "STRING");
-          ("field", "STRING");
-          ("path", "STRING");
-          ("relation", "STRING");
-          ("field_id", "STRING");
-          ("ordinal", "INT64");
-        ];
-    };
-    {
       name = "HasSection";
       from_table = "Note";
       to_table = "Section";
@@ -190,6 +203,8 @@ let rel_tables =
       properties = [];
     };
   ]
+  in
+  built_in @ List.map configured_relation_table (Config.relation_names config)
 
 let column_ddl primary_key (name, kind) =
   match primary_key with
@@ -224,7 +239,7 @@ let vector_index =
 
 let indexes ~embedding_dimensions:_ = [ fts_index ]
 
-let ddl ~embedding_dimensions =
-  List.map node_ddl (node_tables ~embedding_dimensions)
-  @ List.map rel_ddl rel_tables
+let ddl ~config ~embedding_dimensions =
+  List.map node_ddl (node_tables ~config ~embedding_dimensions)
+  @ List.map rel_ddl (rel_tables config)
   @ List.map (fun index -> index.create_call) (indexes ~embedding_dimensions)

@@ -68,6 +68,8 @@ val default_config_toml : string
 val index_rules_hash : t -> string
 val find_note_kind : t -> string -> note_kind option
 val find_vault : t -> string -> vault_source option
+val declared_scalar_fields : t -> (string * note_field_type) list
+val relation_names : t -> string list
 val load_file : string -> (t, error) result
 val load : workspace_root:string -> (t, error) result
 val load_global : unit -> (t, error) result

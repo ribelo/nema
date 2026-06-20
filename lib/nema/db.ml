@@ -121,7 +121,7 @@ let insert_meta conn ~(embedding_config : Embedding_config.t) ~index_rules_hash 
   | Ok () -> Ok ()
   | Error cause -> Error (Bootstrap_failed { statement; cause })
 
-let bootstrap conn ~embedding_config ~index_rules_hash =
+let bootstrap conn ~config ~embedding_config ~index_rules_hash =
   let rec run = function
     | [] -> insert_meta conn ~embedding_config ~index_rules_hash
     | statement :: rest -> (
@@ -129,15 +129,15 @@ let bootstrap conn ~embedding_config ~index_rules_hash =
         | Ok () -> run rest
         | Error _ as error -> error)
   in
-  run (Schema.ddl ~embedding_dimensions:embedding_config.dimensions)
+  run (Schema.ddl ~config ~embedding_dimensions:embedding_config.dimensions)
 
-let open_fresh ~path ~embedding_config ~index_rules_hash =
+let open_fresh ~path ~config ~embedding_config ~index_rules_hash =
   match connect_database "open fresh vault" path with
   | Error _ as error -> error
   | Ok conn -> (
       match ensure_schema_extensions conn with
       | Error _ as error -> error
-      | Ok () -> bootstrap conn ~embedding_config ~index_rules_hash)
+      | Ok () -> bootstrap conn ~config ~embedding_config ~index_rules_hash)
       |> Result.map (fun () -> conn)
 
 let read_meta conn =

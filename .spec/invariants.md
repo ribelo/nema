@@ -151,13 +151,16 @@ inv-g0ab — Required LadybugDB extensions are loaded on every connection open:
 `json`, `fts`, `vector`. Missing extensions are a startup error, not a runtime
 fallback.
 
-inv-g0ac — The `Note` table has columns: `id STRING PRIMARY KEY`,
-`kind STRING`, `title STRING`, `path STRING`, `filename STRING`,
-`zk_id STRING`, `created TIMESTAMP`, `modified TIMESTAMP`,
-`mtime_ms INT64`, `content_hash STRING`, `state STRING`,
-`aliases STRING[]`, `frontmatter JSON`, `inline_fields JSON`.
-`Note.path` is the canonical absolute filesystem path of the indexed
-markdown file. Ghost notes use `path = ""` because no source file exists yet.
+inv-g0ac — The `Note` table has the fixed built-in columns
+`id STRING PRIMARY KEY`, `kind STRING`, `title STRING`, `path STRING`,
+`filename STRING`, `zk_id STRING`, `created TIMESTAMP`,
+`modified TIMESTAMP`, `mtime_ms INT64`, `content_hash STRING`,
+`state STRING`, `aliases STRING[]`, `frontmatter JSON`,
+`inline_fields JSON`, plus one typed nullable column per declared scalar
+field across all configured kinds (see inv-g0ap). The full `Note` column set
+is derived from config at init/rebuild; it is not static. `Note.path` is the
+canonical absolute filesystem path of the indexed markdown file. Ghost notes
+use `path = ""` because no source file exists yet.
 
 inv-g0ad — `Note.id` is the value of `frontmatter.id` if present, else the
 workspace-relative path without the `.md` extension with any leading
@@ -188,18 +191,21 @@ immediate ancestor.
 inv-g0ai — The `NoteField` table has columns: `id STRING PRIMARY KEY`,
 `note_id STRING`, `key STRING`, `path STRING`, `ordinal INT64`,
 `value_type STRING`, `string_value STRING`, `number_value FLOAT`,
-`bool_value BOOL`, `json_value JSON`. It is a typed, flattened projection
-of frontmatter for querying and relation extraction; the markdown file remains
+`bool_value BOOL`, `json_value JSON`. It is the typed, flattened EAV
+projection of **undeclared** frontmatter fields only — fields not named in
+the note's configured kind. Declared scalar fields go to their typed `Note`
+column (inv-g0ap) and are not duplicated here (inv-g0as). `NoteField` rows
+exist only for kinds with `extra_fields = true`. The markdown file remains
 the source of truth.
 
-inv-g0aj — Relationship tables and their endpoints are: `LinksTo` (Note→Note),
-`Embeds` (Note→Note), `LinksToSection` (Note→Section),
+inv-g0aj — Built-in relationship tables and their endpoints are: `LinksTo`
+(Note→Note), `Embeds` (Note→Note), `LinksToSection` (Note→Section),
 `LinksToBlock` (Note→Block), `Tagged` (Note→Tag, with `source STRING`
 distinguishing 'frontmatter' / 'inline'), `HasField` (Note→NoteField),
-`NoteRelation` (Note→Note, with `source STRING`, `field STRING`,
-`path STRING`, `relation STRING`, `field_id STRING`, `ordinal INT64`),
 `HasSection` (Note→Section), `HasBlock` (Note→Block),
-`ParentSection` (Section→Section).
+`ParentSection` (Section→Section). Configured relations are **not** a single
+generic table: each configured relation name is its own REL TABLE (inv-g0ar).
+The generic `NoteRelation` table does not exist.
 
 inv-g0ao — `LinksTo` is the note-reference edge for both Obsidian wikilinks
 and normal Markdown links whose destination clearly names markdown note
@@ -212,15 +218,43 @@ create note graph edges. Markdown fragments reuse wikilink fragment semantics:
 `LinksToBlock`.
 
 inv-g0ak — Frontmatter and Dataview inline fields are persisted as the JSON
-columns `Note.frontmatter` and `Note.inline_fields` respectively. Frontmatter
-also populates `NoteField` rows and configured relation fields populate
-`NoteRelation` edges. The distinction is preserved so query intent
-('declared metadata' vs 'inline annotation') remains expressible.
+columns `Note.frontmatter` and `Note.inline_fields` respectively, always
+holding the full original content unchanged. A declared scalar field is
+additionally projected to its typed `Note` column (inv-g0ap); an undeclared
+frontmatter field is additionally projected to `NoteField` rows (inv-g0ai);
+configured relation fields populate the per-relation REL TABLE (inv-g0ar).
+The declared/undeclared and frontmatter/inline distinctions are preserved so
+query intent stays expressible.
 
 inv-g0an — Universal frontmatter keys (`kind`, `id`, `title`, `created`,
 `aliases`, `tags`, `tag`) are extracted at index time into typed columns
 or standard tag edges where applicable. The full original frontmatter remains
 in `Note.frontmatter` unchanged.
+
+inv-g0ap — Each scalar field (`string`, `number`, `bool`, `enum`) declared by
+any configured kind is projected to a typed, nullable column on the `Note`
+table, named for the field: `string`/`enum` → `STRING`, `number` → the same
+float type as `NoteField.number_value`, `bool` → `BOOL`. `enum` validation
+stays in config at index time; the column carries no DDL constraint. A note
+leaves columns for fields its kind does not declare as `NULL`.
+
+inv-g0aq — The full graph schema (the `Note` column set and the per-relation
+REL TABLE set) is derived from the selected config at init/rebuild, not
+static. Schema-shape inputs are folded into `Meta.index_rules_hash`
+(inv-g0al), so changing kinds, fields, or relations forces `nema rebuild` and
+fails loudly on a stale database. Nema does not migrate in place.
+
+inv-g0ar — Each configured relation name is its own REL TABLE
+`FROM Note TO Note` carrying `source STRING`, `field STRING`, `path STRING`,
+`field_id STRING`, `ordinal INT64`. The relation identity is the table name,
+not a property. `link` fields create one edge; `link_list` fields create one
+edge per list item (inv-k0ad). Generic queries over configured relations
+enumerate the relation table names from config rather than matching one
+generic label.
+
+inv-g0as — A declared scalar field is written only to its `Note` column
+(inv-g0ap); it is never also written to `NoteField`. `NoteField` holds
+undeclared fields only (inv-g0ai).
 
 inv-g0al — A `Meta` node table holds a single row with `schema_version INT64`,
 the indexed embedding config fields, `embedding_config_hash STRING`, and
@@ -240,15 +274,19 @@ plus ghost rows for unresolved wikilink and local markdown-note link targets.
 inv-g3jr — A `Section` row exists for every heading-section in a `Note`.
 inv-g4ks — A `Block` row exists for every block carrying an explicit `^id`.
 inv-g5lt — A `Tag` row exists for every unique tag string used in the configured source set.
-inv-g6mu — The relationship tables enumerated in `inv-g0aj` are the complete
-set of edge types. Nema does not introduce ad-hoc edges outside that
-list.
+inv-g6mu — The built-in relationship tables enumerated in `inv-g0aj` plus the
+config-derived per-relation tables (inv-g0ar) are the complete set of edge
+types. Nema does not introduce ad-hoc edges outside that set.
 inv-g7nv — Sections form a tree per `Note` via `parent_heading`; the tree's
 shape mirrors the heading levels in the source.
-inv-g8ow — `LinksTo`, `Embeds`, and `NoteRelation` always have a defined
-target node, including ghost `Note` nodes for unresolved targets.
+inv-g8ow — `LinksTo`, `Embeds`, and every configured relation edge (inv-g0ar)
+always have a defined target node, including ghost `Note` nodes for
+unresolved targets.
 inv-g9px — A ghost `Note` carries `state = unresolved`; on file appearance the
 same row is promoted in place to `state = indexed` and gains content fields.
+Edges that pointed at the ghost (`LinksTo`, `Embeds`, and every configured
+relation table per inv-g0ar) are redirected to the promoted note across all
+relation tables, not a single generic edge table.
 inv-g9rz — Reindexing a file is identified by its absolute `Note.path`, not
 its canonical `Note.id`. When a file's frontmatter `id` changes, the old
 `Note` row is replaced and incoming note-level `LinksTo`/`Embeds` edges are
@@ -272,25 +310,39 @@ still requires explicit kind selection.
 
 inv-k0ab — Note kinds are configured only in TOML under
 `[note.kinds.<kind>]`. Kind names are arbitrary non-empty strings. Product
-code does not special-case kind names such as `note`, `task`, or `epic`;
-their behavior comes from configuration.
+code does not special-case kind names such as `note`, `task`, or `epic`,
+and ships no compiled-in default kinds (inv-k0ae); their behavior comes
+entirely from configuration.
 
 inv-k0ac — A kind rule declares its vault-relative `folder`, optional
 `template`, `required` frontmatter fields, `extra_fields` policy, and named
 `fields`. A configured field has a type (`string`, `number`, `bool`,
 `enum`, `link`, or `link_list`) and may declare a `relation` name.
 
-inv-k0ad — Configured relation fields are the only source of `NoteRelation`
-edges. `link` fields create one edge; `link_list` fields create one edge per
-list item. Relation targets use normal wikilink note resolution and must point
-to notes, not sections or blocks.
+inv-k0ad — Configured relation fields are the only source of configured
+relation edges (the per-relation REL TABLEs of inv-g0ar). `link` fields create
+one edge; `link_list` fields create one edge per list item. Relation targets
+use normal wikilink note resolution and must point to notes, not sections or
+blocks.
 
-inv-k0ae — The default config declares three ordinary configured kinds:
-`note` in `notes/` with extra fields enabled, `epic` in `epics/` with
-extra fields disabled, and `task` in `tasks/` with required `status`,
-enum status values `open`, `blocked`, `done`, `dropped`, a
-`depends_on` link-list relation, and an `epic` link relation named
-`part_of`. These defaults are config, not hard-coded runtime branches.
+inv-k0ag — Field names and relation names are workspace-global typed
+identifiers, validated at config load. The same field name declared by more
+than one kind must declare the same type; the same relation name must declare
+the same endpoint shape. A conflict is a config-load error, not a silent
+reconciliation.
+
+inv-k0ah — A declared scalar field name that collides with a structural `Note`
+column (`id`, `kind`, `path`, `filename`, `zk_id`, `content_hash`, `state`,
+`mtime_ms`, `frontmatter`, `inline_fields`) is a config-load error. A declared
+name matching a universal-key column (`title`, `created`, `modified`,
+`aliases`) reuses that existing column rather than creating a duplicate, and
+its declared type must be compatible.
+
+inv-k0ae — Product code ships no default kinds: compiled
+`Config.default.note_kinds` is empty, and `nema init` writes a kindless
+starter `config.toml`. A fresh workspace indexes no notes until kinds are
+declared (inv-k0aa). Backlog/task/epic configurations are documented examples
+in the `nema` skill and `docs/`, never compiled in.
 
 ## Link resolution
 

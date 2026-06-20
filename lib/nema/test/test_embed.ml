@@ -22,7 +22,7 @@ let config_with_dimensions dimensions =
 let index_rules_hash = Config.index_rules_hash Config.default
 
 let open_fresh ~path ~embedding_config =
-  Db.open_fresh ~path ~embedding_config ~index_rules_hash
+  Db.open_fresh ~path ~config:Config.default ~embedding_config ~index_rules_hash
 
 let vault_record root = ({ Vault.root = root; config = Config.default } : Vault.t)
 

@@ -52,7 +52,25 @@ let concat_id_queries conn queries =
   in
   loop [] queries
 
-let links conn ~note_id =
+let relation_link_queries relation_names =
+  List.map
+    (fun relation ->
+      ( "read " ^ relation ^ " edges",
+        "MATCH (:Note {id: $note_id})-[:" ^ relation
+        ^ "]->(target:Note) RETURN target.id AS id, '" ^ relation
+        ^ "' AS edge_kind" ))
+    relation_names
+
+let relation_backlink_queries relation_names =
+  List.map
+    (fun relation ->
+      ( "read " ^ relation ^ " backlinks",
+        "MATCH (source:Note)-[:" ^ relation
+        ^ "]->(:Note {id: $note_id}) RETURN source.id AS id, '" ^ relation
+        ^ "' AS edge_kind" ))
+    relation_names
+
+let links conn ~relation_names ~note_id =
   let params = [ Db.Param.string "note_id" note_id ] in
   let queries =
     [
@@ -60,17 +78,16 @@ let links conn ~note_id =
         "MATCH (:Note {id: $note_id})-[:LinksTo]->(target:Note) RETURN target.id AS id, 'links_to' AS edge_kind" );
       ( "read Embeds edges",
         "MATCH (:Note {id: $note_id})-[:Embeds]->(target:Note) RETURN target.id AS id, 'embeds' AS edge_kind" );
-      ( "read NoteRelation edges",
-        "MATCH (:Note {id: $note_id})-[r:NoteRelation]->(target:Note) RETURN target.id AS id, r.relation AS edge_kind" );
       ( "read LinksToSection edges",
         "MATCH (:Note {id: $note_id})-[:LinksToSection]->(target:Section) RETURN target.note_id AS id, 'links_to_section' AS edge_kind" );
       ( "read LinksToBlock edges",
         "MATCH (:Note {id: $note_id})-[:LinksToBlock]->(target:Block) RETURN target.note_id AS id, 'links_to_block' AS edge_kind" );
     ]
+    @ relation_link_queries relation_names
   in
   concat_pair_queries conn params queries |> Result.map unique_pairs
 
-let backlinks conn ~note_id =
+let backlinks conn ~relation_names ~note_id =
   let params = [ Db.Param.string "note_id" note_id ] in
   let queries =
     [
@@ -78,13 +95,12 @@ let backlinks conn ~note_id =
         "MATCH (source:Note)-[:LinksTo]->(:Note {id: $note_id}) RETURN source.id AS id, 'links_to' AS edge_kind" );
       ( "read Embeds backlinks",
         "MATCH (source:Note)-[:Embeds]->(:Note {id: $note_id}) RETURN source.id AS id, 'embeds' AS edge_kind" );
-      ( "read NoteRelation backlinks",
-        "MATCH (source:Note)-[r:NoteRelation]->(:Note {id: $note_id}) RETURN source.id AS id, r.relation AS edge_kind" );
       ( "read LinksToSection backlinks",
         "MATCH (source:Note)-[:LinksToSection]->(:Section {note_id: $note_id}) RETURN source.id AS id, 'links_to_section' AS edge_kind" );
       ( "read LinksToBlock backlinks",
         "MATCH (source:Note)-[:LinksToBlock]->(:Block {note_id: $note_id}) RETURN source.id AS id, 'links_to_block' AS edge_kind" );
     ]
+    @ relation_backlink_queries relation_names
   in
   concat_pair_queries conn params queries |> Result.map unique_pairs
 
@@ -106,25 +122,36 @@ let note_ids conn =
        ~decode:Db.Decode.(string "id") ())
   |> db "read Note ids"
 
-let edge_note_ids conn =
+let edge_note_ids conn ~relation_names =
+  let relation_queries =
+    relation_names
+    |> List.concat_map (fun relation ->
+           [
+             ( "read outgoing " ^ relation ^ " note ids",
+               "MATCH (n:Note)-[:" ^ relation
+               ^ "]->(:Note) RETURN n.id AS id" );
+             ( "read incoming " ^ relation ^ " note ids",
+               "MATCH (:Note)-[:" ^ relation
+               ^ "]->(n:Note) RETURN n.id AS id" );
+           ])
+  in
   let queries =
     [
       ("read outgoing LinksTo note ids", "MATCH (n:Note)-[:LinksTo]->(:Note) RETURN n.id AS id");
       ("read incoming LinksTo note ids", "MATCH (:Note)-[:LinksTo]->(n:Note) RETURN n.id AS id");
       ("read outgoing Embeds note ids", "MATCH (n:Note)-[:Embeds]->(:Note) RETURN n.id AS id");
       ("read incoming Embeds note ids", "MATCH (:Note)-[:Embeds]->(n:Note) RETURN n.id AS id");
-      ("read outgoing NoteRelation note ids", "MATCH (n:Note)-[:NoteRelation]->(:Note) RETURN n.id AS id");
-      ("read incoming NoteRelation note ids", "MATCH (:Note)-[:NoteRelation]->(n:Note) RETURN n.id AS id");
       ("read outgoing LinksToSection note ids", "MATCH (n:Note)-[:LinksToSection]->(:Section) RETURN n.id AS id");
       ("read incoming LinksToSection note ids", "MATCH (:Note)-[:LinksToSection]->(s:Section) RETURN s.note_id AS id");
       ("read outgoing LinksToBlock note ids", "MATCH (n:Note)-[:LinksToBlock]->(:Block) RETURN n.id AS id");
       ("read incoming LinksToBlock note ids", "MATCH (:Note)-[:LinksToBlock]->(b:Block) RETURN b.note_id AS id");
     ]
+    @ relation_queries
   in
   concat_id_queries conn queries
 
-let orphans conn () =
-  match (note_ids conn, edge_note_ids conn) with
+let orphans conn ~relation_names () =
+  match (note_ids conn, edge_note_ids conn ~relation_names) with
   | Error _ as error, _ | _, (Error _ as error) -> error
   | Ok ids, Ok connected ->
       let connected_table = Hashtbl.create (List.length connected) in
@@ -137,8 +164,8 @@ let orphans conn () =
 let unique_sorted pairs =
   pairs |> List.sort_uniq (fun (left_id, _) (right_id, _) -> String.compare left_id right_id)
 
-let neighbors conn note_id =
-  match (links conn ~note_id, backlinks conn ~note_id) with
+let neighbors conn ~relation_names note_id =
+  match (links conn ~relation_names ~note_id, backlinks conn ~relation_names ~note_id) with
   | Ok outgoing, Ok incoming ->
       Ok
         (outgoing @ incoming
@@ -157,7 +184,7 @@ let note_exists conn note_id =
   |> db "read graph neighborhood seed note"
   |> Result.map (function [] -> false | _ -> true)
 
-let neighborhood conn ~note_id ~depth =
+let neighborhood conn ~relation_names ~note_id ~depth =
   if depth < 0 then Error (Invalid_value "graph neighborhood depth must be non-negative")
   else
     match note_exists conn note_id with
@@ -186,7 +213,7 @@ let neighborhood conn ~note_id ~depth =
                   match result with
                   | Error _ as error -> error
                   | Ok next ->
-                      neighbors conn id
+                      neighbors conn ~relation_names id
                       |> Result.map (fun ids -> List.rev_append ids next))
                 (Ok []) fresh
               |> (function

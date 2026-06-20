@@ -115,48 +115,6 @@ let pp_error ppf = function
 
 let show_error error = Format.asprintf "%a" pp_error error
 
-let default_note_kind : note_kind =
-  {
-    name = "note";
-    folder = "notes";
-    template = None;
-    required = [];
-    extra_fields = true;
-    fields = [];
-  }
-
-let default_task_kind : note_kind =
-  {
-    name = "task";
-    folder = "tasks";
-    template = None;
-    required = [ "status" ];
-    extra_fields = false;
-    fields =
-      [
-        ( "status",
-          {
-            field_type = Field_enum [ "open"; "blocked"; "done"; "dropped" ];
-            relation = None;
-          } );
-        ( "depends_on",
-          { field_type = Field_link_list; relation = Some "depends_on" } );
-        ("epic", { field_type = Field_link; relation = Some "part_of" });
-      ];
-  }
-
-let default_epic_kind : note_kind =
-  {
-    name = "epic";
-    folder = "epics";
-    template = None;
-    required = [];
-    extra_fields = false;
-    fields = [];
-  }
-
-let default_note_kinds = [ default_note_kind; default_task_kind; default_epic_kind ]
-
 let default_vault_source : vault_source = { name = "root"; path = "." }
 
 let default : t =
@@ -165,7 +123,7 @@ let default : t =
     default_vault = default_vault_source.name;
     vaults = [ default_vault_source ];
     index_files = [];
-    note_kinds = default_note_kinds;
+    note_kinds = [];
     kindless_kind = None;
     max_file_size_bytes = 10 * 1024 * 1024;
     respect_gitignore = true;
@@ -229,30 +187,8 @@ let default_config_toml =
       "[vaults.root]";
       "path = \".\"";
       "";
-      "[note.kinds.note]";
-      "folder = \"notes\"";
-      "extra_fields = true";
-      "";
-      "[note.kinds.epic]";
-      "folder = \"epics\"";
-      "extra_fields = false";
-      "";
-      "[note.kinds.task]";
-      "folder = \"tasks\"";
-      "extra_fields = false";
-      "required = [\"status\"]";
-      "";
-      "[note.kinds.task.fields.status]";
-      "type = \"enum\"";
-      "values = [\"open\", \"blocked\", \"done\", \"dropped\"]";
-      "";
-      "[note.kinds.task.fields.depends_on]";
-      "type = \"link_list\"";
-      "relation = \"depends_on\"";
-      "";
-      "[note.kinds.task.fields.epic]";
-      "type = \"link\"";
-      "relation = \"part_of\"";
+      "# Declare note kinds before indexing notes.";
+      "# See the nema skill for kind, field, and relation examples.";
       "";
     ]
 
@@ -658,6 +594,125 @@ let final_kind (kind : kind_partial) =
             in
             loop [] kind.fields)
 
+let structural_note_columns =
+  [
+    "id";
+    "kind";
+    "path";
+    "filename";
+    "zk_id";
+    "content_hash";
+    "state";
+    "mtime_ms";
+    "frontmatter";
+    "inline_fields";
+  ]
+
+let universal_note_columns = [ "title"; "created"; "modified"; "aliases" ]
+
+let field_type_name = function
+  | Field_string -> "string"
+  | Field_number -> "number"
+  | Field_bool -> "bool"
+  | Field_enum _ -> "enum"
+  | Field_link -> "link"
+  | Field_link_list -> "link_list"
+
+let same_declared_field_type left right =
+  String.equal (field_type_name left) (field_type_name right)
+
+let is_scalar_field_type = function
+  | Field_string | Field_number | Field_bool | Field_enum _ -> true
+  | Field_link | Field_link_list -> false
+
+let universal_column_compatible name field_type =
+  match (name, field_type) with
+  | "title", (Field_string | Field_enum _) -> true
+  | ("created" | "modified"), Field_string -> true
+  | _ -> false
+
+let validate_global_note_names note_kinds =
+  let field_declarations = ref [] in
+  let relation_declarations = ref [] in
+  let validate_field kind_name (field_name, (field : note_field)) =
+    let key = "note.kinds." ^ kind_name ^ ".fields." ^ field_name in
+    if List.exists (String.equal field_name) structural_note_columns then
+      Error
+        (Invalid_value
+           {
+             key;
+             message = "collides with a structural Note column";
+           })
+    else if
+      List.exists (String.equal field_name) universal_note_columns
+      && not (universal_column_compatible field_name field.field_type)
+    then
+      Error
+        (Invalid_value
+           {
+             key;
+             message = "must be compatible with the existing Note column";
+           })
+    else
+      match List.assoc_opt field_name !field_declarations with
+      | Some previous
+        when not (same_declared_field_type previous field.field_type) ->
+          Error
+            (Invalid_value
+               {
+                 key;
+                 message =
+                   "conflicts with another declaration of the same workspace-global field name";
+               })
+      | _ ->
+          field_declarations :=
+            (field_name, field.field_type)
+            :: List.remove_assoc field_name !field_declarations;
+          Ok ()
+  in
+  let validate_relation kind_name field_name (field : note_field) =
+    match (field.field_type, field.relation) with
+    | (Field_link | Field_link_list), Some relation ->
+        let shape = field_type_name field.field_type in
+        let key =
+          "note.kinds." ^ kind_name ^ ".fields." ^ field_name ^ ".relation"
+        in
+        (match List.assoc_opt relation !relation_declarations with
+        | Some previous when not (String.equal previous shape) ->
+            Error
+              (Invalid_value
+                 {
+                   key;
+                   message =
+                     "conflicts with another declaration of the same workspace-global relation name";
+                 })
+        | _ ->
+            relation_declarations :=
+              (relation, shape)
+              :: List.remove_assoc relation !relation_declarations;
+            Ok ())
+    | _ -> Ok ()
+  in
+  let rec validate_kinds (kinds : note_kind list) =
+    match kinds with
+    | [] -> Ok ()
+    | (kind : note_kind) :: rest ->
+        let rec validate_fields = function
+          | [] -> Ok ()
+          | (field_name, field) :: fields -> (
+              match validate_field kind.name (field_name, field) with
+              | Error _ as error -> error
+              | Ok () -> (
+                  match validate_relation kind.name field_name field with
+                  | Error _ as error -> error
+                  | Ok () -> validate_fields fields))
+        in
+        (match validate_fields kind.fields with
+        | Error _ as error -> error
+        | Ok () -> validate_kinds rest)
+  in
+  validate_kinds note_kinds
+
 let final_note_kinds = function
   | None -> Ok default.note_kinds
   | Some [] ->
@@ -666,7 +721,9 @@ let final_note_kinds = function
            { key = "note.kinds"; message = "must define at least one kind" })
   | Some kinds ->
       let rec loop (acc : note_kind list) = function
-        | [] -> Ok (List.rev acc)
+        | [] ->
+            let kinds = List.rev acc in
+            Result.bind (validate_global_note_names kinds) (fun () -> Ok kinds)
         | kind :: rest -> (
             match final_kind kind with
             | Error _ as error -> error
@@ -953,6 +1010,29 @@ let find_vault (config : t) name =
   List.find_opt
     (fun (vault : vault_source) -> String.equal vault.name name)
     config.vaults
+
+let declared_scalar_fields (config : t) =
+  config.note_kinds
+  |> List.concat_map (fun (kind : note_kind) ->
+         kind.fields
+         |> List.filter_map (fun (name, (field : note_field)) ->
+                if
+                  is_scalar_field_type field.field_type
+                  && not (List.exists (String.equal name) universal_note_columns)
+                then Some (name, field.field_type)
+                else None))
+  |> List.sort_uniq (fun (left_name, _) (right_name, _) ->
+         String.compare left_name right_name)
+
+let relation_names (config : t) =
+  config.note_kinds
+  |> List.concat_map (fun (kind : note_kind) ->
+         kind.fields
+         |> List.filter_map (fun (_name, (field : note_field)) ->
+                match (field.field_type, field.relation) with
+                | (Field_link | Field_link_list), Some relation -> Some relation
+                | _ -> None))
+  |> List.sort_uniq String.compare
 
 let field_type_tag = function
   | Field_string -> "string"

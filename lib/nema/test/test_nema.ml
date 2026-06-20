@@ -2942,8 +2942,8 @@ let test_config_rejects_values_on_non_enum_field () =
   | Error error ->
       Alcotest.failf "unexpected error: %s" (Config.show_error error)
 
-let test_default_config_loads_enum_fields () =
-  let root = temp_dir "config-default-enum" in
+let test_default_config_is_kindless_starter () =
+  let root = temp_dir "config-default-kindless" in
   let vault = Filename.concat root "vault" in
   mkdir_p (Filename.concat vault ".nema");
   write_file
@@ -2952,15 +2952,102 @@ let test_default_config_loads_enum_fields () =
   match Config.load ~workspace_root:vault with
   | Error e ->
       Alcotest.failf "default config failed to load: %a" Config.pp_error e
-  | Ok config -> (
-      match Config.find_note_kind config "task" with
-      | None -> Alcotest.fail "missing task kind in default config"
-      | Some task -> (
-          match List.assoc_opt "status" task.fields with
-          | Some { Config.field_type = Config.Field_enum values; _ } ->
-              Alcotest.(check (list string)) "enum values"
-                [ "open"; "blocked"; "done"; "dropped" ] values
-          | _ -> Alcotest.fail "task.status was not parsed as enum"))
+  | Ok config ->
+      Alcotest.(check int) "compiled default kinds" 0
+        (List.length Config.default.note_kinds);
+      Alcotest.(check int) "starter config kinds" 0
+        (List.length config.note_kinds);
+      Alcotest.(check bool) "starter has no note kind tables" false
+        (string_contains_substring "[note.kinds." Config.default_config_toml)
+
+let test_config_rejects_global_field_type_conflict () =
+  let root = temp_dir "config-field-conflict" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "[note.kinds.task]";
+         "folder = \"tasks\"";
+         "[note.kinds.task.fields.status]";
+         "type = \"string\"";
+         "[note.kinds.ticket]";
+         "folder = \"tickets\"";
+         "[note.kinds.ticket.fields.status]";
+         "type = \"bool\"";
+         "";
+       ]);
+  match Config.load ~workspace_root:vault with
+  | Ok _ -> Alcotest.fail "conflicting global field type was accepted"
+  | Error error ->
+      Alcotest.(check bool) "field conflict" true
+        (string_contains_substring "workspace-global field name"
+           (Config.show_error error))
+
+let test_config_rejects_global_relation_shape_conflict () =
+  let root = temp_dir "config-relation-conflict" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "[note.kinds.task]";
+         "folder = \"tasks\"";
+         "[note.kinds.task.fields.depends_on]";
+         "type = \"link\"";
+         "relation = \"depends_on\"";
+         "[note.kinds.ticket]";
+         "folder = \"tickets\"";
+         "[note.kinds.ticket.fields.blocked_by]";
+         "type = \"link_list\"";
+         "relation = \"depends_on\"";
+         "";
+       ]);
+  match Config.load ~workspace_root:vault with
+  | Ok _ -> Alcotest.fail "conflicting global relation shape was accepted"
+  | Error error ->
+      Alcotest.(check bool) "relation conflict" true
+        (string_contains_substring "workspace-global relation name"
+           (Config.show_error error))
+
+let test_config_rejects_structural_note_column_field () =
+  let root = temp_dir "config-structural-field" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "[note.kinds.note]";
+         "folder = \"notes\"";
+         "[note.kinds.note.fields.path]";
+         "type = \"string\"";
+         "";
+       ]);
+  match Config.load ~workspace_root:vault with
+  | Ok _ -> Alcotest.fail "structural Note column field was accepted"
+  | Error error ->
+      Alcotest.(check bool) "structural collision" true
+        (string_contains_substring "structural Note column"
+           (Config.show_error error))
+
+let test_config_accepts_universal_title_field () =
+  let root = temp_dir "config-title-field" in
+  let vault = Filename.concat root "vault" in
+  mkdir_p (Filename.concat vault ".nema");
+  write_file (Filename.concat vault ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "[note.kinds.note]";
+         "folder = \"notes\"";
+         "[note.kinds.note.fields.title]";
+         "type = \"string\"";
+         "";
+       ]);
+  match Config.load ~workspace_root:vault with
+  | Error error -> Alcotest.fail (Config.show_error error)
+  | Ok config ->
+      Alcotest.(check (list string)) "title reuses existing column" []
+        (List.map fst (Config.declared_scalar_fields config))
 
 let test_config_rejects_negative_embedding_dimensions () =
   (* embedding.dimensions must be positive; zero or negative dimensions are
@@ -3723,6 +3810,18 @@ let test_note_create_routes_by_kind () =
   let root = temp_dir "note-kind-route" in
   let vault_root = Filename.concat root "vault" in
   mkdir_p (Filename.concat vault_root ".nema");
+  write_file (Filename.concat vault_root ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "[note.kinds.task]";
+         "folder = \"tasks\"";
+         "required = [\"status\"]";
+         "extra_fields = false";
+         "[note.kinds.task.fields.status]";
+         "type = \"enum\"";
+         "values = [\"open\", \"blocked\", \"done\", \"dropped\"]";
+         "";
+       ]);
   match Vault.resolve (Explicit vault_root) with
   | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok vault -> (
@@ -3778,6 +3877,18 @@ let test_note_create_validates_kind_fields () =
   let root = temp_dir "note-kind-fields" in
   let vault_root = Filename.concat root "vault" in
   mkdir_p (Filename.concat vault_root ".nema");
+  write_file (Filename.concat vault_root ".nema/config.toml")
+    (String.concat "\n"
+       [
+         "[note.kinds.task]";
+         "folder = \"tasks\"";
+         "required = [\"status\"]";
+         "extra_fields = false";
+         "[note.kinds.task.fields.status]";
+         "type = \"enum\"";
+         "values = [\"open\", \"blocked\", \"done\", \"dropped\"]";
+         "";
+       ]);
   match Vault.resolve (Explicit vault_root) with
   | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok vault ->
@@ -3856,6 +3967,14 @@ let note_vault name =
          "[note.kinds.note]";
          "folder = \"zettelkasten\"";
          "extra_fields = true";
+         "";
+         "[note.kinds.task]";
+         "folder = \"tasks\"";
+         "required = [\"status\"]";
+         "extra_fields = false";
+         "[note.kinds.task.fields.status]";
+         "type = \"enum\"";
+         "values = [\"open\", \"blocked\", \"done\", \"dropped\"]";
          "";
        ]);
   match Vault.resolve (Explicit vault_root) with
@@ -6269,8 +6388,16 @@ let () =
             test_config_rejects_source_path_traversal;
           Alcotest.test_case "rejects values on non-enum field" `Quick
             test_config_rejects_values_on_non_enum_field;
-          Alcotest.test_case "default config loads enum fields" `Quick
-            test_default_config_loads_enum_fields;
+          Alcotest.test_case "default config is kindless starter" `Quick
+            test_default_config_is_kindless_starter;
+          Alcotest.test_case "rejects global field type conflict" `Quick
+            test_config_rejects_global_field_type_conflict;
+          Alcotest.test_case "rejects global relation shape conflict" `Quick
+            test_config_rejects_global_relation_shape_conflict;
+          Alcotest.test_case "rejects structural Note column field" `Quick
+            test_config_rejects_structural_note_column_field;
+          Alcotest.test_case "accepts universal title field" `Quick
+            test_config_accepts_universal_title_field;
           Alcotest.test_case "rejects negative embedding dimensions" `Quick
             test_config_rejects_negative_embedding_dimensions;
           Alcotest.test_case "rejects zero embedding dimensions" `Quick

@@ -27,6 +27,16 @@ type note = {
   inline_fields : string;
 }
 
+type note_scalar_value =
+  | Scalar_string of string option
+  | Scalar_number of float option
+  | Scalar_bool of bool option
+
+type note_scalar = {
+  column : string;
+  value : note_scalar_value;
+}
+
 type note_field = {
   id : string;
   key : string;
@@ -53,7 +63,9 @@ type t = {
   source : string;
   sections : Indexer_sections.indexed_section list;
   fields : note_field list;
+  scalars : note_scalar list;
   relations : note_relation list;
+  relation_names : string list;
   block_ids : (string * Position.t) list;
   inline_tags : string list;
   frontmatter_tags : string list;
@@ -66,7 +78,11 @@ type t = {
 }
 
 val persist : Db.Connection.t -> t -> (unit, error) result
-val cleanup_deleted_files : Db.Connection.t -> string list -> (int, error) result
+val cleanup_deleted_files :
+  Db.Connection.t -> relation_names:string list -> string list -> (int, error) result
 
 val dependent_source_paths :
-  Db.Connection.t -> target_paths:string list -> (string list, error) result
+  Db.Connection.t ->
+  relation_names:string list ->
+  target_paths:string list ->
+  (string list, error) result

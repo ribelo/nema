@@ -88,6 +88,7 @@ let init_vault vault_path global_vault positional =
               | Ok config -> (
                   match
                     Db.open_fresh ~path:database
+                      ~config
                       ~embedding_config:(Embedding_config.of_config config)
                       ~index_rules_hash:(Config.index_rules_hash config)
                   with
@@ -419,6 +420,7 @@ let rebuild_vault vault_path global_vault =
                Scaffold.remove_database_artifacts database;
                match
                  Db.open_fresh ~path:database
+                   ~config:vault.Vault.config
                    ~embedding_config:(Embedding_config.of_config vault.Vault.config)
                    ~index_rules_hash:(Config.index_rules_hash vault.Vault.config)
                with
@@ -461,6 +463,7 @@ let search_vault vault_path global_vault top json pretty query =
           | Ok bm25 ->
               Ok
                 (Scaffold.output_ranked_hits conn
+                   ~relation_names:(Config.relation_names vault.Vault.config)
                    ~backlinks_cap:vault.Vault.config.search_backlinks_cap
                    ~json ~pretty bm25))
 
@@ -481,6 +484,7 @@ let vsearch_vault vault_path global_vault top json pretty query =
           | Ok vector ->
               Ok
                 (Scaffold.output_ranked_hits conn
+                   ~relation_names:(Config.relation_names vault.Vault.config)
                    ~backlinks_cap:vault.Vault.config.search_backlinks_cap
                    ~json ~pretty vector))
 
@@ -504,12 +508,13 @@ let query_vault vault_path global_vault top json pretty query =
                   let fused = Search.rrf ~bm25 ~vector ~top_k:top () in
                   Ok
                     (Scaffold.output_ranked_hits conn
+                       ~relation_names:(Config.relation_names vault.Vault.config)
                        ~backlinks_cap:vault.Vault.config.search_backlinks_cap
                        ~json ~pretty fused)))
 
 let graph_result vault_path global_vault json pretty run rows_to_json =
-  Scaffold.with_vault_conn vault_path global_vault (fun _ conn ->
-      match run conn with
+  Scaffold.with_vault_conn vault_path global_vault (fun vault conn ->
+      match run vault conn with
       | Error error ->
           Output.Stderr.error (Graph_query.show_error error);
           Ok (Output.Exit.code Internal_error)
@@ -521,7 +526,10 @@ let graph_result vault_path global_vault json pretty run rows_to_json =
 
 let graph_links vault_path global_vault json pretty note_id =
   graph_result vault_path global_vault json pretty
-    (fun conn -> Graph_query.links conn ~note_id)
+    (fun vault conn ->
+      Graph_query.links conn
+        ~relation_names:(Config.relation_names vault.Vault.config)
+        ~note_id)
     (fun (target_note_id, edge_kind) ->
       Cli_render.graph_record "link"
         [
@@ -532,7 +540,10 @@ let graph_links vault_path global_vault json pretty note_id =
 
 let graph_backlinks vault_path global_vault json pretty note_id =
   graph_result vault_path global_vault json pretty
-    (fun conn -> Graph_query.backlinks conn ~note_id)
+    (fun vault conn ->
+      Graph_query.backlinks conn
+        ~relation_names:(Config.relation_names vault.Vault.config)
+        ~note_id)
     (fun (source_note_id, edge_kind) ->
       Cli_render.graph_record "backlink"
         [
@@ -543,17 +554,23 @@ let graph_backlinks vault_path global_vault json pretty note_id =
 
 let graph_tagged vault_path global_vault json pretty tag =
   graph_result vault_path global_vault json pretty
-    (fun conn -> Graph_query.tagged conn ~tag)
+    (fun _vault conn -> Graph_query.tagged conn ~tag)
     (fun note_id -> Cli_render.graph_record "tagged" [ ("note_id", String note_id); ("tag", String tag) ])
 
 let graph_orphans vault_path global_vault json pretty =
   graph_result vault_path global_vault json pretty
-    (fun conn -> Graph_query.orphans conn ())
+    (fun vault conn ->
+      Graph_query.orphans conn
+        ~relation_names:(Config.relation_names vault.Vault.config)
+        ())
     (fun note_id -> Cli_render.graph_record "orphan" [ ("note_id", String note_id) ])
 
 let graph_neighborhood vault_path global_vault json pretty note_id depth =
   graph_result vault_path global_vault json pretty
-    (fun conn -> Graph_query.neighborhood conn ~note_id ~depth)
+    (fun vault conn ->
+      Graph_query.neighborhood conn
+        ~relation_names:(Config.relation_names vault.Vault.config)
+        ~note_id ~depth)
     (fun (neighbor_note_id, distance) ->
       Cli_render.graph_record "neighbor"
         [

@@ -30,6 +30,7 @@ val show_error : error -> string
 val ensure_extensions : Connection.t -> Extension.official list -> (unit, error) result
 val open_fresh :
   path:string ->
+  config:Config.t ->
   embedding_config:Embedding_config.t ->
   index_rules_hash:string ->
   (Connection.t, error) result

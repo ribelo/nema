@@ -20,6 +20,7 @@ Verification baseline (all plans use these):
 | 003  | Parse each markdown file once per `index` run | P3 | M | MED | — | DONE |
 | 004  | Build the link-resolver index once per index pass, not per file | P2 | M | MED | — | DONE |
 | 005  | Hygiene — search exit codes, dead code, tracked review artifacts | P3 | S | LOW | — | DONE |
+| 006  | Config-derived graph schema and neutral defaults | P2 | L | HIGH | — | DONE |
 
 Status values: TODO | IN PROGRESS | DONE | BLOCKED (one-line reason) | REJECTED (one-line rationale)
 

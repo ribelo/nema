@@ -40,22 +40,76 @@ let temp_path name =
   Filename.concat root
     (Printf.sprintf "%s-%d-%f.db" name (Unix.getpid ()) (Unix.gettimeofday ()))
 
+let test_note_kind : Config.note_kind =
+  {
+    name = "note";
+    folder = "notes";
+    template = None;
+    required = [];
+    extra_fields = true;
+    fields = [];
+  }
+
+let test_task_kind : Config.note_kind =
+  {
+    name = "task";
+    folder = "tasks";
+    template = None;
+    required = [ "status" ];
+    extra_fields = false;
+    fields =
+      [
+        ( "status",
+          {
+            field_type =
+              Config.Field_enum [ "open"; "blocked"; "done"; "dropped" ];
+            relation = None;
+          } );
+        ( "depends_on",
+          { field_type = Config.Field_link_list; relation = Some "depends_on" }
+        );
+        ("epic", { field_type = Config.Field_link; relation = Some "part_of" });
+      ];
+  }
+
+let test_epic_kind : Config.note_kind =
+  {
+    name = "epic";
+    folder = "epics";
+    template = None;
+    required = [];
+    extra_fields = false;
+    fields = [];
+  }
+
+let test_config : Config.t =
+  {
+    Config.default with
+    note_kinds = [ test_note_kind; test_task_kind; test_epic_kind ];
+  }
+
 let config_with_dimensions dimensions =
-  Embedding_config.of_config { Config.default with embedding_dimensions = dimensions }
+  Embedding_config.of_config { test_config with embedding_dimensions = dimensions }
 
 let config_with_model model =
   Embedding_config.of_config
-    { Config.default with embedding_model = model; embedding_dimensions = 4 }
+    { test_config with embedding_model = model; embedding_dimensions = 4 }
 
-let index_rules_hash = Config.index_rules_hash Config.default
+let index_rules_hash = Config.index_rules_hash test_config
 
 let open_fresh ~path ~embedding_config =
-  Db.open_fresh ~path ~embedding_config ~index_rules_hash
+  Db.open_fresh ~path ~config:test_config ~embedding_config
+    ~index_rules_hash:(Config.index_rules_hash test_config)
+
+let open_fresh_with_config ~config ~path ~embedding_config =
+  Db.open_fresh ~path ~config ~embedding_config
+    ~index_rules_hash:(Config.index_rules_hash config)
 
 let open_vault ~path ~embedding_config =
-  Db.open_vault ~path ~embedding_config ~index_rules_hash
+  Db.open_vault ~path ~embedding_config
+    ~index_rules_hash:(Config.index_rules_hash test_config)
 
-let vault_record root = ({ Vault.root; config = Config.default } : Vault.t)
+let vault_record root = ({ Vault.root; config = test_config } : Vault.t)
 
 let close_conn conn =
   ignore (Db.Connection.close conn);
@@ -724,15 +778,18 @@ let test_frontmatter_kind_fields_and_relations () =
     Alcotest.(check int64) "task kind stored" 1L
       (int_query conn
          "MATCH (n:Note {id: 'task', kind: 'task'}) RETURN count(n) AS count");
-    Alcotest.(check int64) "status field stored" 1L
+    Alcotest.(check string) "status column stored" "open"
+      (string_query conn
+         "MATCH (n:Note {id: 'task'}) RETURN n.status AS value");
+    Alcotest.(check int64) "status not duplicated to NoteField" 0L
       (int_query conn
-         "MATCH (:Note {id: 'task'})-[:HasField]->(:NoteField {key: 'status', path: 'status', string_value: 'open'}) RETURN count(*) AS count");
+         "MATCH (:Note {id: 'task'})-[:HasField]->(:NoteField {key: 'status'}) RETURN count(*) AS count");
     Alcotest.(check int64) "depends_on relation" 1L
       (int_query conn
-         "MATCH (:Note {id: 'task'})-[r:NoteRelation {relation: 'depends_on', field: 'depends_on', path: 'depends_on[0]'}]->(:Note {id: 'dep'}) RETURN count(r) AS count");
+         "MATCH (:Note {id: 'task'})-[r:depends_on {field: 'depends_on', path: 'depends_on[0]'}]->(:Note {id: 'dep'}) RETURN count(r) AS count");
     Alcotest.(check int64) "epic relation" 1L
       (int_query conn
-         "MATCH (:Note {id: 'task'})-[r:NoteRelation {relation: 'part_of', field: 'epic', path: 'epic'}]->(:Note {id: 'epic'}) RETURN count(r) AS count");
+         "MATCH (:Note {id: 'task'})-[r:part_of {field: 'epic', path: 'epic'}]->(:Note {id: 'epic'}) RETURN count(r) AS count");
     close_conn conn
 
 let test_ghost_notes_promote_to_real_metadata_target () =
@@ -799,9 +856,9 @@ let test_relation_edges_preserved_on_ghost_promote () =
     Alcotest.(check int64) "ghost removed after epic indexed" 0L
       (int_query conn
          "MATCH (n:Note {id: 'dep', state: 'unresolved'}) RETURN count(n) AS count");
-    Alcotest.(check int64) "NoteRelation redirected to canonical id" 1L
+    Alcotest.(check int64) "configured relation redirected to canonical id" 1L
       (int_query conn
-         "MATCH (:Note {id:'task'})-[r:NoteRelation {relation:'part_of'}]->(:Note {id:'dep-id'}) RETURN count(r) AS count");
+         "MATCH (:Note {id:'task'})-[r:part_of]->(:Note {id:'dep-id'}) RETURN count(r) AS count");
     close_conn conn
 
 let test_invalid_planned_candidate_does_not_suppress_ghost () =
@@ -1643,7 +1700,7 @@ let test_link_candidate_resolution () =
     (Some "gamma/deep/zettel")
     (Private.Indexer_link_resolver.resolve_candidate candidates "Shared Alias")
 
-let test_search_backlinks_include_note_relation () =
+let test_search_backlinks_include_configured_relation () =
   if require_ladybug_available () then
     let vault =
       Filename.concat (Filename.get_temp_dir_name ())
@@ -1663,14 +1720,17 @@ let test_search_backlinks_include_note_relation () =
     in
     run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:target_path);
     run_index_effect (Indexer.index_file conn ~vault:(vault_record vault) ~path:task_path);
-    Alcotest.(check int64) "NoteRelation edge exists" 1L
+    Alcotest.(check int64) "configured relation edge exists" 1L
       (int_query conn
-         "MATCH (:Note {id:'task'})-[r:NoteRelation]->(:Note {id:'target'}) RETURN count(r) AS count");
-    (match Search.hydrate_hit conn ~backlinks_cap:5 ~section_id:"target#1" with
+         "MATCH (:Note {id:'task'})-[r:depends_on]->(:Note {id:'target'}) RETURN count(r) AS count");
+    (match
+       Search.hydrate_hit conn ~relation_names:(Config.relation_names test_config)
+         ~backlinks_cap:5 ~section_id:"target#1"
+     with
      | Error error -> Alcotest.failf "hydrate_hit failed: %a" Search.pp_error error
      | Ok None -> Alcotest.fail "missing section target#1"
      | Ok (Some hit) ->
-         Alcotest.(check bool) "backlinks contain task via NoteRelation" true
+         Alcotest.(check bool) "backlinks contain task via configured relation" true
            (List.exists
               (fun (id, title) -> String.equal id "task" && String.equal title "Task Title")
               hit.backlinks));
@@ -1712,7 +1772,9 @@ let test_search_hits_use_absolute_note_paths () =
       }
     in
     let conn =
-      open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4)
+      open_fresh_with_config ~config ~path:db_path
+        ~embedding_config:
+          (Embedding_config.of_config { config with embedding_dimensions = 4 })
       |> ladybug_ok "open fresh"
     in
     let workspace_record = ({ Vault.root = workspace; config } : Vault.t) in
@@ -1727,7 +1789,10 @@ let test_search_hits_use_absolute_note_paths () =
       (string_query conn
          "MATCH (n:Note {id: 'docs/guide'}) RETURN n.path AS value");
     let check_path section_id expected =
-      match Search.hydrate_hit conn ~backlinks_cap:0 ~section_id with
+      match
+        Search.hydrate_hit conn ~relation_names:(Config.relation_names config)
+          ~backlinks_cap:0 ~section_id
+      with
       | Error error -> Alcotest.failf "hydrate_hit failed: %a" Search.pp_error error
       | Ok None -> Alcotest.failf "missing section %s" section_id
       | Ok (Some hit) -> Alcotest.(check string) section_id expected hit.note_path
@@ -1747,7 +1812,8 @@ let test_graph_query_helpers () =
     let conn = open_fresh ~path:db_path ~embedding_config:(config_with_dimensions 4) |> ladybug_ok "open fresh" in
     ignore (index_search_fixture conn vault);
     let links =
-      Graph_query.links conn ~note_id:"a"
+      Graph_query.links conn ~relation_names:(Config.relation_names test_config)
+        ~note_id:"a"
       |> Result.fold ~ok:Fun.id ~error:(fun error ->
              Alcotest.failf "links failed: %a" Graph_query.pp_error error)
     in
@@ -1760,13 +1826,17 @@ let test_graph_query_helpers () =
          (fun (id, kind) -> String.equal id "b" && String.equal kind "links_to_section")
          links);
     let backlinks =
-      Graph_query.backlinks conn ~note_id:"b"
+      Graph_query.backlinks conn ~relation_names:(Config.relation_names test_config)
+        ~note_id:"b"
       |> Result.fold ~ok:Fun.id ~error:(fun error ->
              Alcotest.failf "backlinks failed: %a" Graph_query.pp_error error)
     in
     Alcotest.(check bool) "backlink from a" true
       (List.exists (fun (id, _) -> String.equal id "a") backlinks);
-    (match Search.hydrate_hit conn ~backlinks_cap:2 ~section_id:"b#1" with
+    (match
+       Search.hydrate_hit conn ~relation_names:(Config.relation_names test_config)
+         ~backlinks_cap:2 ~section_id:"b#1"
+     with
     | Error error -> Alcotest.failf "hydrate backlinks failed: %a" Search.pp_error error
     | Ok None -> Alcotest.fail "missing b section"
     | Ok (Some hit) ->
@@ -1774,7 +1844,10 @@ let test_graph_query_helpers () =
           hit.text;
         Alcotest.(check (list (pair string string))) "search backlinks capped sorted"
           [ ("a", "Alpha"); ("d", "Delta") ] hit.backlinks);
-    (match Search.hydrate_hit conn ~backlinks_cap:10 ~section_id:"b#1" with
+    (match
+       Search.hydrate_hit conn ~relation_names:(Config.relation_names test_config)
+         ~backlinks_cap:10 ~section_id:"b#1"
+     with
     | Error error -> Alcotest.failf "hydrate section/block backlinks failed: %a" Search.pp_error error
     | Ok None -> Alcotest.fail "missing b section"
     | Ok (Some hit) ->
@@ -1787,7 +1860,10 @@ let test_graph_query_helpers () =
              (fun (id, title) ->
                String.equal id "f" && String.equal title "Foxtrot")
              hit.backlinks));
-    (match Search.hydrate_hit conn ~backlinks_cap:5 ~section_id:"orphan#1" with
+    (match
+       Search.hydrate_hit conn ~relation_names:(Config.relation_names test_config)
+         ~backlinks_cap:5 ~section_id:"orphan#1"
+     with
     | Error error -> Alcotest.failf "hydrate empty backlinks failed: %a" Search.pp_error error
     | Ok None -> Alcotest.fail "missing orphan section"
     | Ok (Some hit) ->
@@ -1798,11 +1874,13 @@ let test_graph_query_helpers () =
       |> Result.fold ~ok:Fun.id ~error:(fun error ->
              Alcotest.failf "tagged failed: %a" Graph_query.pp_error error));
     Alcotest.(check (list string)) "orphans" [ "orphan" ]
-      (Graph_query.orphans conn ()
+      (Graph_query.orphans conn
+         ~relation_names:(Config.relation_names test_config) ()
       |> Result.fold ~ok:Fun.id ~error:(fun error ->
              Alcotest.failf "orphans failed: %a" Graph_query.pp_error error));
     let neighborhood =
-      Graph_query.neighborhood conn ~note_id:"a" ~depth:1
+      Graph_query.neighborhood conn
+        ~relation_names:(Config.relation_names test_config) ~note_id:"a" ~depth:1
       |> Result.fold ~ok:Fun.id ~error:(fun error ->
              Alcotest.failf "neighborhood failed: %a" Graph_query.pp_error error)
     in
@@ -1811,7 +1889,9 @@ let test_graph_query_helpers () =
     Alcotest.(check bool) "neighbor b" true
       (List.exists (fun (id, distance) -> String.equal id "b" && distance = 1) neighborhood);
     let missing_neighborhood =
-      Graph_query.neighborhood conn ~note_id:"does-not-exist" ~depth:1
+      Graph_query.neighborhood conn
+        ~relation_names:(Config.relation_names test_config)
+        ~note_id:"does-not-exist" ~depth:1
       |> Result.fold ~ok:Fun.id ~error:(fun error ->
              Alcotest.failf "missing neighborhood failed: %a"
                Graph_query.pp_error error)
@@ -1998,25 +2078,33 @@ let test_index_dotted_key_vs_nested_object_distinct () =
 let test_schema_ddl_shape () =
   Alcotest.(check bool) "positive schema version" true
     (Schema.schema_version > 0);
-  let ddl = Schema.ddl ~embedding_dimensions:4 in
+  let ddl = Schema.ddl ~config:test_config ~embedding_dimensions:4 in
   let joined = String.concat "\n" ddl in
   Alcotest.(check int) "node table count" 7
     (count_substring "CREATE NODE TABLE" joined);
-  Alcotest.(check int) "rel table count" 10
+  Alcotest.(check int) "rel table count" 11
     (count_substring "CREATE REL TABLE" joined);
   List.iter
     (fun name ->
       Alcotest.(check bool) (name ^ " node") true
         (List.exists
            (fun (table : Schema.node_table) -> String.equal table.name name)
-           (Schema.node_tables ~embedding_dimensions:4)))
+           (Schema.node_tables ~config:test_config ~embedding_dimensions:4)))
 	    [ "Note"; "NoteField"; "Section"; "SectionEmbedding"; "Block"; "Tag"; "Meta" ];
+  Alcotest.(check bool) "status Note column" true
+    (List.exists
+       (fun (table : Schema.node_table) ->
+         String.equal table.name "Note"
+         && List.exists
+              (fun (name, kind) -> String.equal name "status" && String.equal kind "STRING")
+              table.columns)
+       (Schema.node_tables ~config:test_config ~embedding_dimensions:4));
   List.iter
     (fun name ->
       Alcotest.(check bool) (name ^ " rel") true
         (List.exists
            (fun (table : Schema.rel_table) -> String.equal table.name name)
-           Schema.rel_tables))
+           (Schema.rel_tables test_config)))
     [
       "LinksTo";
       "Embeds";
@@ -2024,11 +2112,17 @@ let test_schema_ddl_shape () =
       "LinksToBlock";
       "Tagged";
       "HasField";
-      "NoteRelation";
+      "depends_on";
+      "part_of";
       "HasSection";
       "HasBlock";
       "ParentSection";
     ];
+  let removed_relation = "Note" ^ "Relation" in
+  Alcotest.(check bool) "generic relation table removed" false
+    (List.exists
+       (fun (table : Schema.rel_table) -> String.equal table.name removed_relation)
+       (Schema.rel_tables test_config));
   Alcotest.(check bool) "embedding dimension" true
     (string_contains_substring "embedding FLOAT[4]" joined);
   Alcotest.(check bool) "fts index is structural artifact" true
@@ -2107,8 +2201,8 @@ let () =
             test_embedding_wrong_vector_count_is_atomic_per_batch;
           Alcotest.test_case "graph and search query helpers" `Slow
             test_graph_query_helpers;
-          Alcotest.test_case "search backlinks include note relation" `Slow
-            test_search_backlinks_include_note_relation;
+          Alcotest.test_case "search backlinks include configured relation" `Slow
+            test_search_backlinks_include_configured_relation;
           Alcotest.test_case "search hits use absolute note paths" `Slow
             test_search_hits_use_absolute_note_paths;
           Alcotest.test_case "fragment edges created when target appears later"

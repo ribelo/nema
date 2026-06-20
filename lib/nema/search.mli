@@ -42,6 +42,7 @@ val rrf :
 val heading_breadcrumb : string list -> string -> string
 val hydrate_hit :
   Db.Connection.t ->
+  relation_names:string list ->
   backlinks_cap:int ->
   section_id:string ->
   (hit option, error) result

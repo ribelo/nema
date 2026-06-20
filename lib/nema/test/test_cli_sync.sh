@@ -11,6 +11,26 @@ trap 'rm -rf "$workspace" "$uninitialized" "$structural_failure_workspace"' EXIT
 
 unset OPENROUTER_API_KEY
 
+mkdir -p "$workspace/.nema"
+cat >"$workspace/.nema/config.toml" <<'TOML'
+default_vault = "root"
+
+[files]
+respect_gitignore = true
+
+[embedding]
+enabled = false
+batch_size = 16
+concurrency = 4
+
+[vaults.root]
+path = "."
+
+[note.kinds.note]
+folder = "."
+extra_fields = true
+TOML
+
 "$exe" init "$workspace" >/dev/null
 
 cat >"$workspace/a.md" <<'MD'

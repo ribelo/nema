@@ -27,6 +27,16 @@ type note = {
   inline_fields : string;
 }
 
+type note_scalar_value =
+  | Scalar_string of string option
+  | Scalar_number of float option
+  | Scalar_bool of bool option
+
+type note_scalar = {
+  column : string;
+  value : note_scalar_value;
+}
+
 type note_field = {
   id : string;
   key : string;
@@ -53,7 +63,9 @@ type t = {
   source : string;
   sections : Indexer_sections.indexed_section list;
   fields : note_field list;
+  scalars : note_scalar list;
   relations : note_relation list;
+  relation_names : string list;
   block_ids : (string * Position.t) list;
   inline_tags : string list;
   frontmatter_tags : string list;
@@ -192,6 +204,28 @@ let nullable_bool_param name = function
   | None -> Db.Param.null name
   | Some value -> Db.Param.bool name value
 
+let update_note_scalars conn ~note_id scalars =
+  match scalars with
+  | [] -> Ok ()
+  | _ ->
+      let assignments, params =
+        scalars
+        |> List.mapi (fun index scalar ->
+               let param = Printf.sprintf "scalar_%d" index in
+               let param_value =
+                 match scalar.value with
+                 | Scalar_string value -> nullable_string_param param value
+                 | Scalar_number value -> nullable_float_param param value
+                 | Scalar_bool value -> nullable_bool_param param value
+               in
+               ("n." ^ scalar.column ^ " = $" ^ param, param_value))
+        |> List.split
+      in
+      exec "set Note scalar fields"
+        ~params:(Db.Param.string "id" note_id :: params)
+        conn
+        ("MATCH (n:Note {id: $id}) SET " ^ String.concat ", " assignments)
+
 let create_fields conn ~note_id fields =
   List.fold_left
     (fun result field ->
@@ -232,19 +266,20 @@ let create_relations conn ~note_id relations =
   List.fold_left
     (fun result relation ->
       Result.bind result (fun () ->
-          exec "create NoteRelation"
+          exec ("create " ^ relation.relation ^ " relation")
             ~params:
               [
                 Db.Param.string "source" note_id;
                 Db.Param.string "target" relation.target;
                 Db.Param.string "field" relation.field;
                 Db.Param.string "path" relation.path;
-                Db.Param.string "relation" relation.relation;
                 Db.Param.string "field_id" relation.field_id;
                 Db.Param.int "ordinal" relation.ordinal;
               ]
             conn
-            "MATCH (n:Note {id: $source}), (t:Note {id: $target}) MERGE (n)-[r:NoteRelation {source: 'frontmatter', field: $field, path: $path, relation: $relation, field_id: $field_id, ordinal: $ordinal}]->(t)"))
+            ("MATCH (n:Note {id: $source}), (t:Note {id: $target}) MERGE (n)-[r:"
+            ^ relation.relation
+            ^ " {source: 'frontmatter', field: $field, path: $path, field_id: $field_id, ordinal: $ordinal}]->(t)")))
     (Ok ()) relations
 
 let create_sections conn ~note_id sections =
@@ -746,7 +781,16 @@ let create_links conn ~note_id ~label pairs =
            ^ "]->(t) SET r.heading = $heading, r.block_id = $block_id")))
     (Ok ()) pairs
 
-let promote_ghost_notes conn ~note_id ghost_ids =
+let promote_ghost_relation conn ~params relation =
+  exec ("promote ghost " ^ relation)
+    ~params conn
+    ("MATCH (target:Note {id: $note_id}) MATCH (source:Note)-[r:"
+    ^ relation
+    ^ "]->(ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) MERGE (source)-[new_r:"
+    ^ relation
+    ^ "]->(target) SET new_r.source = r.source, new_r.field = r.field, new_r.path = r.path, new_r.field_id = r.field_id, new_r.ordinal = r.ordinal DELETE r")
+
+let promote_ghost_notes conn ~relation_names ~note_id ghost_ids =
   let ghost_ids =
     ghost_ids
     |> List.filter (fun id -> id <> "" && not (String.equal id note_id))
@@ -773,20 +817,29 @@ let promote_ghost_notes conn ~note_id ghost_ids =
         "MATCH (target:Note {id: $note_id}) MATCH (source:Note)-[r:Embeds]->(ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) MERGE (source)-[new_r:Embeds]->(target) SET new_r.heading = r.heading, new_r.block_id = r.block_id DELETE r"
     in
     let* () =
-      exec "promote ghost NoteRelation"
-        ~params conn
-        "MATCH (target:Note {id: $note_id}) MATCH (source:Note)-[r:NoteRelation]->(ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) MERGE (source)-[new_r:NoteRelation]->(target) SET new_r.source = r.source, new_r.field = r.field, new_r.path = r.path, new_r.relation = r.relation, new_r.field_id = r.field_id, new_r.ordinal = r.ordinal DELETE r"
+      List.fold_left
+        (fun result relation ->
+          Result.bind result (fun () ->
+              promote_ghost_relation conn ~params relation))
+        (Ok ()) relation_names
     in
     exec "delete promoted ghost Notes"
       ~params conn
       "MATCH (ghost:Note {state: 'unresolved'}) WHERE list_contains($ghost_ids, ghost.id) DETACH DELETE ghost"
 
-let cleanup_note conn ~note_id =
+let cleanup_note conn ~relation_names ~note_id =
+  let relation_statements =
+    List.map
+      (fun relation ->
+        ( "cleanup " ^ relation ^ " outgoing",
+          "MATCH (n:Note {id: $note_id})-[r:" ^ relation ^ "]->(:Note) DELETE r"
+        ))
+      relation_names
+  in
   let statements =
     [
       ("cleanup Note Tagged", "MATCH (n:Note {id: $note_id})-[r:Tagged]->(:Tag) DELETE r");
       ("cleanup Note HasField", "MATCH (n:Note {id: $note_id})-[r:HasField]->(:NoteField) DELETE r");
-      ("cleanup NoteRelation outgoing", "MATCH (n:Note {id: $note_id})-[r:NoteRelation]->(:Note) DELETE r");
       ("cleanup Note LinksTo", "MATCH (n:Note {id: $note_id})-[r:LinksTo]->(:Note) DELETE r");
       ("cleanup Note Embeds", "MATCH (n:Note {id: $note_id})-[r:Embeds]->(:Note) DELETE r");
       ("cleanup Note LinksToSection", "MATCH (n:Note {id: $note_id})-[r:LinksToSection]->(:Section) DELETE r");
@@ -801,6 +854,7 @@ let cleanup_note conn ~note_id =
       ("cleanup Blocks", "MATCH (b:Block {note_id: $note_id}) DELETE b");
       ("cleanup NoteFields", "MATCH (f:NoteField {note_id: $note_id}) DELETE f");
     ]
+    @ relation_statements
   in
   List.fold_left
     (fun result (operation, statement) ->
@@ -812,7 +866,7 @@ let cleanup_note conn ~note_id =
             conn statement)
     (Ok ()) statements
 
-let delete_indexed_notes_for_path_except conn ~path ~note_id =
+let delete_indexed_notes_for_path_except conn ~relation_names ~path ~note_id =
   let query =
     Db.Query.raw
       ~params:[ Db.Param.string "path" path; Db.Param.string "note_id" note_id ]
@@ -828,15 +882,15 @@ let delete_indexed_notes_for_path_except conn ~path ~note_id =
         (fun result id ->
           Result.bind result (fun () ->
               let ( let* ) = Result.bind in
-              let* () = cleanup_note conn ~note_id:id in
+              let* () = cleanup_note conn ~relation_names ~note_id:id in
               exec "delete stale Note for source path"
                 ~params:[ Db.Param.string "note_id" id ]
                 conn "MATCH (n:Note {id: $note_id}) DETACH DELETE n"))
         (Ok ()) ids
 
-let delete_indexed_note conn ~note_id =
+let delete_indexed_note conn ~relation_names ~note_id =
   let ( let* ) = Result.bind in
-  let* () = cleanup_note conn ~note_id in
+  let* () = cleanup_note conn ~relation_names ~note_id in
   exec "delete stale Note"
     ~params:[ Db.Param.string "note_id" note_id ]
     conn "MATCH (n:Note {id: $note_id}) DETACH DELETE n"
@@ -851,7 +905,7 @@ let indexed_note_paths conn =
   in
   Db.Connection.query conn query |> db "read indexed Note paths"
 
-let cleanup_deleted_files conn current_paths =
+let cleanup_deleted_files conn ~relation_names current_paths =
   let current = Hashtbl.create (List.length current_paths) in
   List.iter (fun path -> Hashtbl.replace current path ()) current_paths;
   match indexed_note_paths conn with
@@ -861,12 +915,12 @@ let cleanup_deleted_files conn current_paths =
         (fun result (id, path) ->
           Result.bind result (fun deleted ->
               if path <> "" && not (Hashtbl.mem current path) then
-                delete_indexed_note conn ~note_id:id
+                delete_indexed_note conn ~relation_names ~note_id:id
                 |> Result.map (fun () -> deleted + 1)
               else Ok deleted))
         (Ok 0) rows
 
-let dependent_source_paths conn ~target_paths =
+let dependent_source_paths conn ~relation_names ~target_paths =
   if target_paths = [] then Ok []
   else
     let params =
@@ -915,8 +969,13 @@ let dependent_source_paths conn ~target_paths =
       |> db "read dependent Embeds sources"
     in
     let* note_relations =
-      Db.Connection.query conn (note_rel_query "NoteRelation")
-      |> db "read dependent NoteRelation sources"
+      List.fold_left
+        (fun result relation ->
+          Result.bind result (fun acc ->
+              Db.Connection.query conn (note_rel_query relation)
+              |> db ("read dependent " ^ relation ^ " sources")
+              |> Result.map (fun rows -> List.rev_append rows acc)))
+        (Ok []) relation_names
     in
     let* section_links =
       Db.Connection.query conn (section_query "LinksToSection")
@@ -961,13 +1020,18 @@ let persist conn input =
           incoming_note_links conn ~path:note.path ~label:"Embeds"
         in
         let* () =
-          delete_indexed_notes_for_path_except conn ~path:note.path ~note_id:note.id
+          delete_indexed_notes_for_path_except conn
+            ~relation_names:input.relation_names ~path:note.path ~note_id:note.id
         in
-        let* () = cleanup_note conn ~note_id:note.id in
+        let* () =
+          cleanup_note conn ~relation_names:input.relation_names ~note_id:note.id
+        in
         let* () = create_note conn note ~state:"indexed" in
         let* () =
-          promote_ghost_notes conn ~note_id:note.id input.promotion_ghost_ids
+          promote_ghost_notes conn ~relation_names:input.relation_names
+            ~note_id:note.id input.promotion_ghost_ids
         in
+        let* () = update_note_scalars conn ~note_id:note.id input.scalars in
         let* () = update_note_created conn note in
         let* () = update_note_json conn note in
         let* () = create_fields conn ~note_id:note.id input.fields in
