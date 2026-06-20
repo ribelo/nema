@@ -878,6 +878,30 @@ let graph_cmd =
       graph_neighborhood_cmd;
     ]
 
+let skills_dir =
+  let doc = "Directory to install skills into. The skill is written under DIR/nema/SKILL.md." in
+  Arg.(required & pos 0 (some string) None & info [] ~docv:"DIR" ~doc)
+
+let skills_install dir =
+  match Scaffold.install_skills ~dir:(Scaffold.normalize_path dir) with
+  | Error message ->
+      Output.Stderr.error message;
+      Output.Exit.code Internal_error
+  | Ok written ->
+      List.iter print_endline written;
+      Output.Exit.code Ok
+
+let skills_install_cmd =
+  let doc = "Install Nema's bundled skills into a skills directory, overwriting existing files." in
+  Cmd.v (Cmd.info "install" ~doc ~exits:exit_infos)
+    Term.(const skills_install $ skills_dir)
+
+let skills_cmd =
+  let doc = "Manage Nema's bundled agent skills." in
+  Cmd.group (Cmd.info "skills" ~doc ~exits:exit_infos)
+    ~default:(command_help_default "skills")
+    [ skills_install_cmd ]
+
 let cmd =
   let doc = "Markdown parser and query engine for linked notes." in
   Cmd.group (Cmd.info "nema" ~version:Scaffold.version ~doc ~exits:exit_infos)
@@ -895,6 +919,7 @@ let cmd =
       cypher_cmd;
       graph_cmd;
       note_cmd;
+      skills_cmd;
     ]
 
 let () =

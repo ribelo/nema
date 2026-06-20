@@ -83,6 +83,21 @@ let write_default_config marker =
     Out_channel.with_open_bin path (fun channel ->
         output_string channel Config.default_config_toml)
 
+let install_skills ~dir =
+  List.fold_left
+    (fun acc (rel, content) ->
+      match acc with
+      | Error _ as error -> error
+      | Ok written -> (
+          let target = Filename.concat dir rel in
+          try
+            mkdir_p (Filename.dirname target);
+            Out_channel.with_open_bin target (fun oc -> output_string oc content);
+            Ok (target :: written)
+          with Sys_error message -> Error message))
+    (Ok []) Nema_skills.files
+  |> Result.map List.rev
+
 let vault_selection vault_path global_vault =
   if global_vault then Vault.Global
   else match vault_path with Some path -> Explicit path | None -> Auto (Sys.getcwd ())
