@@ -53,12 +53,21 @@ nema graph tagged TAG | orphans
 nema note new "Title" --kind KIND [--frontmatter K=V] [--edit]
 nema note show NOTE_ID
 nema note update NOTE_ID --frontmatter status=done       # merges frontmatter
+nema sync                        # incremental reindex after file edits/moves
+nema rebuild                     # after config/schema changes (kinds/fields/relations)
 nema doctor                      # health checks; run first when something is off
 ```
 
 `cypher` allows `MATCH`/`OPTIONAL MATCH`/`WITH`/`UNWIND`/`RETURN`/`CALL` (no
 mutation, no `UNION`); every `RETURN` item needs `AS`. Bind with
 `--param=NAME=VALUE`.
+
+**sync vs rebuild:** file edits/moves → `sync` (incremental). Schema changes
+(kinds, fields, relations, embedding dimensions) → `rebuild`; Nema fails loud
+with a schema mismatch until you do. Embeddings are config-driven (no
+`--embed` flag): when `[embedding] enabled`, `sync` re-embeds changed sections
+and `rebuild` re-embeds the **whole** vault (expensive) — both need
+`OPENROUTER_API_KEY`.
 
 ## Setup & use-case guides
 

@@ -763,16 +763,55 @@ let sync_term =
 
 let sync_cmd =
   let doc = "Synchronize configured markdown sources with derived index state." in
-  Cmd.v (Cmd.info "sync" ~doc ~exits:exit_infos) sync_term
+  let man =
+    [
+      `S "DESCRIPTION";
+      `P
+        "Incrementally reindexes configured sources: only files whose contents \
+         changed since the last run are reparsed. Use sync for ordinary file \
+         edits, additions, and moves.";
+      `P
+        "If embeddings are enabled in config ([embedding] enabled = true), sync \
+         also re-embeds new and changed sections, which requires \
+         OPENROUTER_API_KEY. With embeddings disabled, sync stays fully local.";
+      `P
+        "sync does NOT pick up configuration changes that alter the schema \
+         (note kinds, fields, relations, embedding dimensions). After such a \
+         change the database fails loud with a schema mismatch; run 'nema \
+         rebuild' instead.";
+      `P "Flags: --check reports staleness without mutating; --force reindexes every file.";
+    ]
+  in
+  Cmd.v (Cmd.info "sync" ~doc ~man ~exits:exit_infos) sync_term
 
 let index_cmd =
   let doc = "Alias for sync." in
   Cmd.v (Cmd.info "index" ~doc ~exits:exit_infos) sync_term
 
 let rebuild_cmd =
-  let doc = "Recreate Nema-owned derived index state." in
+  let doc = "Recreate Nema-owned derived index state from scratch." in
+  let man =
+    [
+      `S "DESCRIPTION";
+      `P
+        "Discards the derived database and rebuilds it from the configured \
+         sources, reindexing every file. Required after any configuration \
+         change that alters the schema: adding or changing note kinds, fields, \
+         relations, or embedding dimensions. Nema fails loud with a schema \
+         mismatch until you rebuild; it never migrates in place.";
+      `P
+        "If embeddings are enabled in config, rebuild re-embeds EVERY section, \
+         not just changed ones. This calls the embedding provider for the whole \
+         vault and can be slow and costly; it requires OPENROUTER_API_KEY and \
+         fails up front if the key is missing. Disable embeddings in config to \
+         rebuild locally.";
+      `P
+        "For ordinary file edits and moves that do not change the schema, use \
+         'nema sync' instead — it is incremental and far cheaper.";
+    ]
+  in
   let term = Term.(const rebuild_vault $ vault_path $ global_vault) in
-  Cmd.v (Cmd.info "rebuild" ~doc ~exits:exit_infos) term
+  Cmd.v (Cmd.info "rebuild" ~doc ~man ~exits:exit_infos) term
 
 let doctor_cmd =
   let doc = "Report Nema workspace health." in

@@ -109,17 +109,29 @@ extra_fields = true
 enabled = true
 ```
 
-Embeddings need `OPENROUTER_API_KEY`. With them enabled, `sync --embed`
-populates vectors; `vsearch` and `query` then work. Plain `sync`/`rebuild` stay
-local while embeddings are disabled.
+Embeddings are **driven entirely by config — there is no `--embed`/`--no-embed`
+flag.** When `[embedding] enabled = true`, both `sync` and `rebuild` populate
+vectors and require `OPENROUTER_API_KEY` (they fail with an actionable error if
+it is unset). `vsearch` and `query` then work. When embeddings are disabled,
+every command stays fully local.
+
+- `sync` embeds **only new/changed** sections (incremental, cheap).
+- `rebuild` re-embeds **every** section in the vault (full provider cost; can
+  be slow on a large vault).
 
 ## Keeping the index fresh
 
-- `nema sync` (alias `index`) does an incremental local structural index.
-- `nema rebuild` recreates derived state from scratch.
-- **Changing kinds/fields/relations changes the schema.** Nema folds the kind
-  rules into a hash and **fails loudly** ("run nema rebuild") when the db is
-  stale. It never migrates in place — rebuild.
+Use `sync` for content; use `rebuild` only when the schema changes.
+
+- `nema sync` (alias `index`) — incremental reindex of changed files. Use it
+  for ordinary file **edits, additions, and moves**. `--check` reports
+  staleness without mutating; `--force` reindexes every file.
+- `nema rebuild` — discards and recreates derived state, reindexing every file.
+  **Required after any config change that alters the schema**: adding/changing
+  kinds, fields, relations, or embedding dimensions. With embeddings enabled it
+  also re-embeds the whole vault (expensive) — see above.
+- Nema folds the kind rules into a hash and **fails loud** ("run nema rebuild")
+  when the db is stale against config. It never migrates in place.
 - `rebuild` and mutating `sync` hold the DB lock; let them exit before running
   `doctor`, `search`, `cypher`, or another index command.
 
