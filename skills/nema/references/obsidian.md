@@ -26,7 +26,8 @@ folder = "."
 extra_fields = true        # Obsidian/Dataview frontmatter varies per note
 ```
 
-The walk already skips `.obsidian/`. Then `nema sync`.
+The walk already skips `.obsidian/`. Run `nema rebuild` after adding this
+config; use `nema sync` after later note edits.
 
 ## What Nema parses
 

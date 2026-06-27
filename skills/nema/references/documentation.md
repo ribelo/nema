@@ -29,7 +29,7 @@ path = "README.md"
 kind = "doc"
 ```
 
-`nema sync`, then search:
+Run `nema rebuild` after adding this config, then search:
 
 ```sh
 nema search "exit codes" --top 5
@@ -79,5 +79,5 @@ nema graph backlinks docs/architecture
 ## Keeping it fresh
 
 `search`/`graph`/`cypher` read the last indexed state. After editing docs run
-`nema sync` (incremental) or `nema rebuild` (after config changes). In CI or a
+`nema sync` (incremental). Run `nema rebuild` after config changes. In CI or a
 dev hook, run `nema sync` on the docs vault so queries reflect the current tree.

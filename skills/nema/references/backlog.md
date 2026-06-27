@@ -36,7 +36,9 @@ type = "link"
 relation = "part_of"        # this task belongs to → -[:part_of]-> epic
 ```
 
-Run `nema rebuild` after adding these.
+Run `nema rebuild` after adding these. The Cypher recipes below assume the DB
+has been rebuilt with this config, so `status` is a `Note` column and
+`depends_on`/`part_of` are relationship tables.
 
 ## Create and transition items
 

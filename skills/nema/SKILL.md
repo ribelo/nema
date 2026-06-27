@@ -1,8 +1,6 @@
 ---
 name: nema
 description: nema — query, search, and manage a linked-note markdown vault as an indexed database. Use when the user wants to search notes (BM25/vector), trace wikilinks/backlinks/tags or inspect the knowledge graph, run read-only Cypher, create or update notes, configure a new vault (kinds/fields/relations), or use markdown as a backlog/planning/docs/Obsidian database. Prefer over the obsidian skill when indexing, search, or graph relations matter; obsidian is raw file CRUD only.
-platforms: [linux, macos]
-disable-model-invocation: false
 ---
 
 # Nema knowledge base
@@ -25,21 +23,33 @@ configurations over the same engine.
   a declared scalar field becomes a typed `Note` column (`n.status`); a
   declared relation becomes its own edge table (`-[:depends_on]->`); undeclared
   frontmatter stays in `n.frontmatter` JSON + the `NoteField` table.
+- The DB schema is pinned at creation/rebuild time. If a Cypher query using a
+  declared column or relation table fails with `connection_query: unknown`,
+  first suspect a stale DB or stale `nema` binary; check `Meta.schema_version`
+  and run `nema rebuild` with the current Nema.
 
 ## Run & select workspace
 
-If `nema` is on PATH, use it directly: `nema COMMAND [OPTIONS]`. Otherwise,
-from a nema repo checkout (LadybugDB needs the shared-lib path):
+Run Nema inside the Nix dev shell so `ETA_LADYBUG_LIBRARY` is set:
 
 ```sh
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- COMMAND
+nix develop -c nema COMMAND [OPTIONS]
 ```
+
+From a Nema repo checkout, prefer the checkout binary when debugging current
+code or schema behavior:
+
+```sh
+nix develop -c dune exec bin/nema/main.exe -- COMMAND [OPTIONS]
+```
+
+Do not mix them silently: inside the dev shell, `nema` may resolve to an
+installed opam binary that is older than the checkout.
 
 Nema discovers the workspace by walking up from cwd for `.nema/`. Override with
 `--workspace=PATH` or `--global`. `--json` forces compact output on a TTY;
-`--pretty` pretty-prints. `search`/`graph`/`cypher`/`doctor` emit **JSONL**
-(one object per line, each with a `kind` field) — pipe through `jq`.
+`--pretty` pretty-prints. Structured commands emit JSONL; `cypher` emits one
+JSON object per returned row using the query's `RETURN ... AS ...` aliases.
 
 ## Command surface (common to every use case)
 
@@ -64,15 +74,28 @@ mutation, no `UNION`); every `RETURN` item needs `AS`. Bind with
 
 **sync vs rebuild:** file edits/moves → `sync` (incremental). Schema changes
 (kinds, fields, relations, embedding dimensions) → `rebuild`; Nema fails loud
-with a schema mismatch until you do. Embeddings are config-driven (no
-`--embed` flag): when `[embedding] enabled`, `sync` re-embeds changed sections
-and `rebuild` re-embeds the **whole** vault (expensive) — both need
+with a schema mismatch until you do. Embeddings are config-driven (no embedding
+flags): when `[embedding] enabled`, `sync` re-embeds changed sections and
+`rebuild` re-embeds the **whole** vault (expensive) — both need
 `OPENROUTER_API_KEY`.
 
 ## Setup & use-case guides
 
 A fresh workspace has **no kinds** and indexes nothing until you configure it.
 Pick the guide for the task — each is self-contained:
+
+**Existing repo docs quick path:** ordinary Markdown usually lacks Nema
+frontmatter. Add this before the first real index/rebuild, or those files are
+rejected as missing `kind`:
+
+```toml
+[note]
+kindless_kind = "doc"
+
+[note.kinds.doc]
+folder = "docs"
+extra_fields = true
+```
 
 - **Configure a vault** (init, kinds/fields/relations, the schema mapping,
   rebuild rules, embeddings): [references/configuration.md](references/configuration.md).
@@ -96,8 +119,11 @@ Nema bundles this skill (and its references) and writes them into a skills
 directory, overwriting existing copies. The target directory is mandatory:
 
 ```sh
-nema skills install DIR      # writes DIR/nema/SKILL.md and DIR/nema/references/
+nix develop -c dune exec bin/nema/main.exe -- skills install DIR
+# writes DIR/nema/SKILL.md and DIR/nema/references/
 ```
 
 Point `DIR` at your skills root (e.g. a category dir like
-`~/.dotfiles/skills/knowledge`); Nema assumes no default location.
+`~/.dotfiles/skills/knowledge`); Nema assumes no default location. Use the
+checkout command above when updating the skill from source so the installed
+skill matches the code you just edited.

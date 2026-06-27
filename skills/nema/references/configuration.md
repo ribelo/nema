@@ -1,17 +1,19 @@
 # Configuring a Nema vault
 
 The foundation for every use case. A fresh workspace ships **no kinds** and
-indexes nothing until you declare them. Setup is always: `init` → declare kinds
-in `config.toml` → `sync`.
+indexes nothing until you declare them. Setup is: `init` → edit `config.toml` →
+`rebuild`. After that, use `sync` for ordinary file edits.
 
 ## Initialize
 
 ```sh
-nema init .            # create .nema/ + a kindless starter config + db
+nema init .            # create .nema/ + starter config + db
 ```
 
-This writes `<workspace>/.nema/config.toml` with a vault but no kinds. Edit it,
-then `nema sync`.
+This writes `<workspace>/.nema/config.toml` with a vault but no kinds and
+creates the DB from that config. Editing kinds/fields/relations after `init` is
+a schema change, so run `nema rebuild` after editing config. If you pre-create
+`.nema/config.toml` before `init`, `init` uses that config for the first DB.
 
 ## Declare kinds
 
@@ -75,8 +77,9 @@ the generic `NoteField` table, still queryable, just not typed.
 
 ## Existing markdown without a `kind`
 
-To index a repo whose files have no `kind` frontmatter, classify them without
-rewriting the files:
+To index a repo whose files have no Nema frontmatter, classify them without
+rewriting the files. Add this before the first real index/rebuild, or sync will
+reject those files as missing `kind`:
 
 ```toml
 [note]
@@ -121,7 +124,7 @@ every command stays fully local.
 
 ## Keeping the index fresh
 
-Use `sync` for content; use `rebuild` only when the schema changes.
+Use `sync` for content; use `rebuild` when the schema changes.
 
 - `nema sync` (alias `index`) — incremental reindex of changed files. Use it
   for ordinary file **edits, additions, and moves**. `--check` reports
@@ -134,6 +137,10 @@ Use `sync` for content; use `rebuild` only when the schema changes.
   when the db is stale against config. It never migrates in place.
 - `rebuild` and mutating `sync` hold the DB lock; let them exit before running
   `doctor`, `search`, `cypher`, or another index command.
+- If `cypher` reports `connection_query: unknown` for a declared column such as
+  `n.status` or a declared relation such as `-[:depends_on]->`, verify that the
+  DB was rebuilt with the current Nema. Old DBs may still store scalar fields in
+  `NoteField` and configured relations in generic `NoteRelation`.
 
 ## Troubleshooting
 
@@ -148,4 +155,5 @@ Run `nema doctor` first — it checks config, schema, and embedding coverage.
 | config error: conflicting field/relation type | a name has two types/shapes or collides with a built-in column; rename or unify |
 | `OPENROUTER_API_KEY is required` | set the key, or disable embeddings |
 | `workspace is locked` | wait for the running `sync`/`rebuild` to exit |
-| `liblbug` linker error | use the `LD_LIBRARY_PATH` dev-build form (see SKILL.md) |
+| `connection_query: unknown` for `n.status` / `-[:depends_on]->` | stale DB or stale binary; run `nema doctor`, check `Meta.schema_version`, then `nema rebuild` with current Nema |
+| `liblbug` linker error | run through `nix develop -c ...` so `ETA_LADYBUG_LIBRARY` is set |

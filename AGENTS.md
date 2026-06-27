@@ -48,6 +48,9 @@ OPAMROOT=$HOME/.cache/opam opam exec --switch 5.2.0+ox -- dune build
 OPAMROOT=$HOME/.cache/opam opam exec --switch 5.2.0+ox -- dune runtest
 ```
 
+Use `deon exec` only inside the Nix development environment, for example
+`nix develop -c deon exec ...`.
+
 The package requires OCaml `>= 5.1`, Dune, and Alcotest.
 
 ## Coding Style & Naming Conventions
@@ -106,13 +109,12 @@ Keep solutions boring, explicit, and easy to edit.
   error is reported or behavior is unclear, inspect OTel output before
   inferring from terminal symptoms or code reading alone. Nema emits traces
   through Eta's `eta_otel`.
-- **Motel is the standard local OTel debugging tool.** Use `motel status`,
-  `motel services`, `motel logs <service>`, `motel traces <service> <limit>`,
-  `motel trace <trace-id>`, `motel trace-logs <trace-id>`, and
-  `motel instructions` from the repo root to inspect recent runtime evidence.
-  If the CLI output is too large or malformed for a quick tail, query
-  `.motel-data/telemetry.sqlite` directly with `sqlite3` for the last few
-  logs/spans.
+- **Inn is the standard local OTel debugging tool.** Use `inn status`,
+  `inn services`, `inn logs`, `inn traces`, `inn trace <trace-id>`,
+  `inn trace-logs <trace-id>`, `inn span <span-id>`,
+  `inn span-logs <span-id>`, `inn search-logs`, `inn search-spans`, and
+  `inn instructions` to inspect recent runtime evidence. Inn is
+  cwd-independent, so it does not need to be run from the repo root.
 - **Keep runtime paths observable:** meaningful spans, structured log fields,
   and enough context in each event to explain a failure without reproducing
   it interactively.
