@@ -361,29 +361,29 @@ let test_open_vault_rejects_missing_meta () =
         close_conn conn;
         Alcotest.fail "missing Meta unexpectedly opened"
 
-let run_index_effect effect =
+let run_index_effect eff =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
-  match Eta.Runtime.run rt effect with
+  match Eta.Runtime.run rt eff with
   | Eta.Exit.Ok value -> value
   | Eta.Exit.Error error ->
       Alcotest.failf "index effect failed: %a"
         (Eta.Cause.pp Indexer.pp_error) error
 
-let run_index_exits_with_error effect =
+let run_index_exits_with_error eff =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
-  match Eta.Runtime.run rt effect with
+  match Eta.Runtime.run rt eff with
   | Eta.Exit.Ok _ -> false
   | Eta.Exit.Error _ -> true
 
-let index_error_message effect =
+let index_error_message eff =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
-  match Eta.Runtime.run rt effect with
+  match Eta.Runtime.run rt eff with
   | Eta.Exit.Ok _ -> Alcotest.fail "expected error"
   | Eta.Exit.Error error ->
       Format.asprintf "%a" (Eta.Cause.pp Indexer.pp_error) error

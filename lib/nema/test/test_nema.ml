@@ -3551,11 +3551,11 @@ let local_time year month day hour minute second =
   in
   fst (Unix.mktime tm)
 
-let run_note_effect effect =
+let run_note_effect eff =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
-  match Eta.Runtime.run rt effect with
+  match Eta.Runtime.run rt eff with
   | Eta.Exit.Ok value -> Ok value
   | Eta.Exit.Error error ->
       Error (Format.asprintf "%a" (Eta.Cause.pp Note.pp_error) error)

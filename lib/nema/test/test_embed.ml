@@ -55,21 +55,21 @@ let count_substring needle haystack =
 let string_contains_substring needle haystack =
   count_substring needle haystack > 0
 
-let run_index_effect effect =
+let run_index_effect eff =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
-  match Eta.Runtime.run rt effect with
+  match Eta.Runtime.run rt eff with
   | Eta.Exit.Ok value -> value
   | Eta.Exit.Error error ->
       Alcotest.failf "index effect failed: %a"
         (Eta.Cause.pp Indexer.pp_error) error
 
-let expect_index_error expected effect =
+let expect_index_error expected eff =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let rt = Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) () in
-  match Eta.Runtime.run rt effect with
+  match Eta.Runtime.run rt eff with
   | Eta.Exit.Ok _ -> Alcotest.fail "expected index effect error"
   | Eta.Exit.Error error ->
       let message = Format.asprintf "%a" (Eta.Cause.pp Indexer.pp_error) error in
