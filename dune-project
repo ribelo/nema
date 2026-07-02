@@ -17,10 +17,14 @@
   eta
   eta_ai
   eta_ai_openrouter
+  eta_eio
   eta_http
+  eta_http_eio
   eta_ladybug
+  eta_otel
   toml
   uucp
+  uunf
   uutf
   yojson
   (alcotest :with-test)))
