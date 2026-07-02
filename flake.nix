@@ -212,7 +212,7 @@
               fi
 
               opam pin add --kind=git nema "git+file://$repo_root#master" --no-action --yes
-              opam install nema --with-test --assume-depexts --yes
+              opam install nema --assume-depexts --yes
 
               echo "Nema is installed into OPAM switch: $switch_name"
             '';
