@@ -231,6 +231,118 @@ let test_config_rejects_unknown_key () =
   | Error e -> Alcotest.fail (Config.show_error e)
   | Ok _ -> Alcotest.fail "expected unknown key rejected"
 
+let test_config_rejects_invalid_embedding () =
+  let dir = Filename.temp_file "nema-cfgemb" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let vault = Filename.concat dir "vault" in
+  Unix.mkdir vault 0o755;
+  let write body =
+    let path = Filename.concat dir "config.toml" in
+    Out_channel.with_open_bin path (fun oc -> output_string oc body);
+    path
+  in
+  let path =
+    write
+      (Printf.sprintf
+         "vault = %S\n[embedding]\nmodel = \"\"\ndimensions = 8\n" vault)
+  in
+  (match Config.load_file path with
+  | Error (Config.Invalid_value { key = "embedding.model"; _ }) -> ()
+  | Error e -> Alcotest.fail (Config.show_error e)
+  | Ok _ -> Alcotest.fail "empty model should fail");
+  let path =
+    write
+      (Printf.sprintf
+         "vault = %S\n[embedding]\ndimensions = 0\n" vault)
+  in
+  (match Config.load_file path with
+  | Error (Config.Invalid_value { key = "embedding.dimensions"; _ }) -> ()
+  | Error e -> Alcotest.fail (Config.show_error e)
+  | Ok _ -> Alcotest.fail "non-positive dims should fail");
+  let path =
+    write
+      (Printf.sprintf
+         "vault = %S\n[embedding]\nquiet_period_seconds = -1\n" vault)
+  in
+  match Config.load_file path with
+  | Error
+      (Config.Invalid_value { key = "embedding.quiet_period_seconds"; _ }) ->
+      ()
+  | Error e -> Alcotest.fail (Config.show_error e)
+  | Ok _ -> Alcotest.fail "negative quiet period should fail"
+
+let test_service_state_instance_shape () =
+  let now = 1_700_000_000. in
+  let state =
+    {
+      Service_state.empty with
+      instance =
+        Some
+          {
+            id = "abc";
+            pid = 123;
+            base_url = "http://127.0.0.1:6362";
+            started_at = now;
+          };
+    }
+  in
+  (* Round-trip through save/load requires XDG paths; check job_to_json shape. *)
+  let job =
+    {
+      Service_state.kind = Service_state.Sync;
+      id = "s1";
+      state = Service_state.Completed;
+      accepted_at = now;
+      started_at = Some now;
+      finished_at = Some (now +. 1.);
+      generation = Some 2L;
+      summary =
+        Some
+          (Service_state.Sync_summary
+             {
+               generation = 2L;
+               documents_added = 1;
+               documents_updated = 0;
+               documents_deleted = 0;
+               documents_failed = 0;
+               embedded_chunks = 0;
+               total_chunks = 1;
+             });
+      error = None;
+    }
+  in
+  match Service_state.job_to_json job with
+  | Output.Json.Object fields ->
+      let req =
+        [
+          "kind";
+          "id";
+          "state";
+          "accepted_at";
+          "started_at";
+          "finished_at";
+          "generation";
+          "summary";
+        ]
+      in
+      List.iter
+        (fun key ->
+          match List.assoc_opt key fields with
+          | None -> Alcotest.fail ("missing " ^ key)
+          | Some _ -> ())
+        req;
+      (match List.assoc_opt "summary" fields with
+      | Some (Output.Json.Object s) ->
+          Alcotest.(check bool)
+            "documents_added" true
+            (match List.assoc_opt "documents_added" s with
+            | Some (Output.Json.Int 1) -> true
+            | _ -> false)
+      | _ -> Alcotest.fail "summary object");
+      ignore state
+  | _ -> Alcotest.fail "job json"
+
 let test_config_init_absolute_only () =
   let config_home = Filename.temp_file "nema-cfghome" "" in
   Sys.remove config_home;
@@ -395,6 +507,8 @@ let () =
         [
           Alcotest.test_case "history trim" `Quick
             test_service_state_history_trim;
+          Alcotest.test_case "job summary shape" `Quick
+            test_service_state_instance_shape;
         ] );
       ( "search_payload",
         [
@@ -411,6 +525,8 @@ let () =
             test_config_rejects_non_loopback_bind;
           Alcotest.test_case "init absolute only" `Quick
             test_config_init_absolute_only;
+          Alcotest.test_case "rejects invalid embedding" `Quick
+            test_config_rejects_invalid_embedding;
         ] );
       ( "error",
         [

@@ -1257,6 +1257,46 @@ let test_health_check_fields () =
           | _ -> Alcotest.fail "expected non-empty checks")
       | _ -> Alcotest.fail "health object")
 
+let test_sync_job_summary_fields () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nx\n") ]
+    (fun service vault ->
+      write_file (Filename.concat vault "b.md") "# B\n\ny\n";
+      match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok job ->
+          (* Structural summary is attached after reconcile; embedding coverage
+             may keep the job Running when the provider key is absent. *)
+          Service.run_maintenance_once service;
+          Service.run_maintenance_once service;
+          let status, body =
+            call_handler service ~method_:"GET"
+              ~path:("/sync/" ^ job.id) ()
+          in
+          Alcotest.(check int) "status http" 200 status;
+          match parse_json_body body with
+          | Output.Json.Object fields -> (
+              (match List.assoc_opt "state" fields with
+              | Some (Output.Json.String state) ->
+                  Alcotest.(check bool)
+                    "running or completed" true
+                    (state = "running" || state = "completed")
+              | _ -> Alcotest.fail "missing state");
+              match List.assoc_opt "summary" fields with
+              | Some (Output.Json.Object s) ->
+                  Alcotest.(check bool)
+                    "http documents_added" true
+                    (match List.assoc_opt "documents_added" s with
+                    | Some (Output.Json.Int 1) -> true
+                    | _ -> false);
+                  Alcotest.(check bool)
+                    "http documents_failed" true
+                    (match List.assoc_opt "documents_failed" s with
+                    | Some (Output.Json.Int 0) -> true
+                    | _ -> false)
+              | _ -> Alcotest.fail "http summary")
+          | _ -> Alcotest.fail "status object")
+
 let test_watch_overflow_triggers_rescan () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nunique_overflow_token\n") ]
@@ -3144,6 +3184,8 @@ let () =
             test_document_rename_via_sync;
           Alcotest.test_case "watch overflow rescan" `Quick
             test_watch_overflow_triggers_rescan;
+          Alcotest.test_case "sync job summary fields" `Quick
+            test_sync_job_summary_fields;
           Alcotest.test_case "hybrid search with vectors" `Quick
             test_hybrid_search_with_vectors;
           Alcotest.test_case "freshness stale only" `Quick
