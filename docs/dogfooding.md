@@ -1,106 +1,49 @@
 ---
 kind: doc
-title: Dogfooding Nema on Nema docs
+title: Dogfooding
 tags: [docs, dogfood]
 ---
 
-# Dogfooding Nema on Nema docs
+# Dogfooding
 
-Nema documentation is the first real dogfood workspace.
+Point Nema at a Vault of real Markdown (this repo's `docs/` is a good start)
+and exercise the Service end-to-end.
 
-Target source set:
-
-| Source | Kind | Purpose |
-| --- | --- | --- |
-| `README.md` | explicit indexed file | Public overview. |
-| `docs/` | configured vault directory | Detailed documentation pages. |
-
-The workspace state belongs in `.nema/` at the repository root. `docs/` is a
-content vault, not the owner of Nema state.
-
-## Current parser checks
-
-These commands are runnable today:
+## Setup
 
 ```sh
-nix develop -c dune exec bin/nema/main.exe -- parse --pretty README.md
-nix develop -c dune exec bin/nema/main.exe -- parse --pretty docs/dogfooding.md
+nix develop -c dune build
+export LD_LIBRARY_PATH="$PWD/_build/default/bin/nema:${LD_LIBRARY_PATH:-}"
+
+# Use an absolute Vault path
+nix develop -c dune exec bin/nema/main.exe -- init "$PWD/docs"
+nix develop -c dune exec bin/nema/main.exe -- serve
 ```
 
-Expected result: document JSON containing frontmatter, blocks, links, and
-positions.
-
-## Rebuild check
-
-The dogfood rebuild indexes `README.md` and `docs/` into one workspace DB:
+In another shell:
 
 ```sh
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- rebuild
+export LD_LIBRARY_PATH="$PWD/_build/default/bin/nema:${LD_LIBRARY_PATH:-}"
+nix develop -c dune exec bin/nema/main.exe -- status --json
+nix develop -c dune exec bin/nema/main.exe -- search "architecture" --json
+nix develop -c dune exec bin/nema/main.exe -- graph orphans --json
 ```
 
-Expected result: one JSON line for the structural phase with indexed file and
-section counts when `embedding.enabled = false`.
-
-## Sync check
-
-The normal local documentation refresh is structural sync:
+## Rebuild
 
 ```sh
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- sync
+nix develop -c dune exec bin/nema/main.exe -- rebuild
+nix develop -c dune exec bin/nema/main.exe -- rebuild status <ID> --json
 ```
 
-Use check mode before CI-style verification:
+## Parser-only checks (no Service)
 
 ```sh
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- sync --check --json
+nix develop -c dune exec bin/nema/main.exe -- parse --pretty docs/architecture.md
 ```
 
-## Search check
+## Notes
 
-```sh
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- search parser --top 5
-```
-
-Expected result: JSONL search hits that can include both root README and docs
-sections.
-
-## Target graph check
-
-```sh
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- graph links README
-```
-
-Expected result: links from README to detailed docs once README is indexed as an
-explicit file source.
-
-## Health check
-
-```sh
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- doctor --pretty
-```
-
-With `embedding.enabled = false`, vector health is skipped and BM25 search plus
-graph checks remain valid for local docs dogfooding.
-
-## Failure modes
-
-| Symptom | Meaning | Action |
-| --- | --- | --- |
-| `workspace is not initialized` | `.nema/db` does not exist | Run `nema init` or rebuild. |
-| no search hits | Index is stale or query is wrong | Run `sync`, then search a known title. |
-| parse error | A doc violates current parser/frontmatter rules | Fix the doc or update parser behavior intentionally. |
-| schema mismatch | Config or schema changed | Run rebuild. |
-| `liblbug.dylib` missing | Dev shell did not expose LadybugDB's shared library path | Use the documented `LD_LIBRARY_PATH` command form. |
-| unrelated markdown appears in search | source scope is too broad | Configure vault directories and file sources explicitly. |
-
-## Why this way
-
-Nema is supposed to make Markdown knowledge bases searchable and navigable. The
-documentation source set makes that promise testable with the repository itself
-without turning the whole repository into an implicit vault.
+- Derived state is under `$XDG_STATE_HOME/nema/`, never under the Vault.
+- Vector search needs `OPENROUTER_API_KEY` and complete embedding coverage.
+- BM25 and graph work without embeddings.

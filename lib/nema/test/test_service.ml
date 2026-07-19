@@ -154,9 +154,32 @@ let test_rrf_and_candidate_depth () =
               );
             ]))
   in
-  match oversized with
+  (match oversized with
   | Error _ -> ()
-  | Ok _ -> Alcotest.fail "expected node limit error"
+  | Ok _ -> Alcotest.fail "expected node limit error");
+  (match Search.candidate_depth ~top:5 ~eligible:1000 with
+  | Ok depth -> Alcotest.(check int) "depth max(100,5*top)" 100 depth
+  | Error e -> Alcotest.fail (Search.show_error e));
+  (match Search.candidate_depth ~top:30 ~eligible:1000 with
+  | Ok depth -> Alcotest.(check int) "depth 5*top" 150 depth
+  | Error e -> Alcotest.fail (Search.show_error e));
+  (match Search.candidate_depth ~top:30 ~eligible:40 with
+  | Ok depth -> Alcotest.(check int) "depth capped by eligible" 40 depth
+  | Error e -> Alcotest.fail (Search.show_error e));
+  let fused =
+    Search.rrf
+      ~bm25:[ ("a", 1.0); ("b", 0.5); ("c", 0.1) ]
+      ~vector:[ ("b", 0.9); ("a", 0.2); ("d", 0.05) ]
+      ~top_k:3
+  in
+  match fused with
+  | (id0, _) :: (id1, _) :: (id2, _) :: [] ->
+      (* a ranks 1 in BM25 and 2 in vector; b ranks 2 BM25 and 1 vector. *)
+      Alcotest.(check bool)
+        "top ids are a/b" true
+        (List.sort String.compare [ id0; id1 ] = [ "a"; "b" ]);
+      Alcotest.(check bool) "third present" true (id2 = "c" || id2 = "d")
+  | _ -> Alcotest.fail "expected three fused rows"
 
 let run_cypher effect =
   let effect =

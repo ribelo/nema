@@ -8,107 +8,96 @@ tags: [docs, architecture]
 
 Nema has four jobs:
 
-1. Parse Markdown into an AST.
-2. Project parsed notes into a LadybugDB graph/search schema.
-3. Query the derived index with search, graph traversal, and read-only Cypher.
-4. Write notes only through explicit note commands.
+1. Parse Obsidian-compatible Markdown into an AST.
+2. Project parsed documents into a fixed LadybugDB factual schema.
+3. Serve search, graph traversal, and read-only Cypher over that derived index.
+4. Keep the index fresh via startup reconciliation, filesystem watching, Sync,
+   and Rebuild.
 
-Markdown files remain the source of truth. The database under `.nema/` is
-derived state and can be rebuilt.
+V1 is query-only. The Service does not author notes, render UI, or expose MCP.
+
+Markdown in the configured Vault is authoritative. The database under
+`$XDG_STATE_HOME/nema/` is disposable derived state.
 
 ## Scope
 
 In scope:
 
-- Obsidian-style Markdown vaults.
+- One Obsidian-compatible Markdown Vault.
 - Frontmatter, wikilinks, embeds, tags, callouts, footnotes, block IDs, math,
   Mermaid, HTML blocks, and Dataview-style inline fields.
-- BM25 search, vector search, hybrid query, graph traversal, and read-only
-  Cypher.
+- BM25, vector, and hybrid (RRF) search over SearchChunks.
+- Graph ops: links, backlinks, tagged, orphans, neighborhood.
+- Read-only Cypher with engine classification.
+- Loopback HTTP Service + thin CLI.
 
-Out of scope:
+Out of scope for V1:
 
+- Note authoring, profiles/views, evaluations, reranking, MCP, auth.
+- Multiple Vaults/sources/workspaces.
+- Config-derived graph schemas or privileged note kinds.
 - Rendering Markdown to HTML.
-- Editing notes outside explicit `nema note` commands.
-- Maintaining compatibility with old database schemas.
-- Treating LadybugDB as source data.
 
 ## Invariants
 
+Authoritative list: [.spec/invariants.md](../.spec/invariants.md).
+
+Highlights:
+
 | ID | Contract |
 | --- | --- |
-| `inv-fs9k` | Markdown files on disk are the source of truth. |
-| `inv-q3xt` | LadybugDB is a derived index. |
-| `inv-7m2p` | Index mutation happens only through explicit write/index commands. |
-| `inv-p1ay` | `Parser.parse` is pure. |
-| `inv-p2bh` | Parse, emit, parse must be stable on emitted Markdown. |
-| `inv-g0al` | Schema/config mismatch fails loudly and asks for rebuild. |
-
-See `../.spec/invariants.md` for the full contract.
+| `inv-ufrn` | One Service, one configured Vault. |
+| `inv-nvxw` | Markdown is the sole knowledge authority. |
+| `inv-hgr2` | Database is disposable derived state. |
+| `inv-uk39` | V1 is query-only. |
+| `inv-b6lu` | Fixed domain-agnostic physical schema. |
+| `inv-z3g9` | Vector/hybrid are complete or unavailable. |
 
 ## Components
 
 ```text
-Markdown files
+Vault Markdown
   |
   v
-Parser + Frontmatter
+Parser + Frontmatter + Project
   |
   v
-Document AST
+Indexer (structural graph + BM25 SearchChunks)
+  |
+  +--> Embedding worker (optional, complete-or-unavailable)
   |
   v
-Indexer
+LadybugDB (fixed schema)
   |
-  v
-LadybugDB graph + FTS + SectionEmbedding vector table
-  |
-  +--> search / vsearch / query
-  +--> graph commands
-  +--> read-only cypher
+  +--> HTTP Service (search / graph / cypher / note show / jobs / health)
+  +--> Thin CLI HTTP client
 ```
 
 ## Data flow
 
-Target behavior: `nema rebuild` deletes and recreates the derived workspace
-database, parses configured source files, writes graph rows, and creates the
-FTS index. When `embedding.enabled = true`, it also runs the embedding phase
-after structural indexing.
+- **Startup**: establish watches, full structural reconcile, flush buffered
+  events, resume pending Sync/Rebuild, then mark ready.
+- **Watcher**: coalesce 500ms, path-scoped content-hash reconcile; overflow
+  triggers authoritative rescan.
+- **Sync**: async job; structural reconcile + embedding quiet-period bypass.
+- **Rebuild**: async job; wipe corpus rows in place, reset Meta, full reindex.
+- **Queries**: observe one committed Corpus generation under the publication
+  gate. During rebuild write ownership, queries return `rebuild_in_progress`
+  while health and job status remain available.
 
-`nema sync` updates the existing derived index from changed configured source
-files. Configured directory sources respect the workspace root `.gitignore` by
-default. When embeddings are enabled in config, `sync` also refreshes
-embeddings after structural indexing.
-
-`nema search QUERY` reads the current FTS index. It does not parse files or
-refresh the database.
-
-## Error model
-
-Pure parser code returns `result`. I/O and database paths use Eta effects at
-the boundary.
-
-External data is untrusted:
-
-- invalid Markdown/frontmatter returns a parse error;
-- invalid config returns a config error;
-- incompatible schema/config returns a rebuild instruction;
-- unreadable directories abort index reconciliation;
-- skipped files are logged with a structured warning.
-
-## Operational notes
+## Operational paths
 
 | Path | Meaning |
 | --- | --- |
-| `.nema/config.toml` | Workspace configuration. |
-| `.nema/db` | Derived LadybugDB index. |
-| `.nema/lock` | Runtime lock. |
-| `README.md` | Explicit indexed file source. |
-| `docs/` | Configured vault directory source. |
+| `$XDG_CONFIG_HOME/nema/config.toml` | Vault, bind, embedding settings. |
+| `$XDG_STATE_HOME/nema/db` | Derived LadybugDB index. |
+| `$XDG_STATE_HOME/nema/service-state.json` | Instance + job history. |
+| `$XDG_STATE_HOME/nema/db.lock` | Single-Service lock. |
 | `.spec/invariants.md` | Authoritative behavior contract. |
 | `.spec/adr/` | Architecture decision records. |
 
-Use `nema doctor` to inspect workspace health.
+## Error model
 
-`rebuild` and mutating `sync` hold the DB lock. Do not start `doctor`,
-`search`, `cypher`, or another index command until the writer exits.
+Pure parser/filter/ranking code returns plain `result`. I/O uses Eta effects at
+the boundary. External data is untrusted until parsed. Schema/config mismatch
+fails loudly with rebuild instructions — no silent migration.

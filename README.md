@@ -1,17 +1,17 @@
 ---
 kind: doc
-title: Nema documentation
+title: Nema
 tags: [docs, start]
 ---
 
-# Nema documentation
+# Nema
 
-Nema is an OCaml library and CLI for parsing Obsidian-style Markdown vaults,
-building a derived graph/search index, and querying linked notes.
+Nema is Obsidian as a service: a persistent, programmable HTTP query layer over
+one Obsidian-compatible Markdown Vault, without an interactive editing UI.
 
-Nema's own documentation is the dogfood case. The intended workspace indexes
-this root `README.md` as an explicit file source and `docs/` as a configured
-vault directory source, without indexing every markdown file in the repository.
+V1 is **query-only**. The Service owns one Vault, one disposable LadybugDB
+index, and loopback HTTP. The thin CLI talks to that Service (except local
+`parse` and lifecycle commands).
 
 ## Start here
 
@@ -22,35 +22,42 @@ vault directory source, without indexing every markdown file in the repository.
 | Understand system shape | [Architecture](docs/architecture.md) |
 | Understand Markdown support | [Parser and Markdown](docs/parser-and-markdown.md) |
 | Work on the codebase | [Developer guide](docs/developer-guide.md) |
-| See decisions and open questions | [Decisions](docs/qa.md) |
-| Rebuild the dogfood workspace | [Dogfooding](docs/dogfooding.md) |
+| Design invariants | [.spec/invariants.md](.spec/invariants.md) |
+| Dogfood a Vault | [Dogfooding](docs/dogfooding.md) |
 
-## Copy/paste checks
+## Quick start
 
-Run these commands from the repository root:
+```sh
+# Build
+nix develop -c dune build
+
+# Configure a Vault (user-level config; no state inside the Vault)
+nix develop -c dune exec bin/nema/main.exe -- init /absolute/path/to/vault
+
+# Run the Service (foreground)
+export LD_LIBRARY_PATH="$PWD/_build/default/bin/nema:${LD_LIBRARY_PATH:-}"
+nix develop -c dune exec bin/nema/main.exe -- serve
+
+# In another shell: query
+nix develop -c dune exec bin/nema/main.exe -- search "architecture" --json
+nix develop -c dune exec bin/nema/main.exe -- status --json
+```
+
+Local parse without the Service:
 
 ```sh
 nix develop -c dune exec bin/nema/main.exe -- parse --pretty README.md
-nix develop -c dune exec bin/nema/main.exe -- parse --pretty docs/dogfooding.md
 ```
-
-These parser checks are runnable today. DB-backed dogfooding for README plus
-`docs/` is specified in `.spec/prd/0001-workspaces-vaults-and-index-sources.md`
-and `.spec/adr/0003-decouple-workspaces-vaults-and-index-sources.md`.
 
 ## Current limits
 
-- Vector search requires `OPENROUTER_API_KEY`; local docs checks use plain
-  `sync` and BM25 search.
-- LadybugDB is loaded through a shared library in local development. The docs
-  commands set `LD_LIBRARY_PATH` to Dune's copied library directory.
-- `.nema/db*` and `.nema/lock` are derived state. They are not documentation.
-- Docs must match current behavior. If a command changes, update these files in
-  the same change.
+- Vector/hybrid search needs complete embeddings and `OPENROUTER_API_KEY`.
+- BM25, graph, note show, and read-only Cypher work without embeddings.
+- Derived state lives under `$XDG_STATE_HOME/nema/` (not inside the Vault).
+- Linux inotify watching falls back to mtime polling when watches cannot be armed.
 
 ## Why this way
 
-Nema promises to help with Markdown knowledge bases. Its own documentation is a
-small but realistic source set with frontmatter, links, tags, tables, code
-blocks, and search queries. That gives every documentation edit both a parser
-checkpoint and a workspace index/search checkpoint.
+Markdown in the Vault is authoritative. The database is disposable derived
+state. Applications own note authoring and multi-Vault orchestration; Nema owns
+parsing, indexing, search, and graph query.

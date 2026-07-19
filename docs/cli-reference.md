@@ -6,105 +6,89 @@ tags: [docs, cli]
 
 # CLI reference
 
-The CLI entry point in development is:
+Development entry point:
 
 ```sh
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- COMMAND
+export LD_LIBRARY_PATH="$PWD/_build/default/bin/nema:${LD_LIBRARY_PATH:-}"
+nix develop -c dune exec bin/nema/main.exe -- COMMAND
 ```
 
-Installed builds expose the same commands as `nema COMMAND`.
-
-This reference describes the workspace/source contract from PRD 0001 and ADR
-0003.
-
-Configured directory sources respect the workspace root `.gitignore` by
-default. Set `[files] respect_gitignore = false` only when ignored Markdown is
-deliberately part of the Nema source set.
+Installed builds expose the same surface as `nema COMMAND`.
 
 ## Commands
 
-| Command | Purpose | Mutates files | Mutates index |
+| Command | Purpose | Opens DB | Contacts Service |
 | --- | --- | --- | --- |
-| `parse FILE` | Parse one Markdown file and print document JSON | No | No |
-| `init [PATH]` | Initialize a workspace database | Creates `.nema/` files | Yes |
-| `sync` | Synchronize configured sources with the index | No | Yes |
-| `rebuild` | Recreate derived index state | No | Yes |
-| `index` | Alias for `sync` | No | Yes |
-| `search QUERY` | BM25 section search | No | No |
-| `vsearch QUERY` | Vector section search | No | No |
-| `query QUERY` | BM25/vector fusion | No | No |
-| `graph ...` | Query indexed graph edges | No | No |
-| `cypher QUERY` | Run validated read-only Cypher | No | No |
-| `doctor` | Report workspace health | No | No |
-| `note new` | Create a note | Yes | Yes |
-| `note show` | Show note frontmatter and body | No | No |
-| `note update` | Update note frontmatter/body | Yes | Yes |
+| `init PATH` | Write user-level config for an absolute Vault | No | No |
+| `parse FILE` | Parse one Markdown file locally | No | No |
+| `serve` | Run Service in the foreground | Yes | — |
+| `daemon` | Start Service in the background | Yes | — |
+| `status` | Compact health | No | Yes |
+| `doctor` | Full health checks | No | Yes |
+| `stop` | Stop identity-verified daemon | No | Yes |
+| `restart` | Restart daemon | No | Yes |
+| `sync` | Accept async Sync job | No | Yes |
+| `sync status ID` | Sync job status | No | Yes |
+| `rebuild` | Accept async Rebuild job | No | Yes |
+| `rebuild status ID` | Rebuild job status | No | Yes |
+| `search QUERY` | BM25 search | No | Yes |
+| `vsearch QUERY` | Vector search | No | Yes |
+| `query QUERY` | Hybrid RRF search | No | Yes |
+| `note show REF` | Note frontmatter + body | No | Yes |
+| `cypher QUERY` | Read-only Cypher | No | Yes |
+| `graph links\|backlinks\|tagged\|orphans\|neighborhood` | Graph ops | No | Yes |
 
-## Workspace And Vault Selection
+There is no `--workspace`, `--global`, `note new`, or `note update` in V1.
 
-| Concept | Meaning |
+## Config and state
+
+| Path | Role |
 | --- | --- |
-| workspace | The control root containing `.nema/`, config, locks, templates, and DB. |
-| vault | A configured markdown directory source inside the workspace. |
-| indexed file | A configured individual markdown file inside the workspace. |
-| default vault | The configured vault used by note creation unless another vault is selected. |
+| `$XDG_CONFIG_HOME/nema/config.toml` | Vault path, bind, embedding settings |
+| `$XDG_STATE_HOME/nema/db` | Disposable LadybugDB index |
+| `$XDG_STATE_HOME/nema/service-state.json` | Instance identity and job history |
+| `$XDG_STATE_HOME/nema/db.lock` | Single-Service lock |
 
-For repository docs, the target source set is `README.md` plus `docs/`:
-
-```sh
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- search parser
-```
+The Vault directory is never written by Nema and never contains `.nema/`.
 
 ## Output
 
-Search, graph, and Cypher commands emit JSON records by default when compact
-output is selected. Use `--pretty` for readable JSON while debugging.
+| Mode | When |
+| --- | --- |
+| JSONL | non-TTY stdout, or `--json` |
+| Human-readable | TTY stdout, or `--pretty` |
+
+Results go to stdout. Logs, warnings, and errors go to stderr.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 64 | `invalid_request`, `not_found`, `ambiguous_reference`, `cypher_not_read_only` |
+| 65 | `embedding_incomplete`, `rebuild_required` |
+| 69 | connection failure, `embedding_provider_unavailable`, `rebuild_in_progress`, `service_unavailable`, `cypher_timeout` |
+| 70 | `internal_error` or invalid Service response |
 
 ## Embeddings
 
-Embeddings are optional and disabled by default:
-
-```toml
-[embedding]
-enabled = false
-```
-
-`sync` and `rebuild` are config-driven. With `embedding.enabled = false`, they
-stay local and structural. With `embedding.enabled = true`, they also refresh
-embeddings after structural indexing.
-
-Embedding requires:
-
-```sh
-export OPENROUTER_API_KEY=...
-```
-
-Local docs dogfooding keeps `embedding.enabled = false` so the core
-parser/index/search loop is reproducible without network credentials.
+Provider is OpenRouter only. Key: `OPENROUTER_API_KEY` (environment only).
+Defaults: model `qwen/qwen3-embedding-4b`, dimensions `2560`, quiet period
+300 seconds. Vector and hybrid search are complete-or-unavailable.
 
 ## Read-only Cypher
 
-`cypher` accepts only read-only leading clauses and rejects mutating keywords
-before database access.
-
-Example:
-
 ```sh
-nix develop -c env LD_LIBRARY_PATH="$PWD/_build/default/bin/nema" \
-  dune exec bin/nema/main.exe -- cypher \
-  'MATCH (n:Note) RETURN n.id AS id, n.title AS title'
+nema cypher 'MATCH (d:Document) RETURN d.path AS path ORDER BY path'
 ```
+
+Mutating statements are rejected via Ladybug's prepared-statement classifier
+(with a READ ONLY transaction fallback when prepare cannot classify).
 
 ## Footguns
 
-- `rebuild` and mutating `sync` hold the workspace DB lock. Wait for them to
-  exit before running `doctor`, `search`, `cypher`, or another indexing command.
-- `search`, `graph`, and `cypher` read the existing index. They do not notice
-  file edits until `sync` or `rebuild` runs.
-- `vsearch` and `query` require `embedding.enabled = true`, embeddings in the
-  index, and a compatible embedding config.
-- `.nema/db*` is derived state; do not review it as documentation.
-- Local development commands that open LadybugDB need `LD_LIBRARY_PATH` pointed
-  at `_build/default/bin/nema` after `dune build` has copied `liblbug` there.
+- Query verbs require a running Service.
+- `vsearch`/`query` fail until embeddings are complete and compatible.
+- File edits are picked up by the watcher or `nema sync`; the CLI does not
+  open the database itself for search.
+- Local Ladybug builds need `LD_LIBRARY_PATH` for `liblbug`.

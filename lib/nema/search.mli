@@ -44,3 +44,12 @@ val search :
   (hit list, error) result
 
 val hit_to_json : hit -> Output.Json.t
+
+(** Internal ranking helpers exposed for unit tests. *)
+val candidate_depth : top:int -> eligible:int -> (int, error) result
+
+val rrf :
+  bm25:(string * float) list ->
+  vector:(string * float) list ->
+  top_k:int ->
+  (string * float) list

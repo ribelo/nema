@@ -17,8 +17,8 @@ for a full ADR.
 | Public overview lives in root `README.md` as an explicit indexed file. | Repository conventions expect the README at project root without making cwd an implicit vault. |
 | Docs vault uses `kind = doc`. | Explicit frontmatter keeps indexing aligned with configured kind rules. |
 | Docs dogfooding uses plain `sync` by default. | BM25 search is local and reproducible without API credentials. |
-| Workspace state lives in root `.nema/`. | There is one DB for all configured sources. |
-| `.nema/db*` is ignored. | The database is derived state and should not be reviewed as source. |
+| Service state lives under `$XDG_STATE_HOME/nema/`. | One Vault, one disposable DB. |
+| `$XDG_STATE_HOME/nema/db*` is derived. | The database is disposable and should not be reviewed as source. |
 | Documentation links use wikilinks. | Wikilinks exercise Obsidian-style graph extraction. |
 | Dev docs commands set `LD_LIBRARY_PATH`. | Current local CLI runs need LadybugDB's copied shared library path. |
 

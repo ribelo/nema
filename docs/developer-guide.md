@@ -38,7 +38,7 @@ nix develop -c dune exec bin/nema/main.exe -- parse --pretty docs/dogfooding.md
 ```
 
 Docs-only changes that affect indexed documentation also sync and search the
-workspace DB.
+Service database.
 
 ## TDD loop
 
@@ -82,7 +82,7 @@ nix develop -c dune exec bin/nema/main.exe -- parse --pretty docs/parser-and-mar
 
 ## Footguns
 
-- Do not commit `_build/`, `_opam/`, or `.nema/db*`.
+- Do not commit `_build/`, `_opam/`, or `$XDG_STATE_HOME/nema/db*`.
 - Do not describe intended behavior as current behavior.
 - Do not add parser dependencies speculatively. Add them only when a concrete
   scaffold and contract require them.
