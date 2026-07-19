@@ -1790,6 +1790,110 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_search_chunk_embedding_matches_cache () =
+  with_db (fun conn embedding ->
+      let source = "# MatchCache\n\nunique_cache_eq_token\n" in
+      match
+        Project.of_source ~path:"mc.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          match doc.search_chunks with
+          | [] -> Alcotest.fail "chunk"
+          | chunk :: _ ->
+              let vector = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
+              (match
+                 Indexer.publish_embeddings conn ~embedding_config:embedding
+                   ~items:[ (chunk.id, chunk.embedding_key, vector) ]
+               with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok () -> ());
+              let q =
+                Db.Query.raw
+                  ~cypher:
+                    "MATCH (c:SearchChunk {id: $id}), (e:EmbeddingCache {key: c.embedding_key})\n\
+                     RETURN c.embedding_key AS key, c.embedding = e.vector AS same"
+                  ~params:[ Db.Param.string "id" chunk.id ]
+                  ~decode:Db.Decode.(tuple2 (string "key") (bool "same"))
+                  ()
+              in
+              match Db.Connection.query conn q with
+              | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+              | Ok [ (key, same) ] ->
+                  Alcotest.(check string) "key" chunk.embedding_key key;
+                  Alcotest.(check bool) "vector equals cache" true same
+              | Ok _ -> Alcotest.fail "unexpected rows"))
+
+let test_embedding_input_changed_at_updates_on_key_change () =
+  with_db (fun conn embedding ->
+      let path = "chg.md" in
+      let upsert source now =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding ~now doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> doc)
+      in
+      let doc1 =
+        upsert "# Chg\n\nfirst_unique_embedding_text\n" (Time_util.now_unix ())
+      in
+      let pick_body_chunk (doc : Project.t) =
+        match
+          List.find_opt
+            (fun (c : Project.search_chunk) -> String.trim c.text <> "")
+            doc.search_chunks
+        with
+        | Some c -> c
+        | None -> Alcotest.fail "body chunk"
+      in
+      let c1 = pick_body_chunk doc1 in
+      let q =
+        Db.Query.raw
+          ~cypher:
+            "MATCH (c:SearchChunk {id: $id}) RETURN c.embedding_key AS key, c.embedding_input_changed_at AS ts"
+          ~params:[ Db.Param.string "id" c1.id ]
+          ~decode:Db.Decode.(tuple2 (string "key") (value "ts"))
+          ()
+      in
+      let key1, ts1 =
+        match Db.Connection.query conn q with
+        | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+        | Ok [ row ] -> row
+        | Ok _ -> Alcotest.fail "ts1"
+      in
+      Alcotest.(check string) "stored key1" c1.embedding_key key1;
+      let doc2 =
+        upsert "# Chg\n\nsecond_unique_embedding_text\n"
+          (Time_util.now_unix () +. 10.)
+      in
+      let c2 = pick_body_chunk doc2 in
+      Alcotest.(check bool)
+        "key changed" true
+        (not (String.equal c1.embedding_key c2.embedding_key));
+      let q2 =
+        Db.Query.raw
+          ~cypher:
+            "MATCH (c:SearchChunk {id: $id}) RETURN c.embedding_key AS key, c.embedding_input_changed_at AS ts"
+          ~params:[ Db.Param.string "id" c2.id ]
+          ~decode:Db.Decode.(tuple2 (string "key") (value "ts"))
+          ()
+      in
+      match Db.Connection.query conn q2 with
+      | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+      | Ok [ (key2, ts2) ] ->
+          Alcotest.(check string) "stored key2" c2.embedding_key key2;
+          Alcotest.(check bool) "timestamp changed" true (ts1 <> ts2)
+      | Ok _ -> Alcotest.fail "ts2")
+
 let test_bm25_http_exposes_score_not_distance () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nbm25_score_http_token\n") ]
@@ -5116,6 +5220,10 @@ let () =
             test_unknown_route_and_no_cancel;
           Alcotest.test_case "bm25 http score not distance" `Quick
             test_bm25_http_exposes_score_not_distance;
+          Alcotest.test_case "search chunk embedding matches cache" `Quick
+            test_search_chunk_embedding_matches_cache;
+          Alcotest.test_case "embedding input changed at updates" `Quick
+            test_embedding_input_changed_at_updates_on_key_change;
           Alcotest.test_case "search null and empty filter rejected" `Quick
             test_search_null_and_empty_filter_rejected;
           Alcotest.test_case "job history newest first" `Quick
