@@ -229,7 +229,18 @@ type pending_change =
   | Delete of string
   | Unindexed of string * string
 
-let structural_reconcile t ~force_reparse ?(hold_gate = true) () =
+type structural_plan = {
+  changes : pending_change list;
+  added : int;
+  updated : int;
+  deleted : int;
+  failed : int;
+  sections : int;
+  chunks : int;
+  failures : (string * string) list;
+}
+
+let plan_structural_changes t ~force_reparse =
   let vault = Vault.make t.config.vault in
   match Vault.walk vault with
   | Error error ->
@@ -251,7 +262,6 @@ let structural_reconcile t ~force_reparse ?(hold_gate = true) () =
               Hashtbl.replace existing_tbl path (hash, state))
             existing;
           let seen = Hashtbl.create (List.length files) in
-          let now = Time_util.now_unix () in
           let changes = ref [] in
           let failures = ref [] in
           let added = ref 0 in
@@ -259,7 +269,6 @@ let structural_reconcile t ~force_reparse ?(hold_gate = true) () =
           let failed = ref 0 in
           let sections = ref 0 in
           let chunks = ref 0 in
-          (* Phase 1: pure IO + parse outside publication gate. *)
           List.iter
             (fun (file : Vault.file) ->
               Hashtbl.replace seen file.vault_path ();
@@ -319,97 +328,100 @@ let structural_reconcile t ~force_reparse ?(hold_gate = true) () =
               (fun acc change -> match change with Delete _ -> acc + 1 | _ -> acc)
               0 !changes
           in
-          (* Phase 2: publish atomically under exclusive gate. *)
-          let publish body = if hold_gate then Gate.with_write t.gate body else body () in
-          publish (fun () ->
+          Ok
+            {
+              changes = List.rev !changes;
+              added = !added;
+              updated = !updated;
+              deleted;
+              failed = !failed;
+              sections = !sections;
+              chunks = !chunks;
+              failures = List.rev !failures;
+            }
+
+let publish_structural_plan t (plan : structural_plan) ~now =
+  match
+    Indexer.publish_with_transaction t.conn (fun conn ->
+        let rec apply = function
+          | [] -> Ok ()
+          | Upsert doc :: rest -> (
               match
-                Indexer.publish_with_transaction t.conn (fun conn ->
-                    let rec apply = function
-                      | [] -> Ok ()
-                      | Upsert doc :: rest -> (
-                          match
-                            Indexer.upsert_document conn
-                              ~embedding_config:t.embedding_config ~now doc
-                          with
-                          | Error error ->
-                              Error
-                                (Eta_ladybug.Invalid_value
-                                   (Indexer.show_error error))
-                          | Ok () -> apply rest)
-                      | Mark_stale (path, _) :: rest -> (
-                          match Indexer.mark_stale conn ~path with
-                          | Error error ->
-                              Error
-                                (Eta_ladybug.Invalid_value
-                                   (Indexer.show_error error))
-                          | Ok () -> apply rest)
-                      | Delete path :: rest -> (
-                          match Indexer.delete_document conn ~path with
-                          | Error error ->
-                              Error
-                                (Eta_ladybug.Invalid_value
-                                   (Indexer.show_error error))
-                          | Ok () -> apply rest)
-                      | Unindexed _ :: rest -> apply rest
-                    in
-                    match apply (List.rev !changes) with
-                    | Error _ as error -> error
-                    | Ok () -> (
-                        match Indexer.resolve_all_references conn with
-                        | Error error ->
-                            Error
-                              (Eta_ladybug.Invalid_value
-                                 (Indexer.show_error error))
-                        | Ok () -> (
-                            match Indexer.read_generation conn with
-                            | Error error ->
-                                Error
-                                  (Eta_ladybug.Invalid_value
-                                     (Indexer.show_error error))
-                            | Ok generation ->
-                                if !changes = [] then Ok generation
-                                else
-                                  match
-                                    Indexer.bump_generation conn
-                                      ~from_generation:generation
-                                  with
-                                  | Error error ->
-                                      Error
-                                        (Eta_ladybug.Invalid_value
-                                           (Indexer.show_error error))
-                                  | Ok generation -> Ok generation)))
+                Indexer.upsert_document conn ~embedding_config:t.embedding_config
+                  ~now doc
               with
-              | Error (Indexer.Db_error { cause; _ }) ->
-                  Error (Eta_ladybug.show_error cause)
-              | Error error -> Error (Indexer.show_error error)
-              | Ok generation ->
-                  (* Refresh unindexed tracking from this pass. *)
-                  Hashtbl.clear t.unindexed;
-                  List.iter
-                    (function
-                      | Unindexed (path, message) | Mark_stale (path, message)
-                        ->
-                          Hashtbl.replace t.unindexed path message
-                      | _ -> ())
-                    !changes;
-                  t.corpus_last_error <-
-                    (match !failures with
-                    | [] -> None
-                    | (path, message) :: _ -> Some (path ^ ": " ^ message));
-                  Ok
-                    {
-                      Indexer.documents_added = !added;
-                      documents_updated = !updated;
-                      documents_deleted = deleted;
-                      documents_failed = !failed;
-                      documents_indexed = !added + !updated;
-                      sections_indexed = !sections;
-                      search_chunks_indexed = !chunks;
-                      generation;
-                      failures = List.rev !failures;
-                    })
+              | Error error ->
+                  Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
+              | Ok () -> apply rest)
+          | Mark_stale (path, _) :: rest -> (
+              match Indexer.mark_stale conn ~path with
+              | Error error ->
+                  Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
+              | Ok () -> apply rest)
+          | Delete path :: rest -> (
+              match Indexer.delete_document conn ~path with
+              | Error error ->
+                  Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
+              | Ok () -> apply rest)
+          | Unindexed _ :: rest -> apply rest
+        in
+        match apply plan.changes with
+        | Error _ as error -> error
+        | Ok () -> (
+            match Indexer.resolve_all_references conn with
+            | Error error ->
+                Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
+            | Ok () -> (
+                match Indexer.read_generation conn with
+                | Error error ->
+                    Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
+                | Ok generation ->
+                    if plan.changes = [] then Ok generation
+                    else
+                      match
+                        Indexer.bump_generation conn ~from_generation:generation
+                      with
+                      | Error error ->
+                          Error
+                            (Eta_ladybug.Invalid_value (Indexer.show_error error))
+                      | Ok generation -> Ok generation)))
+  with
+  | Error (Indexer.Db_error { cause; _ }) -> Error (Eta_ladybug.show_error cause)
+  | Error error -> Error (Indexer.show_error error)
+  | Ok generation ->
+      Hashtbl.clear t.unindexed;
+      List.iter
+        (function
+          | Unindexed (path, message) | Mark_stale (path, message) ->
+              Hashtbl.replace t.unindexed path message
+          | _ -> ())
+        plan.changes;
+      t.corpus_last_error <-
+        (match plan.failures with
+        | [] -> None
+        | (path, message) :: _ -> Some (path ^ ": " ^ message));
+      Ok
+        {
+          Indexer.documents_added = plan.added;
+          documents_updated = plan.updated;
+          documents_deleted = plan.deleted;
+          documents_failed = plan.failed;
+          documents_indexed = plan.added + plan.updated;
+          sections_indexed = plan.sections;
+          search_chunks_indexed = plan.chunks;
+          generation;
+          failures = plan.failures;
+        }
+
+let structural_reconcile t ~force_reparse () =
+  match plan_structural_changes t ~force_reparse with
+  | Error _ as error -> error
+  | Ok plan ->
+      let now = Time_util.now_unix () in
+      Gate.with_write t.gate (fun () -> publish_structural_plan t plan ~now)
 
 let startup_reconcile t =
+
   match structural_reconcile t ~force_reparse:false () with
   | Error _ as error -> error
   | Ok _ ->
@@ -448,8 +460,7 @@ let rec process_embeddings_once t ~bypass_quiet =
         match t.worker.next_batch_at with
         | Some ts -> (
             match Time_util.of_rfc3339 ts with
-            | Ok when_ ->
-                when_ > now && (not bypass_quiet) && not t.worker.bypass_quiet
+            | Ok when_ -> when_ > now
             | Error _ -> false)
         | None -> false
       in
@@ -655,16 +666,27 @@ let run_rebuild_job t (job : Service_state.job) =
   t.rebuild_in_progress <- true;
   t.ready <- false;
   let result =
-    (* Preflight: Vault must be enumerable before destroying DB. *)
-    let vault = Vault.make t.config.vault in
-    match Vault.walk vault with
-    | Error error -> Error (Vault.show_error error)
-    | Ok _ ->
+    (* Full candidate construction before any DB mutation. *)
+    match plan_structural_changes t ~force_reparse:true with
+    | Error _ as error -> error
+    | Ok plan ->
+        let plan =
+          {
+            plan with
+            changes =
+              plan.changes
+              |> List.filter_map (function
+                   | Delete _ -> None
+                   | Mark_stale (path, message) ->
+                       Some (Unindexed (path, message))
+                   | other -> Some other);
+          }
+        in
+        let now = Time_util.now_unix () in
         Gate.with_write t.gate (fun () ->
             match recreate_database t with
             | Error _ as error -> error
-            | Ok () ->
-                structural_reconcile t ~force_reparse:true ~hold_gate:false ())
+            | Ok () -> publish_structural_plan t plan ~now)
   in
   t.rebuild_in_progress <- false;
   match result with
@@ -718,35 +740,64 @@ let run_rebuild_job t (job : Service_state.job) =
       save_state (finish_job (load_state ()) Service_state.Rebuild job)
 
 let run_maintenance_once t =
-  with_jobs t (fun () ->
-      let state = load_state () in
-      let candidates =
-        [
-          Option.map (fun job -> (Service_state.Rebuild, job)) state.rebuild.active;
-          Option.map (fun job -> (Service_state.Sync, job)) state.sync.active;
-        ]
-        |> List.filter_map Fun.id
+  let selected =
+    with_jobs t (fun () ->
+        let state = load_state () in
+        let candidates =
+          [
+            Option.map
+              (fun job -> (Service_state.Rebuild, job))
+              state.rebuild.active;
+            Option.map (fun job -> (Service_state.Sync, job)) state.sync.active;
+          ]
+          |> List.filter_map Fun.id
+        in
+        match
+          List.find_opt
+            (fun (_, (job : Service_state.job)) ->
+              job.state = Service_state.Running)
+            candidates
+        with
+        | Some (kind, job) -> Some (`Continue (kind, job))
+        | None -> (
+            let accepted =
+              candidates
+              |> List.filter (fun (_, (job : Service_state.job)) ->
+                     job.state = Service_state.Accepted)
+              |> List.sort (fun (k1, j1) (k2, j2) ->
+                     match
+                       Float.compare j1.Service_state.accepted_at j2.accepted_at
+                     with
+                     | 0 -> (
+                         match (k1, k2) with
+                         | Service_state.Rebuild, Sync -> -1
+                         | Sync, Rebuild -> 1
+                         | _ -> 0)
+                     | c -> c)
+            in
+            match accepted with
+            | (kind, job) :: _ -> Some (`Start (kind, job))
+            | [] -> None))
+  in
+  match selected with
+  | None -> ()
+  | Some (`Start (Service_state.Sync, job)) -> run_sync_job t job
+  | Some (`Start (Rebuild, job)) -> run_rebuild_job t job
+  | Some (`Continue (Service_state.Sync, job)) ->
+      t.worker.bypass_quiet <- true;
+      process_embeddings_once t ~bypass_quiet:false;
+      let covered, total =
+        match Indexer.embedding_coverage t.conn with
+        | Ok value -> value
+        | Error _ -> (0, 0)
       in
-      match
-        List.find_opt
-          (fun (_, (job : Service_state.job)) -> job.state = Service_state.Running)
-          candidates
-      with
-      | Some (Service_state.Sync, job) ->
-          (* Resume/continue Sync embedding demand. *)
-          t.worker.bypass_quiet <- true;
-          process_embeddings_once t ~bypass_quiet:true;
-          let covered, total =
-            match Indexer.embedding_coverage t.conn with
-            | Ok value -> value
-            | Error _ -> (0, 0)
-          in
-          let ready =
-            match Indexer.read_meta t.conn with
-            | Ok (_, _, _, ready) -> ready
-            | Error _ -> false
-          in
-          if ready && covered = total then
+      let ready =
+        match Indexer.read_meta t.conn with
+        | Ok (_, _, _, ready) -> ready
+        | Error _ -> false
+      in
+      if ready && covered = total then
+        with_jobs t (fun () ->
             let summary =
               match job.summary with
               | Some (Service_state.Sync_summary s) ->
@@ -755,7 +806,8 @@ let run_maintenance_once t =
                       s with
                       embedded_chunks = covered;
                       total_chunks = total;
-                      generation = Option.value job.generation ~default:s.generation;
+                      generation =
+                        Option.value job.generation ~default:s.generation;
                     }
               | _ ->
                   Service_state.Sync_summary
@@ -778,31 +830,11 @@ let run_maintenance_once t =
               }
             in
             save_state
-              (finish_job (load_state ()) Service_state.Sync finished)
-          else ()
-      | Some (Rebuild, job) -> run_rebuild_job t job
-      | None -> (
-          let accepted =
-            candidates
-            |> List.filter (fun (_, (job : Service_state.job)) ->
-                   job.state = Service_state.Accepted)
-            |> List.sort (fun (k1, j1) (k2, j2) ->
-                   match
-                     Float.compare j1.Service_state.accepted_at j2.accepted_at
-                   with
-                   | 0 -> (
-                       match (k1, k2) with
-                       | Service_state.Rebuild, Sync -> -1
-                       | Sync, Rebuild -> 1
-                       | _ -> 0)
-                   | c -> c)
-          in
-          match accepted with
-          | (Service_state.Sync, job) :: _ -> run_sync_job t job
-          | (Rebuild, job) :: _ -> run_rebuild_job t job
-          | [] -> ()))
+              (finish_job (load_state ()) Service_state.Sync finished))
+  | Some (`Continue (Rebuild, job)) -> run_rebuild_job t job
 
 let guard_query t =
+
   if t.rebuild_in_progress then
     Error
       (Error.make ~code:Error.Rebuild_in_progress
