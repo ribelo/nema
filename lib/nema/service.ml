@@ -638,33 +638,37 @@ let run_sync_job t (job : Service_state.job) =
         in
         save_state state
 
-let rec remove_path path =
-  match Unix.lstat path with
-  | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
-  | stat when stat.Unix.st_kind = Unix.S_DIR ->
-      Sys.readdir path
-      |> Array.iter (fun name -> remove_path (Filename.concat path name));
-      Unix.rmdir path
-  | _ -> Unix.unlink path
-
-let recreate_database t =
-  let path = Paths.database_path () in
-  ignore (Db.Connection.close t.conn);
-  let dir = Filename.dirname path in
-  let base = Filename.basename path in
-  if Sys.file_exists dir then
-    Sys.readdir dir
-    |> Array.iter (fun name ->
-           if name = base || String.starts_with ~prefix:(base ^ ".") name then
-             remove_path (Filename.concat dir name));
-  match
-    Db.open_fresh ~path ~embedding_config:t.embedding_config
-  with
-  | Error error -> Error (Db.show_error error)
-  | Ok conn ->
-      t.conn <- conn;
-      t.embedding_compatible <- true;
-      Ok ()
+let wipe_corpus_in_place t =
+  let wipe =
+    [
+      "MATCH (c:SearchChunk) DETACH DELETE c";
+      "MATCH (s:Section) DETACH DELETE s";
+      "MATCH (b:Block) DETACH DELETE b";
+      "MATCH (p:Property) DETACH DELETE p";
+      "MATCH (r:Reference) DETACH DELETE r";
+      "MATCH (o:OpaqueContent) DETACH DELETE o";
+      "MATCH (d:Document) DETACH DELETE d";
+      "MATCH (tag:Tag) DETACH DELETE tag";
+      "MATCH (e:EmbeddingCache) DETACH DELETE e";
+    ]
+  in
+  let rec wipe_all = function
+    | [] -> (
+        match
+          Db.Connection.exec t.conn
+            ~params:[ Db.Param.string "hash" t.embedding_config.hash ]
+            "MATCH (m:Meta {id: 'meta'}) SET m.corpus_generation = 0, m.embedding_ready = false, m.embedding_generation = NULL, m.embedding_config_hash = $hash"
+        with
+        | Error cause -> Error (Eta_ladybug.show_error cause)
+        | Ok () ->
+            t.embedding_compatible <- true;
+            Ok ())
+    | statement :: rest -> (
+        match Db.Connection.exec t.conn statement with
+        | Error cause -> Error (Eta_ladybug.show_error cause)
+        | Ok () -> wipe_all rest)
+  in
+  wipe_all wipe
 
 let run_rebuild_job t (job : Service_state.job) =
   let state = load_state () in
@@ -702,7 +706,7 @@ let run_rebuild_job t (job : Service_state.job) =
         t.ready <- false;
         (try
            Gate.with_write t.gate (fun () ->
-               match recreate_database t with
+               match wipe_corpus_in_place t with
                | Error _ as error -> error
                | Ok () -> publish_structural_plan t plan ~now)
          with exn ->
@@ -1249,16 +1253,18 @@ let handler t request =
 
 let resume_pending_jobs t =
   let state = load_state () in
-  match state.rebuild.active with
+  (match state.rebuild.active with
   | Some job
     when job.state = Service_state.Running || job.state = Service_state.Accepted ->
       run_rebuild_job t job
   | _ -> (
       match state.sync.active with
-      | Some job when job.state = Service_state.Running ->
+      | Some job
+        when job.state = Service_state.Running || job.state = Service_state.Accepted
+        ->
           t.worker.bypass_quiet <- true;
           process_embeddings_once t ~bypass_quiet:true
-      | _ -> ());
-  t.ready <- not t.rebuild_in_progress
+      | _ -> ()));
+  if not t.rebuild_in_progress then t.ready <- true
 
 let set_ready t value = t.ready <- value

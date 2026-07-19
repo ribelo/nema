@@ -238,7 +238,7 @@ let vector_search_filtered conn ~query_vec ~top_k ~eligible_ids =
       | _ when n <= 0 -> []
       | x :: xs -> x :: take (n - 1) xs
     in
-    let ids = take (max top_k (min (List.length eligible_ids) 10_000)) eligible_ids in
+    let ids = eligible_ids in
     let cypher =
       "MATCH (c:SearchChunk) WHERE c.id IN $ids AND c.embedding IS NOT NULL RETURN c.id AS id, c.embedding AS embedding"
     in
