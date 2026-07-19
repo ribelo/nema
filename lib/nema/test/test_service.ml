@@ -1052,6 +1052,113 @@ let test_http_invalid_json_body () =
           | _ -> Alcotest.fail "missing error")
       | _ -> Alcotest.fail "envelope")
 
+let test_property_number_and_boolean_eq () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "num.md"
+        "---\ncount: 3\ndone: true\n---\n# Num\n\nunique_numbool_token\n";
+      upsert "other.md"
+        "---\ncount: 1\ndone: false\n---\n# Other\n\nunique_numbool_token\n";
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "all",
+                      Output.Json.List
+                        [
+                          Output.Json.Object
+                            [
+                              ( "property",
+                                Output.Json.Object
+                                  [
+                                    ( "origin",
+                                      Output.Json.String "frontmatter" );
+                                    ("path", Output.Json.String "/count");
+                                    ("op", Output.Json.String "eq");
+                                    ("value_type", Output.Json.String "number");
+                                    ("value", Output.Json.Int 3);
+                                  ] );
+                            ];
+                          Output.Json.Object
+                            [
+                              ( "property",
+                                Output.Json.Object
+                                  [
+                                    ( "origin",
+                                      Output.Json.String "frontmatter" );
+                                    ("path", Output.Json.String "/done");
+                                    ("op", Output.Json.String "eq");
+                                    ( "value_type",
+                                      Output.Json.String "boolean" );
+                                    ("value", Output.Json.Bool true);
+                                  ] );
+                            ];
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_numbool_token"
+          ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:2 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string) "only num.md" "num.md" h.Search.document_path)
+            hits)
+
+let test_generation_bumps_on_sync_change () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nunique_gen_token\n") ]
+    (fun service vault ->
+      let generation_of body =
+        match parse_json_body body with
+        | Output.Json.Object fields -> (
+            match List.assoc_opt "corpus" fields with
+            | Some (Output.Json.Object corpus) -> (
+                match List.assoc_opt "generation" corpus with
+                | Some (Output.Json.Int n) -> n
+                | Some (Output.Json.String s) -> int_of_string s
+                | _ -> Alcotest.fail "missing generation")
+            | _ -> Alcotest.fail "missing corpus")
+        | _ -> Alcotest.fail "health shape"
+      in
+      let status, body =
+        call_handler service ~method_:"GET" ~path:"/health" ()
+      in
+      Alcotest.(check int) "health" 200 status;
+      let g0 = generation_of body in
+      write_file (Filename.concat vault "b.md") "# B\n\nunique_gen_token two\n";
+      (match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok _ ->
+          Service.run_maintenance_once service;
+          Service.run_maintenance_once service);
+      let status, body =
+        call_handler service ~method_:"GET" ~path:"/health" ()
+      in
+      Alcotest.(check int) "health2" 200 status;
+      let g1 = generation_of body in
+      Alcotest.(check bool) "generation increased" true (g1 > g0))
+
 let test_property_exists_filter () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -2454,6 +2561,8 @@ let () =
             test_inline_property_filter_search;
           Alcotest.test_case "property exists filter" `Quick
             test_property_exists_filter;
+          Alcotest.test_case "property number and boolean eq" `Quick
+            test_property_number_and_boolean_eq;
           Alcotest.test_case "not tag filter search" `Quick
             test_not_tag_filter_search;
           Alcotest.test_case "empty bm25 query" `Quick test_empty_bm25_query;
@@ -2524,5 +2633,7 @@ let () =
             test_document_delete_on_missing_file;
           Alcotest.test_case "invalid json body" `Quick
             test_http_invalid_json_body;
+          Alcotest.test_case "generation bumps on sync" `Quick
+            test_generation_bumps_on_sync_change;
         ] );
     ]

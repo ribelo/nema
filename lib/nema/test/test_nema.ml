@@ -58,6 +58,26 @@ let test_filter_not_and_any () =
   | Error _ -> ()
   | Ok _ -> Alcotest.fail "expected empty any rejected"
 
+let test_service_state_history_trim () =
+  Alcotest.(check int) "history limit" 100 Service_state.history_limit;
+  let make i =
+    {
+      Service_state.kind = Service_state.Sync;
+      id = string_of_int i;
+      state = Service_state.Completed;
+      accepted_at = float_of_int i;
+      started_at = None;
+      finished_at = None;
+      generation = None;
+      summary = None;
+      error = None;
+    }
+  in
+  let jobs = List.init 150 make in
+  let trimmed = Service_state.trim_history jobs in
+  Alcotest.(check int) "trimmed length" 100 (List.length trimmed);
+  Alcotest.(check string) "keeps newest first" "0" (List.hd trimmed).id
+
 let test_embedding_key_includes_payload_version () =
   let key1 =
     Ids.embedding_key ~embedding_config_hash:"cfg" ~payload_version:"v1"
@@ -286,6 +306,11 @@ let () =
         [
           Alcotest.test_case "embedding key payload version" `Quick
             test_embedding_key_includes_payload_version;
+        ] );
+      ( "service_state",
+        [
+          Alcotest.test_case "history trim" `Quick
+            test_service_state_history_trim;
         ] );
       ( "search_payload",
         [
