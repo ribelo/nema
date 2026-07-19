@@ -1343,6 +1343,91 @@ let test_sync_job_summary_fields () =
               | _ -> Alcotest.fail "http summary")
           | _ -> Alcotest.fail "status object")
 
+let test_watch_path_delete_removes_document () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("keep.md", "# Keep\n\nkeep_alive_token\n");
+        ("gone.md", "# Gone\n\ngone_path_delete_token\n");
+      ]
+    (fun service vault ->
+      Unix.unlink (Filename.concat vault "gone.md");
+      Service.observe_watch_event service
+        { Watcher.vault_path = Some "gone.md"; kind = Watcher.Deleted };
+      Unix.sleepf 0.6;
+      Service.run_maintenance_once service;
+      Service.run_maintenance_once service;
+      let status, _body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"gone.md"}|} ()
+      in
+      Alcotest.(check int) "gone deleted" 404 status;
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"keep.md"}|} ()
+      in
+      Alcotest.(check int) "keep remains" 200 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "path" fields with
+          | Some (Output.Json.String "keep.md") -> ()
+          | _ -> Alcotest.fail "keep path")
+      | _ -> Alcotest.fail "keep object")
+
+let test_rebuild_omits_malformed_documents () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("good.md", "# Good\n\nrebuild_good_token\n");
+        ("bad.md", "# Bad\n\n");
+      ]
+    (fun service vault ->
+      (* Corrupt bad.md with invalid UTF-8 after initial index. *)
+      Out_channel.with_open_bin (Filename.concat vault "bad.md") (fun oc ->
+          output_string oc "# Bad\n\n";
+          output_string oc "\xff\xfe not utf8\n");
+      match Service.accept_rebuild service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok job ->
+          let rec pump n =
+            if n <= 0 then Alcotest.fail "rebuild did not complete"
+            else (
+              Service.run_maintenance_once service;
+              match
+                Service.job_status service ~kind:Service_state.Rebuild
+                  ~id:job.Service_state.id
+              with
+              | Error e -> Alcotest.fail e.Error.message
+              | Ok j -> (
+                  match j.state with
+                  | Service_state.Completed -> j
+                  | Failed ->
+                      Alcotest.fail
+                        (match j.error with
+                        | Some err -> err.message
+                        | None -> "rebuild failed")
+                  | Accepted | Running -> pump (n - 1)))
+          in
+          let _finished = pump 40 in
+          let status, _body =
+            call_handler service ~method_:"POST" ~path:"/note/show"
+              ~body:{|{"ref":"good.md"}|} ()
+          in
+          Alcotest.(check int) "good present" 200 status;
+          let status, _body =
+            call_handler service ~method_:"POST" ~path:"/note/show"
+              ~body:{|{"ref":"bad.md"}|} ()
+          in
+          Alcotest.(check int) "bad omitted" 404 status;
+          match Service.health service with
+          | Error message -> Alcotest.fail message
+          | Ok h ->
+              Alcotest.(check bool) "ready" true h.Health.ready;
+              Alcotest.(check bool)
+                "degraded or unindexed" true
+                (h.Health.corpus_status = "degraded"
+                || h.Health.unindexed_documents >= 1))
+
 let test_watch_path_event_incremental_reconcile () =
   with_ready_service
     ~vault_contents:
@@ -3739,6 +3824,10 @@ let () =
             test_watch_overflow_triggers_rescan;
           Alcotest.test_case "watch path event incremental" `Quick
             test_watch_path_event_incremental_reconcile;
+          Alcotest.test_case "watch path delete" `Quick
+            test_watch_path_delete_removes_document;
+          Alcotest.test_case "rebuild omits malformed" `Quick
+            test_rebuild_omits_malformed_documents;
           Alcotest.test_case "sync job summary fields" `Quick
             test_sync_job_summary_fields;
           Alcotest.test_case "sync content-hash despite mtime" `Quick
