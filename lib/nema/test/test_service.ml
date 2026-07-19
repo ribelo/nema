@@ -988,6 +988,70 @@ let test_external_url_not_document_reference () =
               | _ -> ())
             rows)
 
+let test_not_tag_filter_search () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "keep.md" "# Keep\n\n#keepme unique_not_token\n";
+      upsert "drop.md" "# Drop\n\n#dropme unique_not_token\n";
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "not",
+                      Output.Json.Object [ ("tag", Output.Json.String "dropme") ]
+                    );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_not_token" ~top:10
+          ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:2 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string) "only keep" "keep.md" h.Search.document_path)
+            hits)
+
+let test_http_invalid_json_body () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nx\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search" ~body:"{not-json"
+          ()
+      in
+      Alcotest.(check int) "invalid json http" 400 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "invalid_request" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "invalid_request") -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "missing error")
+      | _ -> Alcotest.fail "envelope")
+
 let test_property_exists_filter () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -2390,6 +2454,8 @@ let () =
             test_inline_property_filter_search;
           Alcotest.test_case "property exists filter" `Quick
             test_property_exists_filter;
+          Alcotest.test_case "not tag filter search" `Quick
+            test_not_tag_filter_search;
           Alcotest.test_case "empty bm25 query" `Quick test_empty_bm25_query;
           Alcotest.test_case "vault unavailable health" `Quick
             test_vault_unavailable_health;
@@ -2456,5 +2522,7 @@ let () =
             test_service_state_schema_mismatch;
           Alcotest.test_case "delete missing vault file" `Quick
             test_document_delete_on_missing_file;
+          Alcotest.test_case "invalid json body" `Quick
+            test_http_invalid_json_body;
         ] );
     ]

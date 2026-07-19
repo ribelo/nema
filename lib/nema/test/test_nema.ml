@@ -25,6 +25,55 @@ let test_filter_path_and_tag () =
   | Ok (Some (Filter.All [ Path _; Tag "inbox" ])) -> ()
   | Ok _ -> Alcotest.fail "unexpected filter shape"
 
+let test_filter_not_and_any () =
+  let nested =
+    Filter.parse
+      (Some
+         (Output.Json.Object
+            [
+              ( "not",
+                Output.Json.Object
+                  [
+                    ( "any",
+                      Output.Json.List
+                        [
+                          Output.Json.Object
+                            [ ("tag", Output.Json.String "a") ];
+                          Output.Json.Object
+                            [ ("tag", Output.Json.String "b") ];
+                        ] );
+                  ] );
+            ]))
+  in
+  (match nested with
+  | Ok (Some (Filter.Not (Filter.Any [ Filter.Tag "a"; Filter.Tag "b" ]))) ->
+      ()
+  | Ok _ -> Alcotest.fail "unexpected not/any shape"
+  | Error e -> Alcotest.fail e);
+  let empty_any =
+    Filter.parse
+      (Some (Output.Json.Object [ ("any", Output.Json.List []) ]))
+  in
+  match empty_any with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "expected empty any rejected"
+
+let test_embedding_key_includes_payload_version () =
+  let key1 =
+    Ids.embedding_key ~embedding_config_hash:"cfg" ~payload_version:"v1"
+      ~search_text:"hello"
+  in
+  let key2 =
+    Ids.embedding_key ~embedding_config_hash:"cfg" ~payload_version:"v2"
+      ~search_text:"hello"
+  in
+  let key3 =
+    Ids.embedding_key ~embedding_config_hash:"cfg" ~payload_version:"v1"
+      ~search_text:"hello"
+  in
+  Alcotest.(check bool) "stable" true (String.equal key1 key3);
+  Alcotest.(check bool) "version changes key" true (not (String.equal key1 key2))
+
 let test_filter_path_under () =
   let filter =
     Filter.parse
@@ -231,6 +280,12 @@ let () =
           Alcotest.test_case "property and reference" `Quick
             test_filter_property_and_reference;
           Alcotest.test_case "path under" `Quick test_filter_path_under;
+          Alcotest.test_case "not and any" `Quick test_filter_not_and_any;
+        ] );
+      ( "ids",
+        [
+          Alcotest.test_case "embedding key payload version" `Quick
+            test_embedding_key_includes_payload_version;
         ] );
       ( "search_payload",
         [
