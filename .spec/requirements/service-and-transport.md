@@ -1,0 +1,75 @@
+---
+kind: requirement
+tags: [service, transport, http, process]
+---
+# Service and transport
+
+## Intent
+Nema gives a user and their AI agent one persistent local endpoint for querying
+one Obsidian Vault: Obsidian as a service. The single long-running service owns
+the one derived index and graph. The CLI and any AI agent are thin HTTP clients of that service; no
+client touches the database directly. There is one transport (loopback HTTP),
+no MCP, and no Unix socket. Obsidian remains the human-facing editor; Nema does
+not provide an interactive note-taking interface. Vault file creation and
+editing through the service remain outside the current query-only scope.
+The redesign changes database ownership and transport, not the meaning of
+Nema's existing read capabilities.
+
+**Authentication, authorization, and all permission/security concerns are an
+explicit non-goal — not deferred, not "for V1," but out of scope entirely.**
+The service binds loopback as a transport choice, not a security control.
+
+## Requirements
+- The service shall be a single long-running local process that exclusively owns the derived index and graph. ^svc-h4ro
+- The system shall not provide an interactive note-taking user interface. ^svc-4o5w
+- The system shall not implement Obsidian plugin APIs. ^svc-qou2
+- The service shall not modify files in the Vault. ^svc-mbyn
+- The service shall expose its capabilities over exactly one transport: HTTP bound to a loopback address. ^svc-8hih
+- The service shall not expose a Unix-domain socket or an MCP interface. ^svc-1ead
+- The CLI and AI agents shall obtain index data only as HTTP clients of the service, and no client shall open the database directly. ^svc-nxi7
+- When `nema serve` runs, the service shall run in the foreground and log to stderr. ^svc-7h0k
+- When `nema daemon` runs, the service shall start as a self-managed background process and persist its PID, unique instance id, base URL, and state location for later management. ^svc-ddft
+- When `nema daemon` succeeds, the service shall be identity-verified and structurally ready without requiring complete embedding coverage. ^svc-5fot
+- When `nema status` runs, the CLI shall report process liveness, HTTP health, and whether the running Service's instance id matches the persisted registry. ^svc-fj31
+- When `nema restart` runs, the system shall stop the identity-verified Service and start a new self-managed background Service. ^svc-wii5
+- The CLI shall provide `nema stop` and shall direct it only at the identity-verified Service recorded in the persisted instance registry. ^svc-stop
+- The Service health response shall include the process id and unique instance id used by lifecycle commands to verify process identity. ^svc-wret
+- While one service instance owns the database, the system shall prevent a second instance from starting against the same database. ^svc-c0dj
+- On startup, the service shall acquire single-instance ownership before replacing persisted instance identity. ^svc-own1
+- After acquiring ownership, the service shall atomically replace service-state `instance` with the new instance id, process id, base URL, and start time while preserving terminal job history and every active job id. ^svc-norm
+- The service shall persist its new instance identity before accepting HTTP traffic. ^svc-nacc
+- A stale registry process id shall be treated only as registry evidence and shall never be signalled without successful HTTP identity verification. ^svc-spid
+- If `nema stop` targets a process that is not an identity-verified Nema service, then the system shall refuse to terminate it. ^svc-go0g
+- If a client cannot reach the service, then the CLI shall fail with an error naming how to start the service, and shall not start the service implicitly. ^svc-0uh3
+- The service shall store its derived database, PID, instance registry, and daemon log under `$XDG_STATE_HOME/nema/`, falling back to `~/.local/state/nema/` when `XDG_STATE_HOME` is unset. ^svc-qk36
+- The service shall persist PID and instance-registry data together with retained Sync and Rebuild records in one atomically replaced service-state file under the Nema XDG state directory. ^svc-stfl
+- The service-state file shall be a versioned JSON object containing exactly `schema_version`, `instance`, `sync`, and `rebuild`. ^svc-sshp
+- Service-state `instance` shall contain exactly `id`, `pid`, `base_url`, and an RFC 3339 UTC `started_at`; each operation slot shall contain exactly nullable `active` and newest-first `history`. ^svc-ssin
+- A service-state job shall use the settled job-status fields and common error object. ^svc-ssjb
+- If the service-state schema version is incompatible, then the service shall fail loudly rather than migrate, ignore, or guess at its contents. ^svc-ssvr
+- The system shall not introduce a second database for durable process or operation state. ^svc-nodb
+- The system shall not create a `.nema/` directory or other Nema-owned control state inside the Vault. ^cfg-2se3
+- The system shall read the Vault path, HTTP binding, and embedding settings from `$XDG_CONFIG_HOME/nema/config.toml`, falling back to `~/.config/nema/config.toml` when `XDG_CONFIG_HOME` is unset. ^cfg-tnld
+- The V1 `config.toml` root shall contain required `vault` and optional `bind`, and its optional `[embedding]` table shall contain only `model`, `dimensions`, and `quiet_period_seconds`. ^cfg-shp1
+- The system shall reject unknown or duplicate configuration keys, unknown tables, and values of the wrong type. ^cfg-val1
+- The system shall reject a Vault path that is not absolute or does not name an existing directory, and shall reject a malformed or non-loopback bind address. ^cfg-val2
+- The system shall reject an empty embedding model, non-positive dimensions, or a negative quiet period. ^cfg-val3
+- A configuration error shall name the exact key and expected form, and the system shall not ignore or repair invalid configuration. ^cfg-err1
+- OpenRouter shall be the only V1 embedding provider and shall not be configurable. ^cfg-prov
+- The system shall not expose embedding batch size, concurrency, retry policy, database paths, watcher tuning, or other settings in V1 configuration. ^cfg-min1
+- The system shall not accept CLI or environment overrides for configuration stored in `config.toml`; `OPENROUTER_API_KEY` shall remain the only environment-provided embedding credential. ^cfg-16zm
+- While the Service is running, changes to `config.toml` shall not take effect until `nema restart`. ^cfg-zwwk
+- When no HTTP binding is configured, the service shall bind to `127.0.0.1:6362`; if the configured address cannot be bound, startup shall fail without selecting another port. ^cfg-jwgi
+- The Service shall expose unversioned HTTP paths and shall not add a `/v1` or other version prefix in V1. ^svc-q1db
+- The Service shall expose command-shaped endpoints for `/search`, `/vsearch`, `/query`, `/cypher`, `/graph`, `/note`, `/sync`, `/rebuild`, and `/health` rather than a generic RPC or resource framework. ^http-uy4p
+- The Service shall use `POST` with JSON request bodies for parameterized query and control operations. ^http-post
+- The Service shall use `GET` only for health and reads addressed by a previously issued operation id. ^http-get1
+- A successful endpoint shall return its endpoint-specific JSON result without a mandatory common success envelope. ^http-fqm3
+- An HTTP error shall have the shape `{ "error": { "code": STRING, "message": STRING, "details": VALUE } }`. ^http-qzhq
+- Public HTTP error `code` shall be exactly one of `invalid_request`, `not_found`, `ambiguous_reference`, `cypher_not_read_only`, `cypher_timeout`, `embedding_incomplete`, `embedding_provider_unavailable`, `rebuild_required`, `rebuild_in_progress`, `service_unavailable`, or `internal_error`. ^http-code
+- Endpoint-specific error facts shall be carried in `details` and shall not be encoded into ad hoc error-code strings. ^http-det1
+- The service shall return HTTP `400` for invalid request input or rejected mutating Cypher and HTTP `404` for a missing note or operation id. ^http-4xx1
+- The service shall return HTTP `409` when a valid query is incompatible with current Corpus state, including `embedding_incomplete` and `rebuild_required`. ^http-409x
+- The service shall return HTTP `503` for structural unavailability, embedding-provider unavailability, or a Rebuild that currently prevents queries. ^http-503x
+- The service shall return HTTP `504` when a user-supplied Cypher query reaches its timeout and HTTP `500` for an unexpected internal failure. ^http-5xx1
+- The system shall not ship a systemd user unit in V1. ^svc-r2zv

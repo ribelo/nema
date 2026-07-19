@@ -3727,7 +3727,7 @@ let test_note_create_default_and_collision () =
           Alcotest.(check bool) "canonical frontmatter" true
             (String.starts_with
                ~prefix:
-                 "---\nid: my-title\nkind: note\ncreated: 2026-05-27T12:34:00\naliases: [\"My Title\"]\n---\n# My Title\n"
+                 "---\nid: my-title\nkind: note\ncreated: 2026-05-27T12:34:00\naliases:\n  - \"My Title\"\n---\n# My Title\n"
                contents);
           match
             run_note_effect
@@ -4058,7 +4058,7 @@ let test_note_create_frontmatter_flags () =
       Alcotest.(check bool) "priority" true
         (string_contains_substring "priority: 1" contents);
       Alcotest.(check bool) "list" true
-        (string_contains_substring "tags: [a, b, c]" contents);
+        (string_contains_substring "tags:\n  - a\n  - b\n  - c" contents);
       Alcotest.(check bool) "wikilink string" true
         (string_contains_substring "parent: \"[[202401150001]]\"" contents);
       Alcotest.(check bool) "unsafe scalar quoted" true
@@ -4166,8 +4166,47 @@ let test_note_update_preserves_unrelated_frontmatter_lines () =
   | Error error -> Alcotest.fail (Note.show_error error)
   | Ok _ ->
       Alcotest.(check string) "preserved contents"
-        "---\nid: raw\ncustom: [one, two]\nstatus: in_progress\n---\nBody\n"
+        "---\nid: raw\ncustom:\n  - one\n  - two\nstatus: in_progress\n---\nBody\n"
         (read_file path)
+
+let test_note_frontmatter_block_style_lists () =
+  (* Non-empty scalar lists render in block "- " style (Obsidian-native),
+     empty lists stay "[]", and lists nested in objects indent correctly.
+     A second (body-only) update must be a render->parse->render fixpoint. *)
+  let vault = note_vault "note-block-lists" in
+  let dir = Filename.concat vault.Vault.root "zettelkasten" in
+  mkdir_p dir;
+  let path = Filename.concat dir "reg.md" in
+  write_file path "---\nid: reg\nkind: note\n---\nBody\n";
+  let updates =
+    [
+      ("depends_on", Note.List [ Note.String "[[a]]"; Note.String "[[b]]" ]);
+      ("tags", Note.List [ Note.Bare "a"; Note.Bare "b" ]);
+      ("one", Note.List [ Note.Bare "x" ]);
+      ("empty", Note.List []);
+      ("meta", Note.Object [ ("nested", Note.List [ Note.Bare "x"; Note.Bare "y" ]) ]);
+    ]
+  in
+  (match Note.update ~vault ~ref:"reg" ~frontmatter:updates ~body:None with
+  | Error error -> Alcotest.fail (Note.show_error error)
+  | Ok _ -> ());
+  let expected =
+    "---\n\
+     id: reg\n\
+     kind: note\n\
+     depends_on:\n  - \"[[a]]\"\n  - \"[[b]]\"\n\
+     tags:\n  - a\n  - b\n\
+     one:\n  - x\n\
+     empty: []\n\
+     meta:\n  nested:\n    - x\n    - y\n\
+     ---\nBody\n"
+  in
+  Alcotest.(check string) "block-style frontmatter" expected (read_file path);
+  (* Idempotency: re-rendering the parsed block-style frontmatter is a fixpoint. *)
+  (match Note.update ~vault ~ref:"reg" ~frontmatter:[] ~body:(Some "Body\n") with
+  | Error error -> Alcotest.fail (Note.show_error error)
+  | Ok _ -> ());
+  Alcotest.(check string) "fixpoint on re-render" expected (read_file path)
 
 let test_note_update_preserves_quoted_string_types () =
   (* bare_safe_existing must not convert quoted strings that match YAML
@@ -6432,6 +6471,8 @@ let () =
             test_clean_stem_strips_zettel_timestamp;
           Alcotest.test_case "create default and collision" `Quick
             test_note_create_default_and_collision;
+          Alcotest.test_case "frontmatter block-style lists" `Quick
+            test_note_frontmatter_block_style_lists;
           Alcotest.test_case "create distinct ids same minute" `Quick
             test_note_create_distinct_ids_same_minute;
           Alcotest.test_case "create rejects frontmatter id override" `Quick

@@ -195,17 +195,6 @@ let rec yaml_at indent = function
   | Number v | Bare v -> v
   | String v -> yaml_string v
   | List [] -> "[]"
-  | List values
-    when List.for_all
-           (function Null | Bool _ | Number _ | Bare _ | String _ -> true | _ -> false)
-           values ->
-      let scalar_yaml = function
-        | Null | Bool _ | Number _ | Bare _ | String _ as value -> yaml_at 0 value
-        | List _ | Object _ -> invalid_arg "scalar_yaml"
-      in
-      "["
-      ^ (values |> List.map scalar_yaml |> String.concat ", ")
-      ^ "]"
   | List values ->
       let pad = String.make indent ' ' in
       String.concat "\n"
@@ -240,7 +229,7 @@ let yaml_field (key, value) =
   if String.contains rendered '\n' then key ^ ":\n" ^ rendered
   else
     match value with
-    | Object (_ :: _) -> key ^ ":\n" ^ rendered
+    | Object (_ :: _) | List (_ :: _) -> key ^ ":\n" ^ rendered
     | _ -> key ^ ": " ^ yaml_at 0 value
 
 let render_frontmatter fields =
