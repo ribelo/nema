@@ -25,6 +25,70 @@ let test_filter_path_and_tag () =
   | Ok (Some (Filter.All [ Path _; Tag "inbox" ])) -> ()
   | Ok _ -> Alcotest.fail "unexpected filter shape"
 
+let test_filter_property_and_reference () =
+  let property =
+    Filter.parse
+      (Some
+         (Output.Json.Object
+            [
+              ( "property",
+                Output.Json.Object
+                  [
+                    ("origin", Output.Json.String "frontmatter");
+                    ("path", Output.Json.String "/status");
+                    ("op", Output.Json.String "eq");
+                    ("value_type", Output.Json.String "string");
+                    ("value", Output.Json.String "open");
+                  ] );
+            ]))
+  in
+  (match property with
+  | Ok (Some (Filter.Property { origin = Frontmatter; path = "/status"; op = Eq (String, Output.Json.String "open") }))
+    ->
+      ()
+  | Ok _ -> Alcotest.fail "unexpected property filter"
+  | Error e -> Alcotest.fail e);
+  let bad_date =
+    Filter.parse
+      (Some
+         (Output.Json.Object
+            [
+              ( "property",
+                Output.Json.Object
+                  [
+                    ("origin", Output.Json.String "any");
+                    ("path", Output.Json.String "/due");
+                    ("op", Output.Json.String "eq");
+                    ("value_type", Output.Json.String "date");
+                    ("value", Output.Json.String "2024-13-40");
+                  ] );
+            ]))
+  in
+  (match bad_date with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "expected invalid date rejected");
+  let reference =
+    Filter.parse
+      (Some
+         (Output.Json.Object
+            [
+              ( "reference",
+                Output.Json.Object
+                  [
+                    ("direction", Output.Json.String "outgoing");
+                    ("document_path", Output.Json.String "spoke.md");
+                  ] );
+            ]))
+  in
+  match reference with
+  | Ok
+      (Some
+         (Filter.Reference { direction = Outgoing; document_path = "spoke.md" }))
+    ->
+      ()
+  | Ok _ -> Alcotest.fail "unexpected reference filter"
+  | Error e -> Alcotest.fail e
+
 let test_filter_rejects_empty_all () =
   let json = Output.Json.Object [ ("all", Output.Json.List []) ] in
   match Filter.parse (Some json) with
@@ -99,6 +163,8 @@ let () =
           Alcotest.test_case "path and tag" `Quick test_filter_path_and_tag;
           Alcotest.test_case "rejects empty all" `Quick
             test_filter_rejects_empty_all;
+          Alcotest.test_case "property and reference" `Quick
+            test_filter_property_and_reference;
         ] );
       ( "search_payload",
         [

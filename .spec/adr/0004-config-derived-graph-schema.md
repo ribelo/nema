@@ -1,6 +1,6 @@
 # 0004 — Config-derived graph schema and neutral defaults
 
-- Status: accepted
+- Status: superseded by ADR-0005
 - Date: 2026-06-20
 - Touches: inv-g0ac, inv-g0ai, inv-g0aj, inv-g0ak, inv-g0al, inv-g6mu,
   inv-k0ab, inv-k0ac, inv-k0ad, inv-k0ae, and new inv-k0ag, inv-k0ah,

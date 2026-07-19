@@ -1,6 +1,6 @@
 # 0003 - Decouple workspaces, vaults, and index sources
 
-- Status: accepted
+- Status: superseded by ADR-0005
 - Date: 2026-06-15
 - Touches: inv-v4bz, inv-vk7r, inv-vk8s, inv-vh4s, inv-vj1t, inv-vw3g, inv-f1as, inv-f6fx, inv-g0ad, inv-n1gn
 

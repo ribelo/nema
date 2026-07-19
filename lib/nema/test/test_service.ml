@@ -365,6 +365,7 @@ let test_graph_and_note_after_index () =
       in
       upsert "hub.md" "---\ntags: [alpha]\n---\n# Hub\n\nSee [[spoke]] and #beta.\n";
       upsert "spoke.md" "# Spoke\n\nleaf note\n";
+      upsert "island.md" "# Island\n\nno links here\n";
       (match Indexer.resolve_all_references conn with
       | Error e -> Alcotest.fail (Indexer.show_error e)
       | Ok () -> ());
@@ -380,9 +381,55 @@ let test_graph_and_note_after_index () =
       (match Graph_query.tagged conn ~tag:"alpha" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows -> Alcotest.(check bool) "tagged" true (rows <> []));
-      match Graph_query.orphans conn with
+      (match Graph_query.orphans conn with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
-      | Ok _ -> ())
+      | Ok rows ->
+          let paths =
+            List.filter_map
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "document_path" fields with
+                    | Some (Output.Json.String p) -> Some p
+                    | _ -> None)
+                | _ -> None)
+              rows
+          in
+          Alcotest.(check bool) "island orphan" true (List.mem "island.md" paths));
+      match Graph_query.neighborhood conn ~document_path:"hub.md" ~depth:1 with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          let has_seed =
+            List.exists
+              (function
+                | Output.Json.Object fields -> (
+                    match
+                      ( List.assoc_opt "document_path" fields,
+                        List.assoc_opt "distance" fields )
+                    with
+                    | Some (Output.Json.String "hub.md"), Some (Output.Json.Int 0)
+                      ->
+                        true
+                    | _ -> false)
+                | _ -> false)
+              rows
+          in
+          let has_spoke =
+            List.exists
+              (function
+                | Output.Json.Object fields -> (
+                    match
+                      ( List.assoc_opt "document_path" fields,
+                        List.assoc_opt "distance" fields )
+                    with
+                    | ( Some (Output.Json.String "spoke.md"),
+                        Some (Output.Json.Int 1) ) ->
+                        true
+                    | _ -> false)
+                | _ -> false)
+              rows
+          in
+          Alcotest.(check bool) "neighborhood seed" true has_seed;
+          Alcotest.(check bool) "neighborhood spoke" true has_spoke)
 
 let body_of_string text =
   let bytes = Bytes.of_string text in
