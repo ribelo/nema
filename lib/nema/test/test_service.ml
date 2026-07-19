@@ -1790,6 +1790,78 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_pending_applies_embedding_cache_before_dispatch () =
+  with_db (fun conn embedding ->
+      let source = "# CacheHit\n\nshared_pending_cache_body\n" in
+      match
+        Project.of_source ~path:"cache_hit.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          match
+            Indexer.upsert_document conn ~embedding_config:embedding
+              ~now:(Time_util.now_unix ()) doc
+          with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () ->
+              let chunks = doc.Project.search_chunks in
+              Alcotest.(check bool) "has chunks" true (chunks <> []);
+              let vector =
+                List.init embedding.dimensions (fun i -> float_of_int (i + 1))
+              in
+              let items =
+                List.map
+                  (fun (c : Project.search_chunk) ->
+                    (c.id, c.embedding_key, vector))
+                  chunks
+              in
+              (match
+                 Indexer.publish_embeddings conn ~embedding_config:embedding
+                   ~items
+               with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok () -> ());
+              List.iter
+                (fun (c : Project.search_chunk) ->
+                  (match
+                     Db.Connection.exec conn
+                       ~params:[ Db.Param.string "id" c.id ]
+                       "MATCH (x:SearchChunk {id: $id}) DETACH DELETE x"
+                   with
+                  | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
+                  | Ok () -> ());
+                  match
+                    Db.Connection.exec conn
+                      ~params:
+                        [
+                          Db.Param.string "id" c.id;
+                          Db.Param.string "section_id" c.section_id;
+                          Db.Param.int "byte_start" (Int64.of_int c.byte_start);
+                          Db.Param.int "byte_end" (Int64.of_int c.byte_end);
+                          Db.Param.string "text" c.text;
+                          Db.Param.string "search_text" c.search_text;
+                          Db.Param.string "embedding_key" c.embedding_key;
+                        ]
+                      "MATCH (s:Section {id: $section_id}) CREATE (x:SearchChunk {id: $id, section_id: $section_id, byte_start: $byte_start, byte_end: $byte_end, text: $text, search_text: $search_text, embedding_key: $embedding_key, embedding_input_changed_at: timestamp('2020-01-01T00:00:00Z'), embedding: NULL}) CREATE (s)-[:HasSearchChunk]->(x)"
+                  with
+                  | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
+                  | Ok () -> ())
+                chunks;
+              match
+                Indexer.pending_embeddings conn ~quiet_period_seconds:0
+                  ~bypass_quiet:true ~now:(Time_util.now_unix ())
+              with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok pending ->
+                  Alcotest.(check int)
+                    "no provider demand" 0 (List.length pending);
+                  match Indexer.embedding_coverage conn with
+                  | Error e -> Alcotest.fail (Indexer.show_error e)
+                  | Ok (covered, total) ->
+                      Alcotest.(check int)
+                        "total chunks" (List.length chunks) total;
+                      Alcotest.(check int) "covered via cache" total covered))
+
 let test_worker_waiting_during_quiet_period () =
   let vault = temp_dir "nema-vault-wait" in
   let state = temp_dir "nema-state-wait" in
@@ -5608,6 +5680,8 @@ let () =
             test_tag_filter_matches_descendants;
           Alcotest.test_case "worker waiting during quiet period" `Quick
             test_worker_waiting_during_quiet_period;
+          Alcotest.test_case "pending applies embedding cache" `Quick
+            test_pending_applies_embedding_cache_before_dispatch;
           Alcotest.test_case "any filter union search" `Quick
             test_any_filter_union_search;
           Alcotest.test_case "neighborhood sorted distance then path" `Quick

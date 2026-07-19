@@ -610,40 +610,28 @@ let changed_at_unix = function
       if value > 1e12 then Some (value /. 1_000_000.) else Some value
   | _ -> None
 
-let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
-  match missing_embedding_rows conn with
-  | Error _ as error -> error
-  | Ok rows ->
-      let quiet = float_of_int quiet_period_seconds in
-      let items =
-        rows
-        |> List.filter_map (fun ((id, key, text), changed_at) ->
-               let eligible =
-                 if bypass_quiet then true
-                 else
-                   match changed_at_unix changed_at with
-                   | None -> true
-                   | Some changed -> now -. changed >= quiet
-               in
-               if eligible then Some (id, key, text) else None)
-      in
-      Ok items
+let pending_embeddings_from_rows rows ~quiet_period_seconds ~bypass_quiet ~now =
+  let quiet = float_of_int quiet_period_seconds in
+  rows
+  |> List.filter_map (fun ((id, key, text), changed_at) ->
+         let eligible =
+           if bypass_quiet then true
+           else
+             match changed_at_unix changed_at with
+             | None -> true
+             | Some changed -> now -. changed >= quiet
+         in
+         if eligible then Some (id, key, text) else None)
 
-let queued_embedding_demand conn ~quiet_period_seconds ~now =
-  match missing_embedding_rows conn with
-  | Error _ as error -> error
-  | Ok rows ->
-      let quiet = float_of_int quiet_period_seconds in
-      let eligible, waiting =
-        List.fold_left
-          (fun (e, w) (_row, changed_at) ->
-            match changed_at_unix changed_at with
-            | None -> (e + 1, w)
-            | Some changed when now -. changed >= quiet -> (e + 1, w)
-            | Some _ -> (e, w + 1))
-          (0, 0) rows
-      in
-      Ok (eligible, waiting)
+let queued_demand_from_rows rows ~quiet_period_seconds ~now =
+  let quiet = float_of_int quiet_period_seconds in
+  List.fold_left
+    (fun (e, w) (_row, changed_at) ->
+      match changed_at_unix changed_at with
+      | None -> (e + 1, w)
+      | Some changed when now -. changed >= quiet -> (e + 1, w)
+      | Some _ -> (e, w + 1))
+    (0, 0) rows
 
 let replace_search_chunk_vector conn ~id ~embedding_key ~vector_literal =
   (* detach-delete and recreate under same id with vector (rcn-vec1). *)
@@ -708,6 +696,43 @@ let current_chunk_key conn ~id =
   | Ok [ key ] -> Ok (Some key)
   | Ok [] -> Ok None
   | Ok _ -> Error (File_error ("ambiguous search chunk " ^ id))
+
+let apply_cached_embeddings conn =
+  (* Satisfy embd-tf34: never request a provider embedding already in cache.
+     Ladybug rejects in-place FLOAT[] assignment, so reattach via replace. *)
+  let ( let* ) = Result.bind in
+  let* rows = missing_embedding_rows conn in
+  List.fold_left
+    (fun acc ((id, key, _text), _changed_at) ->
+      match acc with
+      | Error _ as error -> error
+      | Ok applied -> (
+          match lookup_cached_vector conn ~embedding_key:key with
+          | Error _ as error -> error
+          | Ok None -> Ok applied
+          | Ok (Some vector) -> (
+              match Db.vector_literal vector with
+              | Error message -> Error (File_error message)
+              | Ok literal -> (
+                  match
+                    replace_search_chunk_vector conn ~id ~embedding_key:key
+                      ~vector_literal:literal
+                  with
+                  | Error _ as error -> error
+                  | Ok () -> Ok (applied + 1)))))
+    (Ok 0) rows
+
+let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
+  let ( let* ) = Result.bind in
+  let* _applied = apply_cached_embeddings conn in
+  let* rows = missing_embedding_rows conn in
+  Ok (pending_embeddings_from_rows rows ~quiet_period_seconds ~bypass_quiet ~now)
+
+let queued_embedding_demand conn ~quiet_period_seconds ~now =
+  let ( let* ) = Result.bind in
+  let* _applied = apply_cached_embeddings conn in
+  let* rows = missing_embedding_rows conn in
+  Ok (queued_demand_from_rows rows ~quiet_period_seconds ~now)
 
 let publish_embeddings conn ~embedding_config ~items =
   let ( let* ) = Result.bind in
