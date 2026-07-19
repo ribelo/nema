@@ -1428,6 +1428,123 @@ let test_rebuild_omits_malformed_documents () =
                 (h.Health.corpus_status = "degraded"
                 || h.Health.unindexed_documents >= 1))
 
+let test_rebuild_fails_when_vault_unavailable_preserves_corpus () =
+  with_ready_service
+    ~vault_contents:[ ("keep.md", "# Keep\n\nrebuild_vault_unavail_token\n") ]
+    (fun service vault ->
+      (* Remove the Vault after a healthy corpus exists. *)
+      let rec rm p =
+        match Unix.lstat p with
+        | exception _ -> ()
+        | { st_kind = S_DIR; _ } ->
+            Sys.readdir p
+            |> Array.iter (fun n -> rm (Filename.concat p n));
+            (try Unix.rmdir p with _ -> ())
+        | _ -> (try Unix.unlink p with _ -> ())
+      in
+      rm vault;
+      match Service.accept_rebuild service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok job ->
+          let rec pump n =
+            if n <= 0 then Alcotest.fail "rebuild did not terminate"
+            else (
+              Service.run_maintenance_once service;
+              match
+                Service.job_status service ~kind:Service_state.Rebuild
+                  ~id:job.Service_state.id
+              with
+              | Error e -> Alcotest.fail e.Error.message
+              | Ok j -> (
+                  match j.state with
+                  | Service_state.Failed -> j
+                  | Completed ->
+                      Alcotest.fail "rebuild should fail without vault"
+                  | Accepted | Running -> pump (n - 1)))
+          in
+          let finished = pump 20 in
+          Alcotest.(check bool)
+            "has error" true (Option.is_some finished.error);
+          (* Previous corpus must remain queryable after failed rebuild plan. *)
+          (* ready may be false if rebuild_in_progress path set it; ensure doc remains. *)
+          Service.set_ready service true;
+          let status, body =
+            call_handler service ~method_:"POST" ~path:"/note/show"
+              ~body:{|{"ref":"keep.md"}|} ()
+          in
+          Alcotest.(check int) "keep remains" 200 status;
+          match parse_json_body body with
+          | Output.Json.Object fields -> (
+              match List.assoc_opt "path" fields with
+              | Some (Output.Json.String "keep.md") -> ()
+              | _ -> Alcotest.fail "path")
+          | _ -> Alcotest.fail "note")
+
+let test_sync_vault_unavailable_does_not_delete () =
+  with_ready_service
+    ~vault_contents:[ ("keep.md", "# Keep\n\nsync_vault_unavail_token\n") ]
+    (fun service vault ->
+      let rec rm p =
+        match Unix.lstat p with
+        | exception _ -> ()
+        | { st_kind = S_DIR; _ } ->
+            Sys.readdir p
+            |> Array.iter (fun n -> rm (Filename.concat p n));
+            (try Unix.rmdir p with _ -> ())
+        | _ -> (try Unix.unlink p with _ -> ())
+      in
+      rm vault;
+      (match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok _ ->
+          Service.run_maintenance_once service;
+          Service.run_maintenance_once service);
+      (* Enumeration failure must not wipe existing Documents. *)
+      Service.set_ready service true;
+      let status, _body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"keep.md"}|} ()
+      in
+      Alcotest.(check int) "keep remains" 200 status;
+      match Service.health service with
+      | Error message -> Alcotest.fail message
+      | Ok h ->
+          Alcotest.(check string)
+            "corpus unavailable" "unavailable" h.Health.corpus_status)
+
+let test_resume_pending_rebuild_job () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nresume_rebuild_token\n") ]
+    (fun service _vault ->
+      match Service.accept_rebuild service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok job ->
+          (* Simulate restart: resume_pending_jobs should continue the same id. *)
+          Service.set_ready service false;
+          Service.resume_pending_jobs service;
+          let rec pump n =
+            if n <= 0 then Alcotest.fail "rebuild did not complete"
+            else (
+              Service.run_maintenance_once service;
+              match
+                Service.job_status service ~kind:Service_state.Rebuild
+                  ~id:job.Service_state.id
+              with
+              | Error e -> Alcotest.fail e.Error.message
+              | Ok j -> (
+                  match j.state with
+                  | Service_state.Completed -> j
+                  | Failed ->
+                      Alcotest.fail
+                        (match j.error with
+                        | Some err -> err.message
+                        | None -> "rebuild failed")
+                  | Accepted | Running -> pump (n - 1)))
+          in
+          let finished = pump 40 in
+          Alcotest.(check string) "same id" job.id finished.id;
+          Alcotest.(check bool) "ready" true (Service.ready service))
+
 let test_rebuild_in_progress_blocks_queries () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nrebuild_block_token\n") ]
@@ -4007,6 +4124,12 @@ let () =
             test_watch_coalesce_waits_quiet_period;
           Alcotest.test_case "rebuild in progress blocks queries" `Quick
             test_rebuild_in_progress_blocks_queries;
+          Alcotest.test_case "rebuild vault unavailable preserves corpus" `Quick
+            test_rebuild_fails_when_vault_unavailable_preserves_corpus;
+          Alcotest.test_case "sync vault unavailable no delete" `Quick
+            test_sync_vault_unavailable_does_not_delete;
+          Alcotest.test_case "resume pending rebuild job" `Quick
+            test_resume_pending_rebuild_job;
           Alcotest.test_case "path add resolves reference" `Quick
             test_path_add_resolves_existing_reference;
           Alcotest.test_case "watch path delete" `Quick
