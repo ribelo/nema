@@ -1,6 +1,9 @@
 (library
  (name nema)
  (public_name nema)
+ (foreign_stubs
+  (language c)
+  (names inotify_stubs))
  (libraries
   unix
   threads

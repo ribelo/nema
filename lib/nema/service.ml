@@ -36,6 +36,11 @@ type t = {
   mutable last_vault_fingerprint : string option;
   file_mtimes : (string, int64) Hashtbl.t;
   mutable rebuild_required_reason : string option;
+  mutable watcher : Watcher.t option;
+  pending_watch_paths : (string, unit) Hashtbl.t;
+  mutable pending_watch_overflow : bool;
+  mutable watch_last_event_mono : float option;
+  mutable buffering_startup_events : bool;
 }
 
 let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~base_url () =
@@ -75,6 +80,11 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
     last_vault_fingerprint = None;
     file_mtimes = Hashtbl.create 256;
     rebuild_required_reason = rebuild_required;
+    watcher = None;
+    pending_watch_paths = Hashtbl.create 64;
+    pending_watch_overflow = false;
+    watch_last_event_mono = None;
+    buffering_startup_events = false;
   }
 
 let set_http_client t client = t.http_client <- Some client
@@ -246,6 +256,7 @@ type structural_plan = {
   sections : int;
   chunks : int;
   failures : (string * string) list;
+  mtimes : (string * int64) list;
 }
 
 let plan_structural_changes t ~force_reparse =
@@ -347,6 +358,10 @@ let plan_structural_changes t ~force_reparse =
               (fun acc change -> match change with Delete _ -> acc + 1 | _ -> acc)
               0 !changes
           in
+          let mtimes =
+            files
+            |> List.map (fun (f : Vault.file) -> (f.vault_path, f.mtime_ms))
+          in
           Ok
             {
               changes = List.rev !changes;
@@ -357,6 +372,7 @@ let plan_structural_changes t ~force_reparse =
               sections = !sections;
               chunks = !chunks;
               failures = List.rev !failures;
+              mtimes;
             }
 
 let publish_structural_plan t (plan : structural_plan) ~now =
@@ -415,6 +431,14 @@ let publish_structural_plan t (plan : structural_plan) ~now =
               Hashtbl.replace t.unindexed path message
           | _ -> ())
         plan.changes;
+      List.iter
+        (fun (path, mtime) -> Hashtbl.replace t.file_mtimes path mtime)
+        plan.mtimes;
+      List.iter
+        (function
+          | Delete path -> Hashtbl.remove t.file_mtimes path
+          | _ -> ())
+        plan.changes;
       t.corpus_last_error <-
         (match plan.failures with
         | [] -> None
@@ -439,10 +463,218 @@ let structural_reconcile t ~force_reparse () =
       let now = Time_util.now_unix () in
       Gate.with_write t.gate (fun () -> publish_structural_plan t plan ~now)
 
+let start_watcher t =
+  match t.watcher with
+  | Some _ -> Ok ()
+  | None -> (
+      try
+        let w = Watcher.start ~vault_root:t.config.vault in
+        t.watcher <- Some w;
+        t.watcher_status <- "healthy";
+        t.watcher_last_error <- None;
+        t.buffering_startup_events <- true;
+        Ok ()
+      with Unix.Unix_error (_, _, message) ->
+        t.watcher_status <- "degraded";
+        t.watcher_last_error <- Some ("inotify unavailable: " ^ message);
+        Error ("inotify unavailable: " ^ message))
+
+let note_watch_event t (ev : Watcher.event) =
+  t.watcher_last_event_at <-
+    Some (Time_util.to_rfc3339 (Time_util.now_unix ()));
+  t.watch_last_event_mono <- Some (Unix.gettimeofday ());
+  match ev.kind with
+  | Watcher.Overflow ->
+      t.pending_watch_overflow <- true;
+      t.watcher_status <- "degraded";
+      t.watcher_last_error <- Some "inotify queue overflow; running authoritative rescan"
+  | _ -> (
+      match ev.vault_path with
+      | None -> ()
+      | Some path ->
+          if path = "" || String.ends_with ~suffix:".md" path
+             || not (String.contains path '.')
+          then Hashtbl.replace t.pending_watch_paths path ())
+
+let drain_watcher t =
+  match t.watcher with
+  | None -> []
+  | Some w ->
+      let events = Watcher.poll w in
+      List.iter (note_watch_event t) events;
+      events
+
+let plan_paths t (paths : string list) =
+  (* Content-hash only the named vault paths; detect deletes when missing. *)
+  let vault = Vault.make t.config.vault in
+  match
+    Gate.with_read t.gate (fun () -> Indexer.read_document_hashes t.conn)
+  with
+  | Error error -> Error (Indexer.show_error error)
+  | Ok existing ->
+      let existing_tbl = Hashtbl.create (List.length existing) in
+      List.iter
+        (fun (path, hash, state) ->
+          Hashtbl.replace existing_tbl path (hash, state))
+        existing;
+      let now = Time_util.now_unix () in
+      ignore now;
+      let changes = ref [] in
+      let failures = ref [] in
+      let added = ref 0 in
+      let updated = ref 0 in
+      let failed = ref 0 in
+      let sections = ref 0 in
+      let chunks = ref 0 in
+      let mtimes = ref [] in
+      let seen = Hashtbl.create 16 in
+      List.iter
+        (fun vault_path ->
+          if Hashtbl.mem seen vault_path then ()
+          else (
+            Hashtbl.add seen vault_path ();
+            if not (Filename.check_suffix vault_path ".md") then ()
+            else
+              let absolute = Filename.concat t.config.vault vault_path in
+              match Unix.stat absolute with
+              | exception Unix.Unix_error (Unix.ENOENT, _, _) ->
+                  if Hashtbl.mem existing_tbl vault_path then
+                    changes := Delete vault_path :: !changes
+              | exception Unix.Unix_error (_, _, message) ->
+                  incr failed;
+                  failures := (vault_path, message) :: !failures
+              | st when st.Unix.st_kind <> Unix.S_REG -> ()
+              | st -> (
+                  mtimes :=
+                    (vault_path, Int64.of_float (st.Unix.st_mtime *. 1000.))
+                    :: !mtimes;
+                  match Vault.read_file vault ~vault_path with
+                  | Error error ->
+                      incr failed;
+                      let message = Vault.show_error error in
+                      failures := (vault_path, message) :: !failures;
+                      (match Hashtbl.find_opt existing_tbl vault_path with
+                      | Some _ ->
+                          changes := Mark_stale (vault_path, message) :: !changes
+                      | None ->
+                          changes := Unindexed (vault_path, message) :: !changes)
+                  | Ok source -> (
+                      let content_hash = Ids.content_hash source in
+                      let previous = Hashtbl.find_opt existing_tbl vault_path in
+                      let unchanged =
+                        match previous with
+                        | Some (hash, _) when hash = content_hash -> true
+                        | _ -> false
+                      in
+                      if unchanged then ()
+                      else
+                        match
+                          Project.of_source ~path:vault_path ~source
+                            ~embedding_config:t.embedding_config
+                        with
+                        | Error cause ->
+                            incr failed;
+                            let message =
+                              Format.asprintf "%a" Parse_error.pp cause
+                            in
+                            failures := (vault_path, message) :: !failures;
+                            (match previous with
+                            | Some _ ->
+                                changes :=
+                                  Mark_stale (vault_path, message) :: !changes
+                            | None ->
+                                changes :=
+                                  Unindexed (vault_path, message) :: !changes)
+                        | Ok doc ->
+                            changes := Upsert doc :: !changes;
+                            sections := !sections + List.length doc.sections;
+                            chunks := !chunks + List.length doc.search_chunks;
+                            match previous with
+                            | None -> incr added
+                            | Some _ -> incr updated))))
+        paths;
+      let deleted =
+        List.fold_left
+          (fun acc c -> match c with Delete _ -> acc + 1 | _ -> acc)
+          0 !changes
+      in
+      Ok
+        {
+          changes = List.rev !changes;
+          added = !added;
+          updated = !updated;
+          deleted;
+          failed = !failed;
+          sections = !sections;
+          chunks = !chunks;
+          failures = List.rev !failures;
+          mtimes = !mtimes;
+        }
+
+let flush_watch_manifest t =
+  if t.rebuild_in_progress then ()
+  else if t.pending_watch_overflow then (
+    t.pending_watch_overflow <- false;
+    Hashtbl.clear t.pending_watch_paths;
+    t.watcher_status <- "degraded";
+    match structural_reconcile t ~force_reparse:false () with
+    | Error message ->
+        t.watcher_last_error <- Some message
+    | Ok _ ->
+        t.watcher_status <- "healthy";
+        t.watcher_last_error <- None;
+        t.watch_last_event_mono <- None)
+  else if Hashtbl.length t.pending_watch_paths = 0 then ()
+  else
+    let paths =
+      Hashtbl.fold (fun p () acc -> p :: acc) t.pending_watch_paths []
+    in
+    Hashtbl.clear t.pending_watch_paths;
+    t.watch_last_event_mono <- None;
+    match plan_paths t paths with
+    | Error message ->
+        t.watcher_status <- "degraded";
+        t.watcher_last_error <- Some message
+    | Ok plan when plan.changes = [] && plan.failures = [] ->
+        t.watcher_status <- "healthy";
+        t.watcher_last_error <- None
+    | Ok plan ->
+        let now = Time_util.now_unix () in
+        (match
+           Gate.with_write t.gate (fun () -> publish_structural_plan t plan ~now)
+         with
+        | Error message ->
+            t.watcher_status <- "degraded";
+            t.watcher_last_error <- Some message
+        | Ok _ ->
+            t.watcher_status <- "healthy";
+            t.watcher_last_error <- None)
+
+let maybe_coalesce_watch t =
+  ignore (drain_watcher t);
+  match t.watch_last_event_mono with
+  | None when Hashtbl.length t.pending_watch_paths = 0
+             && not t.pending_watch_overflow ->
+      ()
+  | None -> flush_watch_manifest t
+  | Some last ->
+      let quiet = Unix.gettimeofday () -. last in
+      if quiet >= 0.5 then flush_watch_manifest t
+
+
 let startup_reconcile t =
+  ignore (start_watcher t);
+  t.buffering_startup_events <- true;
+  (* Drain any events that arrive during startup enumeration. *)
+  ignore (drain_watcher t);
   match structural_reconcile t ~force_reparse:false () with
-  | Error _ as error -> error
+  | Error _ as error ->
+      t.buffering_startup_events <- false;
+      error
   | Ok _ ->
+      ignore (drain_watcher t);
+      t.buffering_startup_events <- false;
+      flush_watch_manifest t;
       (* Readiness is set only after resume_pending_jobs. *)
       t.ready <- false;
       Ok ()
@@ -805,6 +1037,7 @@ let run_rebuild_job t (job : Service_state.job) =
 
 (** Cheap watch signal: path + mtime. Content hashing happens only when the
     structural reconcile runs for changed paths. *)
+
 let vault_mtime_fingerprint t =
   let vault = Vault.make t.config.vault in
   match Vault.walk vault with
@@ -896,7 +1129,7 @@ let run_maintenance_once t =
             | [] -> None))
   in
   match selected with
-  | None -> maybe_watch_reconcile t
+  | None -> maybe_coalesce_watch t
   | Some (`Start (Service_state.Sync, job)) -> run_sync_job t job
   | Some (`Start (Rebuild, job)) -> run_rebuild_job t job
   | Some (`Continue (Service_state.Sync, job)) ->
