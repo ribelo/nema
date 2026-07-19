@@ -1656,6 +1656,44 @@ let test_health_nested_shape_and_ready_when_degraded () =
           | _ -> Alcotest.fail "embedding")
       | _ -> Alcotest.fail "health object")
 
+let test_search_hit_backlinks_cap_five () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "target.md" "# Target\n\nunique_backlink_cap_token\n";
+      List.iter
+        (fun i ->
+          let name = Printf.sprintf "src%02d.md" i in
+          upsert name (Printf.sprintf "# Src%d\n\n[[target]]\n" i))
+        (List.init 7 (fun i -> i + 1));
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_backlink_cap_token"
+          ~top:5 ~filter:None ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:1 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok [] -> Alcotest.fail "expected hit"
+      | Ok (hit :: _) ->
+          Alcotest.(check int) "cap five" 5 (List.length hit.backlinks);
+          List.iter
+            (fun (path, title) ->
+              Alcotest.(check bool) "path" true (String.length path > 0);
+              Alcotest.(check bool) "title" true (String.length title > 0))
+            hit.backlinks)
+
 let test_embedding_ready_requires_matching_generation () =
   with_db (fun conn embedding ->
       let source = "# GenMatch\n\nunique_gen_match_token\n" in
@@ -4374,6 +4412,8 @@ let () =
             test_http_top_must_be_positive;
           Alcotest.test_case "embedding generation must match corpus" `Quick
             test_embedding_ready_requires_matching_generation;
+          Alcotest.test_case "search hit backlinks cap five" `Quick
+            test_search_hit_backlinks_cap_five;
           Alcotest.test_case "health nested shape" `Quick
             test_health_nested_shape_and_ready_when_degraded;
           Alcotest.test_case "orphans and tagged row shape" `Quick

@@ -58,6 +58,25 @@ let test_filter_not_and_any () =
   | Error _ -> ()
   | Ok _ -> Alcotest.fail "expected empty any rejected"
 
+let test_service_state_identity_matches () =
+  let instance =
+    {
+      Service_state.id = "abc";
+      pid = 99;
+      base_url = "http://127.0.0.1:1";
+      started_at = 1.;
+    }
+  in
+  Alcotest.(check bool)
+    "match" true
+    (Service_state.identity_matches instance ~instance_id:"abc" ~pid:99);
+  Alcotest.(check bool)
+    "id mismatch" true
+    (not (Service_state.identity_matches instance ~instance_id:"nope" ~pid:99));
+  Alcotest.(check bool)
+    "pid mismatch" true
+    (not (Service_state.identity_matches instance ~instance_id:"abc" ~pid:1))
+
 let test_service_state_save_load_roundtrip () =
   let state_home = Filename.temp_file "nema-ss-home" "" in
   Sys.remove state_home;
@@ -730,6 +749,8 @@ let () =
             test_service_state_instance_shape;
           Alcotest.test_case "save load roundtrip" `Quick
             test_service_state_save_load_roundtrip;
+          Alcotest.test_case "identity matches" `Quick
+            test_service_state_identity_matches;
         ] );
       ( "search_payload",
         [

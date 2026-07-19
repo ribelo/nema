@@ -479,7 +479,8 @@ let status_cmd =
                     List.assoc_opt "pid" fields )
                 with
                 | Some (Output.Json.String id), Some (Output.Json.Int pid)
-                  when id = instance.id && pid = instance.pid ->
+                  when Service_state.identity_matches instance ~instance_id:id
+                         ~pid ->
                     render ~json ~pretty value;
                     0
                 | _ ->
@@ -518,7 +519,8 @@ let stop_cmd =
                   (List.assoc_opt "instance_id" fields, List.assoc_opt "pid" fields)
                 with
                 | Some (Output.Json.String id), Some (Output.Json.Int pid)
-                  when id = instance.id && pid = instance.pid -> (
+                  when Service_state.identity_matches instance ~instance_id:id
+                         ~pid -> (
                     try
                       Unix.kill pid Sys.sigterm;
                       0
@@ -554,7 +556,8 @@ let restart_cmd =
               (List.assoc_opt "instance_id" fields, List.assoc_opt "pid" fields)
             with
             | Some (Output.Json.String id), Some (Output.Json.Int pid)
-              when id = instance.id && pid = instance.pid -> (
+              when Service_state.identity_matches instance ~instance_id:id ~pid ->
+              (
                 match
                   try Ok (Unix.kill pid Sys.sigterm) with
                   | Unix.Unix_error (_, _, message) -> Error message

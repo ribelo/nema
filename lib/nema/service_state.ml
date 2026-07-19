@@ -436,6 +436,9 @@ let find_job state ~kind ~id =
   | _ ->
       List.find_opt (fun (job : job) -> job.id = id && job.kind = kind) slot.history
 
+let identity_matches (instance : instance) ~instance_id ~pid =
+  String.equal instance.id instance_id && instance.pid = pid
+
 let active_job state ~kind =
   let slot = match kind with Sync -> state.sync | Rebuild -> state.rebuild in
   slot.active

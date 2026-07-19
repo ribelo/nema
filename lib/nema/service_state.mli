@@ -71,3 +71,7 @@ val job_to_json : job -> Output.Json.t
 val find_job : t -> kind:job_kind -> id:string -> job option
 val active_job : t -> kind:job_kind -> job option
 val trim_history : job list -> job list
+
+(** True when health identity matches the persisted instance registry. *)
+val identity_matches :
+  instance -> instance_id:string -> pid:int -> bool
