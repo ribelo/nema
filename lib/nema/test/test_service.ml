@@ -1463,8 +1463,38 @@ let test_rebuild_fails_when_vault_unavailable_preserves_corpus () =
                   | Accepted | Running -> pump (n - 1)))
           in
           let finished = pump 20 in
-          Alcotest.(check bool)
-            "has error" true (Option.is_some finished.error);
+          (match finished.error with
+          | None -> Alcotest.fail "missing error"
+          | Some err ->
+              Alcotest.(check bool)
+                "error code" true (String.length err.code > 0);
+              Alcotest.(check bool)
+                "error message" true (String.length err.message > 0);
+              let status, body =
+                call_handler service ~method_:"GET"
+                  ~path:("/rebuild/" ^ job.id) ()
+              in
+              Alcotest.(check int) "failed status http" 200 status;
+              match parse_json_body body with
+              | Output.Json.Object fields -> (
+                  match List.assoc_opt "error" fields with
+                  | Some (Output.Json.Object efields) ->
+                      let names =
+                        List.map fst efields |> List.sort String.compare
+                      in
+                      Alcotest.(check bool)
+                        "has code" true (List.mem "code" names);
+                      Alcotest.(check bool)
+                        "has message" true (List.mem "message" names);
+                      Alcotest.(check bool)
+                        "has details" true (List.mem "details" names);
+                      Alcotest.(check bool)
+                        "state failed" true
+                        (match List.assoc_opt "state" fields with
+                        | Some (Output.Json.String "failed") -> true
+                        | _ -> false)
+                  | _ -> Alcotest.fail "error object")
+              | _ -> Alcotest.fail "status object");
           (* Previous corpus must remain queryable after failed rebuild plan. *)
           (* ready may be false if rebuild_in_progress path set it; ensure doc remains. *)
           Service.set_ready service true;

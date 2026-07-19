@@ -253,6 +253,31 @@ let test_service_state_history_trim () =
   Alcotest.(check int) "trimmed length" 100 (List.length trimmed);
   Alcotest.(check string) "keeps newest first" "0" (List.hd trimmed).id
 
+let test_search_payload_version_constant () =
+  Alcotest.(check string)
+    "payload version" "search-payload-v1" Schema.search_payload_version;
+  let cfg = Embedding_config.openrouter ~model:"m" ~dimensions:8 in
+  Alcotest.(check string)
+    "config payload version" Schema.search_payload_version cfg.payload_version;
+  let key =
+    Ids.embedding_key ~embedding_config_hash:cfg.hash
+      ~payload_version:cfg.payload_version ~search_text:"hello"
+  in
+  Alcotest.(check bool)
+    "key embeds version" true
+    (let needle = "search-payload-v1" in
+     let n = String.length needle in
+     let rec loop i =
+       i + n <= String.length key
+       && (String.sub key i n = needle || loop (i + 1))
+     in
+     (* hash may not include plaintext version; ensure version affects key. *)
+     let key2 =
+       Ids.embedding_key ~embedding_config_hash:cfg.hash ~payload_version:"other"
+         ~search_text:"hello"
+     in
+     not (String.equal key key2))
+
 let test_embedding_key_includes_payload_version () =
   let key1 =
     Ids.embedding_key ~embedding_config_hash:"cfg" ~payload_version:"v1"
@@ -828,6 +853,8 @@ let () =
         [
           Alcotest.test_case "embedding key payload version" `Quick
             test_embedding_key_includes_payload_version;
+          Alcotest.test_case "search payload version constant" `Quick
+            test_search_payload_version_constant;
         ] );
       ( "service_state",
         [
