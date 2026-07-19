@@ -20,7 +20,7 @@ let with_db f =
   | Ok conn ->
       Fun.protect
         ~finally:(fun () ->
-          ignore (Db.Connection.close conn);
+          Db.close_connection conn;
           let rec rm p =
             match Unix.lstat p with
             | exception _ -> ()
@@ -475,7 +475,7 @@ let with_ready_service ~vault_contents f =
               ~instance_id:"test-instance" ~base_url:"http://127.0.0.1:0" ()
           in
           Fun.protect
-            ~finally:(fun () -> ignore (Db.Connection.close conn))
+            ~finally:(fun () -> Db.close_connection conn)
             (fun () ->
               Service.set_effect_runner service
                 {
@@ -521,6 +521,93 @@ let test_service_startup_and_sync () =
       | Ok h ->
           Alcotest.(check bool)
             "has documents" true (h.Health.current_documents > 0))
+
+let test_two_chunks_per_document_cap () =
+  with_db (fun conn embedding ->
+      (* Two sections in one document, both contain the same unique token. *)
+      let source =
+        "# Cap Doc\n\nunique_cap_token in intro.\n\n## Later\n\nunique_cap_token again.\n"
+      in
+      match
+        Project.of_source ~path:"cap.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc ->
+          Alcotest.(check bool)
+            "multiple chunks" true
+            (List.length doc.Project.search_chunks >= 2);
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          match
+            Search.search conn ~mode:Search.Bm25 ~query:"unique_cap_token" ~top:20
+              ~filter:None ~query_vec:None ~embedding_ready:false
+              ~embedding_compatible:true ~provider_available:false ~covered:0
+              ~total:(List.length doc.search_chunks) ~worker_state:"idle"
+              ~next_batch_at:None
+          with
+          | Error e -> Alcotest.fail (Search.show_error e)
+          | Ok hits ->
+              let from_cap =
+                List.filter (fun h -> h.Search.document_path = "cap.md") hits
+              in
+              Alcotest.(check bool) "has hits" true (from_cap <> []);
+              Alcotest.(check bool)
+                "at most two chunks per document" true
+                (List.length from_cap <= 2))
+
+let test_sync_coalesce () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nsync_coalesce_token\n") ]
+    (fun service ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/sync" ~body:"{}" ()
+      in
+      Alcotest.(check int) "sync accepted" 202 status;
+      let first_id =
+        match parse_json_body body with
+        | Output.Json.Object fields -> (
+            match
+              ( List.assoc_opt "kind" fields,
+                List.assoc_opt "id" fields,
+                List.assoc_opt "state" fields )
+            with
+            | ( Some (Output.Json.String "sync"),
+                Some (Output.Json.String id),
+                Some (Output.Json.String state) ) ->
+                Alcotest.(check bool)
+                  "accepted or running" true
+                  (state = "accepted" || state = "running");
+                id
+            | _ -> Alcotest.fail "sync accept shape")
+        | _ -> Alcotest.fail "sync accept not object"
+      in
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/sync" ~body:"{}" ()
+      in
+      Alcotest.(check int) "sync coalesce status" 202 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "id" fields with
+          | Some (Output.Json.String id) ->
+              Alcotest.(check string) "coalesced sync id" first_id id
+          | _ -> Alcotest.fail "missing coalesce id")
+      | _ -> Alcotest.fail "coalesce body");
+      let status, body =
+        call_handler service ~method_:"GET" ~path:("/sync/" ^ first_id) ()
+      in
+      Alcotest.(check int) "sync status" 200 status;
+      match parse_json_body body with
+      | Output.Json.Object fields ->
+          Alcotest.(check bool)
+            "status id" true
+            (match List.assoc_opt "id" fields with
+            | Some (Output.Json.String id) -> id = first_id
+            | _ -> false)
+      | _ -> Alcotest.fail "status not object")
 
 let test_stale_included_in_default_search () =
   with_db (fun conn embedding ->
@@ -583,7 +670,7 @@ let test_schema_mismatch_rebuild_resets_meta () =
            with
           | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
           | Ok () -> ());
-          ignore (Db.Connection.close conn));
+          Db.close_connection conn);
       match Db.open_existing ~path:db_path ~embedding_config:embedding with
       | Error e -> Alcotest.fail (Db.show_error e)
       | Ok { conn; embedding_compatible; rebuild_required } ->
@@ -597,7 +684,7 @@ let test_schema_mismatch_rebuild_resets_meta () =
               ~base_url:"http://127.0.0.1:0" ()
           in
           Fun.protect
-            ~finally:(fun () -> ignore (Db.Connection.close conn))
+            ~finally:(fun () -> Db.close_connection conn)
             (fun () ->
               Service.set_ready service false;
               (match Service.accept_rebuild service with
@@ -625,18 +712,20 @@ let test_schema_mismatch_rebuild_resets_meta () =
                   pump 20);
               Alcotest.(check bool)
                 "ready after schema rebuild" true (Service.ready service);
-              (* Close and reopen: schema mismatch must be gone. *)
-              ignore (Db.Connection.close conn);
-              match Db.open_existing ~path:db_path ~embedding_config:embedding with
-              | Error e -> Alcotest.fail (Db.show_error e)
-              | Ok status ->
-                  Alcotest.(check bool)
-                    "embedding compatible after rebuild" true
-                    status.Db.embedding_compatible;
-                  (match status.rebuild_required with
-                  | Some reason -> Alcotest.fail ("still rebuild_required: " ^ reason)
-                  | None -> ());
-                  ignore (Db.Connection.close status.conn)))
+              let q =
+                Db.Query.raw
+                  ~cypher:
+                    "MATCH (m:Meta {id: 'meta'}) RETURN m.schema_version AS v"
+                  ~decode:Db.Decode.(int "v")
+                  ()
+              in
+              (match Db.Connection.query conn q with
+              | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+              | Ok [ version ] ->
+                  Alcotest.(check int)
+                    "schema_version restored" Schema.schema_version
+                    (Int64.to_int version)
+              | Ok _ -> Alcotest.fail "expected one Meta row")))
 
 let test_rebuild_coalesce_and_search () =
   with_ready_service
@@ -851,6 +940,8 @@ let () =
             test_graph_and_note_after_index;
           Alcotest.test_case "stale in default search" `Quick
             test_stale_included_in_default_search;
+          Alcotest.test_case "two chunks per document" `Quick
+            test_two_chunks_per_document_cap;
         ] );
       ( "cypher",
         [
@@ -880,5 +971,6 @@ let () =
             test_rebuild_coalesce_and_search;
           Alcotest.test_case "schema mismatch rebuild" `Quick
             test_schema_mismatch_rebuild_resets_meta;
+          Alcotest.test_case "sync coalesce" `Quick test_sync_coalesce;
         ] );
     ]

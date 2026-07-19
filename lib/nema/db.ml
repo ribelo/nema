@@ -7,6 +7,11 @@ module Pattern = Eta_ladybug.Pattern
 module Query = Eta_ladybug.Query
 module Extension = Eta_ladybug.Extension
 module Database = Eta_ladybug.Database
+
+(* Ladybug keeps the database file mmapped until Database.close. Connection.close
+   alone is not enough for reopen-in-process. Track databases by connection. *)
+let databases_by_conn : (Eta_ladybug.Connection.t * Database.t) list ref = ref []
+
 module Connection = Eta_ladybug.Connection
 module Pool = Eta_ladybug.Pool
 
@@ -82,14 +87,29 @@ let ensure_extensions conn extensions =
         (Ok loaded) extensions
       |> Result.map (fun _ -> ())
 
+
 let connect_database operation path =
   match Database.open_ ~path with
   | Error cause -> Error (Ladybug { operation = operation ^ " database"; cause })
   | Ok database -> (
       match Connection.connect database with
       | Error cause ->
+          ignore (Database.close database);
           Error (Ladybug { operation = operation ^ " connection"; cause })
-      | Ok conn -> Ok conn)
+      | Ok conn ->
+          databases_by_conn := (conn, database) :: !databases_by_conn;
+          Ok conn)
+
+let close_connection conn =
+  (match Connection.close conn with Ok () | Error _ -> ());
+  let rec take acc = function
+    | [] -> List.rev acc
+    | (c, database) :: rest when c == conn ->
+        ignore (Database.close database);
+        List.rev_append acc rest
+    | item :: rest -> take (item :: acc) rest
+  in
+  databases_by_conn := take [] !databases_by_conn
 
 let ensure_schema_extensions conn =
   ensure_extensions conn [ Extension.json; Extension.fts; Extension.vector ]
@@ -131,12 +151,12 @@ let open_fresh ~path ~embedding_config =
   | Ok conn -> (
       match ensure_schema_extensions conn with
       | Error _ as error ->
-          ignore (Connection.close conn);
+          close_connection conn;
           error
       | Ok () -> (
           match bootstrap conn ~embedding_config with
           | Error _ as error ->
-              ignore (Connection.close conn);
+              close_connection conn;
               error
           | Ok () -> Ok conn))
 
@@ -167,15 +187,15 @@ let open_existing ~path ~embedding_config =
     | Ok conn -> (
         match ensure_schema_extensions conn with
         | Error _ as error ->
-            ignore (Connection.close conn);
+            close_connection conn;
             error
         | Ok () -> (
             match read_meta conn with
             | Error cause ->
-                ignore (Connection.close conn);
+                close_connection conn;
                 Error (Ladybug { operation = "read Meta row"; cause })
             | Ok [] ->
-                ignore (Connection.close conn);
+                close_connection conn;
                 Error
                   (Schema_mismatch
                      "missing Meta row; run `nema rebuild` after deleting the database")
@@ -208,7 +228,7 @@ let open_existing ~path ~embedding_config =
                       rebuild_required = None;
                     }
             | Ok _ ->
-                ignore (Connection.close conn);
+                close_connection conn;
                 Error (Schema_mismatch "multiple Meta rows")))
 
 let json_int64 value =
@@ -435,6 +455,22 @@ let pack_internal_id_value = function
                (Int64.logand offset 0xffffffffL))
       | _ -> None)
   | _ -> None
+
+let rec value_has_relationship = function
+  | Value.Rel _ -> true
+  | Value.Path path -> path.Value.rels <> []
+  | Value.List values -> List.exists value_has_relationship values
+  | Value.Map fields | Value.Struct fields ->
+      List.exists (fun (_, value) -> value_has_relationship value) fields
+  | Value.Node _ | Value.Null | Value.Bool _ | Value.Int _ | Value.Float _
+  | Value.String _ ->
+      false
+
+let row_needs_endpoint_index row =
+  List.exists (fun (_, value) -> value_has_relationship value) row
+
+let rows_need_endpoint_index rows =
+  List.exists row_needs_endpoint_index rows
 
 let load_primary_key_index conn =
   (* Build internal-id → primary-key map without fetching full nodes. Full

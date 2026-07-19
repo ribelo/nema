@@ -366,12 +366,15 @@ let execute_decoded conn ~cypher ~params ~lexical ~decode =
     (Db.Query.raw ~cypher ~params ~decode ())
   |> Eta.Effect.map_error (map_timeout_error lexical)
   |> Eta.Effect.map (fun rows ->
-         let pk_by_id =
-           match Db.load_primary_key_index conn with
-           | Ok table -> table
-           | Error _ -> Hashtbl.create 1
-         in
-         List.map (row_to_json ~pk_by_id) rows)
+         if not (Db.rows_need_endpoint_index rows) then
+           List.map (fun row -> row_to_json row) rows
+         else
+           let pk_by_id =
+             match Db.load_primary_key_index conn with
+             | Ok table -> table
+             | Error _ -> Hashtbl.create 1
+           in
+           List.map (fun row -> row_to_json ~pk_by_id row) rows)
 
 let execute_undecoded conn ~cypher ~params ~lexical ~err =
   (* Still send to the engine so mutating statements are rejected there. *)

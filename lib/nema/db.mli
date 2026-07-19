@@ -10,6 +10,10 @@ module Query = Eta_ladybug.Query
 module Extension = Eta_ladybug.Extension
 module Database = Eta_ladybug.Database
 module Connection = Eta_ladybug.Connection
+
+val close_connection : Connection.t -> unit
+(** Close the connection and its underlying database so the path can be
+    reopened in-process. *)
 module Pool = Eta_ladybug.Pool
 
 type error =
@@ -61,6 +65,10 @@ val cypher_row_to_json :
   Output.Json.t
 (** Encode one Cypher result row. Nodes in the row and optional [pk_by_id]
     supply primary-key resolution for relationship endpoints (cyph-tag2). *)
+
+val rows_need_endpoint_index : (string * Value.t) list list -> bool
+(** True when any returned row contains a relationship that needs endpoint
+    primary-key resolution. *)
 
 val load_primary_key_index :
   Connection.t -> ((int64, Output.Json.t) Hashtbl.t, error) result
