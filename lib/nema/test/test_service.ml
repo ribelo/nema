@@ -1790,6 +1790,156 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_property_array_exists_not_eq () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "arr.md"
+        "---\nitems: [a, b]\n---\n# Arr\n\nunique_array_exists_token\n";
+      upsert "other.md"
+        "---\nitems: solo\n---\n# Other\n\nunique_array_exists_token\n";
+      let exists =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "property",
+                      Output.Json.Object
+                        [
+                          ("origin", Output.Json.String "frontmatter");
+                          ("path", Output.Json.String "/items");
+                          ("op", Output.Json.String "exists");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      (match
+         Search.search conn ~mode:Search.Bm25 ~query:"unique_array_exists_token"
+           ~top:10 ~filter:exists ~query_vec:None ~embedding_ready:false
+           ~embedding_compatible:true ~provider_available:false ~covered:0
+           ~total:2 ~worker_state:"idle" ~next_batch_at:None
+       with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          let paths =
+            hits
+            |> List.map (fun h -> h.Search.document_path)
+            |> List.sort_uniq String.compare
+          in
+          Alcotest.(check (list string))
+            "both have /items" [ "arr.md"; "other.md" ] paths);
+      match
+        Filter.parse
+          (Some
+             (Output.Json.Object
+                [
+                  ( "property",
+                    Output.Json.Object
+                      [
+                        ("origin", Output.Json.String "frontmatter");
+                        ("path", Output.Json.String "/items");
+                        ("op", Output.Json.String "eq");
+                        ("value_type", Output.Json.String "array");
+                        ( "value",
+                          Output.Json.List
+                            [
+                              Output.Json.String "a";
+                              Output.Json.String "b";
+                            ] );
+                      ] );
+                ]))
+      with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail "array equality must be rejected")
+
+let test_property_date_not_coerced_from_string () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      (* YAML unquoted YYYY-MM-DD becomes a date; quoted stays a string. *)
+      upsert "date.md"
+        "---\ndue: 2024-05-01\n---\n# Date\n\nunique_date_string_token\n";
+      upsert "str.md"
+        "---\ndue: \"2024-05-01\"\n---\n# Str\n\nunique_date_string_token\n";
+      let date_filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "property",
+                      Output.Json.Object
+                        [
+                          ("origin", Output.Json.String "frontmatter");
+                          ("path", Output.Json.String "/due");
+                          ("op", Output.Json.String "eq");
+                          ("value_type", Output.Json.String "date");
+                          ("value", Output.Json.String "2024-05-01");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      let string_filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "property",
+                      Output.Json.Object
+                        [
+                          ("origin", Output.Json.String "frontmatter");
+                          ("path", Output.Json.String "/due");
+                          ("op", Output.Json.String "eq");
+                          ("value_type", Output.Json.String "string");
+                          ("value", Output.Json.String "2024-05-01");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      let paths_for filter =
+        match
+          Search.search conn ~mode:Search.Bm25 ~query:"unique_date_string_token"
+            ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+            ~embedding_compatible:true ~provider_available:false ~covered:0
+            ~total:2 ~worker_state:"idle" ~next_batch_at:None
+        with
+        | Error e -> Alcotest.fail (Search.show_error e)
+        | Ok hits ->
+            hits
+            |> List.map (fun h -> h.Search.document_path)
+            |> List.sort_uniq String.compare
+      in
+      Alcotest.(check (list string))
+        "date eq only date.md" [ "date.md" ] (paths_for date_filter);
+      Alcotest.(check (list string))
+        "string eq only str.md" [ "str.md" ] (paths_for string_filter))
+
 let test_pending_applies_embedding_cache_before_dispatch () =
   with_db (fun conn embedding ->
       let source = "# CacheHit\n\nshared_pending_cache_body\n" in
@@ -5682,6 +5832,10 @@ let () =
             test_worker_waiting_during_quiet_period;
           Alcotest.test_case "pending applies embedding cache" `Quick
             test_pending_applies_embedding_cache_before_dispatch;
+          Alcotest.test_case "property array exists not eq" `Quick
+            test_property_array_exists_not_eq;
+          Alcotest.test_case "property date not coerced from string" `Quick
+            test_property_date_not_coerced_from_string;
           Alcotest.test_case "any filter union search" `Quick
             test_any_filter_union_search;
           Alcotest.test_case "neighborhood sorted distance then path" `Quick
