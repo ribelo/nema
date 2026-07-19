@@ -30,7 +30,13 @@ module Stderr : sig
 end
 
 module Exit : sig
-  type t = Ok | Usage_error | Needs_sync | Internal_error
+  type t =
+    | Ok
+    | Usage_error
+    | State_error
+    | Unavailable
+    | Internal_error
+    | Connection_error
 
   val code : t -> int
   val exit_with : t -> 'a

@@ -4,26 +4,31 @@ type error =
       cause : Eta_ladybug.error;
     }
   | Invalid_value of string
-  | Schema_error of string
+  | Api of Error.t
+
+type mode = Bm25 | Vector | Hybrid
 
 type hit = {
+  search_chunk_id : string;
   section_id : string;
-  note_id : string;
-  note_title : string;
-  note_path : string;
+  document_path : string;
+  document_title : string;
+  stale : bool;
   heading : string;
   heading_breadcrumb : string;
   byte_start : int;
   byte_end : int;
   text : string;
   backlinks : (string * string) list;
+  score : float option;
+  distance : float option;
 }
 
 let pp_error ppf = function
   | Db_error { operation; cause } ->
       Format.fprintf ppf "%s: %a" operation Eta_ladybug.pp_error cause
-  | Invalid_value message | Schema_error message ->
-      Format.pp_print_string ppf message
+  | Invalid_value message -> Format.pp_print_string ppf message
+  | Api error -> Format.pp_print_string ppf error.Error.message
 
 let show_error error = Format.asprintf "%a" pp_error error
 
@@ -31,84 +36,18 @@ let db operation = function
   | Ok value -> Ok value
   | Error cause -> Error (Db_error { operation; cause })
 
-let vector_literal vector =
-  match Db.vector_literal (Array.to_list vector) with
-  | Ok value -> Ok value
-  | Error message -> Error (Invalid_value message)
+let rrf_k = 60
+let backlinks_cap = 5
 
-let embedding_meta conn =
-  let query =
-    Db.Query.raw
-      ~cypher:"MATCH (m:Meta) RETURN m.embedding_dimensions, m.embedding_config_hash"
-      ~decode:
-        Db.Decode.(
-          tuple2 (int "m.embedding_dimensions")
-            (string "m.embedding_config_hash"))
-      ()
-  in
-  match Db.Connection.query conn query |> db "read Meta embedding config" with
-  | Error _ as error -> error
-  | Ok [ (dimensions, config_hash) ] -> Ok (Int64.to_int dimensions, config_hash)
-  | Ok [] -> Error (Schema_error "missing Meta row; delete .nema/ and re-init")
-  | Ok _ -> Error (Schema_error "multiple Meta rows; delete .nema/ and re-init")
-
-let current_sections conn =
-  let query =
-    Db.Query.raw
-      ~cypher:
-        "MATCH (s:Section) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.id AS id, s.content_hash AS content_hash"
-      ~decode:Db.Decode.(tuple2 (string "id") (string "content_hash"))
-      ()
-  in
-  Db.Connection.query conn query |> db "read current Sections"
-
-let section_embedding_rows conn =
-  let query =
-    Db.Query.raw
-      ~cypher:
-        "MATCH (e:SectionEmbedding) RETURN e.id, e.content_hash, e.embedding_config_hash, e.embedding"
-      ~decode:
-        Db.Decode.(
-          tuple2 (string "e.id")
-            (tuple3 (value "e.content_hash") (value "e.embedding_config_hash")
-               (value "e.embedding")))
-      ()
-  in
-  Db.Connection.query conn query |> db "read SectionEmbedding coverage"
-
-let embedding_present = function Db.Value.Null -> false | _ -> true
-
-let current_embedding_coverage conn ~(embedding_config : Embedding_config.t) =
-  let ( let* ) = Result.bind in
-  let* section_rows = current_sections conn in
-  let* rows = section_embedding_rows conn in
-  let sections = Hashtbl.create (List.length section_rows) in
-  List.iter (fun (id, content_hash) -> Hashtbl.replace sections id content_hash) section_rows;
-  let embeddings = Hashtbl.create (List.length rows) in
-  List.iter
-    (fun (id, (content_hash, config_hash, embedding)) ->
-      Hashtbl.replace embeddings id (content_hash, config_hash, embedding))
-    rows;
-  let current =
-    section_rows
-    |> List.filter (fun (id, content_hash) ->
-           match Hashtbl.find_opt embeddings id with
-           | Some
-               ( Db.Value.String embedding_content_hash,
-                 Db.Value.String hash,
-                 embedding ) ->
-               String.equal embedding_content_hash content_hash
-               && String.equal hash embedding_config.hash
-               && embedding_present embedding
-           | _ -> false)
-    |> List.length
-  in
-  let orphaned =
-    rows
-    |> List.filter (fun (id, _) -> not (Hashtbl.mem sections id))
-    |> List.length
-  in
-  Ok (List.length section_rows, current, orphaned)
+let candidate_depth ~top ~eligible =
+  match top with
+  | t when t <= 0 -> Error (Invalid_value "top must be positive")
+  | t -> (
+      try
+        let requested = max 100 (5 * t) in
+        Ok (min eligible requested)
+      with Failure _ -> Error (Api (Error.make ~code:Invalid_request
+        ~message:"top is too large for candidate-depth arithmetic" ())))
 
 let query_separator = function
   | ' ' | '\t' | '\n' | '\r' -> true
@@ -120,11 +59,10 @@ let bm25_query_text query =
   else if
     String.exists
       (fun ch ->
-         let code = Char.code ch in
-         (code < 0x20 && not (query_separator ch)) || code = 0x7F)
+        let code = Char.code ch in
+        (code < 0x20 && not (query_separator ch)) || code = 0x7F)
       query
-  then
-    Error (Invalid_value "BM25 query must not contain control characters")
+  then Error (Invalid_value "BM25 query must not contain control characters")
   else
     let quote_token token =
       let buffer = Buffer.create (String.length token + 2) in
@@ -149,254 +87,399 @@ let bm25_query_text query =
     |> String.concat " "
     |> fun query -> Ok (Some query)
 
-let bm25 conn ~query ~top_k =
-  if top_k <= 0 then Ok []
-  else match bm25_query_text query with
-  | Error _ as error -> error
-  | Ok None -> Ok []
-  | Ok (Some query) ->
-    let cypher =
-      "CALL QUERY_FTS_INDEX('Section', 'fts_section_text', $query) RETURN node.id, score ORDER BY score DESC, node.id ASC LIMIT $top_k"
-    in
-    let params =
-      [
-        Db.Param.string "query" query;
-        Db.Param.int "top_k" (Int64.of_int top_k);
-      ]
-    in
-    let fts =
-      Db.Connection.query conn
-        (Db.Query.raw ~cypher ~params
-           ~decode:Db.Decode.(tuple2 (string "node.id") (float "score"))
-           ())
-      |> db "query Section BM25 index"
-    in
-    match fts with
-    | Error (Db_error { cause = Eta_ladybug.Driver_error { message; _ }; _ })
-      when String_util.contains_substring ~needle:"fts_section_text" message ->
-        Error (Schema_error "query Section BM25 index failed; expected indexes from inv-i7bj")
-    | Error _ as error -> error
-    | Ok rows -> Ok rows
-
-let check_embedding_config conn ~(embedding_config : Embedding_config.t) =
-  match embedding_meta conn with
-  | Error _ as error -> error
-  | Ok (_, stored_config_hash) ->
-      if not (String.equal stored_config_hash embedding_config.hash) then
-        Error
-          (Schema_error
-             "embedding config changed since this vault was indexed; run nema rebuild")
-      else
-        match current_embedding_coverage conn ~embedding_config with
-        | Error _ as error -> error
-        | Ok (total, current, 0) when total = current ->
-            Ok ()
-        | Ok _ ->
-            Error
-              (Schema_error
-                "section embeddings are missing or stale; run nema rebuild")
-
-let embedded_section_count conn ~(embedding_config : Embedding_config.t) =
-  match current_embedding_coverage conn ~embedding_config with
-  | Error _ as error -> error
-  | Ok (_, current, _) -> Ok current
-
-let vector conn ~(embedding_config : Embedding_config.t) ~query_vec ~top_k =
-  if top_k <= 0 then Ok []
-  else
-    match embedding_meta conn with
-    | Error _ as error -> error
-    | Ok (dimensions, stored_config_hash) ->
-        if Array.length query_vec <> dimensions then
-          Error
-            (Invalid_value
-               (Printf.sprintf
-                  "query vector dimension mismatch: got %d, expected %d"
-                  (Array.length query_vec) dimensions))
-        else
-          match check_embedding_config conn ~embedding_config with
-          | Error _ as error -> error
-          | Ok () -> (
-              match embedded_section_count conn ~embedding_config with
-              | Error _ as error -> error
-              | Ok 0 -> Ok []
-              | Ok _ -> (
-                  match vector_literal query_vec with
-                  | Error _ as error -> error
-                  | Ok literal ->
-                  (* DuckDB's hnsw extension requires a literal vector argument in
-                     CALL QUERY_VECTOR_INDEX; it does not support $param placeholders.
-                     This is the one remaining string-concatenated Cypher in Nema.
-                     If LadybugDB ever supports parameterized proc-call arguments,
-                     switch to Db.Param.list here. *)
-                  let cypher =
-                    "CALL QUERY_VECTOR_INDEX('SectionEmbedding', 'hnsw_section_embedding', "
-                    ^ literal
-                    ^ ", $top_k) RETURN node.id, distance"
-                  in
-                  let vector_result =
-                    Db.Connection.query conn
-                      (Db.Query.raw ~cypher
-                         ~params:[ Db.Param.int "top_k" (Int64.of_int top_k) ]
-                         ~decode:
-                           Db.Decode.(tuple2 (string "node.id") (float "distance"))
-                         ())
-                    |> db "query SectionEmbedding vector index"
-                  in
-                  match vector_result with
-                  | Error (Db_error { cause = Eta_ladybug.Driver_error { message; _ }; _ })
-                    when String_util.contains_substring
-                           ~needle:"hnsw_section_embedding" message ->
-                      Error (Schema_error "query SectionEmbedding vector index failed; expected indexes from inv-i7bj")
-                  | Error _ as error -> error
-                  | Ok rows ->
-                      Ok
-                        (List.sort
-                           (fun (left_id, left) (right_id, right) ->
-                             match Float.compare left right with
-                             | 0 -> String.compare left_id right_id
-                             | order -> order)
-                           rows)))
-
-let rrf ~bm25 ~vector ~top_k ?(k = 60) () =
-  if k <= 0 || top_k <= 0 then []
-  else
-    let table = Hashtbl.create 32 in
-    let add ranked =
-      let seen = Hashtbl.create (List.length ranked) in
-      let rec loop rank = function
-        | [] -> ()
-        | (section_id, _) :: rest ->
-            if Hashtbl.mem seen section_id then loop rank rest
-            else (
-              Hashtbl.add seen section_id ();
-          let previous = Option.value (Hashtbl.find_opt table section_id) ~default:0.0 in
-              Hashtbl.replace table section_id
-                (previous +. (1.0 /. float_of_int (k + rank)));
-              loop (rank + 1) rest)
+let rec filter_cypher = function
+  | Filter.All children ->
+      children |> List.map filter_cypher |> String.concat " AND " |> fun s -> "(" ^ s ^ ")"
+  | Any children ->
+      children |> List.map filter_cypher |> String.concat " OR " |> fun s -> "(" ^ s ^ ")"
+  | Not child -> "NOT (" ^ filter_cypher child ^ ")"
+  | Path { op = Path_eq; value } -> Printf.sprintf "d.path = %S" value
+  | Path { op = Path_under; value } ->
+      Printf.sprintf
+        "(d.path STARTS WITH %S AND (size(d.path) = %d OR substring(d.path, %d, 1) = '/'))"
+        (value ^ "/")
+        (String.length value)
+        (String.length value)
+  | Tag tag ->
+      let key = tag |> Unicode_string.normalize |> Unicode_string.lowercase in
+      Printf.sprintf
+        "EXISTS { MATCH (d)-[:Tagged]->(t:Tag) WHERE t.key = %S OR t.key STARTS WITH %S }"
+        key (key ^ "/")
+  | Freshness Current -> "d.state = 'current'"
+  | Freshness Stale -> "d.state = 'stale'"
+  | Property { origin; path; op } ->
+      let origin_clause =
+        match origin with
+        | Frontmatter -> "p.origin = 'frontmatter' AND "
+        | Inline -> "p.origin = 'inline' AND "
+        | Any -> ""
       in
-      loop 1 ranked
-    in
-    add bm25;
-    add vector;
-    table |> Hashtbl.to_seq |> List.of_seq
-    |> List.sort (fun (left_id, left_score) (right_id, right_score) ->
-           match Float.compare right_score left_score with
-           | 0 -> String.compare left_id right_id
-           | value -> value)
-    |> List.to_seq |> Seq.take top_k |> List.of_seq
+      (match op with
+      | Exists ->
+          Printf.sprintf
+            "EXISTS { MATCH (d)-[:HasProperty]->(p:Property) WHERE %sp.path = %S }"
+            origin_clause path
+      | Eq (value_type, value) ->
+          let vt =
+            match value_type with
+            | Null -> "null"
+            | String -> "string"
+            | Number -> "number"
+            | Boolean -> "boolean"
+            | Date -> "date"
+          in
+          Printf.sprintf
+            "EXISTS { MATCH (d)-[:HasProperty]->(p:Property) WHERE %sp.path = %S AND p.value_type = %S AND p.value = cast(%S AS JSON) }"
+            origin_clause path vt (Output.Json.to_string value))
+  | Reference { direction; document_path } -> (
+      match direction with
+      | Outgoing ->
+          Printf.sprintf
+            "EXISTS { MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target) WHERE coalesce(target.path, target.document_path) = %S AND r.kind IN ['link','embed','property'] }"
+            document_path
+      | Incoming ->
+          Printf.sprintf
+            "EXISTS { MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target) WHERE src.path = %S AND coalesce(target.path, target.document_path) = d.path AND r.kind IN ['link','embed','property'] }"
+            document_path)
 
-let relation_union relation_names =
-  "LinksTo" :: "Embeds" :: relation_names |> String.concat "|"
+let eligible_chunk_ids conn filter =
+  let where =
+    match filter with
+    | None -> ""
+    | Some filter -> " WHERE " ^ filter_cypher filter
+  in
+  let cypher =
+    "MATCH (d:Document)-[:HasSection]->(:Section)-[:HasSearchChunk]->(c:SearchChunk)"
+    ^ where ^ " RETURN DISTINCT c.id AS id"
+  in
+  let q = Db.Query.raw ~cypher ~decode:Db.Decode.(string "id") () in
+  Db.Connection.query conn q |> db "filter eligible search chunks"
 
-let backlinks conn ~relation_names ~note_id ~cap =
-  if cap <= 0 then Ok []
+let bm25 conn ~query ~top_k ~eligible =
+  if top_k <= 0 then Ok []
   else
-    let query operation cypher =
-      Db.Connection.query conn
-        (Db.Query.raw ~cypher
-           ~params:[ Db.Param.string "note_id" note_id ]
-           ~decode:Db.Decode.(tuple2 (string "src.id") (string "src.title"))
-           ())
-      |> db operation
-    in
-    let queries =
-      [
-        ( "hydrate search hit note backlinks",
-          "MATCH (src:Note)-[r:"
-          ^ relation_union relation_names
-          ^ "]->(dst:Note {id: $note_id}) RETURN DISTINCT src.id, src.title" );
-        ( "hydrate search hit section backlinks",
-          "MATCH (src:Note)-[:LinksToSection]->(:Section {note_id: $note_id}) RETURN DISTINCT src.id, src.title" );
-        ( "hydrate search hit block backlinks",
-          "MATCH (src:Note)-[:LinksToBlock]->(:Block {note_id: $note_id}) RETURN DISTINCT src.id, src.title" );
-      ]
-    in
-    let rec loop acc = function
-      | [] -> Ok acc
-      | (operation, cypher) :: rest ->
-          Result.bind (query operation cypher) (fun rows ->
-              loop (List.rev_append rows acc) rest)
-    in
-    loop [] queries
-    |> Result.map (fun rows ->
-           rows
-           |> List.sort_uniq (fun (left_id, left_title) (right_id, right_title) ->
-                  match String.compare left_id right_id with
-                  | 0 -> String.compare left_title right_title
-                  | order -> order)
-           |> List.sort (fun (left_id, left_title) (right_id, right_title) ->
-                  match String.compare left_title right_title with
-                  | 0 -> String.compare left_id right_id
-                  | order -> order)
-           |> List.to_seq |> Seq.take cap |> List.of_seq)
+    match bm25_query_text query with
+    | Error _ as error -> error
+    | Ok None -> Ok []
+    | Ok (Some query) ->
+        let cypher =
+          "CALL QUERY_FTS_INDEX('SearchChunk', 'fts_search_chunk_text', $query) RETURN node.id AS id, score ORDER BY score DESC, node.id ASC"
+        in
+        let q =
+          Db.Query.raw ~cypher
+            ~params:[ Db.Param.string "query" query ]
+            ~decode:Db.Decode.(tuple2 (string "id") (float "score"))
+            ()
+        in
+        match Db.Connection.query conn q |> db "query SearchChunk BM25" with
+        | Error _ as error -> error
+        | Ok rows ->
+            let eligible_set =
+              match eligible with
+              | None -> None
+              | Some ids ->
+                  let table = Hashtbl.create (List.length ids) in
+                  List.iter (fun id -> Hashtbl.replace table id ()) ids;
+                  Some table
+            in
+            let rows =
+              match eligible_set with
+              | None -> rows
+              | Some table ->
+                  List.filter (fun (id, _) -> Hashtbl.mem table id) rows
+            in
+            let rec take n = function
+              | [] -> []
+              | _ when n <= 0 -> []
+              | x :: xs -> x :: take (n - 1) xs
+            in
+            Ok (take top_k rows)
 
-let heading_breadcrumb ancestors heading =
-  ancestors @ [ heading ]
-  |> List.map String.trim
-  |> List.filter (( <> ) "")
-  |> String.concat " > "
+let vector_search conn ~query_vec ~top_k ~eligible =
+  if top_k <= 0 then Ok []
+  else
+    match Db.vector_literal (Array.to_list query_vec) with
+    | Error message -> Error (Invalid_value message)
+    | Ok literal ->
+        let cypher =
+          Printf.sprintf
+            "CALL QUERY_VECTOR_INDEX('SearchChunk', 'hnsw_search_chunk_embedding', %s, %d) RETURN node.id AS id, distance ORDER BY distance ASC, node.id ASC"
+            literal top_k
+        in
+        let q =
+          Db.Query.raw ~cypher
+            ~decode:Db.Decode.(tuple2 (string "id") (float "distance"))
+            ()
+        in
+        match Db.Connection.query conn q |> db "query SearchChunk vector" with
+        | Error _ as error -> error
+        | Ok rows ->
+            let rows =
+              match eligible with
+              | None -> rows
+              | Some ids ->
+                  let table = Hashtbl.create (List.length ids) in
+                  List.iter (fun id -> Hashtbl.replace table id ()) ids;
+                  List.filter (fun (id, _) -> Hashtbl.mem table id) rows
+            in
+            Ok rows
 
-let section_ancestor_headings conn ~section_id =
-  let query =
-    Db.Query.raw
-      ~params:[ Db.Param.string "section_id" section_id ]
-      ~cypher:
-        "MATCH (s:Section {id: $section_id})-[:ParentSection*]->(parent:Section) WHERE parent.heading <> '' RETURN parent.level + 0 AS level, parent.byte_start + 0 AS byte_start, parent.heading ORDER BY level ASC, byte_start ASC"
-      ~decode:
-        Db.Decode.(tuple3 (int "level") (int "byte_start") (string "parent.heading"))
+let rrf ~bm25 ~vector ~top_k =
+  let scores = Hashtbl.create 64 in
+  let add rank id =
+    let contrib = 1.0 /. (float_of_int rrf_k +. float_of_int rank) in
+    let prev = Option.value (Hashtbl.find_opt scores id) ~default:0. in
+    Hashtbl.replace scores id (prev +. contrib)
+  in
+  List.iteri (fun index (id, _) -> add (index + 1) id) bm25;
+  List.iteri (fun index (id, _) -> add (index + 1) id) vector;
+  Hashtbl.fold (fun id score acc -> (id, score) :: acc) scores []
+  |> List.sort (fun (id1, s1) (id2, s2) ->
+         match Float.compare s2 s1 with
+         | 0 -> String.compare id1 id2
+         | c -> c)
+  |> fun rows ->
+  let rec take n = function
+    | [] -> []
+    | _ when n <= 0 -> []
+    | x :: xs -> x :: take (n - 1) xs
+  in
+  take top_k rows
+
+let hydrate_backlinks conn ~document_path =
+  let cypher =
+    "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target)\n\
+     WHERE coalesce(target.path, target.document_path) = $path\n\
+       AND r.kind IN ['link','embed']\n\
+       AND src.path <> $path\n\
+     RETURN src.path AS path, src.title AS title, count(r) AS refs\n\
+     ORDER BY refs DESC, title ASC, path ASC\n\
+     LIMIT $limit"
+  in
+  let q =
+    Db.Query.raw ~cypher
+      ~params:
+        [
+          Db.Param.string "path" document_path;
+          Db.Param.int "limit" (Int64.of_int backlinks_cap);
+        ]
+      ~decode:Db.Decode.(tuple2 (string "path") (string "title"))
       ()
   in
-  Db.Connection.query conn query
-  |> db "hydrate search hit heading breadcrumb"
-  |> Result.map (fun rows ->
-         rows
-         |> List.filter_map (fun (_level, _byte_start, heading) ->
-                let heading = String.trim heading in
-                if heading = "" then None else Some heading))
+  match Db.Connection.query conn q |> db "hydrate backlinks" with
+  | Error _ as error -> error
+  | Ok rows -> Ok rows
 
-let hydrate_hit conn ~relation_names ~backlinks_cap ~section_id =
+let hydrate_hit conn ~id ~score ~distance =
   let cypher =
-    "MATCH (s:Section {id: $section_id})<-[:HasSection]-(n:Note) RETURN s.id, n.id, n.title, n.path, s.heading, s.byte_start + 0 AS byte_start, s.byte_end + 0 AS byte_end, s.text"
+    "MATCH (c:SearchChunk {id: $id})<-[:HasSearchChunk]-(s:Section)<-[:HasSection]-(d:Document)\n\
+     RETURN c.id AS search_chunk_id, s.id AS section_id, d.path AS document_path,\n\
+            d.title AS document_title, d.state AS state, s.heading AS heading,\n\
+            s.heading_breadcrumb AS heading_breadcrumb, c.byte_start AS byte_start,\n\
+            c.byte_end AS byte_end, c.text AS text"
   in
-  Db.Connection.query conn
-    (Db.Query.raw ~cypher
-       ~params:[ Db.Param.string "section_id" section_id ]
-       ~decode:
-         Db.Decode.(
-           tuple3
-             (tuple3 (string "s.id") (string "n.id") (string "n.title"))
-             (tuple3 (string "n.path") (string "s.heading") (int "byte_start"))
-             (tuple2 (int "byte_end") (string "s.text")))
-       ())
-  |> db "hydrate search hit"
-  |> function
+  let q =
+    Db.Query.raw ~cypher
+      ~params:[ Db.Param.string "id" id ]
+      ~decode:
+        Db.Decode.(
+          tuple2
+            (tuple3 (string "search_chunk_id") (string "section_id")
+               (string "document_path"))
+            (tuple2
+               (tuple3 (string "document_title") (string "state")
+                  (string "heading"))
+               (tuple3 (string "heading_breadcrumb") (int "byte_start")
+                  (tuple2 (int "byte_end") (string "text")))))
+      ()
+  in
+  match Db.Connection.query conn q |> db "hydrate search hit" with
   | Error _ as error -> error
   | Ok [] -> Ok None
   | Ok
       [
-        ( (section_id, note_id, note_title),
-          (note_path, heading, byte_start),
-          (byte_end, text) );
-      ] ->
-      (match
-         ( backlinks conn ~relation_names ~note_id ~cap:backlinks_cap,
-           section_ancestor_headings conn ~section_id )
-       with
-      | Error _ as error, _ | _, (Error _ as error) -> error
-      | Ok backlinks, Ok ancestors ->
+        ( (search_chunk_id, section_id, document_path),
+          ( (document_title, state, heading),
+            (heading_breadcrumb, byte_start, (byte_end, text)) ) );
+      ] -> (
+      match hydrate_backlinks conn ~document_path with
+      | Error _ as error -> error
+      | Ok backlinks ->
           Ok
             (Some
                {
+                 search_chunk_id;
                  section_id;
-                 note_id;
-                 note_title;
-                 note_path;
+                 document_path;
+                 document_title;
+                 stale = state = "stale";
                  heading;
-                 heading_breadcrumb = heading_breadcrumb ancestors heading;
+                 heading_breadcrumb;
                  byte_start = Int64.to_int byte_start;
                  byte_end = Int64.to_int byte_end;
                  text;
                  backlinks;
+                 score;
+                 distance;
                }))
-  | Ok _ -> Error (Schema_error ("duplicate Section id: " ^ section_id))
+  | Ok _ -> Ok None
+
+let apply_doc_cap ~top rows =
+  let counts = Hashtbl.create 16 in
+  let rec loop acc = function
+    | [] -> List.rev acc
+    | (id, metric) :: rest ->
+        if List.length acc >= top then List.rev acc
+        else
+          (* metric carries document path after hydrate; cap applied post-hydrate *)
+          loop ((id, metric) :: acc) rest
+  in
+  ignore counts;
+  loop [] rows
+
+let finalize conn ~top ranked ~score_of ~distance_of =
+  let rec loop acc counts = function
+    | [] -> Ok (List.rev acc)
+    | (id, metric) :: rest ->
+        if List.length acc >= top then Ok (List.rev acc)
+        else
+          match
+            hydrate_hit conn ~id ~score:(score_of metric)
+              ~distance:(distance_of metric)
+          with
+          | Error _ as error -> error
+          | Ok None -> loop acc counts rest
+          | Ok (Some hit) ->
+              let count =
+                Option.value
+                  (Hashtbl.find_opt counts hit.document_path)
+                  ~default:0
+              in
+              if count >= 2 then loop acc counts rest
+              else (
+                Hashtbl.replace counts hit.document_path (count + 1);
+                loop (hit :: acc) counts rest)
+  in
+  loop [] (Hashtbl.create 16) ranked
+
+let embedding_error ~code ~message ~covered ~total ~worker_state ~next_batch_at =
+  let details =
+    Output.Json.Object
+      ([
+         ("covered_chunks", Output.Json.Int covered);
+         ("total_chunks", Output.Json.Int total);
+         ("worker_state", Output.Json.String worker_state);
+       ]
+      @
+      match next_batch_at with
+      | None -> []
+      | Some value -> [ ("next_batch_at", Output.Json.String value) ])
+  in
+  Error (Api (Error.make ~code ~message ~details ()))
+
+let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
+    ~embedding_compatible ~provider_available ~covered ~total ~worker_state
+    ~next_batch_at =
+  let check_vector_preconditions () =
+    if not embedding_compatible then
+      Error
+        (Api
+           (Error.make ~code:Rebuild_required
+              ~message:
+                "embedding configuration is incompatible with indexed vectors; run `nema rebuild`"
+              ()))
+    else if not provider_available then
+      embedding_error ~code:Embedding_provider_unavailable
+        ~message:"embedding provider is unavailable" ~covered ~total
+        ~worker_state ~next_batch_at
+    else if (not embedding_ready) || covered <> total || total = 0 then
+      embedding_error ~code:Embedding_incomplete
+        ~message:"embedding coverage is incomplete" ~covered ~total
+        ~worker_state ~next_batch_at
+    else Ok ()
+  in
+  let ( let* ) = Result.bind in
+  let* eligible_ids =
+    match filter with
+    | None -> Ok None
+    | Some _ -> Result.map Option.some (eligible_chunk_ids conn filter)
+  in
+  let eligible_count =
+    match eligible_ids with
+    | None -> total
+    | Some ids -> List.length ids
+  in
+  let* depth = candidate_depth ~top ~eligible:eligible_count in
+  match mode with
+  | Bm25 ->
+      let* ranked = bm25 conn ~query ~top_k:depth ~eligible:eligible_ids in
+      finalize conn ~top ranked
+        ~score_of:(fun score -> Some score)
+        ~distance_of:(fun _ -> None)
+  | Vector ->
+      let* () = check_vector_preconditions () in
+      let* query_vec =
+        match query_vec with
+        | Some v -> Ok v
+        | None ->
+            Error
+              (Api
+                 (Error.make ~code:Embedding_provider_unavailable
+                    ~message:"query embedding is unavailable" ()))
+      in
+      let* ranked =
+        vector_search conn ~query_vec ~top_k:depth ~eligible:eligible_ids
+      in
+      finalize conn ~top ranked ~score_of:(fun _ -> None)
+        ~distance_of:(fun distance -> Some distance)
+  | Hybrid ->
+      let* () = check_vector_preconditions () in
+      let* query_vec =
+        match query_vec with
+        | Some v -> Ok v
+        | None ->
+            Error
+              (Api
+                 (Error.make ~code:Embedding_provider_unavailable
+                    ~message:"query embedding is unavailable" ()))
+      in
+      let* bm25_rows = bm25 conn ~query ~top_k:depth ~eligible:eligible_ids in
+      let* vector_rows =
+        vector_search conn ~query_vec ~top_k:depth ~eligible:eligible_ids
+      in
+      let ranked = rrf ~bm25:bm25_rows ~vector:vector_rows ~top_k:(max top depth) in
+      finalize conn ~top ranked
+        ~score_of:(fun score -> Some score)
+        ~distance_of:(fun _ -> None)
+
+let hit_to_json hit =
+  let ranking =
+    match (hit.score, hit.distance) with
+    | Some score, _ -> [ ("score", Output.Json.Float score) ]
+    | None, Some distance -> [ ("distance", Output.Json.Float distance) ]
+    | None, None -> []
+  in
+  Output.Json.Object
+    ([
+       ("search_chunk_id", Output.Json.String hit.search_chunk_id);
+       ("section_id", Output.Json.String hit.section_id);
+       ("document_path", Output.Json.String hit.document_path);
+       ("document_title", Output.Json.String hit.document_title);
+       ("stale", Output.Json.Bool hit.stale);
+       ("heading", Output.Json.String hit.heading);
+       ("heading_breadcrumb", Output.Json.String hit.heading_breadcrumb);
+       ("byte_start", Output.Json.Int hit.byte_start);
+       ("byte_end", Output.Json.Int hit.byte_end);
+       ("text", Output.Json.String hit.text);
+       ( "backlinks",
+         Output.Json.List
+           (List.map
+              (fun (path, title) ->
+                Output.Json.Object
+                  [
+                    ("document_path", Output.Json.String path);
+                    ("document_title", Output.Json.String title);
+                  ])
+              hit.backlinks) );
+     ]
+    @ ranking)

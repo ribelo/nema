@@ -1,0 +1,70 @@
+type job_kind = Sync | Rebuild
+type job_state = Accepted | Running | Completed | Failed
+
+type job_error = {
+  code : string;
+  message : string;
+  details : Output.Json.t;
+}
+
+type sync_summary = {
+  generation : int64;
+  documents_added : int;
+  documents_updated : int;
+  documents_deleted : int;
+  documents_failed : int;
+  embedded_chunks : int;
+  total_chunks : int;
+}
+
+type rebuild_summary = {
+  generation : int64;
+  documents_indexed : int;
+  documents_failed : int;
+  sections_indexed : int;
+  search_chunks_indexed : int;
+  embedding_queue_size : int;
+}
+
+type summary =
+  | Sync_summary of sync_summary
+  | Rebuild_summary of rebuild_summary
+
+type job = {
+  kind : job_kind;
+  id : string;
+  state : job_state;
+  accepted_at : float;
+  started_at : float option;
+  finished_at : float option;
+  generation : int64 option;
+  summary : summary option;
+  error : job_error option;
+}
+
+type instance = {
+  id : string;
+  pid : int;
+  base_url : string;
+  started_at : float;
+}
+
+type operation_slot = {
+  active : job option;
+  history : job list;
+}
+
+type t = {
+  schema_version : int;
+  instance : instance option;
+  sync : operation_slot;
+  rebuild : operation_slot;
+}
+
+val schema_version : int
+val empty : t
+val load : unit -> (t, string) result
+val save : t -> (unit, string) result
+val job_to_json : job -> Output.Json.t
+val find_job : t -> kind:job_kind -> id:string -> job option
+val active_job : t -> kind:job_kind -> job option

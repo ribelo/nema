@@ -3,12 +3,12 @@ type error =
       operation : string;
       cause : Eta_ladybug.error;
     }
-  | Invalid_value of string
+  | Api of Error.t
 
 let pp_error ppf = function
   | Db_error { operation; cause } ->
       Format.fprintf ppf "%s: %a" operation Eta_ladybug.pp_error cause
-  | Invalid_value message -> Format.pp_print_string ppf message
+  | Api error -> Format.pp_print_string ppf error.Error.message
 
 let show_error error = Format.asprintf "%a" pp_error error
 
@@ -16,209 +16,229 @@ let db operation = function
   | Ok value -> Ok value
   | Error cause -> Error (Db_error { operation; cause })
 
-let pair_query conn operation cypher params =
-  Db.Connection.query conn
-    (Db.Query.raw ~cypher ~params
-       ~decode:Db.Decode.(tuple2 (string "id") (string "edge_kind"))
-       ())
-  |> db operation
-
-let concat_pair_queries conn params queries =
-  let rec loop acc = function
-    | [] -> Ok (List.rev acc)
-    | (operation, cypher) :: rest ->
-        Result.bind (pair_query conn operation cypher params) (fun rows ->
-            loop (List.rev_append rows acc) rest)
+let links conn ~document_path =
+  let cypher =
+    "MATCH (d:Document {path: $path})-[:HasReference]->(r:Reference)\n\
+     WHERE r.kind IN ['link','embed']\n\
+     OPTIONAL MATCH (r)-[:ResolvesToDocument]->(td:Document)\n\
+     OPTIONAL MATCH (r)-[:ResolvesToSection]->(ts:Section)\n\
+     OPTIONAL MATCH (r)-[:ResolvesToBlock]->(tb:Block)\n\
+     RETURN r.id AS reference_id, r.kind AS kind, r.raw_target AS raw_target,\n\
+            td.path AS doc_path, ts.id AS section_id, ts.document_path AS section_doc,\n\
+            tb.id AS block_id, tb.document_path AS block_doc\n\
+     ORDER BY r.id"
   in
-  loop [] queries
-
-let unique_pairs pairs =
-  List.sort_uniq
-    (fun (left_id, left_kind) (right_id, right_kind) ->
-      match String.compare left_id right_id with
-      | 0 -> String.compare left_kind right_kind
-      | cmp -> cmp)
-    pairs
-
-let concat_id_queries conn queries =
-  let rec loop acc = function
-    | [] -> Ok (List.rev acc)
-    | (operation, cypher) :: rest ->
-        Db.Connection.query conn
-          (Db.Query.raw ~cypher ~decode:Db.Decode.(string "id") ())
-        |> db operation
-        |> fun result ->
-        Result.bind result (fun ids -> loop (List.rev_append ids acc) rest)
+  let q =
+    Db.Query.raw ~cypher
+      ~params:[ Db.Param.string "path" document_path ]
+      ~decode:
+        Db.Decode.(
+          tuple2
+            (tuple3 (string "reference_id") (string "kind") (string "raw_target"))
+            (tuple2
+               (tuple3 (value "doc_path") (value "section_id") (value "section_doc"))
+               (tuple2 (value "block_id") (value "block_doc"))))
+      ()
   in
-  loop [] queries
+  match Db.Connection.query conn q |> db "graph links" with
+  | Error _ as error -> error
+  | Ok rows ->
+      Ok
+        (List.map
+           (fun
+             ( (reference_id, kind, raw_target),
+               ((doc_path, section_id, section_doc), (block_id, block_doc)) )
+           ->
+             let target =
+               match (doc_path, section_id, section_doc, block_id, block_doc) with
+               | Db.Value.String path, _, _, _, _ ->
+                   Output.Json.Object
+                     [ ("document_path", Output.Json.String path) ]
+               | _, Db.Value.String sid, Db.Value.String path, _, _ ->
+                   Output.Json.Object
+                     [
+                       ("document_path", Output.Json.String path);
+                       ("section_id", Output.Json.String sid);
+                     ]
+               | _, _, _, Db.Value.String bid, Db.Value.String path ->
+                   Output.Json.Object
+                     [
+                       ("document_path", Output.Json.String path);
+                       ("block_id", Output.Json.String bid);
+                     ]
+               | _ -> Output.Json.Null
+             in
+             Output.Json.Object
+               [
+                 ("reference_id", Output.Json.String reference_id);
+                 ("kind", Output.Json.String kind);
+                 ("raw_target", Output.Json.String raw_target);
+                 ("resolved", Output.Json.Bool (target <> Output.Json.Null));
+                 ("target", target);
+               ])
+           rows)
 
-let relation_link_queries relation_names =
-  List.map
-    (fun relation ->
-      ( "read " ^ relation ^ " edges",
-        "MATCH (:Note {id: $note_id})-[:" ^ relation
-        ^ "]->(target:Note) RETURN target.id AS id, '" ^ relation
-        ^ "' AS edge_kind" ))
-    relation_names
-
-let relation_backlink_queries relation_names =
-  List.map
-    (fun relation ->
-      ( "read " ^ relation ^ " backlinks",
-        "MATCH (source:Note)-[:" ^ relation
-        ^ "]->(:Note {id: $note_id}) RETURN source.id AS id, '" ^ relation
-        ^ "' AS edge_kind" ))
-    relation_names
-
-let links conn ~relation_names ~note_id =
-  let params = [ Db.Param.string "note_id" note_id ] in
-  let queries =
-    [
-      ( "read LinksTo edges",
-        "MATCH (:Note {id: $note_id})-[:LinksTo]->(target:Note) RETURN target.id AS id, 'links_to' AS edge_kind" );
-      ( "read Embeds edges",
-        "MATCH (:Note {id: $note_id})-[:Embeds]->(target:Note) RETURN target.id AS id, 'embeds' AS edge_kind" );
-      ( "read LinksToSection edges",
-        "MATCH (:Note {id: $note_id})-[:LinksToSection]->(target:Section) RETURN target.note_id AS id, 'links_to_section' AS edge_kind" );
-      ( "read LinksToBlock edges",
-        "MATCH (:Note {id: $note_id})-[:LinksToBlock]->(target:Block) RETURN target.note_id AS id, 'links_to_block' AS edge_kind" );
-    ]
-    @ relation_link_queries relation_names
+let backlinks conn ~document_path =
+  let cypher =
+    "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target)\n\
+     WHERE coalesce(target.path, target.document_path) = $path\n\
+       AND r.kind IN ['link','embed']\n\
+     RETURN r.id AS reference_id, r.kind AS kind, src.path AS source_document_path\n\
+     ORDER BY source_document_path, reference_id"
   in
-  concat_pair_queries conn params queries |> Result.map unique_pairs
-
-let backlinks conn ~relation_names ~note_id =
-  let params = [ Db.Param.string "note_id" note_id ] in
-  let queries =
-    [
-      ( "read LinksTo backlinks",
-        "MATCH (source:Note)-[:LinksTo]->(:Note {id: $note_id}) RETURN source.id AS id, 'links_to' AS edge_kind" );
-      ( "read Embeds backlinks",
-        "MATCH (source:Note)-[:Embeds]->(:Note {id: $note_id}) RETURN source.id AS id, 'embeds' AS edge_kind" );
-      ( "read LinksToSection backlinks",
-        "MATCH (source:Note)-[:LinksToSection]->(:Section {note_id: $note_id}) RETURN source.id AS id, 'links_to_section' AS edge_kind" );
-      ( "read LinksToBlock backlinks",
-        "MATCH (source:Note)-[:LinksToBlock]->(:Block {note_id: $note_id}) RETURN source.id AS id, 'links_to_block' AS edge_kind" );
-    ]
-    @ relation_backlink_queries relation_names
+  let q =
+    Db.Query.raw ~cypher
+      ~params:[ Db.Param.string "path" document_path ]
+      ~decode:
+        Db.Decode.(
+          tuple3 (string "reference_id") (string "kind")
+            (string "source_document_path"))
+      ()
   in
-  concat_pair_queries conn params queries |> Result.map unique_pairs
+  match Db.Connection.query conn q |> db "graph backlinks" with
+  | Error _ as error -> error
+  | Ok rows ->
+      Ok
+        (List.map
+           (fun (reference_id, kind, source_document_path) ->
+             Output.Json.Object
+               [
+                 ("reference_id", Output.Json.String reference_id);
+                 ("kind", Output.Json.String kind);
+                 ( "source_document_path",
+                   Output.Json.String source_document_path );
+               ])
+           rows)
 
 let tagged conn ~tag =
-  let cypher =
-    "MATCH (n:Note)-[:Tagged]->(:Tag {name: $tag}) RETURN n.id AS id"
-  in
-  Db.Connection.query conn
-    (Db.Query.raw ~cypher
-       ~params:[ Db.Param.string "tag" tag ]
-       ~decode:Db.Decode.(string "id")
-       ())
-  |> db "read tagged notes"
-
-let note_ids conn =
-  Db.Connection.query conn
-    (Db.Query.raw
-       ~cypher:"MATCH (n:Note) WHERE n.state = 'indexed' RETURN n.id AS id"
-       ~decode:Db.Decode.(string "id") ())
-  |> db "read Note ids"
-
-let edge_note_ids conn ~relation_names =
-  let relation_queries =
-    relation_names
-    |> List.concat_map (fun relation ->
-           [
-             ( "read outgoing " ^ relation ^ " note ids",
-               "MATCH (n:Note)-[:" ^ relation
-               ^ "]->(:Note) RETURN n.id AS id" );
-             ( "read incoming " ^ relation ^ " note ids",
-               "MATCH (:Note)-[:" ^ relation
-               ^ "]->(n:Note) RETURN n.id AS id" );
-           ])
-  in
-  let queries =
-    [
-      ("read outgoing LinksTo note ids", "MATCH (n:Note)-[:LinksTo]->(:Note) RETURN n.id AS id");
-      ("read incoming LinksTo note ids", "MATCH (:Note)-[:LinksTo]->(n:Note) RETURN n.id AS id");
-      ("read outgoing Embeds note ids", "MATCH (n:Note)-[:Embeds]->(:Note) RETURN n.id AS id");
-      ("read incoming Embeds note ids", "MATCH (:Note)-[:Embeds]->(n:Note) RETURN n.id AS id");
-      ("read outgoing LinksToSection note ids", "MATCH (n:Note)-[:LinksToSection]->(:Section) RETURN n.id AS id");
-      ("read incoming LinksToSection note ids", "MATCH (:Note)-[:LinksToSection]->(s:Section) RETURN s.note_id AS id");
-      ("read outgoing LinksToBlock note ids", "MATCH (n:Note)-[:LinksToBlock]->(:Block) RETURN n.id AS id");
-      ("read incoming LinksToBlock note ids", "MATCH (:Note)-[:LinksToBlock]->(b:Block) RETURN b.note_id AS id");
-    ]
-    @ relation_queries
-  in
-  concat_id_queries conn queries
-
-let orphans conn ~relation_names () =
-  match (note_ids conn, edge_note_ids conn ~relation_names) with
-  | Error _ as error, _ | _, (Error _ as error) -> error
-  | Ok ids, Ok connected ->
-      let connected_table = Hashtbl.create (List.length connected) in
-      List.iter (fun id -> Hashtbl.replace connected_table id ()) connected;
-      ids
-      |> List.filter (fun id -> not (Hashtbl.mem connected_table id))
-      |> List.sort String.compare
-      |> Result.ok
-
-let unique_sorted pairs =
-  pairs |> List.sort_uniq (fun (left_id, _) (right_id, _) -> String.compare left_id right_id)
-
-let neighbors conn ~relation_names note_id =
-  match (links conn ~relation_names ~note_id, backlinks conn ~relation_names ~note_id) with
-  | Ok outgoing, Ok incoming ->
-      Ok
-        (outgoing @ incoming
-        |> List.map fst
-        |> List.sort_uniq String.compare)
-  | Error _ as error, _ | _, (Error _ as error) -> error
-
-let note_exists conn note_id =
-  Db.Connection.query conn
-    (Db.Query.raw
-       ~cypher:
-         "MATCH (n:Note {id: $note_id}) WHERE n.state = 'indexed' RETURN n.id AS id"
-       ~params:[ Db.Param.string "note_id" note_id ]
-       ~decode:Db.Decode.(string "id")
-       ())
-  |> db "read graph neighborhood seed note"
-  |> Result.map (function [] -> false | _ -> true)
-
-let neighborhood conn ~relation_names ~note_id ~depth =
-  if depth < 0 then Error (Invalid_value "graph neighborhood depth must be non-negative")
+  if tag = "" || String.starts_with ~prefix:"#" tag then
+    Error
+      (Api
+         (Error.make ~code:Invalid_request ~message:"invalid tag value" ()))
   else
-    match note_exists conn note_id with
+    let key = tag |> Unicode_string.normalize |> Unicode_string.lowercase in
+    let cypher =
+      "MATCH (d:Document)-[:Tagged]->(t:Tag)\n\
+       WHERE t.key = $key OR t.key STARTS WITH $prefix\n\
+       RETURN DISTINCT d.path AS document_path, t.key AS tag\n\
+       ORDER BY document_path, tag"
+    in
+    let q =
+      Db.Query.raw ~cypher
+        ~params:
+          [
+            Db.Param.string "key" key;
+            Db.Param.string "prefix" (key ^ "/");
+          ]
+        ~decode:Db.Decode.(tuple2 (string "document_path") (string "tag"))
+        ()
+    in
+    match Db.Connection.query conn q |> db "graph tagged" with
     | Error _ as error -> error
-    | Ok false -> Ok []
-    | Ok true ->
-        let seen = Hashtbl.create 32 in
-        let rec loop distance frontier acc =
-          if distance > depth then Ok acc
-          else
-            let fresh =
-              frontier
-              |> List.filter (fun id ->
-                     if Hashtbl.mem seen id then false
-                     else (
-                       Hashtbl.add seen id ();
-                       true))
-            in
-            let acc =
-              List.rev_append (List.rev_map (fun id -> (id, distance)) fresh) acc
-            in
-            if distance = depth then Ok acc
-            else
-              List.fold_left
-                (fun result id ->
-                  match result with
-                  | Error _ as error -> error
-                  | Ok next ->
-                      neighbors conn ~relation_names id
-                      |> Result.map (fun ids -> List.rev_append ids next))
-                (Ok []) fresh
-              |> (function
-              | Error _ as error -> error
-              | Ok next -> loop (distance + 1) next acc)
+    | Ok rows ->
+        Ok
+          (List.map
+             (fun (document_path, tag) ->
+               Output.Json.Object
+                 [
+                   ("document_path", Output.Json.String document_path);
+                   ("tag", Output.Json.String tag);
+                 ])
+             rows)
+
+let orphans conn =
+  let cypher =
+    "MATCH (d:Document)\n\
+     WHERE d.state = 'current'\n\
+       AND NOT EXISTS {\n\
+         MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target)\n\
+         WHERE r.kind IN ['link','embed']\n\
+           AND coalesce(target.path, target.document_path) <> d.path\n\
+           AND EXISTS { MATCH (td:Document {path: coalesce(target.path, target.document_path)}) WHERE td.state = 'current' }\n\
+       }\n\
+       AND NOT EXISTS {\n\
+         MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target)\n\
+         WHERE src.state = 'current'\n\
+           AND r.kind IN ['link','embed']\n\
+           AND coalesce(target.path, target.document_path) = d.path\n\
+           AND src.path <> d.path\n\
+       }\n\
+     RETURN d.path AS document_path ORDER BY document_path"
+  in
+  let q =
+    Db.Query.raw ~cypher ~decode:Db.Decode.(string "document_path") ()
+  in
+  match Db.Connection.query conn q |> db "graph orphans" with
+  | Error _ as error -> error
+  | Ok rows ->
+      Ok
+        (List.map
+           (fun document_path ->
+             Output.Json.Object
+               [ ("document_path", Output.Json.String document_path) ])
+           rows)
+
+let neighborhood conn ~document_path ~depth =
+  if depth <= 0 then
+    Error
+      (Api
+         (Error.make ~code:Invalid_request
+            ~message:"depth must be a positive integer" ()))
+  else
+    (* Simple BFS in OCaml for correctness with undirected collapse. *)
+    let edge_q =
+      Db.Query.raw
+        ~cypher:
+          "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target)\n\
+           WHERE r.kind IN ['link','embed']\n\
+           RETURN src.path AS src, coalesce(target.path, target.document_path) AS dst"
+        ~decode:Db.Decode.(tuple2 (string "src") (string "dst"))
+        ()
+    in
+    match Db.Connection.query conn edge_q |> db "graph neighborhood edges" with
+    | Error _ as error -> error
+    | Ok edges ->
+        let adj = Hashtbl.create 64 in
+        let add a b =
+          if a <> b then
+            let prev = Option.value (Hashtbl.find_opt adj a) ~default:[] in
+            if List.mem b prev then () else Hashtbl.replace adj a (b :: prev)
         in
-        loop 0 [ note_id ] []
-        |> Result.map (fun rows -> unique_sorted (List.rev rows))
+        List.iter
+          (fun (src, dst) ->
+            add src dst;
+            add dst src)
+          edges;
+        let dist = Hashtbl.create 64 in
+        let queue = Queue.create () in
+        Hashtbl.replace dist document_path 0;
+        Queue.add document_path queue;
+        while not (Queue.is_empty queue) do
+          let node = Queue.take queue in
+          let d = Hashtbl.find dist node in
+          if d < depth then
+            List.iter
+              (fun next ->
+                if not (Hashtbl.mem dist next) then (
+                  Hashtbl.replace dist next (d + 1);
+                  Queue.add next queue))
+              (Option.value (Hashtbl.find_opt adj node) ~default:[])
+        done;
+        let rows =
+          Hashtbl.fold
+            (fun path distance acc -> (path, distance) :: acc)
+            dist []
+          |> List.sort (fun (p1, d1) (p2, d2) ->
+                 match Int.compare d1 d2 with
+                 | 0 -> String.compare p1 p2
+                 | c -> c)
+        in
+        Ok
+          (List.map
+             (fun (document_path, distance) ->
+               Output.Json.Object
+                 [
+                   ("document_path", Output.Json.String document_path);
+                   ("distance", Output.Json.Int distance);
+                 ])
+             rows)

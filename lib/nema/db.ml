@@ -20,11 +20,13 @@ type error =
       statement : string;
       cause : Eta_ladybug.error;
     }
+  | Rebuild_required of string
 
 let pp_error ppf = function
   | Ladybug { operation; cause } ->
       Format.fprintf ppf "%s: %a" operation Eta_ladybug.pp_error cause
-  | Schema_mismatch message -> Format.pp_print_string ppf message
+  | Schema_mismatch message | Rebuild_required message ->
+      Format.pp_print_string ppf message
   | Bootstrap_failed { statement; cause } ->
       Format.fprintf ppf "bootstrap failed while running %S: %a" statement
         Eta_ladybug.pp_error cause
@@ -48,11 +50,13 @@ let ensure_one conn loaded extension =
   else
     match Connection.install_extension conn extension with
     | Error cause ->
-        Error (Ladybug { operation = "install LadybugDB extension " ^ name; cause })
+        Error
+          (Ladybug { operation = "install LadybugDB extension " ^ name; cause })
     | Ok () -> (
         match Connection.load_extension conn extension with
         | Error cause ->
-            Error (Ladybug { operation = "load LadybugDB extension " ^ name; cause })
+            Error
+              (Ladybug { operation = "load LadybugDB extension " ^ name; cause })
         | Ok () -> Ok ())
 
 let ensure_extensions conn extensions =
@@ -77,118 +81,116 @@ let connect_database operation path =
   | Error cause -> Error (Ladybug { operation = operation ^ " database"; cause })
   | Ok database -> (
       match Connection.connect database with
-      | Error cause -> Error (Ladybug { operation = operation ^ " connection"; cause })
+      | Error cause ->
+          Error (Ladybug { operation = operation ^ " connection"; cause })
       | Ok conn -> Ok conn)
 
 let ensure_schema_extensions conn =
   ensure_extensions conn [ Extension.json; Extension.fts; Extension.vector ]
-
-let schema_mismatch path message =
-  Schema_mismatch
-    (Printf.sprintf
-       "schema mismatch at %s: %s; run nema rebuild to recreate derived state"
-       path message)
 
 let exec_bootstrap conn statement =
   match Connection.exec conn statement with
   | Ok () -> Ok ()
   | Error cause -> Error (Bootstrap_failed { statement; cause })
 
-let insert_meta conn ~(embedding_config : Embedding_config.t) ~index_rules_hash =
+let insert_meta conn ~(embedding_config : Embedding_config.t) =
   let statement =
-    "CREATE (:Meta {schema_version: $schema_version, embedding_provider: $embedding_provider, embedding_model: $embedding_model, embedding_dimensions: $embedding_dimensions, embedding_document_input_type: $embedding_document_input_type, embedding_query_input_type: $embedding_query_input_type, embedding_payload_version: $embedding_payload_version, embedding_config_hash: $embedding_config_hash, index_rules_hash: $index_rules_hash})"
+    "CREATE (:Meta {id: 'meta', schema_version: $schema_version, corpus_generation: 0, embedding_config_hash: $embedding_config_hash, embedding_generation: NULL, embedding_ready: false})"
   in
   match
     Connection.exec
       ~params:
         [
           Param.int "schema_version" (Int64.of_int Schema.schema_version);
-          Param.string "embedding_provider" embedding_config.provider;
-          Param.string "embedding_model" embedding_config.model;
-          Param.int "embedding_dimensions"
-            (Int64.of_int embedding_config.dimensions);
-          Param.string "embedding_document_input_type"
-            embedding_config.document_input_type;
-          Param.string "embedding_query_input_type"
-            embedding_config.query_input_type;
-          Param.int "embedding_payload_version"
-            (Int64.of_int embedding_config.payload_version);
           Param.string "embedding_config_hash" embedding_config.hash;
-          Param.string "index_rules_hash" index_rules_hash;
         ]
       conn statement
   with
   | Ok () -> Ok ()
   | Error cause -> Error (Bootstrap_failed { statement; cause })
 
-let bootstrap conn ~config ~embedding_config ~index_rules_hash =
+let bootstrap conn ~embedding_config =
   let rec run = function
-    | [] -> insert_meta conn ~embedding_config ~index_rules_hash
+    | [] -> insert_meta conn ~embedding_config
     | statement :: rest -> (
         match exec_bootstrap conn statement with
         | Ok () -> run rest
         | Error _ as error -> error)
   in
-  run (Schema.ddl ~config ~embedding_dimensions:embedding_config.dimensions)
+  run (Schema.ddl ~embedding_dimensions:embedding_config.dimensions)
 
-let open_fresh ~path ~config ~embedding_config ~index_rules_hash =
-  match connect_database "open fresh vault" path with
+let open_fresh ~path ~embedding_config =
+  match connect_database "open fresh database" path with
   | Error _ as error -> error
   | Ok conn -> (
       match ensure_schema_extensions conn with
-      | Error _ as error -> error
-      | Ok () -> bootstrap conn ~config ~embedding_config ~index_rules_hash)
-      |> Result.map (fun () -> conn)
+      | Error _ as error ->
+          ignore (Connection.close conn);
+          error
+      | Ok () -> (
+          match bootstrap conn ~embedding_config with
+          | Error _ as error ->
+              ignore (Connection.close conn);
+              error
+          | Ok () -> Ok conn))
 
 let read_meta conn =
   let query =
     Query.raw
       ~cypher:
-        "MATCH (m:Meta) RETURN m.schema_version, m.embedding_provider, m.embedding_model, m.embedding_dimensions, m.embedding_document_input_type, m.embedding_query_input_type, m.embedding_payload_version, m.embedding_config_hash, m.index_rules_hash"
+        "MATCH (m:Meta {id: 'meta'}) RETURN m.schema_version, m.corpus_generation, m.embedding_config_hash, m.embedding_generation, m.embedding_ready"
       ~decode:
         Decode.(
-          tuple3
-            (tuple3 (int "m.schema_version") (string "m.embedding_provider")
-               (string "m.embedding_model"))
-            (tuple3 (int "m.embedding_dimensions")
-               (string "m.embedding_document_input_type")
-               (string "m.embedding_query_input_type"))
-            (tuple3 (int "m.embedding_payload_version")
-               (string "m.embedding_config_hash") (string "m.index_rules_hash")))
+          tuple2
+            (tuple3 (int "m.schema_version") (int "m.corpus_generation")
+               (string "m.embedding_config_hash"))
+            (tuple2 (value "m.embedding_generation") (bool "m.embedding_ready")))
       ()
   in
   Connection.query conn query
 
-let check_meta path ~(embedding_config : Embedding_config.t) ~index_rules_hash rows =
-  match rows with
-  | [
-   ( (schema_version, _stored_provider, _stored_model),
-     (stored_dimensions, _stored_document_input_type, _stored_query_input_type),
-     (_stored_payload_version, stored_hash, stored_index_rules_hash) );
-  ] ->
-      let expected_schema_version = Int64.of_int Schema.schema_version in
-      let expected_dimensions = Int64.of_int embedding_config.dimensions in
-      if schema_version <> expected_schema_version then
-        Error
-          (schema_mismatch path
-             (Printf.sprintf "stored schema_version %Ld, expected %Ld"
-                schema_version expected_schema_version))
-      else if stored_dimensions <> expected_dimensions then
-        Error
-          (schema_mismatch path
-             (Printf.sprintf "stored embedding_dimensions %Ld, expected %Ld"
-                stored_dimensions expected_dimensions))
-      else if stored_hash <> embedding_config.hash then
-        Error
-          (schema_mismatch path
-             "stored embedding_config_hash differs from the current embedding configuration")
-      else if stored_index_rules_hash <> index_rules_hash then
-        Error
-          (schema_mismatch path
-             "stored index_rules_hash differs from the current note kind rules")
-      else Ok ()
-  | [] -> Error (schema_mismatch path "missing Meta row")
-  | _ -> Error (schema_mismatch path "multiple Meta rows")
+let open_existing ~path ~embedding_config =
+  if not (Sys.file_exists path) then
+    match open_fresh ~path ~embedding_config with
+    | Error _ as error -> error
+    | Ok conn -> Ok (conn, true)
+  else
+    match connect_database "open database" path with
+    | Error _ as error -> error
+    | Ok conn -> (
+        match ensure_schema_extensions conn with
+        | Error _ as error ->
+            ignore (Connection.close conn);
+            error
+        | Ok () -> (
+            match read_meta conn with
+            | Error cause ->
+                ignore (Connection.close conn);
+                Error (Ladybug { operation = "read Meta row"; cause })
+            | Ok [] ->
+                ignore (Connection.close conn);
+                Error
+                  (Schema_mismatch
+                     "missing Meta row; run `nema rebuild` after deleting the database")
+            | Ok
+                [
+                  ( (schema_version, _generation, stored_hash),
+                    (_embedding_generation, _ready) );
+                ] ->
+                let expected = Int64.of_int Schema.schema_version in
+                if schema_version <> expected then (
+                  ignore (Connection.close conn);
+                  Error
+                    (Rebuild_required
+                       (Printf.sprintf
+                          "stored schema_version %Ld is incompatible with %Ld; run `nema rebuild`"
+                          schema_version expected)))
+                else
+                  let compatible = String.equal stored_hash embedding_config.hash in
+                  Ok (conn, compatible)
+            | Ok _ ->
+                ignore (Connection.close conn);
+                Error (Schema_mismatch "multiple Meta rows")))
 
 let json_int64 value =
   let min_int64 = Int64.of_int min_int in
@@ -205,34 +207,131 @@ let rec value_to_json = function
   | Value.String value -> Output.Json.String value
   | Value.List values -> Output.Json.List (List.map value_to_json values)
   | Value.Map fields | Value.Struct fields ->
-      Output.Json.Object (List.map (fun (key, value) -> (key, value_to_json value)) fields)
+      Output.Json.Object
+        (List.map (fun (key, value) -> (key, value_to_json value)) fields)
   | Value.Node node ->
       Output.Json.Object
         [
-          ("id", (match node.Value.id with None -> Output.Json.Null | Some id -> json_int64 id));
-          ("labels", Output.Json.List (List.map (fun label -> Output.Json.String label) node.Value.labels));
-          ("properties", Output.Json.Object (List.map (fun (key, value) -> (key, value_to_json value)) node.Value.properties));
+          ( "id",
+            match node.Value.id with
+            | None -> Output.Json.Null
+            | Some id -> json_int64 id );
+          ( "labels",
+            Output.Json.List
+              (List.map (fun label -> Output.Json.String label) node.Value.labels)
+          );
+          ( "properties",
+            Output.Json.Object
+              (List.map
+                 (fun (key, value) -> (key, value_to_json value))
+                 node.Value.properties) );
         ]
   | Value.Rel rel ->
       Output.Json.Object
         [
-          ("id", (match rel.Value.id with None -> Output.Json.Null | Some id -> json_int64 id));
-          ("src", (match rel.Value.src with None -> Output.Json.Null | Some id -> json_int64 id));
-          ("dst", (match rel.Value.dst with None -> Output.Json.Null | Some id -> json_int64 id));
-          ("label", (match rel.Value.label with None -> Output.Json.Null | Some label -> Output.Json.String label));
-          ("properties", Output.Json.Object (List.map (fun (key, value) -> (key, value_to_json value)) rel.Value.properties));
+          ( "id",
+            match rel.Value.id with
+            | None -> Output.Json.Null
+            | Some id -> json_int64 id );
+          ( "src",
+            match rel.Value.src with
+            | None -> Output.Json.Null
+            | Some id -> json_int64 id );
+          ( "dst",
+            match rel.Value.dst with
+            | None -> Output.Json.Null
+            | Some id -> json_int64 id );
+          ( "label",
+            match rel.Value.label with
+            | None -> Output.Json.Null
+            | Some label -> Output.Json.String label );
+          ( "properties",
+            Output.Json.Object
+              (List.map
+                 (fun (key, value) -> (key, value_to_json value))
+                 rel.Value.properties) );
         ]
   | Value.Path path ->
       Output.Json.Object
         [
-          ("nodes", Output.Json.List (List.map (fun node -> value_to_json (Value.Node node)) path.Value.nodes));
-          ("rels", Output.Json.List (List.map (fun rel -> value_to_json (Value.Rel rel)) path.Value.rels));
+          ( "nodes",
+            Output.Json.List
+              (List.map (fun node -> value_to_json (Value.Node node)) path.Value.nodes)
+          );
+          ( "rels",
+            Output.Json.List
+              (List.map (fun rel -> value_to_json (Value.Rel rel)) path.Value.rels)
+          );
+        ]
+
+let table_of_labels = function
+  | label :: _ -> label
+  | [] -> "Node"
+
+let rec cypher_value_to_json = function
+  | Value.Null -> Output.Json.Null
+  | Value.Bool value -> Output.Json.Bool value
+  | Value.Int value -> json_int64 value
+  | Value.Float value -> Output.Json.Float value
+  | Value.String value -> Output.Json.String value
+  | Value.List values -> Output.Json.List (List.map cypher_value_to_json values)
+  | Value.Map fields | Value.Struct fields ->
+      Output.Json.Object
+        (List.map (fun (key, value) -> (key, cypher_value_to_json value)) fields)
+  | Value.Node node ->
+      Output.Json.Object
+        [
+          ("$type", Output.Json.String "node");
+          ("table", Output.Json.String (table_of_labels node.Value.labels));
+          ( "properties",
+            Output.Json.Object
+              (List.map
+                 (fun (key, value) -> (key, cypher_value_to_json value))
+                 node.Value.properties) );
+        ]
+  | Value.Rel rel ->
+      Output.Json.Object
+        [
+          ("$type", Output.Json.String "relationship");
+          ( "table",
+            Output.Json.String
+              (match rel.Value.label with None -> "REL" | Some label -> label) );
+          ( "source",
+            match rel.Value.src with
+            | None -> Output.Json.Null
+            | Some id -> json_int64 id );
+          ( "target",
+            match rel.Value.dst with
+            | None -> Output.Json.Null
+            | Some id -> json_int64 id );
+          ( "properties",
+            Output.Json.Object
+              (List.map
+                 (fun (key, value) -> (key, cypher_value_to_json value))
+                 rel.Value.properties) );
+        ]
+  | Value.Path path ->
+      Output.Json.Object
+        [
+          ("$type", Output.Json.String "path");
+          ( "nodes",
+            Output.Json.List
+              (List.map
+                 (fun node -> cypher_value_to_json (Value.Node node))
+                 path.Value.nodes) );
+          ( "relationships",
+            Output.Json.List
+              (List.map
+                 (fun rel -> cypher_value_to_json (Value.Rel rel))
+                 path.Value.rels) );
         ]
 
 let quote_float value =
   if Float.is_finite value then
     let text = Printf.sprintf "%.17g" value in
-    if String.contains text '.' || String.contains text 'e' || String.contains text 'E'
+    if
+      String.contains text '.' || String.contains text 'e'
+      || String.contains text 'E'
     then Ok text
     else Ok (text ^ ".0")
   else Error "vector contains non-finite float"
@@ -246,15 +345,3 @@ let vector_literal values =
         | Error _ as error -> error)
   in
   loop [] values
-
-let open_vault ~path ~embedding_config ~index_rules_hash =
-  match connect_database "open vault" path with
-  | Error _ as error -> error
-  | Ok conn -> (
-      match ensure_schema_extensions conn with
-      | Error _ as error -> error
-      | Ok () -> (
-          match read_meta conn with
-          | Error cause -> Error (Ladybug { operation = "read Meta row"; cause })
-          | Ok rows -> check_meta path ~embedding_config ~index_rules_hash rows))
-      |> Result.map (fun () -> conn)

@@ -1,70 +1,76 @@
 type error =
-  | File_error of string
-  | Parse_error of Parse_error.t
   | Db_error of {
       operation : string;
       cause : Eta_ladybug.error;
     }
-  | Embedding_error of string
-  | Duplicate_note_id of {
-      id : string;
-      existing_path : string;
-      new_path : string;
-    }
-  | Duplicate_block_id of {
-      note_id : string;
-      block_id : string;
+  | File_error of string
+  | Parse_error of {
+      path : string;
+      cause : Parse_error.t;
     }
 
 val pp_error : Format.formatter -> error -> unit
+val show_error : error -> string
 
-type summary = {
-  files_scanned : int;
-  files_indexed : int;
-  files_skipped : int;
-  files_deleted : int;
-  files_failed : int;
+type structural_summary = {
+  documents_added : int;
+  documents_updated : int;
+  documents_deleted : int;
+  documents_failed : int;
+  documents_indexed : int;
+  sections_indexed : int;
+  search_chunks_indexed : int;
+  generation : int64;
+  failures : (string * string) list;
 }
 
-type drift_summary = {
-  files_scanned : int;
-  files_current : int;
-  files_new : int;
-  files_changed : int;
-  files_deleted : int;
-  files_failed : int;
-}
+val read_document_hashes :
+  Db.Connection.t -> ((string * string * string) list, error) result
+(** [(path, content_hash, state)] *)
 
-type embedding_summary = {
-  sections_scanned : int;
-  sections_embedded : int;
-  sections_skipped : int;
-  sections_failed : int;
-}
+val delete_document : Db.Connection.t -> path:string -> (unit, error) result
 
-type embedding_provider = {
-  model_id : string;
-  dimensions : int;
-  config_hash : string;
-  embed : string list -> (float list list, error) Eta.Effect.t;
-}
-
-val index_file : Db.Connection.t -> vault:Vault.t -> path:string -> (unit, error) Eta.Effect.t
-val check_vault : Db.Connection.t -> vault:Vault.t -> (drift_summary, error) Eta.Effect.t
-val drift_stale : drift_summary -> bool
-val index_vault : Db.Connection.t -> vault:Vault.t -> force:bool -> (summary, error) Eta.Effect.t
-val embed_pending :
+val upsert_document :
   Db.Connection.t ->
-  workspace_root:string ->
-  embedding_provider ->
-  ?batch_size:int ->
-  ?concurrency:int ->
-  unit ->
-  (embedding_summary, error) Eta.Effect.t
+  embedding_config:Embedding_config.t ->
+  now:float ->
+  Project.t ->
+  (unit, error) result
 
-val openrouter_embedding_provider :
-  Eta_http.Client.t ->
-  api_key:Eta_ai.api_key ->
-  model_id:string ->
-  dimensions:int ->
-  embedding_provider
+val mark_stale : Db.Connection.t -> path:string -> (unit, error) result
+
+val resolve_all_references : Db.Connection.t -> (unit, error) result
+
+val bump_generation :
+  Db.Connection.t -> from_generation:int64 -> (int64, error) result
+
+val read_generation : Db.Connection.t -> (int64, error) result
+
+val set_embedding_ready :
+  Db.Connection.t ->
+  ready:bool ->
+  generation:int64 option ->
+  (unit, error) result
+
+val read_meta :
+  Db.Connection.t ->
+  (int64 * string * int64 option * bool, error) result
+(** generation, embedding_config_hash, embedding_generation, embedding_ready *)
+
+val embedding_coverage : Db.Connection.t -> (int * int, error) result
+(** covered, total *)
+
+val pending_embeddings :
+  Db.Connection.t ->
+  quiet_period_seconds:int ->
+  bypass_quiet:bool ->
+  now:float ->
+  ((string * string * string) list, error) result
+(** [(search_chunk_id, embedding_key, search_text)] *)
+
+val publish_embeddings :
+  Db.Connection.t ->
+  embedding_config:Embedding_config.t ->
+  items:(string * string * float list) list ->
+  (unit, error) result
+(** [(search_chunk_id, embedding_key, vector)] *)

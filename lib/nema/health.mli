@@ -1,30 +1,48 @@
-type severity = Info | Warning | Error
-type status = Pass | Fail | Unknown
+type worker_state =
+  | Idle
+  | Waiting
+  | Running
+  | Backoff
+  | Unavailable
 
-type check = {
-  id : string;
-  severity : severity;
-  status : status;
-  message : string;
-  remediation : string option;
+type t = {
+  pid : int;
+  instance_id : string;
+  ready : bool;
+  corpus_status : string;
+  generation : int64;
+  current_documents : int;
+  stale_documents : int;
+  unindexed_documents : int;
+  corpus_last_error : string option;
+  watcher_status : string;
+  watcher_last_event_at : string option;
+  watcher_last_error : string option;
+  embedding_status : string;
+  covered_chunks : int;
+  total_chunks : int;
+  queue_size : int;
+  worker_state : worker_state;
+  next_batch_at : string option;
+  embedding_last_error : string option;
+  checks : Output.Json.t list;
 }
 
-val make :
-  ?remediation:string ->
-  id:string ->
-  severity:severity ->
-  status:status ->
-  message:string ->
-  unit ->
-  check
+val worker_state_to_string : worker_state -> string
+val to_json : t -> Output.Json.t
 
-val severity_to_string : severity -> string
-val status_to_string : status -> string
-val check_to_json : check -> Output.Json.t
-val checks_to_json : check list -> Output.Json.t
-
-val int_query_result :
-  Db.Connection.t -> string -> (int option, Eta_ladybug.error) result
-
-val section_embedding_coverage :
-  Db.Connection.t -> Embedding_config.t -> (int * int, Eta_ladybug.error) result
+val collect :
+  Db.Connection.t ->
+  pid:int ->
+  instance_id:string ->
+  ready:bool ->
+  watcher_status:string ->
+  watcher_last_event_at:string option ->
+  watcher_last_error:string option ->
+  worker_state:worker_state ->
+  queue_size:int ->
+  next_batch_at:string option ->
+  embedding_last_error:string option ->
+  unindexed_documents:int ->
+  corpus_last_error:string option ->
+  (t, string) result

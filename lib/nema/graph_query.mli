@@ -3,26 +3,14 @@ type error =
       operation : string;
       cause : Eta_ladybug.error;
     }
-  | Invalid_value of string
+  | Api of Error.t
 
 val pp_error : Format.formatter -> error -> unit
 val show_error : error -> string
-val links :
-  Db.Connection.t ->
-  relation_names:string list ->
-  note_id:string ->
-  ((string * string) list, error) result
-val backlinks :
-  Db.Connection.t ->
-  relation_names:string list ->
-  note_id:string ->
-  ((string * string) list, error) result
-val tagged : Db.Connection.t -> tag:string -> (string list, error) result
-val orphans :
-  Db.Connection.t -> relation_names:string list -> unit -> (string list, error) result
+
+val links : Db.Connection.t -> document_path:string -> (Output.Json.t list, error) result
+val backlinks : Db.Connection.t -> document_path:string -> (Output.Json.t list, error) result
+val tagged : Db.Connection.t -> tag:string -> (Output.Json.t list, error) result
+val orphans : Db.Connection.t -> (Output.Json.t list, error) result
 val neighborhood :
-  Db.Connection.t ->
-  relation_names:string list ->
-  note_id:string ->
-  depth:int ->
-  ((string * int) list, error) result
+  Db.Connection.t -> document_path:string -> depth:int -> (Output.Json.t list, error) result

@@ -1,0 +1,441 @@
+type job_kind = Sync | Rebuild
+type job_state = Accepted | Running | Completed | Failed
+
+type job_error = {
+  code : string;
+  message : string;
+  details : Output.Json.t;
+}
+
+type sync_summary = {
+  generation : int64;
+  documents_added : int;
+  documents_updated : int;
+  documents_deleted : int;
+  documents_failed : int;
+  embedded_chunks : int;
+  total_chunks : int;
+}
+
+type rebuild_summary = {
+  generation : int64;
+  documents_indexed : int;
+  documents_failed : int;
+  sections_indexed : int;
+  search_chunks_indexed : int;
+  embedding_queue_size : int;
+}
+
+type summary =
+  | Sync_summary of sync_summary
+  | Rebuild_summary of rebuild_summary
+
+type job = {
+  kind : job_kind;
+  id : string;
+  state : job_state;
+  accepted_at : float;
+  started_at : float option;
+  finished_at : float option;
+  generation : int64 option;
+  summary : summary option;
+  error : job_error option;
+}
+
+type instance = {
+  id : string;
+  pid : int;
+  base_url : string;
+  started_at : float;
+}
+
+type operation_slot = {
+  active : job option;
+  history : job list;
+}
+
+type t = {
+  schema_version : int;
+  instance : instance option;
+  sync : operation_slot;
+  rebuild : operation_slot;
+}
+
+let schema_version = 1
+let history_limit = 100
+let empty_slot = { active = None; history = [] }
+let empty = { schema_version; instance = None; sync = empty_slot; rebuild = empty_slot }
+
+let kind_to_string = function Sync -> "sync" | Rebuild -> "rebuild"
+let kind_of_string = function
+  | "sync" -> Some Sync
+  | "rebuild" -> Some Rebuild
+  | _ -> None
+
+let state_to_string = function
+  | Accepted -> "accepted"
+  | Running -> "running"
+  | Completed -> "completed"
+  | Failed -> "failed"
+
+let state_of_string = function
+  | "accepted" -> Some Accepted
+  | "running" -> Some Running
+  | "completed" -> Some Completed
+  | "failed" -> Some Failed
+  | _ -> None
+
+let json_int n = Output.Json.Int n
+let json_int64 n =
+  if n >= Int64.of_int min_int && n <= Int64.of_int max_int then
+    Output.Json.Int (Int64.to_int n)
+  else Output.Json.String (Int64.to_string n)
+
+let sync_summary_to_json (s : sync_summary) =
+  Output.Json.Object
+    [
+      ("generation", json_int64 s.generation);
+      ("documents_added", json_int s.documents_added);
+      ("documents_updated", json_int s.documents_updated);
+      ("documents_deleted", json_int s.documents_deleted);
+      ("documents_failed", json_int s.documents_failed);
+      ("embedded_chunks", json_int s.embedded_chunks);
+      ("total_chunks", json_int s.total_chunks);
+    ]
+
+let rebuild_summary_to_json (s : rebuild_summary) =
+  Output.Json.Object
+    [
+      ("generation", json_int64 s.generation);
+      ("documents_indexed", json_int s.documents_indexed);
+      ("documents_failed", json_int s.documents_failed);
+      ("sections_indexed", json_int s.sections_indexed);
+      ("search_chunks_indexed", json_int s.search_chunks_indexed);
+      ("embedding_queue_size", json_int s.embedding_queue_size);
+    ]
+
+let summary_to_json = function
+  | Sync_summary s -> sync_summary_to_json s
+  | Rebuild_summary s -> rebuild_summary_to_json s
+
+let job_error_to_json (e : job_error) =
+  Output.Json.Object
+    [
+      ("code", Output.Json.String e.code);
+      ("message", Output.Json.String e.message);
+      ("details", e.details);
+    ]
+
+let option_to_json f = function
+  | None -> Output.Json.Null
+  | Some value -> f value
+
+let job_to_json (job : job) =
+  let fields =
+    [
+      ("kind", Output.Json.String (kind_to_string job.kind));
+      ("id", Output.Json.String job.id);
+      ("state", Output.Json.String (state_to_string job.state));
+      ("accepted_at", Output.Json.String (Time_util.to_rfc3339 job.accepted_at));
+    ]
+  in
+  let fields =
+    match job.started_at with
+    | None -> fields
+    | Some t -> fields @ [ ("started_at", Output.Json.String (Time_util.to_rfc3339 t)) ]
+  in
+  let fields =
+    match job.finished_at with
+    | None -> fields
+    | Some t -> fields @ [ ("finished_at", Output.Json.String (Time_util.to_rfc3339 t)) ]
+  in
+  let fields =
+    match job.generation with
+    | None -> fields
+    | Some g -> fields @ [ ("generation", json_int64 g) ]
+  in
+  let fields =
+    match job.summary with
+    | None -> fields
+    | Some summary -> fields @ [ ("summary", summary_to_json summary) ]
+  in
+  let fields =
+    match job.error with
+    | None -> fields
+    | Some error -> fields @ [ ("error", job_error_to_json error) ]
+  in
+  Output.Json.Object fields
+
+let instance_to_json (instance : instance) =
+  Output.Json.Object
+    [
+      ("id", Output.Json.String instance.id);
+      ("pid", Output.Json.Int instance.pid);
+      ("base_url", Output.Json.String instance.base_url);
+      ("started_at", Output.Json.String (Time_util.to_rfc3339 instance.started_at));
+    ]
+
+let slot_to_json (slot : operation_slot) =
+  Output.Json.Object
+    [
+      ("active", option_to_json job_to_json slot.active);
+      ("history", Output.Json.List (List.map job_to_json slot.history));
+    ]
+
+let to_json (state : t) =
+  Output.Json.Object
+    [
+      ("schema_version", Output.Json.Int state.schema_version);
+      ("instance", option_to_json instance_to_json state.instance);
+      ("sync", slot_to_json state.sync);
+      ("rebuild", slot_to_json state.rebuild);
+    ]
+
+let find_field key = function
+  | Output.Json.Object fields ->
+      List.find_map (fun (name, value) -> if name = key then Some value else None) fields
+  | _ -> None
+
+let require_string obj key =
+  match find_field key obj with
+  | Some (Output.Json.String value) -> Ok value
+  | _ -> Error ("missing string field " ^ key)
+
+let require_int obj key =
+  match find_field key obj with
+  | Some (Output.Json.Int value) -> Ok value
+  | Some (Output.Json.String value) -> (
+      match int_of_string_opt value with
+      | Some value -> Ok value
+      | None -> Error ("invalid int field " ^ key))
+  | _ -> Error ("missing int field " ^ key)
+
+let require_int64 obj key =
+  match find_field key obj with
+  | Some (Output.Json.Int value) -> Ok (Int64.of_int value)
+  | Some (Output.Json.String value) -> (
+      match Int64.of_string_opt value with
+      | Some value -> Ok value
+      | None -> Error ("invalid int64 field " ^ key))
+  | _ -> Error ("missing int64 field " ^ key)
+
+let optional_timestamp obj key =
+  match find_field key obj with
+  | None -> Ok None
+  | Some Output.Json.Null -> Ok None
+  | Some (Output.Json.String text) ->
+      Result.map Option.some (Time_util.of_rfc3339 text)
+  | Some _ -> Error ("invalid timestamp field " ^ key)
+
+let parse_job_error = function
+  | None | Some Output.Json.Null -> Ok None
+  | Some (Output.Json.Object _ as obj) ->
+      let ( let* ) = Result.bind in
+      let* code = require_string obj "code" in
+      let* message = require_string obj "message" in
+      let details =
+        match find_field "details" obj with
+        | None -> Output.Json.Null
+        | Some value -> value
+      in
+      Ok (Some { code; message; details })
+  | Some _ -> Error "job error must be an object"
+
+let parse_sync_summary obj =
+  let ( let* ) = Result.bind in
+  let* generation = require_int64 obj "generation" in
+  let* documents_added = require_int obj "documents_added" in
+  let* documents_updated = require_int obj "documents_updated" in
+  let* documents_deleted = require_int obj "documents_deleted" in
+  let* documents_failed = require_int obj "documents_failed" in
+  let* embedded_chunks = require_int obj "embedded_chunks" in
+  let* total_chunks = require_int obj "total_chunks" in
+  Ok
+    (Sync_summary
+       {
+         generation;
+         documents_added;
+         documents_updated;
+         documents_deleted;
+         documents_failed;
+         embedded_chunks;
+         total_chunks;
+       })
+
+let parse_rebuild_summary obj =
+  let ( let* ) = Result.bind in
+  let* generation = require_int64 obj "generation" in
+  let* documents_indexed = require_int obj "documents_indexed" in
+  let* documents_failed = require_int obj "documents_failed" in
+  let* sections_indexed = require_int obj "sections_indexed" in
+  let* search_chunks_indexed = require_int obj "search_chunks_indexed" in
+  let* embedding_queue_size = require_int obj "embedding_queue_size" in
+  Ok
+    (Rebuild_summary
+       {
+         generation;
+         documents_indexed;
+         documents_failed;
+         sections_indexed;
+         search_chunks_indexed;
+         embedding_queue_size;
+       })
+
+let parse_summary kind = function
+  | None | Some Output.Json.Null -> Ok None
+  | Some obj ->
+      Result.map Option.some
+        (match kind with
+        | Sync -> parse_sync_summary obj
+        | Rebuild -> parse_rebuild_summary obj)
+
+let parse_job = function
+  | Output.Json.Object _ as obj ->
+      let ( let* ) = Result.bind in
+      let* kind_text = require_string obj "kind" in
+      let* kind =
+        match kind_of_string kind_text with
+        | Some kind -> Ok kind
+        | None -> Error ("unknown job kind: " ^ kind_text)
+      in
+      let* id = require_string obj "id" in
+      let* state_text = require_string obj "state" in
+      let* state =
+        match state_of_string state_text with
+        | Some state -> Ok state
+        | None -> Error ("unknown job state: " ^ state_text)
+      in
+      let* accepted_at_text = require_string obj "accepted_at" in
+      let* accepted_at = Time_util.of_rfc3339 accepted_at_text in
+      let* started_at = optional_timestamp obj "started_at" in
+      let* finished_at = optional_timestamp obj "finished_at" in
+      let* generation =
+        match find_field "generation" obj with
+        | None | Some Output.Json.Null -> Ok None
+        | Some _ -> Result.map Option.some (require_int64 obj "generation")
+      in
+      let* summary = parse_summary kind (find_field "summary" obj) in
+      let* error = parse_job_error (find_field "error" obj) in
+      Ok
+        {
+          kind;
+          id;
+          state;
+          accepted_at;
+          started_at;
+          finished_at;
+          generation;
+          summary;
+          error;
+        }
+  | _ -> Error "job must be an object"
+
+let parse_job_list = function
+  | Output.Json.List values ->
+      let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | value :: rest -> (
+            match parse_job value with
+            | Error _ as error -> error
+            | Ok job -> loop (job :: acc) rest)
+      in
+      loop [] values
+  | _ -> Error "history must be an array"
+
+let parse_slot = function
+  | Output.Json.Object _ as obj ->
+      let ( let* ) = Result.bind in
+      let* active =
+        match find_field "active" obj with
+        | None | Some Output.Json.Null -> Ok None
+        | Some value -> Result.map Option.some (parse_job value)
+      in
+      let* history =
+        match find_field "history" obj with
+        | None -> Ok []
+        | Some value -> parse_job_list value
+      in
+      Ok { active; history }
+  | _ -> Error "operation slot must be an object"
+
+let parse_instance = function
+  | None | Some Output.Json.Null -> Ok None
+  | Some (Output.Json.Object _ as obj) ->
+      let ( let* ) = Result.bind in
+      let* id = require_string obj "id" in
+      let* pid = require_int obj "pid" in
+      let* base_url = require_string obj "base_url" in
+      let* started_at_text = require_string obj "started_at" in
+      let* started_at = Time_util.of_rfc3339 started_at_text in
+      Ok (Some { id; pid; base_url; started_at })
+  | Some _ -> Error "instance must be an object"
+
+let of_json = function
+  | Output.Json.Object _ as obj ->
+      let ( let* ) = Result.bind in
+      let* version = require_int obj "schema_version" in
+      if version <> schema_version then
+        Error
+          (Printf.sprintf
+             "incompatible service-state schema_version %d (expected %d); delete %s"
+             version schema_version (Paths.service_state_path ()))
+      else
+        let* instance = parse_instance (find_field "instance" obj) in
+        let* sync =
+          match find_field "sync" obj with
+          | None -> Ok empty_slot
+          | Some value -> parse_slot value
+        in
+        let* rebuild =
+          match find_field "rebuild" obj with
+          | None -> Ok empty_slot
+          | Some value -> parse_slot value
+        in
+        Ok { schema_version = version; instance; sync; rebuild }
+  | _ -> Error "service-state must be a JSON object"
+
+let load () =
+  let path = Paths.service_state_path () in
+  if not (Sys.file_exists path) then Ok empty
+  else
+    match In_channel.with_open_bin path In_channel.input_all with
+    | exception Sys_error message -> Error message
+    | text -> (
+        match Output.Json.parse text with
+        | Error message -> Error message
+        | Ok json -> of_json json)
+
+let save state =
+  match Paths.ensure_state_dir () with
+  | Error message -> Error message
+  | Ok () ->
+      let path = Paths.service_state_path () in
+      let temp = path ^ ".tmp." ^ string_of_int (Unix.getpid ()) in
+      (try
+         Out_channel.with_open_bin temp (fun oc ->
+             output_string oc (Output.Json.to_string (to_json state)));
+         Unix.rename temp path;
+         Ok ()
+       with
+      | Sys_error message | Unix.Unix_error (_, _, message) ->
+          (try Unix.unlink temp with _ -> ());
+          Error message)
+
+let trim_history history = history |> fun xs ->
+  let rec take n = function
+    | [] -> []
+    | _ when n <= 0 -> []
+    | x :: xs -> x :: take (n - 1) xs
+  in
+  take history_limit xs
+
+let find_job state ~kind ~id =
+  let slot = match kind with Sync -> state.sync | Rebuild -> state.rebuild in
+  match slot.active with
+  | Some job when job.id = id && job.kind = kind -> Some job
+  | _ ->
+      List.find_opt (fun (job : job) -> job.id = id && job.kind = kind) slot.history
+
+let active_job state ~kind =
+  let slot = match kind with Sync -> state.sync | Rebuild -> state.rebuild in
+  slot.active

@@ -1,84 +1,201 @@
-type severity = Info | Warning | Error
-type status = Pass | Fail | Unknown
+type worker_state =
+  | Idle
+  | Waiting
+  | Running
+  | Backoff
+  | Unavailable
 
-type check = {
-  id : string;
-  severity : severity;
-  status : status;
-  message : string;
-  remediation : string option;
+type t = {
+  pid : int;
+  instance_id : string;
+  ready : bool;
+  corpus_status : string;
+  generation : int64;
+  current_documents : int;
+  stale_documents : int;
+  unindexed_documents : int;
+  corpus_last_error : string option;
+  watcher_status : string;
+  watcher_last_event_at : string option;
+  watcher_last_error : string option;
+  embedding_status : string;
+  covered_chunks : int;
+  total_chunks : int;
+  queue_size : int;
+  worker_state : worker_state;
+  next_batch_at : string option;
+  embedding_last_error : string option;
+  checks : Output.Json.t list;
 }
 
-let make ?remediation ~id ~severity ~status ~message () =
-  { id; severity; status; message; remediation }
+let worker_state_to_string = function
+  | Idle -> "idle"
+  | Waiting -> "waiting"
+  | Running -> "running"
+  | Backoff -> "backoff"
+  | Unavailable -> "unavailable"
 
-let severity_to_string = function
-  | Info -> "info"
-  | Warning -> "warning"
-  | Error -> "error"
-
-let status_to_string = function
-  | Pass -> "pass"
-  | Fail -> "fail"
-  | Unknown -> "unknown"
-
-let check_to_json check =
-  let fields =
+let check ~id ~status ~severity ~message ~remediation =
+  Output.Json.Object
     [
-      ("id", Output.Json.String check.id);
-      ("severity", String (severity_to_string check.severity));
-      ("status", String (status_to_string check.status));
-      ("message", String check.message);
+      ("id", Output.Json.String id);
+      ("status", Output.Json.String status);
+      ("severity", Output.Json.String severity);
+      ("message", Output.Json.String message);
+      ("remediation", Output.Json.String remediation);
     ]
-  in
-  let fields =
-    match check.remediation with
-    | None -> fields
-    | Some remediation -> fields @ [ ("remediation", String remediation) ]
-  in
-  Output.Json.Object fields
 
-let checks_to_json checks = Output.Json.List (List.map check_to_json checks)
+let to_json h =
+  Output.Json.Object
+    [
+      ("pid", Output.Json.Int h.pid);
+      ("instance_id", Output.Json.String h.instance_id);
+      ("ready", Output.Json.Bool h.ready);
+      ( "corpus",
+        Output.Json.Object
+          ([
+             ("status", Output.Json.String h.corpus_status);
+             ( "generation",
+               if
+                 h.generation >= Int64.of_int min_int
+                 && h.generation <= Int64.of_int max_int
+               then Output.Json.Int (Int64.to_int h.generation)
+               else Output.Json.String (Int64.to_string h.generation) );
+             ("current_documents", Output.Json.Int h.current_documents);
+             ("stale_documents", Output.Json.Int h.stale_documents);
+             ("unindexed_documents", Output.Json.Int h.unindexed_documents);
+           ]
+          @
+          match h.corpus_last_error with
+          | None -> []
+          | Some err -> [ ("last_error", Output.Json.String err) ]) );
+      ( "watcher",
+        Output.Json.Object
+          ([ ("status", Output.Json.String h.watcher_status) ]
+          @ (match h.watcher_last_event_at with
+            | None -> []
+            | Some t -> [ ("last_event_at", Output.Json.String t) ])
+          @
+          match h.watcher_last_error with
+          | None -> []
+          | Some err -> [ ("last_error", Output.Json.String err) ]) );
+      ( "embedding",
+        Output.Json.Object
+          ([
+             ("status", Output.Json.String h.embedding_status);
+             ("covered_chunks", Output.Json.Int h.covered_chunks);
+             ("total_chunks", Output.Json.Int h.total_chunks);
+             ("queue_size", Output.Json.Int h.queue_size);
+             ( "worker_state",
+               Output.Json.String (worker_state_to_string h.worker_state) );
+           ]
+          @ (match h.next_batch_at with
+            | None -> []
+            | Some t -> [ ("next_batch_at", Output.Json.String t) ])
+          @
+          match h.embedding_last_error with
+          | None -> []
+          | Some err -> [ ("last_error", Output.Json.String err) ]) );
+      ("checks", Output.Json.List h.checks);
+    ]
 
-let int_query_result conn cypher =
-  Db.Connection.query conn
-    (Db.Query.raw ~cypher ~decode:Db.Decode.(int "count") ())
-  |> Result.map (function [ value ] -> Some (Int64.to_int value) | _ -> None)
-
-let section_embedding_coverage conn (config : Embedding_config.t) =
-  let ( let* ) = Result.bind in
-  let* section_rows =
-    Db.Connection.query conn
-      (Db.Query.raw
-         ~cypher:
-           "MATCH (s:Section) WHERE NOT (s.level = 0 AND s.heading = '' AND s.text = '') RETURN s.id AS id, s.content_hash AS content_hash"
-         ~decode:Db.Decode.(tuple2 (string "id") (string "content_hash"))
-         ())
+let collect conn ~pid ~instance_id ~ready ~watcher_status
+    ~watcher_last_event_at ~watcher_last_error ~worker_state ~queue_size
+    ~next_batch_at ~embedding_last_error ~unindexed_documents ~corpus_last_error
+    =
+  let current_q =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (d:Document) WHERE d.state = 'current' RETURN count(d) AS current_docs"
+      ~decode:Db.Decode.(int "current_docs")
+      ()
   in
-  let* rows =
-    Db.Connection.query conn
-      (Db.Query.raw
-         ~cypher:
-           "MATCH (e:SectionEmbedding) RETURN e.id, e.content_hash, e.embedding_config_hash"
-         ~decode:
-           Db.Decode.(
-             tuple2 (string "e.id")
-               (tuple2 (value "e.content_hash")
-                  (value "e.embedding_config_hash")))
-         ())
+  let stale_q =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (d:Document) WHERE d.state = 'stale' RETURN count(d) AS stale_docs"
+      ~decode:Db.Decode.(int "stale_docs")
+      ()
   in
-  let embeddings = Hashtbl.create (List.length rows) in
-  List.iter
-    (fun (id, metadata) -> Hashtbl.replace embeddings id metadata)
-    rows;
-  let valid =
-    section_rows
-    |> List.filter (fun (id, content_hash) ->
-           match Hashtbl.find_opt embeddings id with
-           | Some (Db.Value.String embedding_content_hash, Db.Value.String hash) ->
-               String.equal embedding_content_hash content_hash
-               && String.equal hash config.hash
-           | _ -> false)
-    |> List.length
-  in
-  Ok (List.length section_rows, valid)
+  match
+    (Db.Connection.query conn current_q, Db.Connection.query conn stale_q)
+  with
+  | Error cause, _ | _, Error cause -> Error (Eta_ladybug.show_error cause)
+  | Ok current_rows, Ok stale_rows -> (
+      let current =
+        match current_rows with [ value ] -> value | _ -> 0L
+      in
+      let stale = match stale_rows with [ value ] -> value | _ -> 0L in
+      match Indexer.read_meta conn with
+      | Error error -> Error (Indexer.show_error error)
+      | Ok (generation, _hash, _eg, embedding_ready) -> (
+          match Indexer.embedding_coverage conn with
+          | Error error -> Error (Indexer.show_error error)
+          | Ok (covered, total) ->
+              let current_documents = Int64.to_int current in
+              let stale_documents = Int64.to_int stale in
+              let corpus_status =
+                if not ready then "unavailable"
+                else if stale_documents > 0 || unindexed_documents > 0 then
+                  "degraded"
+                else "healthy"
+              in
+              let embedding_status =
+                match worker_state with
+                | Unavailable -> "unavailable"
+                | _ when embedding_ready && covered = total && total >= 0 ->
+                    "ready"
+                | _ -> "incomplete"
+              in
+              let checks =
+                [
+                  check ~id:"database" ~status:(if ready then "healthy" else "unhealthy")
+                    ~severity:"error"
+                    ~message:
+                      (if ready then "database is ready"
+                       else "database is not ready")
+                    ~remediation:"run `nema rebuild` if the database is corrupt";
+                  check ~id:"corpus" ~status:(if corpus_status = "healthy" then "healthy" else if corpus_status = "degraded" then "unhealthy" else "unhealthy")
+                    ~severity:"warning"
+                    ~message:("corpus is " ^ corpus_status)
+                    ~remediation:"run `nema sync` or fix malformed Markdown files";
+                  check ~id:"watcher"
+                    ~status:
+                      (if watcher_status = "healthy" then "healthy"
+                       else "unhealthy")
+                    ~severity:"warning" ~message:("watcher is " ^ watcher_status)
+                    ~remediation:"restart the service if watcher events are lost";
+                  check ~id:"embeddings"
+                    ~status:
+                      (if embedding_status = "ready" then "healthy"
+                       else if embedding_status = "unavailable" then "skipped"
+                       else "unhealthy")
+                    ~severity:"info"
+                    ~message:("embeddings are " ^ embedding_status)
+                    ~remediation:
+                      "set OPENROUTER_API_KEY and wait for the embedding worker, or run `nema sync`";
+                ]
+              in
+              Ok
+                {
+                  pid;
+                  instance_id;
+                  ready;
+                  corpus_status;
+                  generation;
+                  current_documents;
+                  stale_documents;
+                  unindexed_documents;
+                  corpus_last_error;
+                  watcher_status;
+                  watcher_last_event_at;
+                  watcher_last_error;
+                  embedding_status;
+                  covered_chunks = covered;
+                  total_chunks = total;
+                  queue_size;
+                  worker_state;
+                  next_batch_at;
+                  embedding_last_error;
+                  checks;
+                }))

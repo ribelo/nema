@@ -1,26 +1,35 @@
-type error =
+type lexical_error =
   | Mutating_keyword of string
   | Missing_return
   | Empty_return_item
   | Unsupported_return of string
+
+type error =
+  | Api of Error.t
   | Db_error of {
       operation : string;
       cause : Eta_ladybug.error;
     }
 
 let pp_error ppf = function
-  | Mutating_keyword keyword ->
-      Format.fprintf ppf "mutating Cypher keyword is not allowed: %s" keyword
-  | Missing_return ->
-      Format.pp_print_string ppf "cypher query must contain a RETURN clause"
-  | Empty_return_item ->
-      Format.pp_print_string ppf "cypher RETURN clause contains an empty item"
-  | Unsupported_return reason ->
-      Format.fprintf ppf "unsupported cypher RETURN clause: %s" reason
+  | Api err -> Format.pp_print_string ppf err.Error.message
   | Db_error { operation; cause } ->
       Format.fprintf ppf "%s: %a" operation Eta_ladybug.pp_error cause
 
 let show_error error = Format.asprintf "%a" pp_error error
+
+let lexical_message = function
+  | Mutating_keyword keyword ->
+      "mutating Cypher keyword is not allowed: " ^ keyword
+  | Missing_return -> "cypher query must contain a RETURN clause"
+  | Empty_return_item -> "cypher RETURN clause contains an empty item"
+  | Unsupported_return reason -> "unsupported cypher RETURN clause: " ^ reason
+
+let api_invalid message =
+  Api (Error.make ~code:Error.Invalid_request ~message ())
+
+let api_not_ro message =
+  Api (Error.make ~code:Error.Cypher_not_read_only ~message ())
 
 let is_word = function
   | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' -> true
@@ -308,13 +317,24 @@ let rec row_decoder = function
                (fun (value, rest) -> (field, value) :: rest)
                (Db.Decode.tuple2 (Db.Decode.value field) rest_decoder))
 
+let row_to_json (row : (string * Db.Value.t) list) =
+  Output.Json.Object
+    (List.map (fun (name, value) -> (name, Db.cypher_value_to_json value)) row)
+
 let query conn ~cypher ~params =
-  match (validate_read_only cypher, return_columns cypher) with
-  | Error _ as error, _ | _, (Error _ as error) -> error
-  | Ok (), Ok columns -> (
-      match row_decoder columns with
-      | Error _ as error -> error
-      | Ok decode ->
-      Db.Connection.query conn
-        (Db.Query.raw ~cypher ~params ~decode ())
-      |> Result.map_error (fun cause -> Db_error { operation = "cypher query"; cause }))
+  match validate_read_only cypher with
+  | Error err -> Error (api_not_ro (lexical_message err))
+  | Ok () -> (
+      match return_columns cypher with
+      | Error err -> Error (api_invalid (lexical_message err))
+      | Ok columns -> (
+          match row_decoder columns with
+          | Error err -> Error (api_invalid (lexical_message err))
+          | Ok decode -> (
+              match
+                Db.Connection.query conn
+                  (Db.Query.raw ~cypher ~params ~decode ())
+              with
+              | Error cause ->
+                  Error (Db_error { operation = "cypher query"; cause })
+              | Ok rows -> Ok (List.map row_to_json rows))))

@@ -1,0 +1,27 @@
+type t
+
+val create :
+  config:Config.t ->
+  conn:Db.Connection.t ->
+  embedding_compatible:bool ->
+  instance_id:string ->
+  base_url:string ->
+  t
+
+val set_http_client : t -> Eta_http.Client.t -> unit
+val ready : t -> bool
+val instance_id : t -> string
+val base_url : t -> string
+val pid : t -> int
+
+val startup_reconcile : t -> (unit, string) result
+val handler : t -> Eta_http.Server.handler
+
+val accept_sync : t -> (Service_state.job, Error.t) result
+val accept_rebuild : t -> (Service_state.job, Error.t) result
+val job_status :
+  t -> kind:Service_state.job_kind -> id:string -> (Service_state.job, Error.t) result
+
+val health : t -> (Health.t, string) result
+val run_maintenance_once : t -> unit
+val process_embeddings_once : t -> bypass_quiet:bool -> unit

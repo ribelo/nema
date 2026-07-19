@@ -1,6 +1,4 @@
-(** Nema's LadybugDB boundary.
-
-    Product code imports this module instead of [Eta_ladybug] directly. *)
+(** Nema's LadybugDB boundary. *)
 
 module Value = Eta_ladybug.Value
 module Row = Eta_ladybug.Row
@@ -24,24 +22,24 @@ type error =
       statement : string;
       cause : Eta_ladybug.error;
     }
+  | Rebuild_required of string
 
 val pp_error : Format.formatter -> error -> unit
 val show_error : error -> string
+
 val ensure_extensions : Connection.t -> Extension.official list -> (unit, error) result
 val open_fresh :
   path:string ->
-  config:Config.t ->
   embedding_config:Embedding_config.t ->
-  index_rules_hash:string ->
   (Connection.t, error) result
-
-val value_to_json : Value.t -> Output.Json.t
-
-val quote_float : float -> (string, string) result
-val vector_literal : float list -> (string, string) result
-
-val open_vault :
+val open_existing :
   path:string ->
   embedding_config:Embedding_config.t ->
-  index_rules_hash:string ->
-  (Connection.t, error) result
+  (Connection.t * bool, error) result
+(** Returns [(conn, embedding_ready_compatible)]. [embedding_ready_compatible] is
+    false when dimensions or config hash require rebuild for vector search. *)
+
+val value_to_json : Value.t -> Output.Json.t
+val cypher_value_to_json : Value.t -> Output.Json.t
+val quote_float : float -> (string, string) result
+val vector_literal : float list -> (string, string) result

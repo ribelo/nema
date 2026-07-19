@@ -1,4 +1,17 @@
 (library
  (name nema)
  (public_name nema)
-(libraries unix cmarkit eta eta_ai eta_ai_openrouter eta_http eta_ladybug toml uucp uunf uutf yojson))
+ (libraries
+  unix
+  threads
+  cmarkit
+  eta
+  eta_ai
+  eta_ai_openrouter
+  eta_http
+  eta_ladybug
+  toml
+  uucp
+  uunf
+  uutf
+  yojson))

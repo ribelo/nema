@@ -1,4 +1,4 @@
-(** Nema — markdown parser and query engine for linked notes. *)
+(** Nema — Obsidian as a service: query layer over one Vault. *)
 
 module Position = Position
 module Parse_error = Parse_error
@@ -10,6 +10,8 @@ module Parser = Parser
 module Emitter = Emitter
 module Output = Output
 module Json_view = Json_view
+module Error = Error
+module Paths = Paths
 module Config = Config
 module Embedding_config = Embedding_config
 module Embedding = Embedding
@@ -17,19 +19,26 @@ module Vault = Vault
 module Note = Note
 module Db = Db
 module Schema = Schema
+module Project = Project
 module Indexer = Indexer
 module Query_embed = Query_embed
 module Search = Search
 module Graph_query = Graph_query
 module Health = Health
 module Cypher = Cypher
+module Service_state = Service_state
+module Service = Service
+module Filter = Filter
+module Search_payload = Search_payload
+module Ids = Ids
+module Time_util = Time_util
 module Unicode_string = Unicode_string
 
 module Private : sig
   module Slug = Slug
-  module Indexer_sections = Indexer_sections
   module Indexer_ast_collect = Indexer_ast_collect
-  module Indexer_link_resolver = Indexer_link_resolver
-  module Indexer_embedding_queue = Indexer_embedding_queue
-  module Indexer_freshness = Indexer_freshness
+  module Filter = Filter
+  module Search_payload = Search_payload
+  module Resolve = Resolve
+  module Ids = Ids
 end

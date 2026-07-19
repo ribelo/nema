@@ -6,6 +6,6 @@ val embed :
   http:Eta_http.Client.t ->
   api_key:Eta_ai.api_key ->
   ?routing:Eta_ai_openrouter.routing ->
-  Config.t ->
+  Embedding_config.t ->
   string ->
   (float array, error) Eta.Effect.t

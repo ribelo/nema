@@ -16,57 +16,23 @@ type index_def = {
   create_call : string;
 }
 
-let schema_version = 9
+let schema_version = 1
+let search_payload_version = "search-payload-v1"
 
-let scalar_column_type = function
-  | Config.Field_string | Config.Field_enum _ -> "STRING"
-  | Field_number -> "FLOAT"
-  | Field_bool -> "BOOL"
-  | Config.Field_link | Config.Field_link_list ->
-      invalid_arg "link fields are not Note columns"
-
-let note_columns config =
-  [
-    ("id", "STRING");
-    ("kind", "STRING");
-    ("title", "STRING");
-    ("path", "STRING");
-    ("filename", "STRING");
-    ("zk_id", "STRING");
-    ("created", "TIMESTAMP");
-    ("modified", "TIMESTAMP");
-    ("mtime_ms", "INT64");
-    ("content_hash", "STRING");
-    ("state", "STRING");
-    ("aliases", "STRING[]");
-    ("frontmatter", "JSON");
-    ("inline_fields", "JSON");
-  ]
-  @ (config |> Config.declared_scalar_fields
-    |> List.map (fun (name, field_type) -> (name, scalar_column_type field_type)))
-
-let node_tables ~config ~embedding_dimensions =
+let node_tables ~embedding_dimensions =
+  let embedding_type = Printf.sprintf "FLOAT[%d]" embedding_dimensions in
   [
     {
-      name = "Note";
-      primary_key = Some "id";
-      columns = note_columns config;
-    };
-    {
-      name = "NoteField";
-      primary_key = Some "id";
+      name = "Document";
+      primary_key = Some "path";
       columns =
         [
-          ("id", "STRING");
-          ("note_id", "STRING");
-          ("key", "STRING");
           ("path", "STRING");
-          ("ordinal", "INT64");
-          ("value_type", "STRING");
-          ("string_value", "STRING");
-          ("number_value", "FLOAT");
-          ("bool_value", "BOOL");
-          ("json_value", "JSON");
+          ("title", "STRING");
+          ("source", "STRING");
+          ("frontmatter", "JSON");
+          ("content_hash", "STRING");
+          ("state", "STRING");
         ];
     };
     {
@@ -75,28 +41,14 @@ let node_tables ~config ~embedding_dimensions =
       columns =
         [
           ("id", "STRING");
-          ("note_id", "STRING");
-          ("level", "INT8");
+          ("document_path", "STRING");
+          ("level", "INT64");
           ("heading", "STRING");
-          ("heading_fold", "STRING");
-          ("heading_id", "STRING");
+          ("heading_breadcrumb", "STRING");
           ("byte_start", "INT64");
           ("byte_end", "INT64");
-          ("content_hash", "STRING");
           ("text", "STRING");
-        ];
-    };
-    {
-      name = "SectionEmbedding";
-      primary_key = Some "id";
-      columns =
-        [
-          ("id", "STRING");
-          ("note_id", "STRING");
           ("content_hash", "STRING");
-          ("embedding", Printf.sprintf "FLOAT[%d]" embedding_dimensions);
-          ("embedding_model_id", "STRING");
-          ("embedding_config_hash", "STRING");
         ];
     };
     {
@@ -105,7 +57,7 @@ let node_tables ~config ~embedding_dimensions =
       columns =
         [
           ("id", "STRING");
-          ("note_id", "STRING");
+          ("document_path", "STRING");
           ("block_id", "STRING");
           ("byte_start", "INT64");
           ("byte_end", "INT64");
@@ -113,98 +65,171 @@ let node_tables ~config ~embedding_dimensions =
         ];
     };
     {
+      name = "Property";
+      primary_key = Some "id";
+      columns =
+        [
+          ("id", "STRING");
+          ("document_path", "STRING");
+          ("origin", "STRING");
+          ("path", "STRING");
+          ("ordinal", "INT64");
+          ("value_type", "STRING");
+          ("value", "JSON");
+        ];
+    };
+    {
+      name = "Reference";
+      primary_key = Some "id";
+      columns =
+        [
+          ("id", "STRING");
+          ("document_path", "STRING");
+          ("byte_start", "INT64");
+          ("byte_end", "INT64");
+          ("origin", "STRING");
+          ("property_path", "STRING");
+          ("raw_target", "STRING");
+          ("display_text", "STRING");
+          ("kind", "STRING");
+          ("fragment_kind", "STRING");
+          ("fragment", "STRING");
+        ];
+    };
+    {
       name = "Tag";
-      primary_key = Some "name";
-      columns = [ ("name", "STRING"); ("parent", "STRING") ];
+      primary_key = Some "key";
+      columns = [ ("key", "STRING"); ("display", "STRING") ];
+    };
+    {
+      name = "OpaqueContent";
+      primary_key = Some "id";
+      columns =
+        [
+          ("id", "STRING");
+          ("document_path", "STRING");
+          ("byte_start", "INT64");
+          ("byte_end", "INT64");
+          ("syntax_hint", "STRING");
+          ("raw_source", "STRING");
+        ];
+    };
+    {
+      name = "SearchChunk";
+      primary_key = Some "id";
+      columns =
+        [
+          ("id", "STRING");
+          ("section_id", "STRING");
+          ("byte_start", "INT64");
+          ("byte_end", "INT64");
+          ("text", "STRING");
+          ("search_text", "STRING");
+          ("embedding_key", "STRING");
+          ("embedding_input_changed_at", "TIMESTAMP");
+          ("embedding", embedding_type);
+        ];
+    };
+    {
+      name = "EmbeddingCache";
+      primary_key = Some "key";
+      columns =
+        [
+          ("key", "STRING");
+          ("embedding_config_hash", "STRING");
+          ("vector", embedding_type);
+        ];
     };
     {
       name = "Meta";
-      primary_key = Some "schema_version";
+      primary_key = Some "id";
       columns =
         [
+          ("id", "STRING");
           ("schema_version", "INT64");
-          ("embedding_provider", "STRING");
-          ("embedding_model", "STRING");
-          ("embedding_dimensions", "INT64");
-          ("embedding_document_input_type", "STRING");
-          ("embedding_query_input_type", "STRING");
-          ("embedding_payload_version", "INT64");
+          ("corpus_generation", "INT64");
           ("embedding_config_hash", "STRING");
-          ("index_rules_hash", "STRING");
+          ("embedding_generation", "INT64");
+          ("embedding_ready", "BOOL");
         ];
     };
   ]
 
-let configured_relation_table name =
-  {
-    name;
-    from_table = "Note";
-    to_table = "Note";
-    properties =
-      [
-        ("source", "STRING");
-        ("field", "STRING");
-        ("path", "STRING");
-        ("field_id", "STRING");
-        ("ordinal", "INT64");
-      ];
-  }
-
-let rel_tables config =
-  let built_in =
-    [
-    {
-      name = "LinksTo";
-      from_table = "Note";
-      to_table = "Note";
-      properties = [ ("heading", "STRING"); ("block_id", "STRING") ];
-    };
-    {
-      name = "Embeds";
-      from_table = "Note";
-      to_table = "Note";
-      properties = [ ("heading", "STRING"); ("block_id", "STRING") ];
-    };
-    {
-      name = "LinksToSection";
-      from_table = "Note";
-      to_table = "Section";
-      properties = [];
-    };
-    {
-      name = "LinksToBlock";
-      from_table = "Note";
-      to_table = "Block";
-      properties = [];
-    };
-    {
-      name = "Tagged";
-      from_table = "Note";
-      to_table = "Tag";
-      properties = [ ("source", "STRING") ];
-    };
-    {
-      name = "HasField";
-      from_table = "Note";
-      to_table = "NoteField";
-      properties = [];
-    };
+let rel_tables () =
+  [
     {
       name = "HasSection";
-      from_table = "Note";
+      from_table = "Document";
       to_table = "Section";
       properties = [];
     };
-    { name = "HasBlock"; from_table = "Note"; to_table = "Block"; properties = [] };
     {
       name = "ParentSection";
       from_table = "Section";
       to_table = "Section";
       properties = [];
     };
+    {
+      name = "HasBlock";
+      from_table = "Document";
+      to_table = "Block";
+      properties = [];
+    };
+    {
+      name = "HasProperty";
+      from_table = "Document";
+      to_table = "Property";
+      properties = [];
+    };
+    {
+      name = "HasReference";
+      from_table = "Document";
+      to_table = "Reference";
+      properties = [];
+    };
+    {
+      name = "HasOpaqueContent";
+      from_table = "Document";
+      to_table = "OpaqueContent";
+      properties = [];
+    };
+    {
+      name = "Tagged";
+      from_table = "Document";
+      to_table = "Tag";
+      properties = [ ("origin", "STRING") ];
+    };
+    {
+      name = "ParentTag";
+      from_table = "Tag";
+      to_table = "Tag";
+      properties = [];
+    };
+    {
+      name = "ResolvesToDocument";
+      from_table = "Reference";
+      to_table = "Document";
+      properties = [];
+    };
+    {
+      name = "ResolvesToSection";
+      from_table = "Reference";
+      to_table = "Section";
+      properties = [];
+    };
+    {
+      name = "ResolvesToBlock";
+      from_table = "Reference";
+      to_table = "Block";
+      properties = [];
+    };
+    {
+      name = "HasSearchChunk";
+      from_table = "Section";
+      to_table = "SearchChunk";
+      properties = [];
+    };
   ]
-  in
-  built_in @ List.map configured_relation_table (Config.relation_names config)
 
 let column_ddl primary_key (name, kind) =
   match primary_key with
@@ -221,25 +246,28 @@ let rel_ddl table =
   in
   "CREATE REL TABLE " ^ table.name ^ "(FROM " ^ table.from_table ^ " TO "
   ^ table.to_table
-  ^ (match properties with [] -> "" | properties -> ", " ^ String.concat ", " properties)
+  ^ (match properties with
+    | [] -> ""
+    | properties -> ", " ^ String.concat ", " properties)
   ^ ")"
 
 let fts_index =
   {
-    name = "fts_section_text";
-    create_call = "CALL CREATE_FTS_INDEX('Section', 'fts_section_text', ['text'])";
+    name = "fts_search_chunk_text";
+    create_call =
+      "CALL CREATE_FTS_INDEX('SearchChunk', 'fts_search_chunk_text', ['search_text'])";
   }
 
 let vector_index =
   {
-    name = "hnsw_section_embedding";
+    name = "hnsw_search_chunk_embedding";
     create_call =
-      "CALL CREATE_VECTOR_INDEX('SectionEmbedding', 'hnsw_section_embedding', 'embedding')";
+      "CALL CREATE_VECTOR_INDEX('SearchChunk', 'hnsw_search_chunk_embedding', 'embedding')";
   }
 
-let indexes ~embedding_dimensions:_ = [ fts_index ]
+let indexes () = [ fts_index; vector_index ]
 
-let ddl ~config ~embedding_dimensions =
-  List.map node_ddl (node_tables ~config ~embedding_dimensions)
-  @ List.map rel_ddl (rel_tables config)
-  @ List.map (fun index -> index.create_call) (indexes ~embedding_dimensions)
+let ddl ~embedding_dimensions =
+  List.map node_ddl (node_tables ~embedding_dimensions)
+  @ List.map rel_ddl (rel_tables ())
+  @ List.map (fun index -> index.create_call) (indexes ())

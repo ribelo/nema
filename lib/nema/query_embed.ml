@@ -12,18 +12,16 @@ let vector_of_response (response : Eta_ai.Embedding.response) =
   | [] -> Error (Embedding_error "embedding provider returned no vectors")
   | _ -> Error (Embedding_error "embedding provider returned multiple vectors")
 
-let embed ~http ~api_key ?routing config query =
+let embed ~http ~api_key ?routing (config : Embedding_config.t) query =
   let request =
-    Embedding.request ~model:config.Config.embedding_model
-      ~dimensions:config.embedding_dimensions
+    Embedding.request ~model:config.model ~dimensions:config.dimensions
       ~input:(Eta_ai.Embedding.Text query)
   in
-  let input_type = (Embedding_config.of_config config).query_input_type in
-  Eta_ai_openrouter.Embeddings.run_with_routing http ~api_key ?routing
-    ~input_type request
+  Eta_ai_openrouter.embeddings http ~api_key ?routing request
   |> Eta.Effect.map_error (fun error ->
          Embedding_error (Embedding.error_to_string error))
   |> Eta.Effect.timeout_as (Eta.Duration.seconds 3)
-       ~on_timeout:(Embedding_error "embedding provider timed out after 3 seconds")
+       ~on_timeout:
+         (Embedding_error "embedding provider timed out after 3 seconds")
   |> Eta.Effect.bind (fun response ->
          Eta.Effect.from_result (vector_of_response response))

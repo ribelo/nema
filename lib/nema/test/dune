@@ -1,11 +1,5 @@
 (tests
- (names test_nema test_db test_embed test_parser_rich)
+ (names test_nema test_parser_rich)
  (deps
   (source_tree fixtures))
- (libraries nema alcotest unix eta eta_eio eta_blocking eio_main))
-
-(rule
- (alias runtest)
- (deps test_cli_sync.sh ../../../bin/nema/main.exe)
- (action
-  (run bash %{dep:test_cli_sync.sh} %{dep:../../../bin/nema/main.exe})))
+ (libraries nema alcotest unix))

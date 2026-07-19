@@ -1,6 +1,4 @@
 module Json = struct
-  (* Nema keeps this small JSON type as an output boundary so parser, indexer,
-     and CLI code do not expose Yojson constructors as public API. *)
   type t =
     | Null
     | Bool of bool
@@ -57,8 +55,6 @@ module Mode = struct
 
   let resolve ~json ~pretty () =
     match (json, pretty) with
-    (* The CLI validates flag conflicts before reaching this pure resolver.
-       Pretty wins here so direct library callers get readable output. *)
     | Some true, Some true -> Pretty
     | Some true, _ -> Compact
     | _, Some true -> Pretty
@@ -76,9 +72,8 @@ module Stderr = struct
     let secs = floor tm in
     let millis = int_of_float ((tm -. secs) *. 1000.) in
     let time = gmtime secs in
-    Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
-      (time.tm_year + 1900) (time.tm_mon + 1) time.tm_mday
-      time.tm_hour time.tm_min time.tm_sec millis
+    Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ" (time.tm_year + 1900)
+      (time.tm_mon + 1) time.tm_mday time.tm_hour time.tm_min time.tm_sec millis
 
   let json level message =
     Json.Object
@@ -90,7 +85,9 @@ module Stderr = struct
     |> Json.to_string
 
   let plain level message =
-    let prefix = if String.equal level "error" then "nema: " else "nema: warning: " in
+    let prefix =
+      if String.equal level "error" then "nema: " else "nema: warning: "
+    in
     prefix ^ message
 
   let emit level message =
@@ -108,12 +105,19 @@ module Stderr = struct
 end
 
 module Exit = struct
-  type t = Ok | Usage_error | Needs_sync | Internal_error
+  type t =
+    | Ok
+    | Usage_error
+    | State_error
+    | Unavailable
+    | Internal_error
+    | Connection_error
 
   let code = function
     | Ok -> 0
     | Usage_error -> 64
-    | Needs_sync -> 65
+    | State_error -> 65
+    | Unavailable | Connection_error -> 69
     | Internal_error -> 70
 
   let exit_with status = Stdlib.exit (code status)
