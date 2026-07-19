@@ -569,6 +569,57 @@ let test_service_startup_and_sync () =
           Alcotest.(check bool)
             "has documents" true (h.Health.current_documents > 0))
 
+let test_reference_filter_search () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "hub.md" "# Hub\n\nunique_ref_token and [[spoke]].\n";
+      upsert "spoke.md" "# Spoke\n\nunique_ref_token leaf.\n";
+      upsert "other.md" "# Other\n\nunique_ref_token alone.\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "reference",
+                      Output.Json.Object
+                        [
+                          ("direction", Output.Json.String "outgoing");
+                          ("document_path", Output.Json.String "spoke.md");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_ref_token" ~top:10
+          ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:3 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string)
+                "only hub outgoing to spoke" "hub.md" h.Search.document_path)
+            hits)
+
 let test_property_filter_search () =
   with_db (fun conn embedding ->
       let source =
@@ -1150,6 +1201,8 @@ let () =
             test_malformed_file_marks_stale_not_delete;
           Alcotest.test_case "property filter search" `Quick
             test_property_filter_search;
+          Alcotest.test_case "reference filter search" `Quick
+            test_reference_filter_search;
         ] );
       ( "cypher",
         [

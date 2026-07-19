@@ -6,11 +6,11 @@
 
 ## Context
 
-Nema needs an argv parser. The full verb surface as currently planned:
-`init`, `index`, `search`, `graph` (with sub-verbs), `note new`,
-`parse`, `doctor`, plus cross-cutting flags like `--workspace PATH`, `--global`,
-`--json`, `--pretty`, `--input-type`. That's roughly ten verbs, several
-sub-verbs, and a dozen flags.
+Nema needs an argv parser. The V1 verb surface is query-oriented:
+`init`, `serve`/`daemon`/`status`/`doctor`/`stop`/`restart`, `sync`/`rebuild`,
+`search`/`vsearch`/`query`, `note show`, `cypher`, `graph` (sub-verbs), and
+`parse`, plus cross-cutting flags `--json` and `--pretty`. There is no
+`--workspace`, `--global`, or note-authoring verb in V1.
 
 The repo's stated stance is "use as few libraries as we reasonably can"
 and "we'd rather write parsers ourselves than pull in OCaml Angstrom".
@@ -29,9 +29,9 @@ Nema uses cmdliner for argv parsing and verb dispatch.
 
 The CLI scaffold lives in `bin/nema/main.ml` as a `Cmd.group` named
 `nema` dispatching to sub-commands. Cross-cutting flags (`--json`,
-`--pretty`, `--workspace`, `--global`) are defined as cmdliner Terms shared
-across verbs. Each verb's body consumes parsed values, invokes library
-code in `lib/nema/`, and exits via `Output.Exit.exit_with`.
+`--pretty`) are defined as cmdliner Terms shared across verbs. Query verbs
+are thin HTTP clients of the running Service; only `serve`/`daemon` open
+the database. Each verb exits via `Output.Exit.exit_with`.
 
 ## Consequences
 
