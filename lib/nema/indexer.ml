@@ -585,7 +585,7 @@ let verify_embedding_ready conn ~expected_config_hash =
                (Printf.sprintf "%Ld search chunks missing embeddings" bad))
       | Ok _ -> Error (File_error "invalid embedding verification row")
 
-let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
+let missing_embedding_rows conn =
   let q =
     Db.Query.raw
       ~cypher:
@@ -597,7 +597,21 @@ let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
             (value "changed_at"))
       ()
   in
-  match query conn ~operation:"pending embeddings" q with
+  query conn ~operation:"pending embeddings" q
+
+let changed_at_unix = function
+  | Db.Value.String rfc -> (
+      match Time_util.of_rfc3339 rfc with
+      | Ok changed -> Some changed
+      | Error _ -> None)
+  (* Ladybug TIMESTAMP values decode as microsecond epochs. *)
+  | Db.Value.Int micros -> Some (Int64.to_float micros /. 1_000_000.)
+  | Db.Value.Float value ->
+      if value > 1e12 then Some (value /. 1_000_000.) else Some value
+  | _ -> None
+
+let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
+  match missing_embedding_rows conn with
   | Error _ as error -> error
   | Ok rows ->
       let quiet = float_of_int quiet_period_seconds in
@@ -607,27 +621,29 @@ let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
                let eligible =
                  if bypass_quiet then true
                  else
-                   let changed_unix =
-                     match changed_at with
-                     | Db.Value.String rfc -> (
-                         match Time_util.of_rfc3339 rfc with
-                         | Ok changed -> Some changed
-                         | Error _ -> None)
-                     (* Ladybug TIMESTAMP values decode as microsecond epochs. *)
-                     | Db.Value.Int micros ->
-                         Some (Int64.to_float micros /. 1_000_000.)
-                     | Db.Value.Float value ->
-                         if value > 1e12 then Some (value /. 1_000_000.)
-                         else Some value
-                     | _ -> None
-                   in
-                   match changed_unix with
+                   match changed_at_unix changed_at with
                    | None -> true
                    | Some changed -> now -. changed >= quiet
                in
                if eligible then Some (id, key, text) else None)
       in
       Ok items
+
+let queued_embedding_demand conn ~quiet_period_seconds ~now =
+  match missing_embedding_rows conn with
+  | Error _ as error -> error
+  | Ok rows ->
+      let quiet = float_of_int quiet_period_seconds in
+      let eligible, waiting =
+        List.fold_left
+          (fun (e, w) (_row, changed_at) ->
+            match changed_at_unix changed_at with
+            | None -> (e + 1, w)
+            | Some changed when now -. changed >= quiet -> (e + 1, w)
+            | Some _ -> (e, w + 1))
+          (0, 0) rows
+      in
+      Ok (eligible, waiting)
 
 let replace_search_chunk_vector conn ~id ~embedding_key ~vector_literal =
   (* detach-delete and recreate under same id with vector (rcn-vec1). *)

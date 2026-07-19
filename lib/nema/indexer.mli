@@ -76,6 +76,13 @@ val pending_embeddings :
   ((string * string * string) list, error) result
 (** [(search_chunk_id, embedding_key, search_text)] *)
 
+val queued_embedding_demand :
+  Db.Connection.t ->
+  quiet_period_seconds:int ->
+  now:float ->
+  (int * int, error) result
+(** [(eligible_count, waiting_quiet_count)] for chunks missing embeddings. *)
+
 val publish_embeddings :
   Db.Connection.t ->
   embedding_config:Embedding_config.t ->

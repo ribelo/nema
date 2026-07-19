@@ -770,24 +770,33 @@ let rec process_embeddings_once t ~bypass_quiet =
           ~now
       with
       | Error error -> t.worker.last_error <- Some (Indexer.show_error error)
-      | Ok [] ->
-          t.worker.queue_size <- 0;
-          t.worker.state <- Health.Idle;
-          t.worker.bypass_quiet <- false;
-          ignore
-            (Gate.with_write t.gate (fun () ->
-                 if not t.embedding_compatible then Ok ()
-                 else
-                   match
-                     Indexer.verify_embedding_ready t.conn
-                       ~expected_config_hash:t.embedding_config.hash
-                   with
-                   | Error _ ->
-                       Indexer.set_embedding_ready t.conn ~ready:false
-                         ~generation:None
-                   | Ok generation ->
-                       Indexer.set_embedding_ready t.conn ~ready:true
-                         ~generation:(Some generation)))
+      | Ok [] -> (
+          match
+            Indexer.queued_embedding_demand t.conn
+              ~quiet_period_seconds:t.config.embedding.quiet_period_seconds ~now
+          with
+          | Error error -> t.worker.last_error <- Some (Indexer.show_error error)
+          | Ok (0, waiting) when waiting > 0 ->
+              t.worker.queue_size <- waiting;
+              t.worker.state <- Health.Waiting
+          | Ok _ ->
+              t.worker.queue_size <- 0;
+              t.worker.state <- Health.Idle;
+              t.worker.bypass_quiet <- false;
+              ignore
+                (Gate.with_write t.gate (fun () ->
+                     if not t.embedding_compatible then Ok ()
+                     else
+                       match
+                         Indexer.verify_embedding_ready t.conn
+                           ~expected_config_hash:t.embedding_config.hash
+                       with
+                       | Error _ ->
+                           Indexer.set_embedding_ready t.conn ~ready:false
+                             ~generation:None
+                       | Ok generation ->
+                           Indexer.set_embedding_ready t.conn ~ready:true
+                             ~generation:(Some generation))))
       | Ok pending ->
           t.worker.queue_size <- List.length pending;
           let rec take n = function

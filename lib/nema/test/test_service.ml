@@ -1790,6 +1790,39 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_queued_embedding_demand_waiting_vs_eligible () =
+  with_db (fun conn embedding ->
+      let source = "# QuietWait\n\nneeds_embedding_for_waiting_state\n" in
+      match
+        Project.of_source ~path:"qw.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          let now = Time_util.now_unix () in
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding ~now doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          (match
+             Indexer.queued_embedding_demand conn ~quiet_period_seconds:300 ~now
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok (eligible, waiting) ->
+              Alcotest.(check int) "none eligible yet" 0 eligible;
+              Alcotest.(check bool) "waiting demand" true (waiting > 0));
+          match
+            Indexer.queued_embedding_demand conn ~quiet_period_seconds:300
+              ~now:(now +. 400.)
+          with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok (eligible, waiting) ->
+              Alcotest.(check bool) "eligible after quiet" true (eligible > 0);
+              Alcotest.(check int) "not waiting" 0 waiting);
+  Alcotest.(check string)
+    "waiting label" "waiting"
+    (Health.worker_state_to_string Health.Waiting))
+
 let test_shared_embedding_cache_keeps_distinct_chunks () =
   with_db (fun conn embedding ->
       let upsert path =
@@ -5307,6 +5340,8 @@ let () =
             test_search_chunk_embedding_matches_cache;
           Alcotest.test_case "shared cache keeps distinct chunks" `Quick
             test_shared_embedding_cache_keeps_distinct_chunks;
+          Alcotest.test_case "queued embedding demand waiting" `Quick
+            test_queued_embedding_demand_waiting_vs_eligible;
           Alcotest.test_case "rrf k is sixty" `Quick test_rrf_k_is_sixty;
           Alcotest.test_case "embedding input changed at updates" `Quick
             test_embedding_input_changed_at_updates_on_key_change;
