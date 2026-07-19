@@ -158,6 +158,160 @@ let test_rrf_and_candidate_depth () =
   | Error _ -> ()
   | Ok _ -> Alcotest.fail "expected node limit error"
 
+let run_cypher effect =
+  let effect =
+    effect
+    |> Eta.Effect.map_error (fun (err : Cypher.error) -> Cypher.show_error err)
+  in
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let runtime = Eta_eio.Runtime.create ~sw ~clock () in
+  match Eta.Runtime.run runtime effect with
+  | Eta.Exit.Ok value -> Ok value
+  | Eta.Exit.Error cause -> (
+      match Eta.Exit.to_result (Eta.Exit.Error cause) with
+      | Some (Error message) -> Error message
+      | Some (Ok _) -> Error "unexpected ok"
+      | None -> Error "effect failed")
+
+let test_cypher_classifier () =
+  with_db (fun conn _embedding ->
+      (match
+         Db.Connection.classify_read_only conn
+           "MATCH (d:Document) RETURN d.path AS path"
+       with
+      | Ok true -> ()
+      | Ok false -> Alcotest.fail "MATCH should be read-only"
+      | Error e -> Alcotest.fail (Eta_ladybug.show_error e));
+      (match
+         Db.Connection.classify_read_only conn
+           "CREATE (d:Document {path: 'x.md'}) RETURN d.path AS path"
+       with
+      | Ok false -> ()
+      | Ok true -> Alcotest.fail "CREATE should be mutating"
+      | Error e -> Alcotest.fail (Eta_ladybug.show_error e));
+      (match
+         run_cypher
+           (Cypher.query conn
+              ~cypher:"MATCH (d:Document) RETURN count(d) AS n" ~params:[])
+       with
+      | Error message -> Alcotest.fail message
+      | Ok rows -> Alcotest.(check bool) "rows" true (rows <> []));
+      match
+        run_cypher
+          (Cypher.query conn
+             ~cypher:
+               "CREATE (d:Document {path: 'nope.md'}) RETURN d.path AS path"
+             ~params:[])
+      with
+      | Ok _ -> Alcotest.fail "expected cypher_not_read_only"
+      | Error message ->
+          let lower = String.lowercase_ascii message in
+          Alcotest.(check bool)
+            "rejected as mutating" true
+            (let contains needle =
+               let n = String.length needle in
+               let rec loop i =
+                 i + n <= String.length lower
+                 && (String.sub lower i n = needle || loop (i + 1))
+               in
+               loop 0
+             in
+             contains "not read-only" || contains "mutating" || contains "create"))
+
+let test_graph_and_note_after_index () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "hub.md" "---\ntags: [alpha]\n---\n# Hub\n\nSee [[spoke]] and #beta.\n";
+      upsert "spoke.md" "# Spoke\n\nleaf note\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      (match Note.show conn ~ref:"hub.md" with
+      | Error e -> Alcotest.fail (Note.show_error e)
+      | Ok note -> Alcotest.(check string) "path" "hub.md" note.path);
+      (match Graph_query.links conn ~document_path:"hub.md" with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows -> Alcotest.(check bool) "has links" true (rows <> []));
+      (match Graph_query.backlinks conn ~document_path:"spoke.md" with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows -> Alcotest.(check bool) "has backlinks" true (rows <> []));
+      (match Graph_query.tagged conn ~tag:"alpha" with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows -> Alcotest.(check bool) "tagged" true (rows <> []));
+      match Graph_query.orphans conn with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok _ -> ())
+
+let test_service_startup_and_sync () =
+  let vault = temp_dir "nema-vault" in
+  let state = temp_dir "nema-state" in
+  let config_home = temp_dir "nema-config" in
+  Unix.putenv "XDG_STATE_HOME" state;
+  Unix.putenv "XDG_CONFIG_HOME" config_home;
+  write_file (Filename.concat vault "a.md") "# A\n\nunique_service_token\n";
+  let cfg =
+    {
+      Config.vault;
+      bind = { host = "127.0.0.1"; port = 0 };
+      embedding =
+        {
+          model = "test-model";
+          dimensions = 8;
+          quiet_period_seconds = 0;
+        };
+    }
+  in
+  let embedding = Embedding_config.of_config cfg in
+  match Paths.ensure_state_dir () with
+  | Error message -> Alcotest.fail message
+  | Ok () -> (
+      match
+        Db.open_fresh ~path:(Paths.database_path ()) ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Db.show_error e)
+      | Ok conn ->
+          let service =
+            Service.create ~config:cfg ~conn ~embedding_compatible:true
+              ~instance_id:"test-instance" ~base_url:"http://127.0.0.1:0" ()
+          in
+          Fun.protect
+            ~finally:(fun () -> ignore (Db.Connection.close conn))
+            (fun () ->
+              (match Service.startup_reconcile service with
+              | Error message -> Alcotest.fail message
+              | Ok () -> ());
+              Service.resume_pending_jobs service;
+              Service.set_ready service true;
+              (match Service.health service with
+              | Error message -> Alcotest.fail message
+              | Ok h -> Alcotest.(check bool) "ready" true h.Health.ready);
+              (match Service.accept_sync service with
+              | Error e -> Alcotest.fail e.Error.message
+              | Ok job ->
+                  Alcotest.(check bool)
+                    "accepted" true
+                    (match job.Service_state.state with
+                    | Service_state.Accepted | Running | Completed -> true
+                    | Failed -> false));
+              Service.run_maintenance_once service;
+              match Service.health service with
+              | Error message -> Alcotest.fail message
+              | Ok h ->
+                  Alcotest.(check bool)
+                    "has documents" true (h.Health.current_documents > 0)))
+
 let () =
   Alcotest.run "nema-service"
     [
@@ -168,7 +322,11 @@ let () =
             test_embedding_verify_incomplete;
           Alcotest.test_case "vector preconditions" `Quick
             test_filter_vector_precondition_errors;
+          Alcotest.test_case "graph and note" `Quick
+            test_graph_and_note_after_index;
         ] );
+      ( "cypher",
+        [ Alcotest.test_case "classifier" `Quick test_cypher_classifier ] );
       ( "filter",
         [
           Alcotest.test_case "freshness and node limit" `Quick
@@ -178,5 +336,10 @@ let () =
         [
           Alcotest.test_case "config mismatch verify" `Quick
             test_verify_config_mismatch;
+        ] );
+      ( "service",
+        [
+          Alcotest.test_case "startup and sync" `Quick
+            test_service_startup_and_sync;
         ] );
     ]

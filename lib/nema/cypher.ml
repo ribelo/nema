@@ -353,60 +353,61 @@ let classify_db_error lexical cause =
       | Ok () -> "cypher query is not read-only")
   else Db_error { operation = "cypher query"; cause }
 
-let query conn ~cypher ~params =
-  (* Lexical checks are diagnostics only (cyph-lex1). The READ ONLY transaction
-     is the enforcement authority when the OCaml binding does not expose
-     prepared-statement classification (cyph-fbck). *)
-  let lexical = validate_read_only cypher in
+let timeout = Eta.Duration.seconds 30
+
+let map_timeout_error lexical = function
+  | Db.Connection.Timeout ->
+      Api
+        (Error.make ~code:Error.Cypher_timeout
+           ~message:"cypher query timed out after 30 seconds" ())
+  | Db.Connection.Ladybug cause -> classify_db_error lexical cause
+
+let execute_decoded conn ~cypher ~params ~lexical ~decode =
+  Db.Connection.query_with_timeout ~timeout conn
+    (Db.Query.raw ~cypher ~params ~decode ())
+  |> Eta.Effect.map_error (map_timeout_error lexical)
+  |> Eta.Effect.map (List.map row_to_json)
+
+let execute_undecoded conn ~cypher ~params ~lexical ~err =
+  (* Still send to the engine so mutating statements are rejected there. *)
+  Db.Connection.query_string_with_timeout ~timeout ~params conn cypher
+  |> Eta.Effect.map_error (map_timeout_error lexical)
+  |> Eta.Effect.bind (fun _text ->
+         Eta.Effect.fail (api_invalid (lexical_message err)))
+
+let build_execute conn ~cypher ~params ~lexical =
+  match return_columns cypher with
+  | Ok columns -> (
+      match row_decoder columns with
+      | Ok decode -> execute_decoded conn ~cypher ~params ~lexical ~decode
+      | Error err -> Eta.Effect.fail (api_invalid (lexical_message err)))
+  | Error err -> execute_undecoded conn ~cypher ~params ~lexical ~err
+
+let with_lexical_preference lexical effect =
+  match lexical with
+  | Error ((Mutating_keyword _) as mut) ->
+      (* Prefer the clear mutating-keyword diagnostic when the engine rejects
+         with an opaque driver error. *)
+      effect
+      |> Eta.Effect.catch (fun error ->
+             match error with
+             | Api api when api.code = Error.Cypher_timeout ->
+                 Eta.Effect.fail error
+             | _ -> Eta.Effect.fail (api_not_ro (lexical_message mut)))
+  | _ -> effect
+
+let execute_auto_transaction conn ~cypher ~params ~lexical =
+  (* cyph-xikc: engine classified read-only — run in auto-transaction mode. *)
+  with_lexical_preference lexical
+    (build_execute conn ~cypher ~params ~lexical)
+
+let execute_read_only_transaction conn ~cypher ~params ~lexical =
+  (* cyph-fbck: prepare failed for classification — engine RO transaction. *)
   match begin_read_only conn with
   | Error error -> Eta.Effect.fail error
   | Ok () ->
-      let run_with_decode decode =
-        Db.Connection.query_with_timeout ~timeout:(Eta.Duration.seconds 30) conn
-          (Db.Query.raw ~cypher ~params ~decode ())
-        |> Eta.Effect.map_error (function
-             | Db.Connection.Timeout ->
-                 Api
-                   (Error.make ~code:Error.Cypher_timeout
-                      ~message:"cypher query timed out after 30 seconds" ())
-             | Db.Connection.Ladybug cause -> classify_db_error lexical cause)
-        |> Eta.Effect.map (List.map row_to_json)
-      in
-      let effect =
-        match return_columns cypher with
-        | Ok columns -> (
-            match row_decoder columns with
-            | Ok decode -> run_with_decode decode
-            | Error err -> Eta.Effect.fail (api_invalid (lexical_message err)))
-        | Error err ->
-            (* No decodable RETURN — still send to the engine under RO so
-               mutating statements are rejected by the engine. *)
-            Db.Connection.query_string_with_timeout
-              ~timeout:(Eta.Duration.seconds 30) ~params conn cypher
-            |> Eta.Effect.map_error (function
-                 | Db.Connection.Timeout ->
-                     Api
-                       (Error.make ~code:Error.Cypher_timeout
-                          ~message:"cypher query timed out after 30 seconds" ())
-                 | Db.Connection.Ladybug cause ->
-                     classify_db_error lexical cause)
-            |> Eta.Effect.bind (fun _text ->
-                   Eta.Effect.fail (api_invalid (lexical_message err)))
-      in
-      let effect =
-        match lexical with
-        | Error ((Mutating_keyword _) as mut) ->
-            (* Prefer the clear mutating-keyword diagnostic when the engine
-               rejects under READ ONLY with an opaque driver error. *)
-            effect
-            |> Eta.Effect.catch (fun error ->
-                   match error with
-                   | Api api when api.code = Error.Cypher_timeout ->
-                       Eta.Effect.fail error
-                   | _ -> Eta.Effect.fail (api_not_ro (lexical_message mut)))
-        | _ -> effect
-      in
-      effect
+      with_lexical_preference lexical
+        (build_execute conn ~cypher ~params ~lexical)
       |> Eta.Effect.catch (fun error ->
              rollback conn;
              Eta.Effect.fail error)
@@ -416,3 +417,21 @@ let query conn ~cypher ~params =
              | Error error ->
                  rollback conn;
                  Eta.Effect.fail error)
+
+let query conn ~cypher ~params =
+  (* Lexical checks are diagnostics only (cyph-lex1).
+     Primary enforcement is LadybugDB's prepared-statement classifier
+     (cyph-il7r / cyph-xikc). READ ONLY transactions are the fallback when
+     prepare cannot classify (cyph-fbck). *)
+  let lexical = validate_read_only cypher in
+  match Db.Connection.classify_read_only conn cypher with
+  | Ok false ->
+      let message =
+        match lexical with
+        | Error e -> lexical_message e
+        | Ok () -> "cypher query is not read-only"
+      in
+      Eta.Effect.fail (api_not_ro message)
+  | Ok true -> execute_auto_transaction conn ~cypher ~params ~lexical
+  | Error _prepare_failed ->
+      execute_read_only_transaction conn ~cypher ~params ~lexical

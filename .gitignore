@@ -2,6 +2,7 @@ _build/
 _opam/
 .opam-oxcaml/
 .pi/
+.vendor/
 result
 *.install
 .flake.lock
