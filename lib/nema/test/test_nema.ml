@@ -292,6 +292,61 @@ let test_error_contract () =
   | Error message -> Alcotest.fail message
   | Ok decoded -> Alcotest.(check string) "message" "incomplete" decoded.message
 
+let test_error_exit_and_http_matrix () =
+  let cases =
+    [
+      (Error.Invalid_request, 400, 64);
+      (Error.Not_found, 404, 64);
+      (Error.Ambiguous_reference, 400, 64);
+      (Error.Cypher_not_read_only, 400, 64);
+      (Error.Embedding_incomplete, 409, 65);
+      (Error.Rebuild_required, 409, 65);
+      (Error.Embedding_provider_unavailable, 503, 69);
+      (Error.Rebuild_in_progress, 503, 69);
+      (Error.Service_unavailable, 503, 69);
+      (Error.Cypher_timeout, 504, 69);
+      (Error.Internal_error, 500, 70);
+    ]
+  in
+  List.iter
+    (fun (code, http, cli) ->
+      Alcotest.(check int)
+        (Error.code_to_string code ^ " http")
+        http (Error.http_status code);
+      Alcotest.(check int)
+        (Error.code_to_string code ^ " cli")
+        cli (Error.cli_exit code))
+    cases
+
+let test_embedding_batch_validation () =
+  let ok =
+    Query_embed.validate_batch_vectors ~dimensions:2 ~expected_count:2
+      [ [ 0.1; 0.2 ]; [ 0.3; 0.4 ] ]
+  in
+  (match ok with Ok _ -> () | Error (Query_embed.Embedding_error m) -> Alcotest.fail m);
+  let wrong_count =
+    Query_embed.validate_batch_vectors ~dimensions:2 ~expected_count:2
+      [ [ 0.1; 0.2 ] ]
+  in
+  (match wrong_count with
+  | Error (Query_embed.Embedding_error m) ->
+      Alcotest.(check bool) "count" true (String.length m > 0)
+  | Ok _ -> Alcotest.fail "expected count error");
+  let wrong_dims =
+    Query_embed.validate_batch_vectors ~dimensions:2 ~expected_count:1
+      [ [ 0.1; 0.2; 0.3 ] ]
+  in
+  (match wrong_dims with
+  | Error (Query_embed.Embedding_error _) -> ()
+  | Ok _ -> Alcotest.fail "expected dims error");
+  let non_finite =
+    Query_embed.validate_batch_vectors ~dimensions:2 ~expected_count:1
+      [ [ 0.1; Float.nan ] ]
+  in
+  match non_finite with
+  | Error (Query_embed.Embedding_error _) -> ()
+  | Ok _ -> Alcotest.fail "expected non-finite error"
+
 let test_project_title_and_chunks () =
   let source = "---\ntitle: Hello\n---\n\n# Heading\n\nBody text.\n" in
   let embedding_config =
@@ -358,7 +413,16 @@ let () =
             test_config_init_absolute_only;
         ] );
       ( "error",
-        [ Alcotest.test_case "contract" `Quick test_error_contract ] );
+        [
+          Alcotest.test_case "contract" `Quick test_error_contract;
+          Alcotest.test_case "exit and http matrix" `Quick
+            test_error_exit_and_http_matrix;
+        ] );
+      ( "embedding",
+        [
+          Alcotest.test_case "batch validation" `Quick
+            test_embedding_batch_validation;
+        ] );
       ( "project",
         [
           Alcotest.test_case "title and chunks" `Quick

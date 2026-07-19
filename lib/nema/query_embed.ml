@@ -2,6 +2,27 @@ type error = Embedding_error of string
 
 let pp_error ppf (Embedding_error message) = Format.pp_print_string ppf message
 
+(** Pure validation of provider batch vectors against request shape. *)
+let validate_batch_vectors ~dimensions ~expected_count vectors =
+  if List.length vectors <> expected_count then
+    Error
+      (Embedding_error "embedding provider returned wrong item count")
+  else
+    let rec loop acc = function
+      | [] -> Ok (List.rev acc)
+      | vector :: rest ->
+          if List.length vector <> dimensions then
+            Error
+              (Embedding_error
+                 "embedding provider returned wrong dimensions")
+          else if not (List.for_all Float.is_finite vector) then
+            Error
+              (Embedding_error
+                 "embedding provider returned non-finite values")
+          else loop (vector :: acc) rest
+    in
+    loop [] vectors
+
 let vectors_of_response (response : Eta_ai.Embedding.response) =
   let rec loop acc = function
     | [] -> Ok (List.rev acc)
@@ -50,23 +71,6 @@ let embed_many ~http ~api_key ?routing (config : Embedding_config.t) texts =
            match vectors_of_response response with
            | Error _ as error -> Eta.Effect.from_result error
            | Ok vectors ->
-               if List.length vectors <> List.length texts then
-                 Eta.Effect.from_result
-                   (Error
-                      (Embedding_error
-                         "embedding provider returned wrong item count"))
-               else
-                 let rec validate acc = function
-                   | [] -> Ok (List.rev acc)
-                   | vector :: rest ->
-                       if List.length vector <> config.dimensions then
-                         Error
-                           (Embedding_error
-                              "embedding provider returned wrong dimensions")
-                       else if not (List.for_all Float.is_finite vector) then
-                         Error
-                           (Embedding_error
-                              "embedding provider returned non-finite values")
-                       else validate (vector :: acc) rest
-                 in
-                 Eta.Effect.from_result (validate [] vectors))
+               Eta.Effect.from_result
+                 (validate_batch_vectors ~dimensions:config.dimensions
+                    ~expected_count:(List.length texts) vectors))
