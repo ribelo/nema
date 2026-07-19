@@ -979,6 +979,65 @@ let test_external_url_not_document_reference () =
               | _ -> ())
             rows)
 
+let test_nested_tag_hierarchy () =
+  with_db (fun conn embedding ->
+      let source = "# Tags\n\n#parent/child and more.\n" in
+      match
+        Project.of_source ~path:"tags.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc ->
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          let q =
+            Db.Query.raw
+              ~cypher:
+                "MATCH (c:Tag {key: 'parent/child'})-[:ParentTag]->(p:Tag)\n\
+                 RETURN p.key AS parent"
+              ~decode:Db.Decode.(string "parent")
+              ()
+          in
+          match Db.Connection.query conn q with
+          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+          | Ok [ parent ] ->
+              Alcotest.(check string) "parent key" "parent" parent
+          | Ok [] -> Alcotest.fail "expected ParentTag edge"
+          | Ok _ -> Alcotest.fail "unexpected parent rows")
+
+let test_tag_casefold_and_tagged_query () =
+  with_db (fun conn embedding ->
+      let source = "# Case\n\n#ProjectAlpha body.\n" in
+      match
+        Project.of_source ~path:"case.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc ->
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          (* Case-insensitive tag lookup via Graph_query.tagged. *)
+          match Graph_query.tagged conn ~tag:"projectalpha" with
+          | Error e -> Alcotest.fail (Graph_query.show_error e)
+          | Ok rows ->
+              let has =
+                List.exists
+                  (function
+                    | Output.Json.Object fields -> (
+                        match List.assoc_opt "document_path" fields with
+                        | Some (Output.Json.String "case.md") -> true
+                        | _ -> false)
+                    | _ -> false)
+                  rows
+              in
+              Alcotest.(check bool) "tagged casefold" true has)
+
 let test_opaque_mermaid_indexed () =
   with_db (fun conn embedding ->
       let source =
@@ -1808,6 +1867,10 @@ let () =
             test_external_url_not_document_reference;
           Alcotest.test_case "opaque mermaid indexed" `Quick
             test_opaque_mermaid_indexed;
+          Alcotest.test_case "nested tag hierarchy" `Quick
+            test_nested_tag_hierarchy;
+          Alcotest.test_case "tag casefold tagged query" `Quick
+            test_tag_casefold_and_tagged_query;
           Alcotest.test_case "freshness current excludes stale" `Quick
             test_freshness_current_excludes_stale;
           Alcotest.test_case "incoming reference filter" `Quick
