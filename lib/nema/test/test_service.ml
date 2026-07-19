@@ -554,6 +554,7 @@ let parse_json_body body =
   | Error message -> Alcotest.fail ("invalid JSON response: " ^ message)
 
 let with_ready_service ~vault_contents f =
+  (* [f] receives [service] and absolute [vault] path. *)
   let vault = temp_dir "nema-vault" in
   let state = temp_dir "nema-state" in
   let config_home = temp_dir "nema-config" in
@@ -607,12 +608,12 @@ let with_ready_service ~vault_contents f =
               | Ok () -> ());
               Service.resume_pending_jobs service;
               Service.set_ready service true;
-              f service))
+              f service vault))
 
 let test_service_startup_and_sync () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nunique_service_token\n") ]
-    (fun service ->
+    (fun service _vault_path ->
       (match Service.health service with
       | Error message -> Alcotest.fail message
       | Ok h -> Alcotest.(check bool) "ready" true h.Health.ready);
@@ -630,6 +631,67 @@ let test_service_startup_and_sync () =
       | Ok h ->
           Alcotest.(check bool)
             "has documents" true (h.Health.current_documents > 0))
+
+let test_service_state_schema_mismatch () =
+  let state = temp_dir "nema-ss" in
+  Unix.putenv "XDG_STATE_HOME" state;
+  (match Paths.ensure_state_dir () with
+  | Error message -> Alcotest.fail message
+  | Ok () -> ());
+  let path = Paths.service_state_path () in
+  Out_channel.with_open_bin path (fun oc ->
+      output_string oc
+        {|{"schema_version":999,"instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|});
+  match Service_state.load () with
+  | Error message ->
+      Alcotest.(check bool)
+        "mentions incompatible" true
+        (let lower = String.lowercase_ascii message in
+         let contains needle =
+           let n = String.length needle in
+           let rec loop i =
+             i + n <= String.length lower
+             && (String.sub lower i n = needle || loop (i + 1))
+           in
+           loop 0
+         in
+         contains "incompatible" || contains "schema_version")
+  | Ok _ -> Alcotest.fail "expected service-state schema mismatch"
+
+let test_document_delete_on_missing_file () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("keep.md", "# Keep\n\nunique_keep_token lives here.\n");
+        ("gone.md", "# Gone\n\nunique_gone_token lives here.\n");
+      ]
+    (fun service vault_path ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:"{\"ref\":\"gone.md\"}" ()
+      in
+      Alcotest.(check int) "gone note exists" 200 status;
+      ignore body;
+      Unix.unlink (Filename.concat vault_path "gone.md");
+      (match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok _job ->
+          (* Structural reconcile runs on maintenance even if embeddings keep
+             the Sync job Running. *)
+          Service.run_maintenance_once service;
+          Service.run_maintenance_once service);
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:"{\"ref\":\"gone.md\"}" ()
+      in
+      Alcotest.(check int) "gone note deleted" 404 status;
+      ignore body;
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:"{\"ref\":\"keep.md\"}" ()
+      in
+      Alcotest.(check int) "keep note remains" 200 status;
+      ignore body)
 
 let test_path_under_filter_search () =
   with_db (fun conn embedding ->
@@ -915,7 +977,7 @@ let test_property_filter_search () =
 let test_unknown_job_status_404 () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\njob404\n") ]
-    (fun service ->
+    (fun service _vault_path ->
       let status, body =
         call_handler service ~method_:"GET" ~path:"/sync/does-not-exist" ()
       in
@@ -941,7 +1003,7 @@ let test_unknown_job_status_404 () =
 let test_http_vsearch_incomplete_details () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nvsearch_incomplete_token\n") ]
-    (fun service ->
+    (fun service _vault_path ->
       (* Without OPENROUTER_API_KEY, provider_unavailable precedes incomplete
          (srch-bxaz) but must still carry coverage counts (srch-jndl). *)
       let status, body =
@@ -978,7 +1040,7 @@ let test_http_vsearch_incomplete_details () =
 let test_service_unavailable_when_not_ready () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nready_gate\n") ]
-    (fun service ->
+    (fun service _vault_path ->
       Service.set_ready service false;
       let status, body =
         call_handler service ~method_:"GET" ~path:"/health" ()
@@ -1080,7 +1142,7 @@ let test_two_chunks_per_document_cap () =
 let test_sync_coalesce () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nsync_coalesce_token\n") ]
-    (fun service ->
+    (fun service _vault_path ->
       let status, body =
         call_handler service ~method_:"POST" ~path:"/sync" ~body:"{}" ()
       in
@@ -1307,7 +1369,7 @@ let test_rebuild_coalesce_and_search () =
   with_ready_service
     ~vault_contents:
       [ ("a.md", "# A\n\nunique_rebuild_token\n"); ("b.md", "# B\n\nsecond\n") ]
-    (fun service ->
+    (fun service _vault_path ->
       let status, body =
         call_handler service ~method_:"POST" ~path:"/rebuild" ~body:"{}" ()
       in
@@ -1376,7 +1438,7 @@ let test_http_handler_surface () =
         );
         ("spoke.md", "# Spoke\n\nleaf note\n");
       ]
-    (fun service ->
+    (fun service _vault_path ->
       let status, body = call_handler service ~method_:"GET" ~path:"/health" () in
       Alcotest.(check int) "health status" 200 status;
       (match parse_json_body body with
@@ -1569,5 +1631,9 @@ let () =
             test_service_unavailable_when_not_ready;
           Alcotest.test_case "vsearch incomplete details" `Quick
             test_http_vsearch_incomplete_details;
+          Alcotest.test_case "service-state schema mismatch" `Quick
+            test_service_state_schema_mismatch;
+          Alcotest.test_case "delete missing vault file" `Quick
+            test_document_delete_on_missing_file;
         ] );
     ]

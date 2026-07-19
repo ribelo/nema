@@ -130,6 +130,22 @@ let test_search_payload_clip_and_chunk () =
         (String.length search_text <= Search_payload.max_payload_bytes))
     chunks
 
+let test_config_rejects_non_loopback_bind () =
+  let dir = Filename.temp_file "nema-cfgb" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let vault = Filename.concat dir "vault" in
+  Unix.mkdir vault 0o755;
+  let path = Filename.concat dir "config.toml" in
+  Out_channel.with_open_bin path (fun oc ->
+      output_string oc
+        (Printf.sprintf
+           "vault = %S\nbind = \"0.0.0.0:6362\"\n" vault));
+  match Config.load_file path with
+  | Error (Config.Invalid_value { key = "bind"; _ }) -> ()
+  | Error e -> Alcotest.fail (Config.show_error e)
+  | Ok _ -> Alcotest.fail "expected non-loopback bind rejected"
+
 let test_config_rejects_unknown_key () =
   let dir = Filename.temp_file "nema-cfg" "" in
   Sys.remove dir;
@@ -213,6 +229,8 @@ let () =
             test_config_default_toml_roundtrip;
           Alcotest.test_case "rejects unknown key" `Quick
             test_config_rejects_unknown_key;
+          Alcotest.test_case "rejects non-loopback bind" `Quick
+            test_config_rejects_non_loopback_bind;
         ] );
       ( "error",
         [ Alcotest.test_case "contract" `Quick test_error_contract ] );
