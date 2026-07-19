@@ -569,6 +569,72 @@ let test_service_startup_and_sync () =
           Alcotest.(check bool)
             "has documents" true (h.Health.current_documents > 0))
 
+let test_property_filter_search () =
+  with_db (fun conn embedding ->
+      let source =
+        "---\nstatus: open\n---\n# Prop Note\n\nunique_prop_token body.\n"
+      in
+      match
+        Project.of_source ~path:"prop.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          let other =
+            "---\nstatus: closed\n---\n# Other\n\nunique_prop_token other.\n"
+          in
+          (match
+             Project.of_source ~path:"other.md" ~source:other
+               ~embedding_config:embedding
+           with
+          | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+          | Ok doc -> (
+              match
+                Indexer.upsert_document conn ~embedding_config:embedding
+                  ~now:(Time_util.now_unix ()) doc
+              with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok () -> ()));
+          let filter =
+            match
+              Filter.parse
+                (Some
+                   (Output.Json.Object
+                      [
+                        ( "property",
+                          Output.Json.Object
+                            [
+                              ("origin", Output.Json.String "frontmatter");
+                              ("path", Output.Json.String "/status");
+                              ("op", Output.Json.String "eq");
+                              ("value_type", Output.Json.String "string");
+                              ("value", Output.Json.String "open");
+                            ] );
+                      ]))
+            with
+            | Ok f -> f
+            | Error e -> Alcotest.fail e
+          in
+          match
+            Search.search conn ~mode:Search.Bm25 ~query:"unique_prop_token"
+              ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+              ~embedding_compatible:true ~provider_available:false ~covered:0
+              ~total:2 ~worker_state:"idle" ~next_batch_at:None
+          with
+          | Error e -> Alcotest.fail (Search.show_error e)
+          | Ok hits ->
+              Alcotest.(check bool) "has hit" true (hits <> []);
+              List.iter
+                (fun h ->
+                  Alcotest.(check string)
+                    "only open status" "prop.md" h.Search.document_path)
+                hits))
+
 let test_unknown_job_status_404 () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\njob404\n") ]
@@ -1082,6 +1148,8 @@ let () =
             test_two_chunks_per_document_cap;
           Alcotest.test_case "malformed retains stale" `Quick
             test_malformed_file_marks_stale_not_delete;
+          Alcotest.test_case "property filter search" `Quick
+            test_property_filter_search;
         ] );
       ( "cypher",
         [
