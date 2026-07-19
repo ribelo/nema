@@ -25,8 +25,9 @@ Core areas in `lib/nema/`:
 Tests live in `lib/nema/test/` (`test_nema`, `test_parser_rich`,
 `test_service`, `test_watcher`). Research experiments live under `scratch/`;
 keep them out of the published library unless deliberately promoted. Generated
-artifacts belong in `_build/`; local switches in `_opam/`. Optional local pin
-sources may live under `.vendor/` (gitignored).
+artifacts belong in `_build/`; local switches in `_opam/`. Until Eta merges
+`nema/ladybug-ro-classifier`, pin `eta_ladybug` to that branch (see
+`docs/developer-guide.md`).
 
 Config: `$XDG_CONFIG_HOME/nema/config.toml`. State:
 `$XDG_STATE_HOME/nema/` (db, lock, service-state). Never write `.nema/` into
