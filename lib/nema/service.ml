@@ -740,6 +740,38 @@ let finish_job state kind job =
   let history = take 100 (job :: slot.history) in
   update_slot state kind (fun _ -> { active = None; history })
 
+let mark_embedding_idle_or_waiting t ~now =
+  match
+    Indexer.queued_embedding_demand t.conn
+      ~quiet_period_seconds:t.config.embedding.quiet_period_seconds ~now
+  with
+  | Error error -> t.worker.last_error <- Some (Indexer.show_error error)
+  | Ok (eligible, waiting) when eligible = 0 && waiting > 0 ->
+      t.worker.queue_size <- waiting;
+      t.worker.state <- Health.Waiting
+  | Ok (eligible, waiting) when eligible > 0 ->
+      (* More eligible demand remains for a later maintenance tick. *)
+      t.worker.queue_size <- eligible + waiting;
+      t.worker.state <- Health.Idle
+  | Ok _ ->
+      t.worker.queue_size <- 0;
+      t.worker.state <- Health.Idle;
+      t.worker.bypass_quiet <- false;
+      ignore
+        (Gate.with_write t.gate (fun () ->
+             if not t.embedding_compatible then Ok ()
+             else
+               match
+                 Indexer.verify_embedding_ready t.conn
+                   ~expected_config_hash:t.embedding_config.hash
+               with
+               | Error _ ->
+                   Indexer.set_embedding_ready t.conn ~ready:false
+                     ~generation:None
+               | Ok generation ->
+                   Indexer.set_embedding_ready t.conn ~ready:true
+                     ~generation:(Some generation)))
+
 let rec process_embeddings_once t ~bypass_quiet =
   match api_key (), t.http_client, t.effect_runner with
   | None, _, _ ->
@@ -770,33 +802,7 @@ let rec process_embeddings_once t ~bypass_quiet =
           ~now
       with
       | Error error -> t.worker.last_error <- Some (Indexer.show_error error)
-      | Ok [] -> (
-          match
-            Indexer.queued_embedding_demand t.conn
-              ~quiet_period_seconds:t.config.embedding.quiet_period_seconds ~now
-          with
-          | Error error -> t.worker.last_error <- Some (Indexer.show_error error)
-          | Ok (0, waiting) when waiting > 0 ->
-              t.worker.queue_size <- waiting;
-              t.worker.state <- Health.Waiting
-          | Ok _ ->
-              t.worker.queue_size <- 0;
-              t.worker.state <- Health.Idle;
-              t.worker.bypass_quiet <- false;
-              ignore
-                (Gate.with_write t.gate (fun () ->
-                     if not t.embedding_compatible then Ok ()
-                     else
-                       match
-                         Indexer.verify_embedding_ready t.conn
-                           ~expected_config_hash:t.embedding_config.hash
-                       with
-                       | Error _ ->
-                           Indexer.set_embedding_ready t.conn ~ready:false
-                             ~generation:None
-                       | Ok generation ->
-                           Indexer.set_embedding_ready t.conn ~ready:true
-                             ~generation:(Some generation))))
+      | Ok [] -> mark_embedding_idle_or_waiting t ~now
       | Ok pending ->
           t.worker.queue_size <- List.length pending;
           let rec take n = function
@@ -847,12 +853,12 @@ let rec process_embeddings_once t ~bypass_quiet =
                   t.worker.state <- Health.Backoff;
                   t.worker.last_error <- Some (Indexer.show_error error)
               | Ok () ->
-                  t.worker.state <- Health.Idle;
                   t.worker.last_error <- None;
                   t.worker.next_batch_at <- None;
                   t.embedding_attempts <- 0;
                   if bypass_quiet || t.worker.bypass_quiet then
-                    process_embeddings_once t ~bypass_quiet))
+                    process_embeddings_once t ~bypass_quiet
+                  else mark_embedding_idle_or_waiting t ~now))
 
 
 let run_sync_job t (job : Service_state.job) =

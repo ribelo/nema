@@ -1790,6 +1790,117 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_worker_waiting_during_quiet_period () =
+  let vault = temp_dir "nema-vault-wait" in
+  let state = temp_dir "nema-state-wait" in
+  let config_home = temp_dir "nema-config-wait" in
+  Unix.putenv "XDG_STATE_HOME" state;
+  Unix.putenv "XDG_CONFIG_HOME" config_home;
+  Unix.putenv "OPENROUTER_API_KEY" "test-key-not-used";
+  write_file (Filename.concat vault "wait.md")
+    "# Wait\n\nneeds_embedding_while_quiet\n";
+  let cfg =
+    {
+      Config.vault;
+      bind = { host = "127.0.0.1"; port = 0 };
+      embedding =
+        { model = "test-model"; dimensions = 8; quiet_period_seconds = 300 };
+    }
+  in
+  let embedding = Embedding_config.of_config cfg in
+  match Paths.ensure_state_dir () with
+  | Error message -> Alcotest.fail message
+  | Ok () -> (
+      match
+        Db.open_fresh ~path:(Paths.database_path ()) ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Db.show_error e)
+      | Ok conn ->
+          let service =
+            Service.create ~config:cfg ~conn ~embedding_compatible:true
+              ~instance_id:"wait-instance" ~base_url:"http://127.0.0.1:0" ()
+          in
+          Fun.protect
+            ~finally:(fun () ->
+              Db.close_connection conn;
+              Unix.putenv "OPENROUTER_API_KEY" "")
+            (fun () ->
+              Service.set_effect_runner service
+                {
+                  Service.run =
+                    (fun _effect -> Error "provider must not be called");
+                };
+              Eio_main.run @@ fun env ->
+              Eio.Switch.run @@ fun sw ->
+              let client =
+                Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+              in
+              Service.set_http_client service client;
+              (match Service.startup_reconcile service with
+              | Error message -> Alcotest.fail message
+              | Ok () -> ());
+              Service.set_ready service true;
+              Service.process_embeddings_once service ~bypass_quiet:false;
+              match Service.health service with
+              | Error message -> Alcotest.fail message
+              | Ok h ->
+                  Alcotest.(check string)
+                    "worker waiting" "waiting"
+                    (Health.worker_state_to_string h.Health.worker_state);
+                  Alcotest.(check bool)
+                    "queue has demand" true (h.Health.queue_size > 0)))
+
+let test_any_filter_union_search () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "alpha.md" "# Alpha\n\n#alpha unique_any_union_token\n";
+      upsert "beta.md" "# Beta\n\n#beta unique_any_union_token\n";
+      upsert "gamma.md" "# Gamma\n\n#gamma unique_any_union_token\n";
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "any",
+                      Output.Json.List
+                        [
+                          Output.Json.Object
+                            [ ("tag", Output.Json.String "alpha") ];
+                          Output.Json.Object
+                            [ ("tag", Output.Json.String "beta") ];
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_any_union_token"
+          ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:3 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          let paths =
+            hits
+            |> List.map (fun h -> h.Search.document_path)
+            |> List.sort_uniq String.compare
+          in
+          Alcotest.(check (list string))
+            "alpha and beta only" [ "alpha.md"; "beta.md" ] paths)
+
 let test_tag_filter_matches_descendants () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -5495,6 +5606,10 @@ let () =
             test_orphans_sorted_ascending;
           Alcotest.test_case "tag filter matches descendants" `Quick
             test_tag_filter_matches_descendants;
+          Alcotest.test_case "worker waiting during quiet period" `Quick
+            test_worker_waiting_during_quiet_period;
+          Alcotest.test_case "any filter union search" `Quick
+            test_any_filter_union_search;
           Alcotest.test_case "neighborhood sorted distance then path" `Quick
             test_neighborhood_sorted_by_distance_then_path;
           Alcotest.test_case "backlinks sort by count then title" `Quick
