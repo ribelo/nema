@@ -74,3 +74,8 @@ val publish_embeddings :
   items:(string * string * float list) list ->
   (unit, error) result
 (** [(search_chunk_id, embedding_key, vector)] *)
+
+val publish_with_transaction :
+  Db.Connection.t ->
+  (Db.Connection.t -> ('a, Eta_ladybug.error) result) ->
+  ('a, error) result

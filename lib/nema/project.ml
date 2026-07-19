@@ -433,33 +433,43 @@ let collect_inline_references ~path blocks =
   List.iter block blocks;
   List.rev !refs
 
-let yaml_string_link = function
-  | Ast.Yaml_string value ->
-      let target, heading, block =
-        match String.index_opt value '#' with
-        | None -> (value, None, None)
-        | Some index ->
-            let target = String.sub value 0 index in
-            let fragment =
-              String.sub value (index + 1) (String.length value - index - 1)
-            in
-            if String.starts_with ~prefix:"^" fragment then
-              ( target,
-                None,
-                Some (String.sub fragment 1 (String.length fragment - 1)) )
-            else (target, Some fragment, None)
-      in
-      if target = "" && heading = None && block = None then None
-      else if String.contains target ':' then None
-      else Some { Ast.target; heading; block; alias = None }
-  | _ -> None
+let parse_property_link_string value =
+  let value = String.trim value in
+  (* Only Obsidian wikilink-shaped property values become References. *)
+  if String.starts_with ~prefix:"[[" value && String.ends_with ~suffix:"]]" value
+  then
+    let inner = String.sub value 2 (String.length value - 4) in
+    let target_part, _alias =
+      match String.index_opt inner '|' with
+      | None -> (inner, None)
+      | Some i ->
+          ( String.sub inner 0 i,
+            Some (String.sub inner (i + 1) (String.length inner - i - 1)) )
+    in
+    let target, heading, block =
+      match String.index_opt target_part '#' with
+      | None -> (target_part, None, None)
+      | Some index ->
+          let target = String.sub target_part 0 index in
+          let fragment =
+            String.sub target_part (index + 1)
+              (String.length target_part - index - 1)
+          in
+          if String.starts_with ~prefix:"^" fragment then
+            ( target,
+              None,
+              Some (String.sub fragment 1 (String.length fragment - 1)) )
+          else (target, Some fragment, None)
+    in
+    Some { Ast.target; heading; block; alias = None }
+  else None
 
 let property_references ~path properties =
   properties
   |> List.filter_map (fun (property : Property.t) ->
          match property.value with
          | Output.Json.String value -> (
-             match yaml_string_link (Ast.Yaml_string value) with
+             match parse_property_link_string value with
              | None -> None
              | Some link ->
                  Some

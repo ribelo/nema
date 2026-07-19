@@ -45,4 +45,6 @@ val collect :
   embedding_last_error:string option ->
   unindexed_documents:int ->
   corpus_last_error:string option ->
+  ?vault_unavailable:bool ->
+  unit ->
   (t, string) result

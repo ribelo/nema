@@ -56,13 +56,21 @@ let classify_json = function
   | Output.Json.Null -> Null
   | Bool _ -> Boolean
   | Int _ | Float _ -> Number
-  | String value when Frontmatter.is_iso_date value -> Date
   | String _ -> String
   | List _ -> Array
   | Object _ -> Object
 
-let make ~document_path ~origin ~path ~ordinal ~value =
-  let value_type = classify_json value in
+(* Observed type for YAML dates must be projected before JSON conversion. *)
+let classify_yaml = function
+  | Ast.Yaml_null -> Null
+  | Yaml_bool _ -> Boolean
+  | Yaml_number _ -> Number
+  | Yaml_date _ -> Date
+  | Yaml_string _ -> String
+  | Yaml_list _ -> Array
+  | Yaml_object _ -> Object
+
+let make ~document_path ~origin ~path ~ordinal ~value_type ~value =
   {
     id = Ids.property ~document_path ~origin ~path ~ordinal;
     document_path;
@@ -83,7 +91,7 @@ let project_frontmatter ~document_path fields =
           [
             make ~document_path ~origin:"frontmatter"
               ~path:(Json_pointer.of_tokens tokens)
-              ~ordinal ~value:(yaml_to_json value);
+              ~ordinal ~value_type:(classify_yaml value) ~value:(yaml_to_json value);
           ]
         in
         self
@@ -97,7 +105,7 @@ let project_frontmatter ~document_path fields =
           [
             make ~document_path ~origin:"frontmatter"
               ~path:(Json_pointer.of_tokens tokens)
-              ~ordinal ~value:(yaml_to_json value);
+              ~ordinal ~value_type:(classify_yaml value) ~value:(yaml_to_json value);
           ]
         in
         self
@@ -111,7 +119,7 @@ let project_frontmatter ~document_path fields =
         [
           make ~document_path ~origin:"frontmatter"
             ~path:(Json_pointer.of_tokens tokens)
-            ~ordinal ~value:(yaml_to_json value);
+            ~ordinal ~value_type:(classify_yaml value) ~value:(yaml_to_json value);
         ]
   in
   List.concat_map (fun (key, value) -> walk [ key ] value) fields
@@ -121,4 +129,4 @@ let project_inline ~document_path fields =
   |> List.mapi (fun ordinal (key, value) ->
          make ~document_path ~origin:"inline"
            ~path:(Json_pointer.of_tokens [ key ])
-           ~ordinal ~value:(Output.Json.String value))
+           ~ordinal ~value_type:String ~value:(Output.Json.String value))

@@ -21,8 +21,7 @@ let make root = { root = if Filename.is_relative root then Filename.concat (Sys.
 
 let normalize_vault_path = Filter.normalize_vault_path
 
-let is_markdown name =
-  Filename.check_suffix name ".md" || Filename.check_suffix name ".markdown"
+let is_markdown name = Filename.check_suffix name ".md"
 
 let mtime_ms path =
   let stats = Unix.stat path in
@@ -195,7 +194,20 @@ let read_file vault ~vault_path =
   | Error message -> Error (Invalid_path message)
   | Ok vault_path ->
       let absolute = Filename.concat vault.root vault_path in
-      (try Ok (In_channel.with_open_bin absolute In_channel.input_all)
+      (try
+         let source = In_channel.with_open_bin absolute In_channel.input_all in
+         let valid = ref true in
+         (try
+            Uutf.String.fold_utf_8
+              (fun () _ -> function
+                | `Uchar _ -> ()
+                | `Malformed _ -> valid := false)
+              () source
+          with _ -> valid := false);
+         if not !valid then
+           Error
+             (Io_error (vault_path ^ ": file is not valid UTF-8"))
+         else Ok source
        with Sys_error message -> Error (Io_error message))
 
 let content_hash_file ~absolute_path =

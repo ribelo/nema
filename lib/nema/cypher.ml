@@ -317,24 +317,55 @@ let rec row_decoder = function
                (fun (value, rest) -> (field, value) :: rest)
                (Db.Decode.tuple2 (Db.Decode.value field) rest_decoder))
 
+
+let begin_read_only conn =
+  match Db.Connection.exec conn "BEGIN TRANSACTION READ ONLY" with
+  | Ok () -> Ok ()
+  | Error cause -> (
+      match Db.Connection.exec conn "BEGIN TRANSACTION" with
+      | Ok () -> Ok ()
+      | Error _ ->
+          Error
+            (Db_error { operation = "begin read-only transaction"; cause }))
+
+let commit conn =
+  match Db.Connection.exec conn "COMMIT" with
+  | Ok () -> Ok ()
+  | Error cause -> Error (Db_error { operation = "commit cypher transaction"; cause })
+
+let rollback conn = ignore (Db.Connection.exec conn "ROLLBACK")
+
 let row_to_json (row : (string * Db.Value.t) list) =
   Output.Json.Object
     (List.map (fun (name, value) -> (name, Db.cypher_value_to_json value)) row)
 
 let query conn ~cypher ~params =
-  match validate_read_only cypher with
-  | Error err -> Error (api_not_ro (lexical_message err))
-  | Ok () -> (
-      match return_columns cypher with
-      | Error err -> Error (api_invalid (lexical_message err))
-      | Ok columns -> (
-          match row_decoder columns with
-          | Error err -> Error (api_invalid (lexical_message err))
-          | Ok decode -> (
-              match
-                Db.Connection.query conn
-                  (Db.Query.raw ~cypher ~params ~decode ())
-              with
-              | Error cause ->
-                  Error (Db_error { operation = "cypher query"; cause })
-              | Ok rows -> Ok (List.map row_to_json rows))))
+  let lexical = validate_read_only cypher in
+  match begin_read_only conn with
+  | Error _ as error -> error
+  | Ok () ->
+      let finish result =
+        (match result with Ok _ -> ignore (commit conn) | Error _ -> rollback conn);
+        result
+      in
+      finish
+        (match (lexical, return_columns cypher) with
+        | Error err, _ -> Error (api_not_ro (lexical_message err))
+        | Ok (), Error err -> Error (api_invalid (lexical_message err))
+        | Ok (), Ok columns -> (
+            match row_decoder columns with
+            | Error err -> Error (api_invalid (lexical_message err))
+            | Ok decode -> (
+                match
+                  Db.Connection.query conn
+                    (Db.Query.raw ~cypher ~params ~decode ())
+                with
+                | Ok rows -> Ok (List.map row_to_json rows)
+                | Error cause ->
+                    let message = Eta_ladybug.show_error cause in
+                    let lower = String.lowercase_ascii message in
+                    if
+                      String_util.contains_substring ~needle:"read only" lower
+                      || String_util.contains_substring ~needle:"read-only" lower
+                    then Error (api_not_ro "cypher query is not read-only")
+                    else Error (Db_error { operation = "cypher query"; cause }))))

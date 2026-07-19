@@ -36,11 +36,6 @@ let render ~json ~pretty value =
 let load_base_url () =
   match Config.load () with
   | Ok config -> Ok (Config.base_url config)
-  | Error (Config.Missing_config _ as error) ->
-      (* Fall back to service-state registry. *)
-      (match Service_state.load () with
-      | Ok { instance = Some instance; _ } -> Ok instance.base_url
-      | _ -> Error (Config.show_error error))
   | Error error -> Error (Config.show_error error)
 
 let http_get url =
@@ -84,16 +79,20 @@ let http_post_allow_error url body =
     in
     let ic = Unix.open_process_in cmd in
     let text = In_channel.input_all ic in
-    ignore (Unix.close_process_in ic);
-    match String.rindex_opt text '\n' with
-    | None -> Error "invalid curl response"
-    | Some index ->
-        let body = String.sub text 0 index in
-        let code =
-          String.sub text (index + 1) (String.length text - index - 1)
-          |> String.trim
-        in
-        Ok (int_of_string code, body)
+    match Unix.close_process_in ic with
+    | Unix.WEXITED 0 | Unix.WEXITED 22 -> (
+        match String.rindex_opt text '\n' with
+        | None -> Error "connection failed"
+        | Some index ->
+            let body = String.sub text 0 index in
+            let code =
+              String.sub text (index + 1) (String.length text - index - 1)
+              |> String.trim
+            in
+            (match int_of_string_opt code with
+            | None -> Error "connection failed"
+            | Some code -> Ok (code, body)))
+    | _ -> Error "connection failed"
   with Sys_error message -> Error message
 
 let http_get_allow_error url =
@@ -104,16 +103,20 @@ let http_get_allow_error url =
     in
     let ic = Unix.open_process_in cmd in
     let text = In_channel.input_all ic in
-    ignore (Unix.close_process_in ic);
-    match String.rindex_opt text '\n' with
-    | None -> Error "invalid curl response"
-    | Some index ->
-        let body = String.sub text 0 index in
-        let code =
-          String.sub text (index + 1) (String.length text - index - 1)
-          |> String.trim
-        in
-        Ok (int_of_string code, body)
+    match Unix.close_process_in ic with
+    | Unix.WEXITED 0 | Unix.WEXITED 22 -> (
+        match String.rindex_opt text '\n' with
+        | None -> Error "connection failed"
+        | Some index ->
+            let body = String.sub text 0 index in
+            let code =
+              String.sub text (index + 1) (String.length text - index - 1)
+              |> String.trim
+            in
+            (match int_of_string_opt code with
+            | None -> Error "connection failed"
+            | Some code -> Ok (code, body)))
+    | _ -> Error "connection failed"
   with Sys_error message -> Error message
 
 let decode_response body =
@@ -322,22 +325,42 @@ let run_service ~foreground =
                       (Printf.sprintf "nema daemon ready at %s (pid %d)" base_url
                          (Unix.getpid ()));
                   Eio_main.run (fun env ->
-                      let sw = Eio.Switch.run in
-                      sw (fun sw ->
+                      Eio.Switch.run (fun sw ->
                           let net = Eio.Stdenv.net env in
                           let clock = Eio.Stdenv.clock env in
                           let client =
                             Eta_http_eio.Client.make_h1 ~sw ~net ()
                           in
                           Service.set_http_client service client;
+                          let runtime =
+                            Eta_eio.Runtime.create ~sw ~clock ()
+                          in
+                          Service.set_effect_runner service
+                            {
+                              Service.run =
+                                (fun effect ->
+                                  match Eta.Runtime.run runtime effect with
+                                  | Eta.Exit.Ok value -> Ok value
+                                  | Eta.Exit.Error cause -> (
+                                      match Eta.Exit.to_result (Eta.Exit.Error cause) with
+                                      | Some (Error message) -> Error message
+                                      | Some (Ok _) -> Error "unexpected ok"
+                                      | None ->
+                                          Error "effect failed"));
+                            };
                           let addr =
-                            `Tcp (Eio.Net.Ipaddr.V4.loopback, config.bind.port)
+                            match String.lowercase_ascii config.bind.host with
+                            | "127.0.0.1" | "localhost" ->
+                                `Tcp (Eio.Net.Ipaddr.V4.loopback, config.bind.port)
+                            | "::1" ->
+                                `Tcp (Eio.Net.Ipaddr.V6.loopback, config.bind.port)
+                            | _ ->
+                                `Tcp (Eio.Net.Ipaddr.V4.loopback, config.bind.port)
                           in
                           let handler =
                             Eta_http.Server.Handler.with_default_error_response
                               (Service.handler service)
                           in
-                          (* maintenance fiber *)
                           Eio.Fiber.fork ~sw (fun () ->
                               while true do
                                 Eio.Time.sleep clock 0.5;
@@ -378,15 +401,33 @@ let daemon_cmd =
         ignore (Unix.close_process_in ic);
         (* Wait briefly for readiness. *)
         let base_url = Config.base_url config in
+        let expected_pid = int_of_string_opt pid_text in
         let rec wait n =
           if n <= 0 then (
             Output.Stderr.error "daemon failed to become ready";
             69)
           else
             match http_get_allow_error (base_url ^ "/health") with
-            | Ok (200, _) ->
-                print_endline pid_text;
-                0
+            | Ok (200, body) -> (
+                match Output.Json.parse body with
+                | Ok (Output.Json.Object fields) -> (
+                    match
+                      ( List.assoc_opt "pid" fields,
+                        List.assoc_opt "instance_id" fields,
+                        expected_pid )
+                    with
+                    | ( Some (Output.Json.Int pid),
+                        Some (Output.Json.String _),
+                        Some expected )
+                      when pid = expected ->
+                        print_endline pid_text;
+                        0
+                    | _ ->
+                        Unix.sleepf 0.1;
+                        wait (n - 1))
+                | _ ->
+                    Unix.sleepf 0.1;
+                    wait (n - 1))
             | _ ->
                 Unix.sleepf 0.1;
                 wait (n - 1)
@@ -400,7 +441,43 @@ let daemon_cmd =
 
 let status_cmd =
   let run json pretty =
-    client_get ~json ~pretty "/health"
+    match Service_state.load () with
+    | Error message ->
+        Output.Stderr.error message;
+        70
+    | Ok { instance = None; _ } ->
+        Output.Stderr.error "no running service is registered";
+        69
+    | Ok { instance = Some instance; _ } -> (
+        match http_get_allow_error (instance.base_url ^ "/health") with
+        | Error message ->
+            Output.Stderr.error
+              (message ^ "; start the service with `nema serve` or `nema daemon`");
+            69
+        | Ok (code, body) when code < 200 || code >= 300 ->
+            Output.Stderr.error ("service health HTTP " ^ string_of_int code);
+            69
+        | Ok (_, body) -> (
+            match Output.Json.parse body with
+            | Error message ->
+                Output.Stderr.error message;
+                70
+            | Ok (Output.Json.Object fields as value) -> (
+                match
+                  ( List.assoc_opt "instance_id" fields,
+                    List.assoc_opt "pid" fields )
+                with
+                | Some (Output.Json.String id), Some (Output.Json.Int pid)
+                  when id = instance.id && pid = instance.pid ->
+                    render ~json ~pretty value;
+                    0
+                | _ ->
+                    Output.Stderr.error
+                      "running service identity does not match the registry";
+                    69)
+            | Ok value ->
+                render ~json ~pretty value;
+                0))
   in
   Cmd.v
     (Cmd.info "status" ~doc:"Show compact service health." ~exits:exit_infos)

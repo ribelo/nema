@@ -6,9 +6,13 @@ type worker_snapshot = {
   mutable bypass_quiet : bool;
 }
 
+type effect_runner = {
+  run : 'a. ('a, string) Eta.Effect.t -> ('a, string) result;
+}
+
 type t = {
   config : Config.t;
-  conn : Db.Connection.t;
+  mutable conn : Db.Connection.t;
   embedding_config : Embedding_config.t;
   mutable embedding_compatible : bool;
   instance_id : string;
@@ -17,14 +21,17 @@ type t = {
   started_at : float;
   mutable ready : bool;
   mutable rebuild_in_progress : bool;
-  mutable unindexed_documents : int;
+  unindexed : (string, string) Hashtbl.t;
   mutable corpus_last_error : string option;
+  mutable vault_unavailable : bool;
   mutable watcher_status : string;
   mutable watcher_last_event_at : string option;
   mutable watcher_last_error : string option;
   worker : worker_snapshot;
   mutable http_client : Eta_http.Client.t option;
-  mutex : Mutex.t;
+  mutable effect_runner : effect_runner option;
+  gate : Gate.t;
+  jobs_mutex : Mutex.t;
 }
 
 let create ~config ~conn ~embedding_compatible ~instance_id ~base_url =
@@ -39,8 +46,9 @@ let create ~config ~conn ~embedding_compatible ~instance_id ~base_url =
     started_at = Time_util.now_unix ();
     ready = false;
     rebuild_in_progress = false;
-    unindexed_documents = 0;
+    unindexed = Hashtbl.create 16;
     corpus_last_error = None;
+    vault_unavailable = false;
     watcher_status = "healthy";
     watcher_last_event_at = None;
     watcher_last_error = None;
@@ -56,7 +64,9 @@ let create ~config ~conn ~embedding_compatible ~instance_id ~base_url =
         bypass_quiet = false;
       };
     http_client = None;
-    mutex = Mutex.create ();
+    effect_runner = None;
+    gate = Gate.create ();
+    jobs_mutex = Mutex.create ();
   }
 
 let set_http_client t client = t.http_client <- Some client
@@ -65,9 +75,11 @@ let instance_id t = t.instance_id
 let base_url t = t.base_url
 let pid t = t.pid
 
-let with_lock t f =
-  Mutex.lock t.mutex;
-  Fun.protect ~finally:(fun () -> Mutex.unlock t.mutex) f
+let with_jobs t f =
+  Mutex.lock t.jobs_mutex;
+  Fun.protect ~finally:(fun () -> Mutex.unlock t.jobs_mutex) f
+
+let set_effect_runner t runner = t.effect_runner <- Some runner
 
 let api_key () =
   match Sys.getenv_opt "OPENROUTER_API_KEY" with
@@ -76,7 +88,17 @@ let api_key () =
 
 let json_response ?(status = 200) json =
   let body = Output.Json.to_string json in
-  Eta_http.Server.Response.text ~status body
+  let headers =
+    match
+      Eta_http.Core.Header.of_list
+        [ ("content-type", "application/json; charset=utf-8") ]
+    with
+    | Ok headers -> headers
+    | Error _ -> Eta_http.Core.Header.empty
+  in
+  Eta_http.Server.Response.make ~status ~headers
+    ~body:(Eta_http.Server.Response.Body.string body)
+    ()
 
 let error_response error =
   json_response ~status:(Error.http_status error.Error.code)
@@ -133,8 +155,9 @@ let health t =
     ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
     ~queue_size:t.worker.queue_size ~next_batch_at:t.worker.next_batch_at
     ~embedding_last_error:t.worker.last_error
-    ~unindexed_documents:t.unindexed_documents
+    ~unindexed_documents:(Hashtbl.length t.unindexed)
     ~corpus_last_error:t.corpus_last_error
+    ~vault_unavailable:t.vault_unavailable ()
 
 let load_state () =
   match Service_state.load () with
@@ -153,7 +176,7 @@ let update_slot (state : Service_state.t) kind f =
   | Rebuild -> { state with rebuild = f state.rebuild }
 
 let accept_job t kind =
-  with_lock t (fun () ->
+  with_jobs t (fun () ->
       let state = load_state () in
       let slot =
         match kind with
@@ -199,11 +222,22 @@ let job_status t ~kind ~id =
   | None ->
       Error (Error.make ~code:Error.Not_found ~message:("unknown job id: " ^ id) ())
 
-let structural_reconcile t ~force_all =
+
+type pending_change =
+  | Upsert of Project.t
+  | Mark_stale of string * string
+  | Delete of string
+  | Unindexed of string * string
+
+let structural_reconcile t ~force_reparse =
   let vault = Vault.make t.config.vault in
   match Vault.walk vault with
-  | Error error -> Error (Vault.show_error error)
-  | Ok (files, diagnostics) -> (
+  | Error error ->
+      t.vault_unavailable <- true;
+      t.corpus_last_error <- Some (Vault.show_error error);
+      Error (Vault.show_error error)
+  | Ok (files, diagnostics) ->
+      t.vault_unavailable <- false;
       List.iter
         (fun diagnostic ->
           prerr_endline ("nema: " ^ Vault.show_error diagnostic))
@@ -218,103 +252,169 @@ let structural_reconcile t ~force_all =
             existing;
           let seen = Hashtbl.create (List.length files) in
           let now = Time_util.now_unix () in
+          let changes = ref [] in
+          let failures = ref [] in
           let added = ref 0 in
           let updated = ref 0 in
           let failed = ref 0 in
-          let failures = ref [] in
           let sections = ref 0 in
           let chunks = ref 0 in
-          let process_file (file : Vault.file) =
-            Hashtbl.replace seen file.vault_path ();
-            match Vault.read_file vault ~vault_path:file.vault_path with
-            | Error error ->
-                incr failed;
-                failures := (file.vault_path, Vault.show_error error) :: !failures;
-                (match Hashtbl.find_opt existing_tbl file.vault_path with
-                | Some _ -> ignore (Indexer.mark_stale t.conn ~path:file.vault_path)
-                | None -> t.unindexed_documents <- t.unindexed_documents + 1)
-            | Ok source -> (
-                match
-                  Project.of_source ~path:file.vault_path ~source
-                    ~embedding_config:t.embedding_config
-                with
-                | Error cause ->
-                    incr failed;
-                    let message = Format.asprintf "%a" Parse_error.pp cause in
-                    failures := (file.vault_path, message) :: !failures;
-                    prerr_endline
-                      (Printf.sprintf "nema: parse error %s: %s" file.vault_path
-                         message);
-                    (match Hashtbl.find_opt existing_tbl file.vault_path with
-                    | Some _ ->
-                        ignore (Indexer.mark_stale t.conn ~path:file.vault_path)
-                    | None ->
-                        t.unindexed_documents <- t.unindexed_documents + 1)
-                | Ok doc ->
-                    let previous = Hashtbl.find_opt existing_tbl file.vault_path in
-                    let unchanged =
-                      (not force_all)
-                      &&
-                      match previous with
-                      | Some (hash, _) when hash = doc.content_hash -> true
-                      | _ -> false
-                    in
-                    if not unchanged then
-                      match
-                        Indexer.upsert_document t.conn
-                          ~embedding_config:t.embedding_config ~now doc
-                      with
-                      | Error error ->
-                          incr failed;
-                          failures :=
-                            (file.vault_path, Indexer.show_error error) :: !failures
-                      | Ok () ->
-                          sections := !sections + List.length doc.sections;
-                          chunks := !chunks + List.length doc.search_chunks;
-                          match previous with
-                          | None -> incr added
-                          | Some _ -> incr updated)
-          in
-          List.iter process_file files;
-          let deleted = ref 0 in
+          (* Phase 1: pure IO + parse outside publication gate. *)
+          List.iter
+            (fun (file : Vault.file) ->
+              Hashtbl.replace seen file.vault_path ();
+              match Vault.read_file vault ~vault_path:file.vault_path with
+              | Error error ->
+                  incr failed;
+                  let message = Vault.show_error error in
+                  failures := (file.vault_path, message) :: !failures;
+                  (match Hashtbl.find_opt existing_tbl file.vault_path with
+                  | Some _ ->
+                      changes := Mark_stale (file.vault_path, message) :: !changes
+                  | None ->
+                      changes := Unindexed (file.vault_path, message) :: !changes)
+              | Ok source -> (
+                  let content_hash = Ids.content_hash source in
+                  let previous = Hashtbl.find_opt existing_tbl file.vault_path in
+                  let unchanged =
+                    match previous with
+                    | Some (hash, _) when hash = content_hash -> true
+                    | _ -> false
+                  in
+                  if unchanged && not force_reparse then ()
+                  else
+                    match
+                      Project.of_source ~path:file.vault_path ~source
+                        ~embedding_config:t.embedding_config
+                    with
+                    | Error cause ->
+                        incr failed;
+                        let message = Format.asprintf "%a" Parse_error.pp cause in
+                        failures := (file.vault_path, message) :: !failures;
+                        prerr_endline
+                          (Printf.sprintf "nema: parse error %s: %s"
+                             file.vault_path message);
+                        (match previous with
+                        | Some _ ->
+                            changes :=
+                              Mark_stale (file.vault_path, message) :: !changes
+                        | None ->
+                            changes :=
+                              Unindexed (file.vault_path, message) :: !changes)
+                    | Ok doc ->
+                        changes := Upsert doc :: !changes;
+                        sections := !sections + List.length doc.sections;
+                        chunks := !chunks + List.length doc.search_chunks;
+                        match previous with
+                        | None -> incr added
+                        | Some _ -> incr updated))
+            files;
           Hashtbl.iter
             (fun path _ ->
-              if not (Hashtbl.mem seen path) then (
-                ignore (Indexer.delete_document t.conn ~path);
-                incr deleted))
+              if not (Hashtbl.mem seen path) then
+                changes := Delete path :: !changes)
             existing_tbl;
-          (match Indexer.resolve_all_references t.conn with
-          | Error error -> Error (Indexer.show_error error)
-          | Ok () -> (
-              match Indexer.read_generation t.conn with
+          let deleted =
+            List.fold_left
+              (fun acc change -> match change with Delete _ -> acc + 1 | _ -> acc)
+              0 !changes
+          in
+          (* Phase 2: publish atomically under exclusive gate. *)
+          Gate.with_write t.gate (fun () ->
+              match
+                Indexer.publish_with_transaction t.conn (fun conn ->
+                    let rec apply = function
+                      | [] -> Ok ()
+                      | Upsert doc :: rest -> (
+                          match
+                            Indexer.upsert_document conn
+                              ~embedding_config:t.embedding_config ~now doc
+                          with
+                          | Error error ->
+                              Error
+                                (Eta_ladybug.Invalid_value
+                                   (Indexer.show_error error))
+                          | Ok () -> apply rest)
+                      | Mark_stale (path, _) :: rest -> (
+                          match Indexer.mark_stale conn ~path with
+                          | Error error ->
+                              Error
+                                (Eta_ladybug.Invalid_value
+                                   (Indexer.show_error error))
+                          | Ok () -> apply rest)
+                      | Delete path :: rest -> (
+                          match Indexer.delete_document conn ~path with
+                          | Error error ->
+                              Error
+                                (Eta_ladybug.Invalid_value
+                                   (Indexer.show_error error))
+                          | Ok () -> apply rest)
+                      | Unindexed _ :: rest -> apply rest
+                    in
+                    match apply (List.rev !changes) with
+                    | Error _ as error -> error
+                    | Ok () -> (
+                        match Indexer.resolve_all_references conn with
+                        | Error error ->
+                            Error
+                              (Eta_ladybug.Invalid_value
+                                 (Indexer.show_error error))
+                        | Ok () -> (
+                            match Indexer.read_generation conn with
+                            | Error error ->
+                                Error
+                                  (Eta_ladybug.Invalid_value
+                                     (Indexer.show_error error))
+                            | Ok generation ->
+                                if !changes = [] then Ok generation
+                                else
+                                  match
+                                    Indexer.bump_generation conn
+                                      ~from_generation:generation
+                                  with
+                                  | Error error ->
+                                      Error
+                                        (Eta_ladybug.Invalid_value
+                                           (Indexer.show_error error))
+                                  | Ok generation -> Ok generation)))
+              with
+              | Error (Indexer.Db_error { cause; _ }) ->
+                  Error (Eta_ladybug.show_error cause)
               | Error error -> Error (Indexer.show_error error)
-              | Ok generation -> (
-                  match Indexer.bump_generation t.conn ~from_generation:generation with
-                  | Error error -> Error (Indexer.show_error error)
-                  | Ok generation ->
-                      t.corpus_last_error <-
-                        (match !failures with
-                        | [] -> None
-                        | (path, message) :: _ -> Some (path ^ ": " ^ message));
-                      Ok
-                        {
-                          Indexer.documents_added = !added;
-                          documents_updated = !updated;
-                          documents_deleted = !deleted;
-                          documents_failed = !failed;
-                          documents_indexed = !added + !updated;
-                          sections_indexed = !sections;
-                          search_chunks_indexed = !chunks;
-                          generation;
-                          failures = List.rev !failures;
-                        }))))
+              | Ok generation ->
+                  (* Refresh unindexed tracking from this pass. *)
+                  Hashtbl.clear t.unindexed;
+                  List.iter
+                    (function
+                      | Unindexed (path, message) | Mark_stale (path, message)
+                        ->
+                          Hashtbl.replace t.unindexed path message
+                      | _ -> ())
+                    !changes;
+                  t.corpus_last_error <-
+                    (match !failures with
+                    | [] -> None
+                    | (path, message) :: _ -> Some (path ^ ": " ^ message));
+                  Ok
+                    {
+                      Indexer.documents_added = !added;
+                      documents_updated = !updated;
+                      documents_deleted = deleted;
+                      documents_failed = !failed;
+                      documents_indexed = !added + !updated;
+                      sections_indexed = !sections;
+                      search_chunks_indexed = !chunks;
+                      generation;
+                      failures = List.rev !failures;
+                    })
 
 let startup_reconcile t =
-  match structural_reconcile t ~force_all:true with
+  match structural_reconcile t ~force_reparse:false with
   | Error _ as error -> error
   | Ok _ ->
       t.ready <- true;
       Ok ()
+
 
 let finish_job state kind job =
   let slot =
@@ -330,46 +430,83 @@ let finish_job state kind job =
   let history = take 100 (job :: slot.history) in
   update_slot state kind (fun _ -> { active = None; history })
 
-let process_embeddings_once t ~bypass_quiet =
-  match api_key () with
-  | None ->
+let rec process_embeddings_once t ~bypass_quiet =
+  match api_key (), t.http_client, t.effect_runner with
+  | None, _, _ ->
       t.worker.state <- Health.Unavailable;
       t.worker.last_error <- Some "OPENROUTER_API_KEY is not set"
-  | Some _api_key -> (
-      match t.http_client with
-      | None ->
-          t.worker.state <- Health.Unavailable;
-          t.worker.last_error <- Some "HTTP client is not configured"
-      | Some _http -> (
-          let now = Time_util.now_unix () in
-          match
-            Indexer.pending_embeddings t.conn
-              ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
-              ~bypass_quiet:(bypass_quiet || t.worker.bypass_quiet)
-              ~now
-          with
-          | Error error -> t.worker.last_error <- Some (Indexer.show_error error)
-          | Ok [] ->
-              t.worker.queue_size <- 0;
-              t.worker.state <- Health.Idle;
-              (match Indexer.embedding_coverage t.conn with
-              | Ok (covered, total)
-                when covered = total && total >= 0 && t.embedding_compatible -> (
-                  match Indexer.read_generation t.conn with
-                  | Ok generation ->
-                      ignore
-                        (Indexer.set_embedding_ready t.conn ~ready:true
-                           ~generation:(Some generation))
-                  | Error _ -> ())
-              | _ -> ())
-          | Ok pending ->
-              t.worker.queue_size <- List.length pending;
-              t.worker.state <- Health.Waiting;
+  | _, None, _ ->
+      t.worker.state <- Health.Unavailable;
+      t.worker.last_error <- Some "HTTP client is not configured"
+  | _, _, None ->
+      t.worker.state <- Health.Unavailable;
+      t.worker.last_error <- Some "effect runtime is not configured"
+  | Some api_key, Some http, Some { run = runner } -> (
+      let now = Time_util.now_unix () in
+      match
+        Indexer.pending_embeddings t.conn
+          ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
+          ~bypass_quiet:(bypass_quiet || t.worker.bypass_quiet)
+          ~now
+      with
+      | Error error -> t.worker.last_error <- Some (Indexer.show_error error)
+      | Ok [] ->
+          t.worker.queue_size <- 0;
+          t.worker.state <- Health.Idle;
+          t.worker.bypass_quiet <- false;
+          ignore
+            (Gate.with_write t.gate (fun () ->
+                 match Indexer.embedding_coverage t.conn with
+                 | Ok (covered, total)
+                   when covered = total && total >= 0 && t.embedding_compatible ->
+                     (match Indexer.read_generation t.conn with
+                     | Ok generation ->
+                         Indexer.set_embedding_ready t.conn ~ready:true
+                           ~generation:(Some generation)
+                     | Error _ as error -> error)
+                 | Ok _ -> Ok ()
+                 | Error _ as error -> error))
+      | Ok pending ->
+          t.worker.queue_size <- List.length pending;
+          let rec take n = function
+            | [] -> []
+            | _ when n <= 0 -> []
+            | x :: xs -> x :: take (n - 1) xs
+          in
+          let batch = take 32 pending in
+          let texts = List.map (fun (_, _, text) -> text) batch in
+          t.worker.state <- Health.Running;
+          let effect =
+            Query_embed.embed_many ~http ~api_key t.embedding_config texts
+            |> Eta.Effect.map_error (function
+                 | Query_embed.Embedding_error message -> message)
+          in
+          match runner effect with
+          | Error message ->
+              t.worker.state <- Health.Backoff;
+              t.worker.last_error <- Some message;
               t.worker.next_batch_at <-
-                Some
-                  (Time_util.to_rfc3339
-                     (now
-                     +. float_of_int t.config.embedding.quiet_period_seconds))))
+                Some (Time_util.to_rfc3339 (now +. 300.))
+          | Ok vectors ->
+              let items =
+                List.map2
+                  (fun (id, key, _) vector -> (id, key, vector))
+                  batch vectors
+              in
+              (match
+                 Gate.with_write t.gate (fun () ->
+                     Indexer.publish_embeddings t.conn
+                       ~embedding_config:t.embedding_config ~items)
+               with
+              | Error error ->
+                  t.worker.state <- Health.Backoff;
+                  t.worker.last_error <- Some (Indexer.show_error error)
+              | Ok () ->
+                  t.worker.state <- Health.Idle;
+                  t.worker.last_error <- None;
+                  if bypass_quiet || t.worker.bypass_quiet then
+                    process_embeddings_once t ~bypass_quiet))
+
 
 let run_sync_job t (job : Service_state.job) =
   let state = load_state () in
@@ -385,7 +522,7 @@ let run_sync_job t (job : Service_state.job) =
   in
   save_state state;
   t.worker.bypass_quiet <- true;
-  match structural_reconcile t ~force_all:true with
+  match structural_reconcile t ~force_reparse:false with
   | Error message ->
       let job =
         {
@@ -426,8 +563,8 @@ let run_sync_job t (job : Service_state.job) =
             total_chunks = total;
           }
       in
-      let job =
-        if ready && covered = total then
+      if ready && covered = total then
+        let job =
           {
             job with
             state = Service_state.Completed;
@@ -435,34 +572,60 @@ let run_sync_job t (job : Service_state.job) =
             generation = Some summary.generation;
             summary = Some sync_summary;
           }
-        else
+        in
+        save_state (finish_job (load_state ()) Service_state.Sync job)
+      else
+        (* Keep Sync running until embeddings become complete. *)
+        let job =
           {
             job with
-            state = Service_state.Failed;
-            finished_at = Some (Time_util.now_unix ());
+            state = Service_state.Running;
             generation = Some summary.generation;
             summary = Some sync_summary;
-            error =
-              Some
-                {
-                  code = "embedding_incomplete";
-                  message =
-                    "sync completed structurally but embeddings are incomplete";
-                  details =
-                    Output.Json.Object
-                      [
-                        ("covered_chunks", Output.Json.Int covered);
-                        ("total_chunks", Output.Json.Int total);
-                      ];
-                };
           }
-      in
-      save_state (finish_job (load_state ()) Service_state.Sync job)
+        in
+        let state =
+          update_slot (load_state ()) Service_state.Sync (fun slot ->
+              { slot with active = Some job })
+        in
+        save_state state
+
+let rec remove_path path =
+  match Unix.lstat path with
+  | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
+  | stat when stat.Unix.st_kind = Unix.S_DIR ->
+      Sys.readdir path
+      |> Array.iter (fun name -> remove_path (Filename.concat path name));
+      Unix.rmdir path
+  | _ -> Unix.unlink path
+
+let recreate_database t =
+  let path = Paths.database_path () in
+  ignore (Db.Connection.close t.conn);
+  let dir = Filename.dirname path in
+  let base = Filename.basename path in
+  if Sys.file_exists dir then
+    Sys.readdir dir
+    |> Array.iter (fun name ->
+           if name = base || String.starts_with ~prefix:(base ^ ".") name then
+             remove_path (Filename.concat dir name));
+  match
+    Db.open_fresh ~path ~embedding_config:t.embedding_config
+  with
+  | Error error -> Error (Db.show_error error)
+  | Ok conn ->
+      t.conn <- conn;
+      t.embedding_compatible <- true;
+      Ok ()
 
 let run_rebuild_job t (job : Service_state.job) =
   let state = load_state () in
   let job =
-    { job with state = Service_state.Running; started_at = Some (Time_util.now_unix ()) }
+    {
+      job with
+      state = Service_state.Running;
+      started_at = Some (Time_util.now_unix ());
+    }
   in
   let state =
     update_slot state Service_state.Rebuild (fun slot ->
@@ -471,39 +634,11 @@ let run_rebuild_job t (job : Service_state.job) =
   save_state state;
   t.rebuild_in_progress <- true;
   t.ready <- false;
-  let wipe =
-    [
-      "MATCH (c:SearchChunk) DETACH DELETE c";
-      "MATCH (s:Section) DETACH DELETE s";
-      "MATCH (b:Block) DETACH DELETE b";
-      "MATCH (p:Property) DETACH DELETE p";
-      "MATCH (r:Reference) DETACH DELETE r";
-      "MATCH (o:OpaqueContent) DETACH DELETE o";
-      "MATCH (d:Document) DETACH DELETE d";
-      "MATCH (tag:Tag) DETACH DELETE tag";
-      "MATCH (e:EmbeddingCache) DETACH DELETE e";
-    ]
-  in
-  let rec wipe_all = function
-    | [] -> Ok ()
-    | statement :: rest -> (
-        match Db.Connection.exec t.conn statement with
-        | Error cause -> Error (Eta_ladybug.show_error cause)
-        | Ok () -> wipe_all rest)
-  in
   let result =
-    match wipe_all wipe with
-    | Error _ as error -> error
-    | Ok () -> (
-        match
-          Db.Connection.exec t.conn
-            ~params:[ Db.Param.string "hash" t.embedding_config.hash ]
-            "MATCH (m:Meta {id: 'meta'}) SET m.corpus_generation = 0, m.embedding_ready = false, m.embedding_generation = NULL, m.embedding_config_hash = $hash"
-        with
-        | Error cause -> Error (Eta_ladybug.show_error cause)
-        | Ok () ->
-            t.embedding_compatible <- true;
-            structural_reconcile t ~force_all:true)
+    Gate.with_write t.gate (fun () ->
+        match recreate_database t with
+        | Error _ as error -> error
+        | Ok () -> structural_reconcile t ~force_reparse:true)
   in
   t.rebuild_in_progress <- false;
   match result with
@@ -530,7 +665,7 @@ let run_rebuild_job t (job : Service_state.job) =
         match
           Indexer.pending_embeddings t.conn
             ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
-            ~bypass_quiet:false ~now:(Time_util.now_unix ())
+            ~bypass_quiet:true ~now:(Time_util.now_unix ())
         with
         | Ok items -> List.length items
         | Error _ -> 0
@@ -557,7 +692,7 @@ let run_rebuild_job t (job : Service_state.job) =
       save_state (finish_job (load_state ()) Service_state.Rebuild job)
 
 let run_maintenance_once t =
-  with_lock t (fun () ->
+  with_jobs t (fun () ->
       let state = load_state () in
       let candidates =
         [
@@ -571,7 +706,43 @@ let run_maintenance_once t =
           (fun (_, (job : Service_state.job)) -> job.state = Service_state.Running)
           candidates
       with
-      | Some (Service_state.Sync, job) -> run_sync_job t job
+      | Some (Service_state.Sync, job) ->
+          (* Resume/continue Sync embedding demand. *)
+          t.worker.bypass_quiet <- true;
+          process_embeddings_once t ~bypass_quiet:true;
+          let covered, total =
+            match Indexer.embedding_coverage t.conn with
+            | Ok value -> value
+            | Error _ -> (0, 0)
+          in
+          let ready =
+            match Indexer.read_meta t.conn with
+            | Ok (_, _, _, ready) -> ready
+            | Error _ -> false
+          in
+          if ready && covered = total then
+            let finished =
+              {
+                job with
+                state = Service_state.Completed;
+                finished_at = Some (Time_util.now_unix ());
+                summary =
+                  Some
+                    (Service_state.Sync_summary
+                       {
+                         generation = Option.value job.generation ~default:0L;
+                         documents_added = 0;
+                         documents_updated = 0;
+                         documents_deleted = 0;
+                         documents_failed = 0;
+                         embedded_chunks = covered;
+                         total_chunks = total;
+                       });
+              }
+            in
+            save_state
+              (finish_job (load_state ()) Service_state.Sync finished)
+          else ()
       | Some (Rebuild, job) -> run_rebuild_job t job
       | None -> (
           let accepted =
@@ -627,38 +798,64 @@ let search_handler t mode body =
                   | Error message ->
                       error_response
                         (Error.make ~code:Error.Invalid_request ~message ())
-                  | Ok filter -> (
-                      let covered, total =
-                        match Indexer.embedding_coverage t.conn with
-                        | Ok value -> value
-                        | Error _ -> (0, 0)
-                      in
-                      let embedding_ready =
-                        match Indexer.read_meta t.conn with
-                        | Ok (_, _, _, ready) -> ready
-                        | Error _ -> false
-                      in
-                      let provider_available = Option.is_some (api_key ()) in
-                      let query_vec = None in
-                      match
-                        Search.search t.conn ~mode ~query ~top ~filter
-                          ~query_vec ~embedding_ready
-                          ~embedding_compatible:t.embedding_compatible
-                          ~provider_available ~covered ~total
-                          ~worker_state:
-                            (Health.worker_state_to_string t.worker.state)
-                          ~next_batch_at:t.worker.next_batch_at
-                      with
-                      | Error (Search.Api error) -> error_response error
-                      | Error error ->
-                          error_response
-                            (Error.make ~code:Error.Internal_error
-                               ~message:(Search.show_error error)
-                               ())
-                      | Ok hits ->
-                          json_response
-                            (Output.Json.List
-                               (List.map Search.hit_to_json hits)))))))
+                  | Ok filter ->
+                      Gate.with_read t.gate (fun () ->
+                          let covered, total =
+                            match Indexer.embedding_coverage t.conn with
+                            | Ok value -> value
+                            | Error _ -> (0, 0)
+                          in
+                          let embedding_ready, embedding_generation, corpus_generation =
+                            match Indexer.read_meta t.conn with
+                            | Ok (generation, _hash, eg, ready) ->
+                                (ready, eg, generation)
+                            | Error _ -> (false, None, 0L)
+                          in
+                          let embedding_ready =
+                            embedding_ready
+                            &&
+                            match embedding_generation with
+                            | Some g -> Int64.equal g corpus_generation
+                            | None -> false
+                          in
+                          let provider_available = Option.is_some (api_key ()) in
+                          let query_vec =
+                            match mode with
+                            | Search.Bm25 -> None
+                            | Search.Vector | Search.Hybrid -> (
+                                match api_key (), t.http_client, t.effect_runner with
+                                | Some api_key, Some http, Some { run } -> (
+                                    let effect =
+                                      Query_embed.embed ~http ~api_key
+                                        t.embedding_config query
+                                      |> Eta.Effect.map_error (function
+                                           | Query_embed.Embedding_error message ->
+                                               message)
+                                    in
+                                    match run effect with
+                                    | Ok vector -> Some vector
+                                    | Error _ -> None)
+                                | _ -> None)
+                          in
+                          match
+                            Search.search t.conn ~mode ~query ~top ~filter
+                              ~query_vec ~embedding_ready
+                              ~embedding_compatible:t.embedding_compatible
+                              ~provider_available ~covered ~total
+                              ~worker_state:
+                                (Health.worker_state_to_string t.worker.state)
+                              ~next_batch_at:t.worker.next_batch_at
+                          with
+                          | Error (Search.Api error) -> error_response error
+                          | Error error ->
+                              error_response
+                                (Error.make ~code:Error.Internal_error
+                                   ~message:(Search.show_error error)
+                                   ())
+                          | Ok hits ->
+                              json_response
+                                (Output.Json.List
+                                   (List.map Search.hit_to_json hits)))))))
 
 let handler t request =
   let method_ = String.uppercase_ascii request.Eta_http.Server.Request.method_ in

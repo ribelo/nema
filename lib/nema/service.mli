@@ -1,5 +1,9 @@
 type t
 
+type effect_runner = {
+  run : 'a. ('a, string) Eta.Effect.t -> ('a, string) result;
+}
+
 val create :
   config:Config.t ->
   conn:Db.Connection.t ->
@@ -9,6 +13,7 @@ val create :
   t
 
 val set_http_client : t -> Eta_http.Client.t -> unit
+val set_effect_runner : t -> effect_runner -> unit
 val ready : t -> bool
 val instance_id : t -> string
 val base_url : t -> string

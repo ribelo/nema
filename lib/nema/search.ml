@@ -40,14 +40,17 @@ let rrf_k = 60
 let backlinks_cap = 5
 
 let candidate_depth ~top ~eligible =
-  match top with
-  | t when t <= 0 -> Error (Invalid_value "top must be positive")
-  | t -> (
-      try
-        let requested = max 100 (5 * t) in
-        Ok (min eligible requested)
-      with Failure _ -> Error (Api (Error.make ~code:Invalid_request
-        ~message:"top is too large for candidate-depth arithmetic" ())))
+  if top <= 0 then Error (Invalid_value "top must be positive")
+  else
+    let max_top = max_int / 5 in
+    if top > max_top then
+      Error
+        (Api
+           (Error.make ~code:Error.Invalid_request
+              ~message:"top is too large for candidate-depth arithmetic" ()))
+    else
+      let requested = max 100 (5 * top) in
+      Ok (min eligible requested)
 
 let query_separator = function
   | ' ' | '\t' | '\n' | '\r' -> true

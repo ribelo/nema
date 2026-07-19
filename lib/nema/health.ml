@@ -102,7 +102,7 @@ let to_json h =
 let collect conn ~pid ~instance_id ~ready ~watcher_status
     ~watcher_last_event_at ~watcher_last_error ~worker_state ~queue_size
     ~next_batch_at ~embedding_last_error ~unindexed_documents ~corpus_last_error
-    =
+    ?(vault_unavailable = false) () =
   let current_q =
     Db.Query.raw
       ~cypher:
@@ -135,7 +135,8 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
               let current_documents = Int64.to_int current in
               let stale_documents = Int64.to_int stale in
               let corpus_status =
-                if not ready then "unavailable"
+                if vault_unavailable then "unavailable"
+                else if not ready then "unavailable"
                 else if stale_documents > 0 || unindexed_documents > 0 then
                   "degraded"
                 else "healthy"

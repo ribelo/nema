@@ -75,8 +75,33 @@ let validate_eq_value value_type value =
   | Boolean, Output.Json.Bool _ -> Ok ()
   | Number, Output.Json.Int _ -> Ok ()
   | Number, Output.Json.Float f when Float.is_finite f -> Ok ()
-  | Date, Output.Json.String text when Frontmatter.is_iso_date text -> Ok ()
-  | Date, Output.Json.String _ -> Error "date value must be YYYY-MM-DD"
+  | Date, Output.Json.String text ->
+      if Frontmatter.is_iso_date text then
+        (* Reject impossible calendar dates by round-tripping through Unix. *)
+        (try
+           Scanf.sscanf text "%4d-%2d-%2d" (fun y m d ->
+               if m < 1 || m > 12 || d < 1 || d > 31 then
+                 Error "date value must be a valid Gregorian YYYY-MM-DD"
+               else
+                 let tm =
+                   {
+                     Unix.tm_sec = 0;
+                     tm_min = 0;
+                     tm_hour = 12;
+                     tm_mday = d;
+                     tm_mon = m - 1;
+                     tm_year = y - 1900;
+                     tm_wday = 0;
+                     tm_yday = 0;
+                     tm_isdst = false;
+                   }
+                 in
+                 let _, norm = Unix.mktime tm in
+                 if norm.tm_mday = d && norm.tm_mon = m - 1 && norm.tm_year = y - 1900
+                 then Ok ()
+                 else Error "date value must be a valid Gregorian YYYY-MM-DD")
+         with _ -> Error "date value must be a valid Gregorian YYYY-MM-DD")
+      else Error "date value must be YYYY-MM-DD"
   | Number, _ -> Error "number value must be a finite JSON number"
   | Null, _ -> Error "null value must be JSON null"
   | String, _ -> Error "string value must be a JSON string"
@@ -119,8 +144,9 @@ let rec parse_filter json =
           | Error _ as error -> error
           | Ok filter -> Ok (Not filter))
       | Ok ("path", Output.Json.Object path_fields) ->
-          if member_count (Output.Json.Object path_fields) <> 2 then
-            Error "path filter requires op and value"
+          let names = List.map fst path_fields |> List.sort String.compare in
+          if names <> [ "op"; "value" ] then
+            Error "path filter requires exactly op and value"
           else
             let find key =
               List.find_map
@@ -142,6 +168,11 @@ let rec parse_filter json =
       | Ok ("freshness", Output.Json.String value) ->
           Result.map (fun freshness -> Freshness freshness) (parse_freshness value)
       | Ok ("reference", Output.Json.Object fields) ->
+          let names = List.map fst fields in
+          if List.length names <> 2
+             || List.sort String.compare names <> [ "direction"; "document_path" ]
+          then Error "reference filter requires exactly direction and document_path"
+          else
           let find key =
             List.find_map
               (fun (name, value) -> if name = key then Some value else None)
@@ -162,11 +193,17 @@ let rec parse_filter json =
           | _ ->
               Error "reference filter requires direction and document_path strings")
       | Ok ("property", Output.Json.Object fields) ->
+          let names = List.map fst fields |> List.sort_uniq String.compare in
+          let allowed_exists = ["op"; "origin"; "path"] in
+          let allowed_eq = ["op"; "origin"; "path"; "value"; "value_type"] in
           let find key =
             List.find_map
               (fun (name, value) -> if name = key then Some value else None)
               fields
           in
+          if List.length names <> List.length fields then
+            Error "property filter contains duplicate members"
+          else
           (match (find "origin", find "path", find "op") with
           | ( Some (Output.Json.String origin),
               Some (Output.Json.String path),
@@ -188,7 +225,12 @@ let rec parse_filter json =
                     | _ -> Error "eq property filter requires value_type and value")
                 | other -> Error ("unknown property op: " ^ other)
               in
-              Ok (Property { origin; path; op })
+              let allowed =
+                match op with Exists -> allowed_exists | Eq _ -> allowed_eq
+              in
+              if List.exists (fun name -> not (List.mem name allowed)) names then
+                Error "property filter contains unknown members"
+              else Ok (Property { origin; path; op })
           | _ -> Error "property filter requires origin, path, and op")
       | Ok (name, _) -> Error ("unknown filter member: " ^ name))
   | Output.Json.Null -> Error "filter must not be null"

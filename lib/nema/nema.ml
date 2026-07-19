@@ -25,6 +25,7 @@ module Graph_query = Graph_query
 module Health = Health
 module Cypher = Cypher
 module Service_state = Service_state
+module Gate = Gate
 module Service = Service
 module Filter = Filter
 module Search_payload = Search_payload

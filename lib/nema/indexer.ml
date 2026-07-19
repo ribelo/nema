@@ -85,37 +85,34 @@ let ensure_tag conn ~(tag : Project.tag) =
 
 let ensure_tag_parents conn ~(tag : Project.tag) =
   let parts = String.split_on_char '/' tag.display in
-  let rec loop prefix = function
-    | [] | [ _ ] -> Ok ()
+  let rec go prefix = function
+    | [] -> Ok ()
     | part :: rest ->
-        let child_display =
-          if prefix = "" then part else prefix ^ "/" ^ part
+        let child =
+          match prefix with None -> part | Some parent -> parent ^ "/" ^ part
         in
-        let parent_display = prefix in
-        if parent_display = "" then loop child_display rest
-        else
-          let child_key =
-            child_display |> Unicode_string.normalize |> Unicode_string.lowercase
-          in
-          let parent_key =
-            parent_display |> Unicode_string.normalize
-            |> Unicode_string.lowercase
-          in
-          match
-            exec conn ~operation:"parent tag"
-              ~params:
-                [
-                  Db.Param.string "child" child_key;
-                  Db.Param.string "parent" parent_key;
-                ]
-              "MATCH (c:Tag {key: $child}), (p:Tag {key: $parent}) MERGE (c)-[:ParentTag]->(p)"
-          with
-          | Error _ as error -> error
-          | Ok () -> loop child_display rest
+        (match prefix with
+        | None -> go (Some child) rest
+        | Some parent ->
+            let child_key =
+              child |> Unicode_string.normalize |> Unicode_string.lowercase
+            in
+            let parent_key =
+              parent |> Unicode_string.normalize |> Unicode_string.lowercase
+            in
+            match
+              exec conn ~operation:"parent tag"
+                ~params:
+                  [
+                    Db.Param.string "child" child_key;
+                    Db.Param.string "parent" parent_key;
+                  ]
+                "MATCH (c:Tag {key: $child}), (p:Tag {key: $parent}) MERGE (c)-[:ParentTag]->(p)"
+            with
+            | Error _ as error -> error
+            | Ok () -> go (Some child) rest)
   in
-  match parts with
-  | [] -> Ok ()
-  | first :: rest -> loop first rest
+  go None parts
 
 let lookup_cached_vector conn ~embedding_key =
   let q =
@@ -141,24 +138,28 @@ let lookup_cached_vector conn ~embedding_key =
           loop [] values
       | _ -> Ok None)
 
-let create_search_chunk conn ~now ~(chunk : Project.search_chunk) =
+let create_search_chunk conn ~now ~previous_key ~previous_changed_at
+    ~(chunk : Project.search_chunk) =
   match lookup_cached_vector conn ~embedding_key:chunk.embedding_key with
   | Error _ as error -> error
   | Ok cached ->
-      let vector_clause, params_extra =
+      let vector_clause =
         match cached with
-        | None -> ("NULL", [])
+        | None -> "NULL"
         | Some vector -> (
             match Db.vector_literal vector with
-            | Error message ->
-                failwith ("invalid cached vector: " ^ message)
-            | Ok literal -> (literal, []))
+            | Error message -> failwith ("invalid cached vector: " ^ message)
+            | Ok literal -> literal)
       in
-      ignore params_extra;
+      let changed_at =
+        match (previous_key, previous_changed_at) with
+        | Some key, Some ts when String.equal key chunk.embedding_key -> ts
+        | Some _, _ | None, _ -> now
+      in
       let cypher =
         Printf.sprintf
           "MATCH (s:Section {id: $section_id}) CREATE (c:SearchChunk {id: $id, section_id: $section_id, byte_start: $byte_start, byte_end: $byte_end, text: $text, search_text: $search_text, embedding_key: $embedding_key, embedding_input_changed_at: %s, embedding: %s}) CREATE (s)-[:HasSearchChunk]->(c)"
-          (timestamp_literal now) vector_clause
+          (timestamp_literal changed_at) vector_clause
       in
       exec conn ~operation:("create search chunk " ^ chunk.id)
         ~params:
@@ -173,9 +174,38 @@ let create_search_chunk conn ~now ~(chunk : Project.search_chunk) =
           ]
         cypher
 
+
+let load_chunk_keys conn ~path =
+  let q =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (d:Document {path: $path})-[:HasSection]->(:Section)-[:HasSearchChunk]->(c:SearchChunk) RETURN c.embedding_key AS embedding_key, c.embedding_input_changed_at AS changed_at"
+      ~params:[ Db.Param.string "path" path ]
+      ~decode:Db.Decode.(tuple2 (string "embedding_key") (value "changed_at"))
+      ()
+  in
+  match query conn ~operation:"load previous chunk keys" q with
+  | Error _ as error -> error
+  | Ok rows ->
+      let by_key = Hashtbl.create (List.length rows) in
+      List.iter
+        (fun (key, changed) ->
+          let ts =
+            match changed with
+            | Db.Value.String rfc -> (
+                match Time_util.of_rfc3339 rfc with
+                | Ok t -> t
+                | Error _ -> Time_util.now_unix ())
+            | _ -> Time_util.now_unix ()
+          in
+          Hashtbl.replace by_key key ts)
+        rows;
+      Ok by_key
+
 let upsert_document conn ~embedding_config ~now (doc : Project.t) =
   ignore embedding_config;
   let ( let* ) = Result.bind in
+  let* previous_keys = load_chunk_keys conn ~path:doc.path in
   let* () = delete_document conn ~path:doc.path in
   let* () =
     exec conn ~operation:("create document " ^ doc.path)
@@ -328,10 +358,16 @@ let upsert_document conn ~embedding_config ~now (doc : Project.t) =
       (Ok ()) doc.tags
   in
   List.fold_left
-    (fun acc chunk ->
+    (fun acc (chunk : Project.search_chunk) ->
       match acc with
       | Error _ as error -> error
-      | Ok () -> create_search_chunk conn ~now ~chunk)
+      | Ok () ->
+          let previous_key, previous_changed_at =
+            match Hashtbl.find_opt previous_keys chunk.embedding_key with
+            | Some ts -> (Some chunk.embedding_key, Some ts)
+            | None -> (None, None)
+          in
+          create_search_chunk conn ~now ~previous_key ~previous_changed_at ~chunk)
     (Ok ()) doc.search_chunks
 
 let read_document_hashes conn =
@@ -626,3 +662,9 @@ let publish_embeddings conn ~embedding_config ~items =
           replace_search_chunk_vector conn ~id ~embedding_key
             ~vector_literal:literal)
     (Ok ()) items
+
+
+let publish_with_transaction conn f =
+  match Db.Connection.transaction conn f with
+  | Ok value -> Ok value
+  | Error cause -> Error (Db_error { operation = "publish transaction"; cause })
