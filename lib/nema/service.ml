@@ -650,16 +650,57 @@ let flush_watch_manifest t =
             t.watcher_status <- "healthy";
             t.watcher_last_error <- None)
 
+let vault_mtime_fingerprint t =
+  let vault = Vault.make t.config.vault in
+  match Vault.walk vault with
+  | Error error -> Error (Vault.show_error error)
+  | Ok (files, diagnostics) ->
+      if diagnostics <> [] then
+        List.iter
+          (fun d -> prerr_endline ("nema: " ^ Vault.show_error d))
+          diagnostics;
+      let parts =
+        files
+        |> List.map (fun (f : Vault.file) ->
+               f.vault_path ^ ":" ^ Int64.to_string f.mtime_ms)
+        |> List.sort String.compare
+      in
+      Ok (Digest.string (String.concat "\n" parts) |> Digest.to_hex)
+
+let maybe_mtime_fallback t =
+  (* Used when inotify could not be armed. *)
+  match vault_mtime_fingerprint t with
+  | Error message ->
+      t.watcher_status <- "degraded";
+      t.watcher_last_error <- Some message
+  | Ok fp ->
+      t.watcher_last_event_at <-
+        Some (Time_util.to_rfc3339 (Time_util.now_unix ()));
+      (match t.last_vault_fingerprint with
+      | Some prev when String.equal prev fp -> ()
+      | Some pending when String.starts_with ~prefix:"pending:" pending ->
+          let pending_fp = String.sub pending 8 (String.length pending - 8) in
+          if String.equal pending_fp fp then (
+            t.last_vault_fingerprint <- Some fp;
+            if t.ready && not t.rebuild_in_progress then
+              ignore (structural_reconcile t ~force_reparse:false ()))
+          else t.last_vault_fingerprint <- Some ("pending:" ^ fp)
+      | _ -> t.last_vault_fingerprint <- Some ("pending:" ^ fp))
+
 let maybe_coalesce_watch t =
-  ignore (drain_watcher t);
-  match t.watch_last_event_mono with
-  | None when Hashtbl.length t.pending_watch_paths = 0
+  match t.watcher with
+  | None -> maybe_mtime_fallback t
+  | Some _ -> (
+      ignore (drain_watcher t);
+      match t.watch_last_event_mono with
+      | None
+        when Hashtbl.length t.pending_watch_paths = 0
              && not t.pending_watch_overflow ->
-      ()
-  | None -> flush_watch_manifest t
-  | Some last ->
-      let quiet = Unix.gettimeofday () -. last in
-      if quiet >= 0.5 then flush_watch_manifest t
+          ()
+      | None -> flush_watch_manifest t
+      | Some last ->
+          let quiet = Unix.gettimeofday () -. last in
+          if quiet >= 0.5 then flush_watch_manifest t)
 
 
 let startup_reconcile t =
@@ -1033,59 +1074,6 @@ let run_rebuild_job t (job : Service_state.job) =
         }
       in
       save_state (finish_job (load_state ()) Service_state.Rebuild job)
-
-
-(** Cheap watch signal: path + mtime. Content hashing happens only when the
-    structural reconcile runs for changed paths. *)
-
-let vault_mtime_fingerprint t =
-  let vault = Vault.make t.config.vault in
-  match Vault.walk vault with
-  | Error error -> Error (Vault.show_error error)
-  | Ok (files, diagnostics) ->
-      if diagnostics <> [] then
-        List.iter
-          (fun d -> prerr_endline ("nema: " ^ Vault.show_error d))
-          diagnostics;
-      let parts =
-        files
-        |> List.map (fun (f : Vault.file) ->
-               f.vault_path ^ ":" ^ Int64.to_string f.mtime_ms)
-        |> List.sort String.compare
-      in
-      Ok (Digest.string (String.concat "\n" parts) |> Digest.to_hex)
-
-let maybe_watch_reconcile t =
-  match vault_mtime_fingerprint t with
-  | Error message ->
-      t.watcher_status <- "degraded";
-      t.watcher_last_error <- Some message
-  | Ok fp ->
-      t.watcher_last_event_at <-
-        Some (Time_util.to_rfc3339 (Time_util.now_unix ()));
-      (match t.last_vault_fingerprint with
-      | Some prev when String.equal prev fp ->
-          t.watcher_status <- "healthy";
-          t.watcher_last_error <- None
-      | _ ->
-          (* Coalesce: only reconcile after the fingerprint stays stable across
-             one maintenance tick (approx 500ms with the main loop sleep). *)
-          (match t.last_vault_fingerprint with
-          | Some pending when String.starts_with ~prefix:"pending:" pending ->
-              let pending_fp =
-                String.sub pending 8 (String.length pending - 8)
-              in
-              if String.equal pending_fp fp then (
-                t.last_vault_fingerprint <- Some fp;
-                t.watcher_status <- "healthy";
-                t.watcher_last_error <- None;
-                if t.ready && not t.rebuild_in_progress then
-                  ignore (structural_reconcile t ~force_reparse:false ()))
-              else t.last_vault_fingerprint <- Some ("pending:" ^ fp)
-          | _ ->
-              t.last_vault_fingerprint <- Some ("pending:" ^ fp);
-              t.watcher_status <- "healthy";
-              t.watcher_last_error <- None))
 
 
 let run_maintenance_once t =

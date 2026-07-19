@@ -29,7 +29,10 @@ let rec add_dir_tree t ~absolute ~vault_prefix =
   if Hashtbl.mem t.by_abs absolute then ()
   else
     match Inotify.add_watch t.fd absolute ~mask:Inotify.mask_watch with
-    | exception Unix.Unix_error (_, _, _) -> ()
+    | exception Unix.Unix_error (err, _, _) ->
+        (* Propagate root failure; ignore nested failures after root is armed. *)
+        if absolute = t.vault_root then
+          raise (Unix.Unix_error (err, "inotify_add_watch", absolute))
     | wd ->
         Hashtbl.replace t.by_wd wd absolute;
         Hashtbl.replace t.by_abs absolute wd;
@@ -81,7 +84,14 @@ let start ~vault_root =
       by_abs = Hashtbl.create 64;
     }
   in
-  add_dir_tree t ~absolute:root ~vault_prefix:"";
+  (try add_dir_tree t ~absolute:root ~vault_prefix:"" with
+  | exn ->
+      (try Unix.close fd with _ -> ());
+      raise exn);
+  if Hashtbl.length t.by_wd = 0 then (
+    (try Unix.close fd with _ -> ());
+    raise
+      (Unix.Unix_error (Unix.ENOSPC, "inotify_add_watch", root)));
   t
 
 let fd t = t.fd

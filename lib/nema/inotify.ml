@@ -3,29 +3,29 @@ type fd = Unix.file_descr
 external init1 : bool -> int = "nema_inotify_init1"
 external add_watch_raw : int -> string -> int32 -> int = "nema_inotify_add_watch"
 external rm_watch_raw : int -> int -> unit = "nema_inotify_rm_watch"
-external mask_watch : unit -> int32 = "nema_inotify_mask_modify"
-external mask_overflow : unit -> int32 = "nema_inotify_q_overflow"
-external mask_isdir : unit -> int32 = "nema_inotify_isdir"
-external mask_create : unit -> int32 = "nema_inotify_create"
-external mask_delete : unit -> int32 = "nema_inotify_delete"
-external mask_move : unit -> int32 = "nema_inotify_move"
-external mask_ignored : unit -> int32 = "nema_inotify_ignored"
+external mask_watch_raw : unit -> int32 = "nema_inotify_mask_modify"
+external mask_overflow_raw : unit -> int32 = "nema_inotify_q_overflow"
+external mask_isdir_raw : unit -> int32 = "nema_inotify_isdir"
+external mask_create_raw : unit -> int32 = "nema_inotify_create"
+external mask_delete_raw : unit -> int32 = "nema_inotify_delete"
+external mask_move_raw : unit -> int32 = "nema_inotify_move"
+external mask_ignored_raw : unit -> int32 = "nema_inotify_ignored"
 external parse_event : bytes -> int -> int -> int * int32 * int32 * string * int
   = "nema_inotify_parse_event"
 
-let init ~nonblock = (Obj.magic (init1 nonblock) : Unix.file_descr)
+external file_descr_of_int : int -> Unix.file_descr = "%identity"
+external int_of_file_descr : Unix.file_descr -> int = "%identity"
 
-let fd_int (fd : Unix.file_descr) = (Obj.magic fd : int)
-
-let add_watch fd path ~mask = add_watch_raw (fd_int fd) path mask
-let rm_watch fd wd = rm_watch_raw (fd_int fd) wd
-let mask_watch = mask_watch ()
-let mask_overflow = mask_overflow ()
-let mask_isdir = mask_isdir ()
-let mask_create = mask_create ()
-let mask_delete = mask_delete ()
-let mask_move = mask_move ()
-let mask_ignored = mask_ignored ()
+let init ~nonblock = file_descr_of_int (init1 nonblock)
+let add_watch fd path ~mask = add_watch_raw (int_of_file_descr fd) path mask
+let rm_watch fd wd = rm_watch_raw (int_of_file_descr fd) wd
+let mask_watch = mask_watch_raw ()
+let mask_overflow = mask_overflow_raw ()
+let mask_isdir = mask_isdir_raw ()
+let mask_create = mask_create_raw ()
+let mask_delete = mask_delete_raw ()
+let mask_move = mask_move_raw ()
+let mask_ignored = mask_ignored_raw ()
 
 let read_events fd =
   let buf = Bytes.create 65536 in

@@ -42,9 +42,13 @@ CAMLprim value nema_inotify_rm_watch(value v_fd, value v_wd) {
 /* Event mask constants as int32 */
 CAMLprim value nema_inotify_mask_modify(value unit) {
   CAMLparam1(unit);
+  /* Watch directory for child file/dir changes. Do not set IN_ONLYDIR on the
+     event mask in a way that suppresses file names; IN_ONLYDIR only requires
+     the watch path itself to be a directory. */
   CAMLreturn(caml_copy_int32(IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO |
                              IN_MOVED_FROM | IN_CREATE | IN_DELETE |
-                             IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR));
+                             IN_DELETE_SELF | IN_MOVE_SELF | IN_ATTRIB |
+                             IN_ONLYDIR));
 }
 
 CAMLprim value nema_inotify_q_overflow(value unit) {
@@ -94,10 +98,13 @@ CAMLprim value nema_inotify_parse_event(value v_buf, value v_off, value v_len) {
       (const struct inotify_event *)(buf + off);
   size_t total = header + ev->len;
   if (remaining < total) caml_raise_end_of_file();
-  if (ev->len > 0)
-    name = caml_alloc_initialized_string(strnlen(ev->name, ev->len), ev->name);
-  else
+  if (ev->len > 0) {
+    size_t nlen = strnlen(ev->name, ev->len);
+    name = caml_alloc_string(nlen);
+    memcpy((char *)String_val(name), ev->name, nlen);
+  } else {
     name = caml_alloc_string(0);
+  }
   result = caml_alloc_tuple(5);
   Store_field(result, 0, Val_int(ev->wd));
   Store_field(result, 1, caml_copy_int32(ev->mask));

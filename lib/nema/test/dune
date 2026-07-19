@@ -5,7 +5,7 @@
    "lib=%{env:ETA_LADYBUG_LIBRARY=/run/current-system/sw/lib/liblbug.so}; cp -L \"$lib\" liblbug.so && cp -L \"$lib\" liblbug.dylib")))
 
 (tests
- (names test_nema test_parser_rich test_service)
+ (names test_nema test_parser_rich test_service test_watcher)
  (deps
   (source_tree fixtures)
   liblbug.so
