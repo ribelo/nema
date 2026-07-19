@@ -1343,6 +1343,55 @@ let test_sync_job_summary_fields () =
               | _ -> Alcotest.fail "http summary")
           | _ -> Alcotest.fail "status object")
 
+let test_watch_path_event_incremental_reconcile () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("keep.md", "# Keep\n\nkeep_only_token\n");
+        ("touch.md", "# Touch\n\ntouch_original_token\n");
+      ]
+    (fun service vault ->
+      (* Change two files, but only notify the watcher about one path. *)
+      write_file (Filename.concat vault "touch.md")
+        "# Touch\n\ntouchchangedalpha\n";
+      write_file (Filename.concat vault "silent.md")
+        "# Silent\n\nsilentonlybeta\n";
+      Service.observe_watch_event service
+        {
+          Watcher.vault_path = Some "touch.md";
+          kind = Watcher.Modified;
+        };
+      (* Coalesce quiet period is 500ms. *)
+      Unix.sleepf 0.6;
+      Service.run_maintenance_once service;
+      Service.run_maintenance_once service;
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"touch.md"}|} ()
+      in
+      Alcotest.(check int) "touch show" 200 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "body" fields with
+          | Some (Output.Json.String body) ->
+              Alcotest.(check bool)
+                "touch body updated" true
+                (let needle = "touchchangedalpha" in
+                 let n = String.length needle in
+                 let rec loop i =
+                   i + n <= String.length body
+                   && (String.sub body i n = needle || loop (i + 1))
+                 in
+                 loop 0)
+          | _ -> Alcotest.fail "missing body")
+      | _ -> Alcotest.fail "note object");
+      (* Path-only events must not discover unrelated new files. *)
+      let status, _body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"silent.md"}|} ()
+      in
+      Alcotest.(check int) "silent not indexed" 404 status)
+
 let test_watch_overflow_triggers_rescan () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nunique_overflow_token\n") ]
@@ -3688,6 +3737,8 @@ let () =
             test_document_rename_via_sync;
           Alcotest.test_case "watch overflow rescan" `Quick
             test_watch_overflow_triggers_rescan;
+          Alcotest.test_case "watch path event incremental" `Quick
+            test_watch_path_event_incremental_reconcile;
           Alcotest.test_case "sync job summary fields" `Quick
             test_sync_job_summary_fields;
           Alcotest.test_case "sync content-hash despite mtime" `Quick

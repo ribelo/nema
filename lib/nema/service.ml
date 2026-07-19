@@ -682,21 +682,28 @@ let maybe_mtime_fallback t =
           else t.last_vault_fingerprint <- Some ("pending:" ^ fp)
       | _ -> t.last_vault_fingerprint <- Some ("pending:" ^ fp))
 
+let flush_pending_paths_if_quiet t =
+  match t.watch_last_event_mono with
+  | None when Hashtbl.length t.pending_watch_paths = 0 -> ()
+  | None -> flush_watch_manifest t
+  | Some last ->
+      let quiet = Unix.gettimeofday () -. last in
+      if quiet >= 0.5 then flush_watch_manifest t
+
 let maybe_coalesce_watch t =
   (* Overflow loses event completeness and must rescan immediately, including
      when the Service is already on the mtime-fallback path. *)
   if t.pending_watch_overflow then flush_watch_manifest t
-  else
-    match t.watcher with
-    | None -> maybe_mtime_fallback t
-    | Some _ -> (
-        ignore (drain_watcher t);
-        match t.watch_last_event_mono with
-        | None when Hashtbl.length t.pending_watch_paths = 0 -> ()
-        | None -> flush_watch_manifest t
-        | Some last ->
-            let quiet = Unix.gettimeofday () -. last in
-            if quiet >= 0.5 then flush_watch_manifest t)
+  else (
+    (match t.watcher with
+    | None -> ()
+    | Some _ -> ignore (drain_watcher t));
+    if Hashtbl.length t.pending_watch_paths > 0 then
+      flush_pending_paths_if_quiet t
+    else
+      match t.watcher with
+      | None -> maybe_mtime_fallback t
+      | Some _ -> ())
 
 let observe_watch_event t event = note_watch_event t event
 
