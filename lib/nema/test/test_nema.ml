@@ -386,6 +386,23 @@ let test_config_default_toml_roundtrip () =
       Alcotest.(check int) "port" 6362 config.bind.port;
       Alcotest.(check int) "dims" 2560 config.embedding.dimensions
 
+let test_output_mode_resolve () =
+  (* Force JSON overrides TTY preference when pretty is not forced. *)
+  Alcotest.(check bool)
+    "json compact" true
+    (Output.Mode.resolve ~json:(Some true) ~pretty:None () = Output.Mode.Compact);
+  Alcotest.(check bool)
+    "pretty flag" true
+    (Output.Mode.resolve ~json:None ~pretty:(Some true) () = Output.Mode.Pretty);
+  Alcotest.(check bool)
+    "json+pretty" true
+    (Output.Mode.resolve ~json:(Some true) ~pretty:(Some true) ()
+    = Output.Mode.Pretty);
+  Alcotest.(check bool)
+    "pretty wins over json false" true
+    (Output.Mode.resolve ~json:(Some false) ~pretty:(Some true) ()
+    = Output.Mode.Pretty)
+
 let test_error_contract () =
   let error =
     Error.make ~code:Embedding_incomplete ~message:"incomplete"
@@ -590,6 +607,10 @@ let () =
           Alcotest.test_case "contract" `Quick test_error_contract;
           Alcotest.test_case "exit and http matrix" `Quick
             test_error_exit_and_http_matrix;
+        ] );
+      ( "output",
+        [
+          Alcotest.test_case "mode resolve" `Quick test_output_mode_resolve;
         ] );
       ( "embedding",
         [

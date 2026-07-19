@@ -1428,6 +1428,62 @@ let test_rebuild_omits_malformed_documents () =
                 (h.Health.corpus_status = "degraded"
                 || h.Health.unindexed_documents >= 1))
 
+let test_watch_coalesce_waits_quiet_period () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\ncoalesce_original\n") ]
+    (fun service vault ->
+      write_file (Filename.concat vault "a.md") "# A\n\ncoalesce_updated_token\n";
+      Service.observe_watch_event service
+        { Watcher.vault_path = Some "a.md"; kind = Watcher.Modified };
+      (* Before 500ms quiet period, maintenance must not publish. *)
+      Service.run_maintenance_once service;
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"a.md"}|} ()
+      in
+      Alcotest.(check int) "show before quiet" 200 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "body" fields with
+          | Some (Output.Json.String body) ->
+              let has_updated =
+                let needle = "coalesce_updated_token" in
+                let n = String.length needle in
+                let rec loop i =
+                  i + n <= String.length body
+                  && (String.sub body i n = needle || loop (i + 1))
+                in
+                loop 0
+              in
+              Alcotest.(check bool)
+                "not published early" true (not has_updated)
+          | _ -> Alcotest.fail "missing body")
+      | _ -> Alcotest.fail "note object");
+      Unix.sleepf 0.6;
+      Service.run_maintenance_once service;
+      Service.run_maintenance_once service;
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"a.md"}|} ()
+      in
+      Alcotest.(check int) "show after quiet" 200 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "body" fields with
+          | Some (Output.Json.String body) ->
+              let has_updated =
+                let needle = "coalesce_updated_token" in
+                let n = String.length needle in
+                let rec loop i =
+                  i + n <= String.length body
+                  && (String.sub body i n = needle || loop (i + 1))
+                in
+                loop 0
+              in
+              Alcotest.(check bool) "published after quiet" true has_updated
+          | _ -> Alcotest.fail "missing body")
+      | _ -> Alcotest.fail "note object")
+
 let test_watch_path_event_incremental_reconcile () =
   with_ready_service
     ~vault_contents:
@@ -3824,6 +3880,8 @@ let () =
             test_watch_overflow_triggers_rescan;
           Alcotest.test_case "watch path event incremental" `Quick
             test_watch_path_event_incremental_reconcile;
+          Alcotest.test_case "watch coalesce quiet period" `Quick
+            test_watch_coalesce_waits_quiet_period;
           Alcotest.test_case "watch path delete" `Quick
             test_watch_path_delete_removes_document;
           Alcotest.test_case "rebuild omits malformed" `Quick
