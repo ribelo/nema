@@ -147,21 +147,39 @@ let tagged conn ~tag =
              rows)
 
 let orphans conn =
+  (* Ladybug mishandles relationship-type unions + coalesce inside EXISTS, so
+     expand ResolvesTo* separately and compare endpoint paths directly. *)
   let cypher =
     "MATCH (d:Document)\n\
      WHERE d.state = 'current'\n\
        AND NOT EXISTS {\n\
-         MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target)\n\
-         WHERE r.kind IN ['link','embed']\n\
-           AND coalesce(target.path, target.document_path) <> d.path\n\
-           AND EXISTS { MATCH (td:Document {path: coalesce(target.path, target.document_path)}) WHERE td.state = 'current' }\n\
+         MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document)\n\
+         WHERE r.kind IN ['link','embed'] AND td.path <> d.path AND td.state = 'current'\n\
        }\n\
        AND NOT EXISTS {\n\
-         MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target)\n\
-         WHERE src.state = 'current'\n\
-           AND r.kind IN ['link','embed']\n\
-           AND coalesce(target.path, target.document_path) = d.path\n\
-           AND src.path <> d.path\n\
+         MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section)\n\
+         WHERE r.kind IN ['link','embed'] AND ts.document_path <> d.path\n\
+           AND EXISTS { MATCH (td:Document {path: ts.document_path}) WHERE td.state = 'current' }\n\
+       }\n\
+       AND NOT EXISTS {\n\
+         MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block)\n\
+         WHERE r.kind IN ['link','embed'] AND tb.document_path <> d.path\n\
+           AND EXISTS { MATCH (td:Document {path: tb.document_path}) WHERE td.state = 'current' }\n\
+       }\n\
+       AND NOT EXISTS {\n\
+         MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document)\n\
+         WHERE src.state = 'current' AND r.kind IN ['link','embed']\n\
+           AND td.path = d.path AND src.path <> d.path\n\
+       }\n\
+       AND NOT EXISTS {\n\
+         MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section)\n\
+         WHERE src.state = 'current' AND r.kind IN ['link','embed']\n\
+           AND ts.document_path = d.path AND src.path <> d.path\n\
+       }\n\
+       AND NOT EXISTS {\n\
+         MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block)\n\
+         WHERE src.state = 'current' AND r.kind IN ['link','embed']\n\
+           AND tb.document_path = d.path AND src.path <> d.path\n\
        }\n\
      RETURN d.path AS document_path ORDER BY document_path"
   in

@@ -1384,6 +1384,149 @@ let test_watch_overflow_triggers_rescan () =
           Alcotest.(check bool) "saw b" true (List.mem "b.md" paths)
       | _ -> Alcotest.fail "search array")
 
+let test_self_link_still_orphan_and_filterable () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "solo.md" "# Solo\n\n[[solo]] unique_self_ref_token\n";
+      upsert "hub.md" "# Hub\n\n[[spoke]]\n";
+      upsert "spoke.md" "# Spoke\n\nbody\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      (match Graph_query.links conn ~document_path:"hub.md" with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          Alcotest.(check bool) "hub has outgoing link" true (rows <> []));
+      (match Graph_query.orphans conn with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          let paths =
+            List.filter_map
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "document_path" fields with
+                    | Some (Output.Json.String p) -> Some p
+                    | _ -> None)
+                | _ -> None)
+              rows
+          in
+          Alcotest.(check bool) "solo is orphan" true (List.mem "solo.md" paths);
+          Alcotest.(check bool)
+            "hub not orphan" true (not (List.mem "hub.md" paths));
+          Alcotest.(check bool)
+            "spoke not orphan" true (not (List.mem "spoke.md" paths)));
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "reference",
+                      Output.Json.Object
+                        [
+                          ("direction", Output.Json.String "outgoing");
+                          ("document_path", Output.Json.String "solo.md");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_self_ref_token"
+          ~top:5 ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:1 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "self-ref eligible" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string) "solo" "solo.md" h.Search.document_path)
+            hits)
+
+let test_kind_frontmatter_is_ordinary_property () =
+  with_db (fun conn embedding ->
+      let source =
+        "---\nkind: project\ntype: epic\n---\n# Kinded\n\nunique_kind_token\n"
+      in
+      match
+        Project.of_source ~path:"kinded.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          let q =
+            Db.Query.raw
+              ~cypher:
+                "MATCH (d:Document {path: 'kinded.md'})-[:HasProperty]->(p:Property)\n\
+                 WHERE p.path IN ['/kind','/type']\n\
+                 RETURN p.path AS path, p.value_type AS vt, p.value AS value\n\
+                 ORDER BY path"
+              ~decode:
+                Db.Decode.(
+                  tuple3 (string "path") (string "vt") (string "value"))
+              ()
+          in
+          match Db.Connection.query conn q with
+          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+          | Ok rows ->
+              Alcotest.(check int) "two props" 2 (List.length rows);
+              List.iter
+                (fun (path, vt, value) ->
+                  Alcotest.(check string) "string type" "string" vt;
+                  Alcotest.(check bool)
+                    "ordinary value" true
+                    (String.length value > 0 && path <> ""))
+                rows;
+              (* No schema table/column named kind. *)
+              let filter =
+                match
+                  Filter.parse
+                    (Some
+                       (Output.Json.Object
+                          [
+                            ( "property",
+                              Output.Json.Object
+                                [
+                                  ( "origin",
+                                    Output.Json.String "frontmatter" );
+                                  ("path", Output.Json.String "/kind");
+                                  ("op", Output.Json.String "eq");
+                                  ("value_type", Output.Json.String "string");
+                                  ("value", Output.Json.String "project");
+                                ] );
+                          ]))
+                with
+                | Ok f -> f
+                | Error e -> Alcotest.fail e
+              in
+              match
+                Search.search conn ~mode:Search.Bm25 ~query:"unique_kind_token"
+                  ~top:5 ~filter ~query_vec:None ~embedding_ready:false
+                  ~embedding_compatible:true ~provider_available:false ~covered:0
+                  ~total:1 ~worker_state:"idle" ~next_batch_at:None
+              with
+              | Error e -> Alcotest.fail (Search.show_error e)
+              | Ok hits ->
+                  Alcotest.(check bool) "kind filter hits" true (hits <> [])))
+
 let test_tagged_relationship_origin () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -3450,6 +3593,10 @@ let () =
             test_vector_search_exposes_distance;
           Alcotest.test_case "tagged relationship origin" `Quick
             test_tagged_relationship_origin;
+          Alcotest.test_case "self-link orphan and filter" `Quick
+            test_self_link_still_orphan_and_filterable;
+          Alcotest.test_case "kind frontmatter ordinary property" `Quick
+            test_kind_frontmatter_is_ordinary_property;
           Alcotest.test_case "rebuild job summary fields" `Quick
             test_rebuild_job_summary_fields;
           Alcotest.test_case "property origin any" `Quick
