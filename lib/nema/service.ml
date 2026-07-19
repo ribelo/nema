@@ -253,7 +253,9 @@ let plan_structural_changes t ~force_reparse =
         (fun diagnostic ->
           prerr_endline ("nema: " ^ Vault.show_error diagnostic))
         diagnostics;
-      match Indexer.read_document_hashes t.conn with
+      match
+        Gate.with_read t.gate (fun () -> Indexer.read_document_hashes t.conn)
+      with
       | Error error -> Error (Indexer.show_error error)
       | Ok existing ->
           let existing_tbl = Hashtbl.create (List.length existing) in
@@ -535,6 +537,7 @@ let rec process_embeddings_once t ~bypass_quiet =
               | Ok () ->
                   t.worker.state <- Health.Idle;
                   t.worker.last_error <- None;
+                  t.worker.next_batch_at <- None;
                   if bypass_quiet || t.worker.bypass_quiet then
                     process_embeddings_once t ~bypass_quiet))
 
@@ -663,10 +666,8 @@ let run_rebuild_job t (job : Service_state.job) =
         { slot with active = Some job })
   in
   save_state state;
-  t.rebuild_in_progress <- true;
-  t.ready <- false;
   let result =
-    (* Full candidate construction before any DB mutation. *)
+    (* Plan while still serving the previous generation. *)
     match plan_structural_changes t ~force_reparse:true with
     | Error _ as error -> error
     | Ok plan ->
@@ -683,10 +684,15 @@ let run_rebuild_job t (job : Service_state.job) =
           }
         in
         let now = Time_util.now_unix () in
-        Gate.with_write t.gate (fun () ->
-            match recreate_database t with
-            | Error _ as error -> error
-            | Ok () -> publish_structural_plan t plan ~now)
+        t.rebuild_in_progress <- true;
+        t.ready <- false;
+        (try
+           Gate.with_write t.gate (fun () ->
+               match recreate_database t with
+               | Error _ as error -> error
+               | Ok () -> publish_structural_plan t plan ~now)
+         with exn ->
+           Error ("rebuild failed: " ^ Printexc.to_string exn))
   in
   t.rebuild_in_progress <- false;
   match result with
@@ -868,117 +874,114 @@ let search_handler t mode body =
                       error_response
                         (Error.make ~code:Error.Invalid_request ~message ())
                   | Ok filter ->
-                      Gate.with_read t.gate (fun () ->
-                          let covered, total =
-                            match Indexer.embedding_coverage t.conn with
-                            | Ok value -> value
-                            | Error _ -> (0, 0)
-                          in
-                          let embedding_ready, embedding_generation, corpus_generation =
-                            match Indexer.read_meta t.conn with
-                            | Ok (generation, _hash, eg, ready) ->
-                                (ready, eg, generation)
-                            | Error _ -> (false, None, 0L)
-                          in
-                          let embedding_ready =
-                            embedding_ready
-                            &&
-                            match embedding_generation with
-                            | Some g -> Int64.equal g corpus_generation
-                            | None -> false
-                          in
-                          let has_key = Option.is_some (api_key ()) in
-                          let needs_vector =
-                            match mode with
-                            | Search.Bm25 -> false
-                            | Search.Vector | Search.Hybrid -> true
-                          in
-                          (* Precondition order: rebuild/service already gated.
-                             Then rebuild_required, provider_unavailable, embedding_incomplete. *)
-                          if needs_vector && not t.embedding_compatible then
-                            error_response
-                              (Error.make ~code:Error.Rebuild_required
-                                 ~message:
-                                   "embedding configuration is incompatible with indexed vectors; run `nema rebuild`"
-                                 ())
-                          else if needs_vector && not has_key then
-                            error_response
-                              (Error.make ~code:Error.Embedding_provider_unavailable
-                                 ~message:"embedding provider is unavailable"
-                                 ~details:
-                                   (Output.Json.Object
-                                      [
-                                        ("covered_chunks", Output.Json.Int covered);
-                                        ("total_chunks", Output.Json.Int total);
-                                      ])
-                                 ())
-                          else if needs_vector && not embedding_ready then
-                            error_response
-                              (Error.make ~code:Error.Embedding_incomplete
-                                 ~message:"embedding coverage is incomplete"
-                                 ~details:
-                                   (Output.Json.Object
-                                      [
-                                        ("covered_chunks", Output.Json.Int covered);
-                                        ("total_chunks", Output.Json.Int total);
-                                        ( "worker_state",
-                                          Output.Json.String
-                                            (Health.worker_state_to_string
-                                               t.worker.state) );
-                                      ])
-                                 ())
-                          else
-                          let query_vec, provider_available =
-                            match mode with
-                            | Search.Bm25 -> (None, true)
-                            | Search.Vector | Search.Hybrid -> (
-                                match api_key (), t.http_client, t.effect_runner with
-                                | Some api_key, Some http, Some { run } -> (
-                                    let effect =
-                                      Query_embed.embed ~http ~api_key
-                                        t.embedding_config query
-                                      |> Eta.Effect.map_error (function
-                                           | Query_embed.Embedding_error message ->
-                                               message)
-                                    in
-                                    match run effect with
-                                    | Ok vector -> (Some vector, true)
-                                    | Error message ->
-                                        ( None,
-                                          false ))
-                                | _ -> (None, false))
-                          in
-                          if needs_vector && not provider_available then
-                            error_response
-                              (Error.make ~code:Error.Embedding_provider_unavailable
-                                 ~message:"embedding provider is unavailable"
-                                 ~details:
-                                   (Output.Json.Object
-                                      [
-                                        ("covered_chunks", Output.Json.Int covered);
-                                        ("total_chunks", Output.Json.Int total);
-                                      ])
-                                 ())
-                          else
-                          match
-                            Search.search t.conn ~mode ~query ~top ~filter
-                              ~query_vec ~embedding_ready
-                              ~embedding_compatible:t.embedding_compatible
-                              ~provider_available:true ~covered ~total
-                              ~worker_state:
-                                (Health.worker_state_to_string t.worker.state)
-                              ~next_batch_at:t.worker.next_batch_at
-                          with
-                          | Error (Search.Api error) -> error_response error
-                          | Error error ->
-                              error_response
-                                (Error.make ~code:Error.Internal_error
-                                   ~message:(Search.show_error error)
-                                   ())
-                          | Ok hits ->
-                              json_response
-                                (Output.Json.List
-                                   (List.map Search.hit_to_json hits)))))))
+                      let covered, total, embedding_ready, embedding_compatible =
+                        Gate.with_read t.gate (fun () ->
+                            let covered, total =
+                              match Indexer.embedding_coverage t.conn with
+                              | Ok value -> value
+                              | Error _ -> (0, 0)
+                            in
+                            let embedding_ready =
+                              match Indexer.read_meta t.conn with
+                              | Ok (generation, _hash, eg, ready) ->
+                                  ready
+                                  &&
+                                  (match eg with
+                                  | Some g -> Int64.equal g generation
+                                  | None -> false)
+                              | Error _ -> false
+                            in
+                            (covered, total, embedding_ready, t.embedding_compatible))
+                      in
+                      let has_key = Option.is_some (api_key ()) in
+                      let needs_vector =
+                        match mode with
+                        | Search.Bm25 -> false
+                        | Search.Vector | Search.Hybrid -> true
+                      in
+                      if needs_vector && not embedding_compatible then
+                        error_response
+                          (Error.make ~code:Error.Rebuild_required
+                             ~message:
+                               "embedding configuration is incompatible with indexed vectors; run `nema rebuild`"
+                             ())
+                      else if needs_vector && not has_key then
+                        error_response
+                          (Error.make ~code:Error.Embedding_provider_unavailable
+                             ~message:"embedding provider is unavailable"
+                             ~details:
+                               (Output.Json.Object
+                                  [
+                                    ("covered_chunks", Output.Json.Int covered);
+                                    ("total_chunks", Output.Json.Int total);
+                                  ])
+                             ())
+                      else if needs_vector && not embedding_ready then
+                        error_response
+                          (Error.make ~code:Error.Embedding_incomplete
+                             ~message:"embedding coverage is incomplete"
+                             ~details:
+                               (Output.Json.Object
+                                  [
+                                    ("covered_chunks", Output.Json.Int covered);
+                                    ("total_chunks", Output.Json.Int total);
+                                    ( "worker_state",
+                                      Output.Json.String
+                                        (Health.worker_state_to_string
+                                           t.worker.state) );
+                                  ])
+                             ())
+                      else
+                        let query_vec, provider_available =
+                          match mode with
+                          | Search.Bm25 -> (None, true)
+                          | Search.Vector | Search.Hybrid -> (
+                              match api_key (), t.http_client, t.effect_runner with
+                              | Some api_key, Some http, Some { run } -> (
+                                  let effect =
+                                    Query_embed.embed ~http ~api_key
+                                      t.embedding_config query
+                                    |> Eta.Effect.map_error (function
+                                         | Query_embed.Embedding_error message ->
+                                             message)
+                                  in
+                                  match run effect with
+                                  | Ok vector -> (Some vector, true)
+                                  | Error _ -> (None, false))
+                              | _ -> (None, false))
+                        in
+                        if needs_vector && not provider_available then
+                          error_response
+                            (Error.make ~code:Error.Embedding_provider_unavailable
+                               ~message:"embedding provider is unavailable"
+                               ~details:
+                                 (Output.Json.Object
+                                    [
+                                      ("covered_chunks", Output.Json.Int covered);
+                                      ("total_chunks", Output.Json.Int total);
+                                    ])
+                               ())
+                        else
+                          Gate.with_read t.gate (fun () ->
+                              match
+                                Search.search t.conn ~mode ~query ~top ~filter
+                                  ~query_vec ~embedding_ready
+                                  ~embedding_compatible
+                                  ~provider_available:true ~covered ~total
+                                  ~worker_state:
+                                    (Health.worker_state_to_string t.worker.state)
+                                  ~next_batch_at:t.worker.next_batch_at
+                              with
+                              | Error (Search.Api error) -> error_response error
+                              | Error error ->
+                                  error_response
+                                    (Error.make ~code:Error.Internal_error
+                                       ~message:(Search.show_error error)
+                                       ())
+                              | Ok hits ->
+                                  json_response
+                                    (Output.Json.List
+                                       (List.map Search.hit_to_json hits)))))))
 
 let job_state_string = function
   | Service_state.Accepted -> "accepted"
