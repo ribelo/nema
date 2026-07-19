@@ -1790,6 +1790,76 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_orphans_sorted_ascending () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "zulu.md" "# Zulu\n\nalone\n";
+      upsert "alpha.md" "# Alpha\n\nalone\n";
+      upsert "mike.md" "# Mike\n\nalone\n";
+      match Graph_query.orphans conn with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          let paths =
+            List.filter_map
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "document_path" fields with
+                    | Some (Output.Json.String p) -> Some p
+                    | _ -> None)
+                | _ -> None)
+              rows
+          in
+          Alcotest.(check (list string))
+            "sorted"
+            [ "alpha.md"; "mike.md"; "zulu.md" ]
+            paths)
+
+let test_backlinks_sort_by_count_then_title () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "target.md" "# Target\n\nunique_bl_sort_token\n";
+      (* Charlie links once, Alpha twice, Bravo once; titles drive secondary sort. *)
+      upsert "src_alpha.md" "# Alpha\n\n[[target]] and [[target]]\n";
+      upsert "src_bravo.md" "# Bravo\n\n[[target]]\n";
+      upsert "src_charlie.md" "# Charlie\n\n[[target]]\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_bl_sort_token" ~top:5
+          ~filter:None ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:1 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok [] -> Alcotest.fail "expected hit"
+      | Ok (hit :: _) ->
+          let paths = List.map fst hit.backlinks in
+          Alcotest.(check (list string))
+            "alpha first by count"
+            [ "src_alpha.md"; "src_bravo.md"; "src_charlie.md" ]
+            paths)
+
 let test_queued_embedding_demand_waiting_vs_eligible () =
   with_db (fun conn embedding ->
       let source = "# QuietWait\n\nneeds_embedding_for_waiting_state\n" in
@@ -5342,6 +5412,10 @@ let () =
             test_shared_embedding_cache_keeps_distinct_chunks;
           Alcotest.test_case "queued embedding demand waiting" `Quick
             test_queued_embedding_demand_waiting_vs_eligible;
+          Alcotest.test_case "orphans sorted ascending" `Quick
+            test_orphans_sorted_ascending;
+          Alcotest.test_case "backlinks sort by count then title" `Quick
+            test_backlinks_sort_by_count_then_title;
           Alcotest.test_case "rrf k is sixty" `Quick test_rrf_k_is_sixty;
           Alcotest.test_case "embedding input changed at updates" `Quick
             test_embedding_input_changed_at_updates_on_key_change;
