@@ -336,23 +336,81 @@ let test_graph_and_note_after_index () =
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok _ -> ())
 
-let test_service_startup_and_sync () =
+let body_of_string text =
+  let bytes = Bytes.of_string text in
+  let once = ref true in
+  Eta_http.Server.Body.of_reader
+    ~read_all:(fun ~max_bytes:_ -> Eta.Effect.pure bytes)
+    (fun () ->
+      if !once then (
+        once := false;
+        Eta.Effect.pure (Some bytes))
+      else Eta.Effect.pure None)
+
+let make_request ~method_ ~path ?(body = "") () : Eta_http.Server.Request.t =
+  {
+    id = lazy "test-req";
+    version = Eta_http.Core.Version.H1_1;
+    scheme = "http";
+    authority = Some "127.0.0.1";
+    method_;
+    target = path;
+    path;
+    query = None;
+    headers = Eta_http.Core.Header.empty;
+    body = body_of_string body;
+    trailers = (fun () -> Eta.Effect.pure Eta_http.Core.Header.empty);
+    peer = { address = Some "127.0.0.1"; port = Some 0 };
+    tls = false;
+    alpn_protocol = None;
+    stream_id = None;
+    connection_id = "test-conn";
+  }
+
+let response_body_string response =
+  match Eta_http.Server.Response.body response with
+  | Eta_http.Server.Response.Body.Empty -> ""
+  | Fixed parts ->
+      parts |> List.map Bytes.to_string |> String.concat ""
+  | Stream _ -> Alcotest.fail "unexpected streaming response body"
+
+let run_handler effect =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let runtime = Eta_eio.Runtime.create ~sw ~clock () in
+  match Eta.Runtime.run runtime effect with
+  | Eta.Exit.Ok value -> Ok value
+  | Eta.Exit.Error _ -> Error "handler effect failed"
+
+let call_handler service ~method_ ~path ?body () =
+  let request = make_request ~method_ ~path ?body () in
+  match run_handler (Service.handler service request) with
+  | Error message -> Alcotest.fail message
+  | Ok response ->
+      ( Eta_http.Server.Response.status response,
+        response_body_string response )
+
+let parse_json_body body =
+  match Output.Json.parse body with
+  | Ok json -> json
+  | Error message -> Alcotest.fail ("invalid JSON response: " ^ message)
+
+let with_ready_service ~vault_contents f =
   let vault = temp_dir "nema-vault" in
   let state = temp_dir "nema-state" in
   let config_home = temp_dir "nema-config" in
   Unix.putenv "XDG_STATE_HOME" state;
   Unix.putenv "XDG_CONFIG_HOME" config_home;
-  write_file (Filename.concat vault "a.md") "# A\n\nunique_service_token\n";
+  List.iter
+    (fun (name, contents) -> write_file (Filename.concat vault name) contents)
+    vault_contents;
   let cfg =
     {
       Config.vault;
       bind = { host = "127.0.0.1"; port = 0 };
       embedding =
-        {
-          model = "test-model";
-          dimensions = 8;
-          quiet_period_seconds = 0;
-        };
+        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
     }
   in
   let embedding = Embedding_config.of_config cfg in
@@ -371,28 +429,185 @@ let test_service_startup_and_sync () =
           Fun.protect
             ~finally:(fun () -> ignore (Db.Connection.close conn))
             (fun () ->
+              Service.set_effect_runner service
+                {
+                  Service.run =
+                    (fun effect ->
+                      Eio_main.run @@ fun env ->
+                      Eio.Switch.run @@ fun sw ->
+                      let clock = Eio.Stdenv.clock env in
+                      let runtime = Eta_eio.Runtime.create ~sw ~clock () in
+                      match Eta.Runtime.run runtime effect with
+                      | Eta.Exit.Ok value -> Ok value
+                      | Eta.Exit.Error cause -> (
+                          match Eta.Exit.to_result (Eta.Exit.Error cause) with
+                          | Some (Error message) -> Error message
+                          | Some (Ok _) -> Error "unexpected ok"
+                          | None -> Error "effect failed"));
+                };
               (match Service.startup_reconcile service with
               | Error message -> Alcotest.fail message
               | Ok () -> ());
               Service.resume_pending_jobs service;
               Service.set_ready service true;
-              (match Service.health service with
-              | Error message -> Alcotest.fail message
-              | Ok h -> Alcotest.(check bool) "ready" true h.Health.ready);
-              (match Service.accept_sync service with
-              | Error e -> Alcotest.fail e.Error.message
-              | Ok job ->
-                  Alcotest.(check bool)
-                    "accepted" true
-                    (match job.Service_state.state with
-                    | Service_state.Accepted | Running | Completed -> true
-                    | Failed -> false));
-              Service.run_maintenance_once service;
-              match Service.health service with
-              | Error message -> Alcotest.fail message
-              | Ok h ->
-                  Alcotest.(check bool)
-                    "has documents" true (h.Health.current_documents > 0)))
+              f service))
+
+let test_service_startup_and_sync () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nunique_service_token\n") ]
+    (fun service ->
+      (match Service.health service with
+      | Error message -> Alcotest.fail message
+      | Ok h -> Alcotest.(check bool) "ready" true h.Health.ready);
+      (match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok job ->
+          Alcotest.(check bool)
+            "accepted" true
+            (match job.Service_state.state with
+            | Service_state.Accepted | Running | Completed -> true
+            | Failed -> false));
+      Service.run_maintenance_once service;
+      match Service.health service with
+      | Error message -> Alcotest.fail message
+      | Ok h ->
+          Alcotest.(check bool)
+            "has documents" true (h.Health.current_documents > 0))
+
+let test_http_handler_surface () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ( "hub.md",
+          "---\ntags: [alpha]\n---\n# Hub\n\nSee [[spoke]] and unique_http_token.\n"
+        );
+        ("spoke.md", "# Spoke\n\nleaf note\n");
+      ]
+    (fun service ->
+      let status, body = call_handler service ~method_:"GET" ~path:"/health" () in
+      Alcotest.(check int) "health status" 200 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields ->
+          let keys = List.map fst fields |> List.sort String.compare in
+          Alcotest.(check (list string))
+            "health top-level keys"
+            [
+              "checks";
+              "corpus";
+              "embedding";
+              "instance_id";
+              "pid";
+              "ready";
+              "watcher";
+            ]
+            keys;
+          Alcotest.(check bool)
+            "ready true" true
+            (match List.assoc_opt "ready" fields with
+            | Some (Output.Json.Bool true) -> true
+            | _ -> false)
+      | _ -> Alcotest.fail "health not object");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:"{\"query\":\"unique_http_token\"}" ()
+      in
+      Alcotest.(check int) "search status" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List (_ :: _) -> ()
+      | Output.Json.List [] -> Alcotest.fail "expected search hits"
+      | _ -> Alcotest.fail "search not array");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:"{\"ref\":\"hub.md\"}" ()
+      in
+      Alcotest.(check int) "note status" 200 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields ->
+          Alcotest.(check bool)
+            "note path" true
+            (match List.assoc_opt "path" fields with
+            | Some (Output.Json.String "hub.md") -> true
+            | _ -> false)
+      | _ -> Alcotest.fail "note not object");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/links"
+          ~body:"{\"ref\":\"hub.md\"}" ()
+      in
+      Alcotest.(check int) "links status" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List (_ :: _) -> ()
+      | Output.Json.List [] -> Alcotest.fail "expected links"
+      | _ -> Alcotest.fail "links not array");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/backlinks"
+          ~body:"{\"ref\":\"spoke.md\"}" ()
+      in
+      Alcotest.(check int) "backlinks status" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List (_ :: _) -> ()
+      | Output.Json.List [] -> Alcotest.fail "expected backlinks"
+      | _ -> Alcotest.fail "backlinks not array");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/tagged"
+          ~body:"{\"tag\":\"alpha\"}" ()
+      in
+      Alcotest.(check int) "tagged status" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List (_ :: _) -> ()
+      | Output.Json.List [] -> Alcotest.fail "expected tagged rows"
+      | _ -> Alcotest.fail "tagged not array");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/orphans"
+          ~body:"{}" ()
+      in
+      Alcotest.(check int) "orphans status" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List _ -> ()
+      | _ -> Alcotest.fail "orphans not array");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/cypher"
+          ~body:
+            "{\"query\":\"MATCH (d:Document) RETURN d.path AS path ORDER BY path\"}"
+          ()
+      in
+      Alcotest.(check int) "cypher status" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List (_ :: _) -> ()
+      | Output.Json.List [] -> Alcotest.fail "expected cypher rows"
+      | _ -> Alcotest.fail "cypher not array");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/cypher"
+          ~body:
+            "{\"query\":\"CREATE (d:Document {path:'x.md'}) RETURN d.path AS path\"}"
+          ()
+      in
+      Alcotest.(check int) "mutating cypher rejected" 400 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields ->
+          let code =
+            match List.assoc_opt "error" fields with
+            | Some (Output.Json.Object error_fields) ->
+                List.assoc_opt "code" error_fields
+            | _ -> List.assoc_opt "code" fields
+          in
+          Alcotest.(check bool)
+            "cypher_not_read_only" true
+            (match code with
+            | Some (Output.Json.String "cypher_not_read_only") -> true
+            | _ -> false)
+      | _ -> Alcotest.fail "error not object");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/sync" ~body:"{}" ()
+      in
+      Alcotest.(check int) "sync accepted" 202 status;
+      match parse_json_body body with
+      | Output.Json.Object fields ->
+          Alcotest.(check bool)
+            "sync kind" true
+            (match List.assoc_opt "kind" fields with
+            | Some (Output.Json.String "sync") -> true
+            | _ -> false)
+      | _ -> Alcotest.fail "sync accept not object")
 
 let () =
   Alcotest.run "nema-service"
@@ -427,5 +642,7 @@ let () =
         [
           Alcotest.test_case "startup and sync" `Quick
             test_service_startup_and_sync;
+          Alcotest.test_case "http handler surface" `Quick
+            test_http_handler_surface;
         ] );
     ]

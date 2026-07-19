@@ -10,6 +10,6 @@
   (source_tree fixtures)
   liblbug.so
   liblbug.dylib)
- (libraries nema alcotest unix eio eio_main eta eta_eio)
+ (libraries nema alcotest unix eio eio_main eta eta_eio eta_http)
  (link_flags
   (-cclib -Wl,--disable-new-dtags -cclib -Wl,-rpath,$ORIGIN)))
