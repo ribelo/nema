@@ -1760,6 +1760,94 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_bm25_http_exposes_score_not_distance () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nbm25_score_http_token\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:{|{"query":"bm25_score_http_token","top":5}|} ()
+      in
+      Alcotest.(check int) "search" 200 status;
+      match parse_json_body body with
+      | Output.Json.List (Output.Json.Object fields :: _) ->
+          Alcotest.(check bool)
+            "has score" true
+            (match List.assoc_opt "score" fields with
+            | Some (Output.Json.Float _ | Output.Json.Int _) -> true
+            | _ -> false);
+          Alcotest.(check bool)
+            "no distance" true
+            (match List.assoc_opt "distance" fields with None -> true | _ -> false)
+      | Output.Json.List [] -> Alcotest.fail "expected hit"
+      | _ -> Alcotest.fail "array")
+
+let test_search_null_and_empty_filter_rejected () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nfilter_null_token\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:{|{"query":"filter_null_token","filter":null}|} ()
+      in
+      Alcotest.(check int) "null filter" 400 status;
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:{|{"query":"filter_null_token","filter":{}}|} ()
+      in
+      Alcotest.(check int) "empty filter" 400 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "invalid_request" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "invalid_request") -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "error")
+      | _ -> Alcotest.fail "envelope")
+
+let test_job_history_newest_first () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nhistory_order_token\n") ]
+    (fun service _vault ->
+      let run_rebuild () =
+        match Service.accept_rebuild service with
+        | Error e -> Alcotest.fail e.Error.message
+        | Ok job ->
+            let rec pump n =
+              if n <= 0 then Alcotest.fail "rebuild incomplete"
+              else (
+                Service.run_maintenance_once service;
+                match
+                  Service.job_status service ~kind:Service_state.Rebuild
+                    ~id:job.id
+                with
+                | Error e -> Alcotest.fail e.Error.message
+                | Ok j -> (
+                    match j.state with
+                    | Service_state.Completed -> job.id
+                    | Failed ->
+                        Alcotest.fail
+                          (match j.error with
+                          | Some err -> err.message
+                          | None -> "failed")
+                    | Accepted | Running -> pump (n - 1)))
+            in
+            pump 40
+      in
+      let id1 = run_rebuild () in
+      let id2 = run_rebuild () in
+      match Service_state.load () with
+      | Error e -> Alcotest.fail e
+      | Ok state -> (
+          match state.rebuild.history with
+          | first :: second :: _ ->
+              Alcotest.(check string) "newest first" id2 first.id;
+              Alcotest.(check string) "second" id1 second.id
+          | _ -> Alcotest.fail "expected at least two history entries"))
+
 let test_unknown_route_and_no_cancel () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nx\n") ]
@@ -4996,6 +5084,12 @@ let () =
             test_cross_kind_job_waits_while_other_runs;
           Alcotest.test_case "unknown route and no cancel" `Quick
             test_unknown_route_and_no_cancel;
+          Alcotest.test_case "bm25 http score not distance" `Quick
+            test_bm25_http_exposes_score_not_distance;
+          Alcotest.test_case "search null and empty filter rejected" `Quick
+            test_search_null_and_empty_filter_rejected;
+          Alcotest.test_case "job history newest first" `Quick
+            test_job_history_newest_first;
           Alcotest.test_case "filter missing target empty set" `Quick
             test_filter_missing_target_is_empty_set;
           Alcotest.test_case "search missing query rejected" `Quick
