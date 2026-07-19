@@ -1760,6 +1760,53 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_unknown_route_and_no_cancel () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nx\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"GET" ~path:"/nope" ()
+      in
+      Alcotest.(check int) "unknown get" 404 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "not_found" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "not_found") -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "error")
+      | _ -> Alcotest.fail "envelope");
+      (* No cancel endpoints in V1. *)
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/sync/cancel" ~body:"{}" ()
+      in
+      Alcotest.(check int) "no sync cancel" 404 status;
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/rebuild/cancel" ~body:"{}"
+          ()
+      in
+      Alcotest.(check int) "no rebuild cancel" 404 status;
+      ignore body)
+
+let test_filter_missing_target_is_empty_set () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nunique_missing_target_token\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:
+            {|{"query":"unique_missing_target_token","filter":{"tag":"does-not-exist-zzz"}}|}
+          ()
+      in
+      Alcotest.(check int) "search" 200 status;
+      match parse_json_body body with
+      | Output.Json.List [] -> ()
+      | Output.Json.List _ -> Alcotest.fail "expected empty hits"
+      | _ -> Alcotest.fail "array")
+
 let test_cross_kind_job_waits_while_other_runs () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\ncross_kind_token\n") ]
@@ -4947,6 +4994,10 @@ let () =
             test_graph_tagged_rejects_hash_and_empty;
           Alcotest.test_case "cross kind job waits" `Quick
             test_cross_kind_job_waits_while_other_runs;
+          Alcotest.test_case "unknown route and no cancel" `Quick
+            test_unknown_route_and_no_cancel;
+          Alcotest.test_case "filter missing target empty set" `Quick
+            test_filter_missing_target_is_empty_set;
           Alcotest.test_case "search missing query rejected" `Quick
             test_search_missing_query_rejected;
           Alcotest.test_case "property object exists not eq" `Quick

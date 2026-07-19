@@ -25,6 +25,46 @@ let test_filter_path_and_tag () =
   | Ok (Some (Filter.All [ Path _; Tag "inbox" ])) -> ()
   | Ok _ -> Alcotest.fail "unexpected filter shape"
 
+let test_filter_path_and_tag_validation () =
+  let bad_paths =
+    [
+      "/abs.md";
+      "a//b.md";
+      "a/../b.md";
+      "a/./b.md";
+      "trailing/";
+    ]
+  in
+  List.iter
+    (fun value ->
+      match
+        Filter.parse
+          (Some
+             (Output.Json.Object
+                [
+                  ( "path",
+                    Output.Json.Object
+                      [
+                        ("op", Output.Json.String "eq");
+                        ("value", Output.Json.String value);
+                      ] );
+                ]))
+      with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail ("expected reject path " ^ value))
+    bad_paths;
+  (match
+     Filter.parse
+       (Some (Output.Json.Object [ ("tag", Output.Json.String "#inbox") ]))
+   with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "expected reject leading #");
+  match
+    Filter.parse (Some (Output.Json.Object [ ("tag", Output.Json.String "") ]))
+  with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "expected reject empty tag"
+
 let test_filter_singleton_all_and_any () =
   let all_one =
     Filter.parse
@@ -781,6 +821,8 @@ let () =
           Alcotest.test_case "not and any" `Quick test_filter_not_and_any;
           Alcotest.test_case "singleton all and any" `Quick
             test_filter_singleton_all_and_any;
+          Alcotest.test_case "path and tag validation" `Quick
+            test_filter_path_and_tag_validation;
         ] );
       ( "ids",
         [
