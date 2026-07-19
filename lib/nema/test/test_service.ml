@@ -1760,6 +1760,67 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_cypher_params_optional_and_bound () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# Alpha\n\ncypher_params_token\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/cypher"
+          ~body:
+            {|{"query":"MATCH (d:Document) RETURN d.path AS path ORDER BY path"}|}
+          ()
+      in
+      Alcotest.(check int) "no params" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List rows ->
+          Alcotest.(check bool) "has rows" true (rows <> [])
+      | _ -> Alcotest.fail "array");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/cypher"
+          ~body:
+            {|{"query":"MATCH (d:Document {path: $p}) RETURN d.path AS path","params":{"p":"a.md"}}|}
+          ()
+      in
+      Alcotest.(check int) "with params" 200 status;
+      match parse_json_body body with
+      | Output.Json.List [ Output.Json.Object fields ] -> (
+          match List.assoc_opt "path" fields with
+          | Some (Output.Json.String "a.md") -> ()
+          | Some other ->
+              Alcotest.fail ("unexpected " ^ Output.Json.to_string other)
+          | None -> Alcotest.fail "missing path")
+      | Output.Json.List rows ->
+          Alcotest.fail
+            (Printf.sprintf "expected one row, got %d" (List.length rows))
+      | _ -> Alcotest.fail "array")
+
+let test_graph_and_cypher_without_embedding_provider () =
+  Unix.putenv "OPENROUTER_API_KEY" "";
+  with_ready_service
+    ~vault_contents:
+      [
+        ("hub.md", "# Hub\n\n[[spoke]]\n");
+        ("spoke.md", "# Spoke\n\nbody\n");
+      ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/links"
+          ~body:{|{"ref":"hub.md"}|} ()
+      in
+      Alcotest.(check int) "links" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List rows ->
+          Alcotest.(check bool) "has links" true (rows <> [])
+      | _ -> Alcotest.fail "links");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/cypher"
+          ~body:{|{"query":"MATCH (d:Document) RETURN count(d) AS n"}|} ()
+      in
+      Alcotest.(check int) "cypher" 200 status;
+      match parse_json_body body with
+      | Output.Json.List _ -> ()
+      | _ -> Alcotest.fail "cypher array")
+
 let test_bm25_available_without_embedding_provider () =
   (* Ensure provider key is absent. *)
   Unix.putenv "OPENROUTER_API_KEY" "";
@@ -4475,6 +4536,10 @@ let () =
             test_http_top_must_be_positive;
           Alcotest.test_case "bm25 without embedding provider" `Quick
             test_bm25_available_without_embedding_provider;
+          Alcotest.test_case "cypher params optional and bound" `Quick
+            test_cypher_params_optional_and_bound;
+          Alcotest.test_case "graph and cypher without provider" `Quick
+            test_graph_and_cypher_without_embedding_provider;
           Alcotest.test_case "graph backlinks row shape" `Quick
             test_graph_backlinks_row_shape_http;
           Alcotest.test_case "embedding generation must match corpus" `Quick
