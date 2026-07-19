@@ -894,6 +894,127 @@ let test_note_rejects_absolute_path () =
       | Error e -> Alcotest.fail (Note.show_error e)
       | Ok _ -> Alcotest.fail "expected absolute path rejected")
 
+let test_block_fragment_resolution () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "target.md" "# Target\n\nParagraph ^bid\n";
+      upsert "source.md" "# Source\n\nSee [[target#^bid]].\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      match Graph_query.links conn ~document_path:"source.md" with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          let resolved_block =
+            List.exists
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "target" fields with
+                    | Some (Output.Json.Object target) -> (
+                        match
+                          ( List.assoc_opt "document_path" target,
+                            List.assoc_opt "block_id" target )
+                        with
+                        | ( Some (Output.Json.String "target.md"),
+                            Some (Output.Json.String "bid") ) ->
+                            true
+                        | _ -> false)
+                    | _ -> false)
+                | _ -> false)
+              rows
+          in
+          Alcotest.(check bool) "block resolves" true resolved_block)
+
+let test_external_url_not_document_reference () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> doc)
+      in
+      let doc =
+        upsert "ext.md"
+          "# Ext\n\nSee [site](https://example.com/page.md) and [[local]].\n"
+      in
+      Alcotest.(check bool)
+        "no external markdown_link ref" true
+        (not
+           (List.exists
+              (fun (r : Project.reference) ->
+                r.origin = "markdown_link"
+                && String.starts_with ~prefix:"https:" r.raw_target)
+              doc.references));
+      ignore (upsert "local.md" "# Local\n\nx\n");
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      match Graph_query.links conn ~document_path:"ext.md" with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          List.iter
+            (function
+              | Output.Json.Object fields -> (
+                  match List.assoc_opt "raw_target" fields with
+                  | Some (Output.Json.String t) ->
+                      Alcotest.(check bool)
+                        "no https target" true
+                        (not (String.starts_with ~prefix:"https:" t))
+                  | _ -> ())
+              | _ -> ())
+            rows)
+
+let test_opaque_mermaid_indexed () =
+  with_db (fun conn embedding ->
+      let source =
+        "# Diagram\n\n```mermaid\nflowchart LR\n  A-->B\n```\n"
+      in
+      match
+        Project.of_source ~path:"dia.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc ->
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          let q =
+            Db.Query.raw
+              ~cypher:"MATCH (d:Document {path: 'dia.md'}) RETURN d.source AS s"
+              ~decode:Db.Decode.(string "s")
+              ()
+          in
+          match Db.Connection.query conn q with
+          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+          | Ok [] -> Alcotest.fail "missing document"
+          | Ok (source :: _) ->
+              Alcotest.(check bool)
+                "mermaid source retained" true
+                (let n = String.length "flowchart" in
+                 let rec loop i =
+                   i + n <= String.length source
+                   && (String.sub source i n = "flowchart" || loop (i + 1))
+                 in
+                 loop 0);
+              ignore doc.Project.opaque)
+
 let test_heading_fragment_resolution () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -1681,6 +1802,12 @@ let () =
             test_note_rejects_absolute_path;
           Alcotest.test_case "heading fragment resolution" `Quick
             test_heading_fragment_resolution;
+          Alcotest.test_case "block fragment resolution" `Quick
+            test_block_fragment_resolution;
+          Alcotest.test_case "external url not reference" `Quick
+            test_external_url_not_document_reference;
+          Alcotest.test_case "opaque mermaid indexed" `Quick
+            test_opaque_mermaid_indexed;
           Alcotest.test_case "freshness current excludes stale" `Quick
             test_freshness_current_excludes_stale;
           Alcotest.test_case "incoming reference filter" `Quick
