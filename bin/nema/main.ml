@@ -530,31 +530,57 @@ let stop_cmd =
     Term.(const run $ const ())
 
 let restart_cmd =
-  let run () =
-    (match Service_state.load () with
-    | Ok { instance = Some instance; _ } -> (
-        match http_get_allow_error (instance.base_url ^ "/health") with
-        | Ok (200, body) -> (
-            match Output.Json.parse body with
-            | Ok (Output.Json.Object fields) -> (
+  let verified_stop (instance : Service_state.instance) =
+    match http_get_allow_error (instance.Service_state.base_url ^ "/health") with
+    | Error _ -> Error "service health check failed; refusing to signal stale pid"
+    | Ok (code, _) when code <> 200 ->
+        Error "service health check failed; refusing to signal stale pid"
+    | Ok (_, body) -> (
+        match Output.Json.parse body with
+        | Error _ -> Error "invalid health response during restart"
+        | Ok (Output.Json.Object fields) -> (
+            match
+              (List.assoc_opt "instance_id" fields, List.assoc_opt "pid" fields)
+            with
+            | Some (Output.Json.String id), Some (Output.Json.Int pid)
+              when id = instance.id && pid = instance.pid -> (
                 match
-                  ( List.assoc_opt "instance_id" fields,
-                    List.assoc_opt "pid" fields )
+                  try Ok (Unix.kill pid Sys.sigterm) with
+                  | Unix.Unix_error (_, _, message) -> Error message
                 with
-                | Some (Output.Json.String id), Some (Output.Json.Int pid)
-                  when id = instance.id && pid = instance.pid ->
-                    (try Unix.kill pid Sys.sigterm with _ -> ());
-                    Unix.sleepf 0.3
-                | _ -> ())
-            | _ -> ())
-        | _ -> ())
-    | _ -> ());
+                | Error message -> Error message
+                | Ok () ->
+                    let rec wait n =
+                      if n <= 0 then Error "timed out waiting for service stop"
+                      else
+                        match
+                          http_get_allow_error (instance.base_url ^ "/health")
+                        with
+                        | Error _ -> Ok ()
+                        | Ok (200, body) -> (
+                            match Output.Json.parse body with
+                            | Ok (Output.Json.Object fields) -> (
+                                match List.assoc_opt "pid" fields with
+                                | Some (Output.Json.Int p) when p = pid ->
+                                    Unix.sleepf 0.1;
+                                    wait (n - 1)
+                                | _ -> Ok ())
+                            | _ -> Ok ())
+                        | Ok _ -> Ok ()
+                    in
+                    wait 50)
+            | _ ->
+                Error
+                  "refusing to restart process that failed identity verification")
+        | Ok _ -> Error "invalid health response during restart")
+  in
+  let start_and_wait () =
     match Config.load () with
-    | Error error ->
-        Output.Stderr.error (Config.show_error error);
-        Output.Exit.code Usage_error
-    | Ok _ ->
-        let self = if Array.length Sys.argv > 0 then Sys.argv.(0) else "nema" in
+    | Error error -> Error (Config.show_error error)
+    | Ok config ->
+        let self =
+          if Array.length Sys.argv > 0 then Sys.argv.(0) else "nema"
+        in
         let log_path = Paths.daemon_log_path () in
         ignore (Paths.ensure_state_dir ());
         let cmd =
@@ -564,27 +590,60 @@ let restart_cmd =
         let ic = Unix.open_process_in cmd in
         let pid_text = String.trim (In_channel.input_all ic) in
         ignore (Unix.close_process_in ic);
-        print_endline pid_text;
-        0
+        let expected = int_of_string_opt pid_text in
+        let base_url = Config.base_url config in
+        let rec wait n =
+          if n <= 0 then Error "restarted service failed readiness"
+          else
+            match http_get_allow_error (base_url ^ "/health") with
+            | Ok (200, body) -> (
+                match Output.Json.parse body with
+                | Ok (Output.Json.Object fields) -> (
+                    match (List.assoc_opt "pid" fields, expected) with
+                    | Some (Output.Json.Int p), Some exp when p = exp ->
+                        Ok pid_text
+                    | _ ->
+                        Unix.sleepf 0.1;
+                        wait (n - 1))
+                | _ ->
+                    Unix.sleepf 0.1;
+                    wait (n - 1))
+            | _ ->
+                Unix.sleepf 0.1;
+                wait (n - 1)
+        in
+        wait 50
+  in
+  let run () =
+    match Service_state.load () with
+    | Error message ->
+        Output.Stderr.error message;
+        70
+    | Ok { instance = None; _ } ->
+        Output.Stderr.error "no running service is registered";
+        64
+    | Ok { instance = Some instance; _ } -> (
+        match verified_stop instance with
+        | Error message ->
+            Output.Stderr.error message;
+            if String.starts_with ~prefix:"refusing" message then 64
+            else if String.starts_with ~prefix:"timed out" message then 69
+            else 69
+        | Ok () -> (
+            match start_and_wait () with
+            | Error message ->
+                Output.Stderr.error message;
+                69
+            | Ok pid_text ->
+                print_endline pid_text;
+                0))
   in
   Cmd.v
     (Cmd.info "restart" ~doc:"Restart the background service." ~exits:exit_infos)
     Term.(const run $ const ())
 
-let sync_cmd =
-  let run json pretty =
-    client_post ~json ~pretty "/sync" "{}"
-  in
-  Cmd.v (Cmd.info "sync" ~doc:"Request asynchronous Sync." ~exits:exit_infos)
-    Term.(const run $ json $ pretty)
-
-let rebuild_cmd =
-  let run json pretty = client_post ~json ~pretty "/rebuild" "{}" in
-  Cmd.v
-    (Cmd.info "rebuild" ~doc:"Request asynchronous Rebuild." ~exits:exit_infos)
-    Term.(const run $ json $ pretty)
-
 let id_arg =
+
   let doc = "Job id." in
   Arg.(required & pos 0 (some string) None & info [] ~docv:"ID" ~doc)
 
@@ -594,13 +653,7 @@ let sync_status_cmd =
     (Cmd.info "status" ~doc:"Show Sync job status.")
     Term.(const run $ json $ pretty $ id_arg)
 
-let sync_group =
-  Cmd.group (Cmd.info "sync" ~doc:"Sync operations.")
-    [ sync_cmd; sync_status_cmd ]
-
-(* override: top-level sync both posts and has status subcommand - use group with default hard.
-   Spec: `nema sync` posts, `nema sync status ID` gets status.
-*)
+(* `nema sync` posts; `nema sync status ID` inspects. *)
 let sync_top =
   let default json pretty = client_post ~json ~pretty "/sync" "{}" in
   let status json pretty id = client_get ~json ~pretty ("/sync/" ^ id) in

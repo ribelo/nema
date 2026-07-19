@@ -321,12 +321,8 @@ let rec row_decoder = function
 let begin_read_only conn =
   match Db.Connection.exec conn "BEGIN TRANSACTION READ ONLY" with
   | Ok () -> Ok ()
-  | Error cause -> (
-      match Db.Connection.exec conn "BEGIN TRANSACTION" with
-      | Ok () -> Ok ()
-      | Error _ ->
-          Error
-            (Db_error { operation = "begin read-only transaction"; cause }))
+  | Error cause ->
+      Error (Db_error { operation = "begin read-only transaction"; cause })
 
 let commit conn =
   match Db.Connection.exec conn "COMMIT" with

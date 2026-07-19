@@ -636,6 +636,21 @@ let replace_search_chunk_vector conn ~id ~embedding_key ~vector_literal =
         cypher
   | _ -> Error (File_error ("missing search chunk " ^ id))
 
+let current_chunk_key conn ~id =
+  let q =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (c:SearchChunk {id: $id}) RETURN c.embedding_key AS embedding_key"
+      ~params:[ Db.Param.string "id" id ]
+      ~decode:Db.Decode.(string "embedding_key")
+      ()
+  in
+  match query conn ~operation:"read current chunk key" q with
+  | Error _ as error -> error
+  | Ok [ key ] -> Ok (Some key)
+  | Ok [] -> Ok None
+  | Ok _ -> Error (File_error ("ambiguous search chunk " ^ id))
+
 let publish_embeddings conn ~embedding_config ~items =
   let ( let* ) = Result.bind in
   List.fold_left
@@ -643,24 +658,30 @@ let publish_embeddings conn ~embedding_config ~items =
       match acc with
       | Error _ as error -> error
       | Ok () ->
-          let* literal =
-            match Db.vector_literal vector with
-            | Ok literal -> Ok literal
-            | Error message -> Error (File_error message)
-          in
-          let* () =
-            exec conn ~operation:"upsert embedding cache"
-              ~params:
-                [
-                  Db.Param.string "key" embedding_key;
-                  Db.Param.string "hash" embedding_config.Embedding_config.hash;
-                ]
-              (Printf.sprintf
-                 "MERGE (e:EmbeddingCache {key: $key}) SET e.embedding_config_hash = $hash, e.vector = %s"
-                 literal)
-          in
-          replace_search_chunk_vector conn ~id ~embedding_key
-            ~vector_literal:literal)
+          let* current = current_chunk_key conn ~id in
+          (match current with
+          | None -> Ok () (* superseded/deleted *)
+          | Some key when not (String.equal key embedding_key) -> Ok ()
+          | Some _ ->
+              let* literal =
+                match Db.vector_literal vector with
+                | Ok literal -> Ok literal
+                | Error message -> Error (File_error message)
+              in
+              let* () =
+                exec conn ~operation:"upsert embedding cache"
+                  ~params:
+                    [
+                      Db.Param.string "key" embedding_key;
+                      Db.Param.string "hash"
+                        embedding_config.Embedding_config.hash;
+                    ]
+                  (Printf.sprintf
+                     "MERGE (e:EmbeddingCache {key: $key}) SET e.embedding_config_hash = $hash, e.vector = %s"
+                     literal)
+              in
+              replace_search_chunk_vector conn ~id ~embedding_key
+                ~vector_literal:literal))
     (Ok ()) items
 
 
