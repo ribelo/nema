@@ -117,21 +117,60 @@ let test_filter_vector_precondition_errors () =
       (match incomplete with
       | Error (Search.Api err) ->
           Alcotest.(check string)
-            "code" "embedding_incomplete" (Error.code_to_string err.code)
+            "code" "embedding_incomplete" (Error.code_to_string err.code);
+          (match err.details with
+          | Output.Json.Object fields ->
+              Alcotest.(check bool)
+                "covered_chunks detail" true
+                (match List.assoc_opt "covered_chunks" fields with
+                | Some (Output.Json.Int 0) -> true
+                | _ -> false);
+              Alcotest.(check bool)
+                "total_chunks detail" true
+                (match List.assoc_opt "total_chunks" fields with
+                | Some (Output.Json.Int 1) -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "expected details object")
       | Error e -> Alcotest.fail (Search.show_error e)
       | Ok _ -> Alcotest.fail "expected embedding_incomplete");
+      (* Precedence: rebuild_required before provider/incomplete (srch-bxaz). *)
       let rebuild =
         Search.search conn ~mode:Search.Hybrid ~query:"q" ~top:5 ~filter:None
-          ~query_vec:None ~embedding_ready:true ~embedding_compatible:false
-          ~provider_available:true ~covered:1 ~total:1 ~worker_state:"idle"
+          ~query_vec:None ~embedding_ready:false ~embedding_compatible:false
+          ~provider_available:false ~covered:0 ~total:1 ~worker_state:"idle"
           ~next_batch_at:None
       in
-      match rebuild with
+      (match rebuild with
       | Error (Search.Api err) ->
           Alcotest.(check string)
-            "code" "rebuild_required" (Error.code_to_string err.code)
+            "rebuild wins" "rebuild_required" (Error.code_to_string err.code)
       | Error e -> Alcotest.fail (Search.show_error e)
-      | Ok _ -> Alcotest.fail "expected rebuild_required")
+      | Ok _ -> Alcotest.fail "expected rebuild_required");
+      (* Precedence: provider_unavailable before incomplete when both apply. *)
+      let provider =
+        Search.search conn ~mode:Search.Vector ~query:"q" ~top:5 ~filter:None
+          ~query_vec:None ~embedding_ready:false ~embedding_compatible:true
+          ~provider_available:false ~covered:0 ~total:2 ~worker_state:"idle"
+          ~next_batch_at:None
+      in
+      match provider with
+      | Error (Search.Api err) ->
+          Alcotest.(check string)
+            "provider wins" "embedding_provider_unavailable"
+            (Error.code_to_string err.code);
+          (match err.details with
+          | Output.Json.Object fields ->
+              Alcotest.(check bool)
+                "provider details include coverage" true
+                (match
+                   ( List.assoc_opt "covered_chunks" fields,
+                     List.assoc_opt "total_chunks" fields )
+                 with
+                | Some (Output.Json.Int 0), Some (Output.Json.Int 2) -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "expected provider details")
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok _ -> Alcotest.fail "expected embedding_provider_unavailable")
 
 let test_rrf_and_candidate_depth () =
   let freshness =
@@ -899,6 +938,43 @@ let test_unknown_job_status_404 () =
       in
       Alcotest.(check int) "rebuild unknown" 404 status)
 
+let test_http_vsearch_incomplete_details () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nvsearch_incomplete_token\n") ]
+    (fun service ->
+      (* Without OPENROUTER_API_KEY, provider_unavailable precedes incomplete
+         (srch-bxaz) but must still carry coverage counts (srch-jndl). *)
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/vsearch"
+          ~body:"{\"query\":\"vsearch_incomplete_token\"}" ()
+      in
+      Alcotest.(check int) "vsearch provider http" 503 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "embedding_provider_unavailable" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "embedding_provider_unavailable") ->
+                    true
+                | _ -> false);
+              (match List.assoc_opt "details" err with
+              | Some (Output.Json.Object details) ->
+                  Alcotest.(check bool)
+                    "has covered_chunks" true
+                    (match List.assoc_opt "covered_chunks" details with
+                    | Some (Output.Json.Int _) -> true
+                    | _ -> false);
+                  Alcotest.(check bool)
+                    "has total_chunks" true
+                    (match List.assoc_opt "total_chunks" details with
+                    | Some (Output.Json.Int n) -> n > 0
+                    | _ -> false)
+              | _ -> Alcotest.fail "missing details")
+          | _ -> Alcotest.fail "missing error object")
+      | _ -> Alcotest.fail "envelope")
+
 let test_service_unavailable_when_not_ready () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nready_gate\n") ]
@@ -1491,5 +1567,7 @@ let () =
           Alcotest.test_case "unknown job 404" `Quick test_unknown_job_status_404;
           Alcotest.test_case "unavailable when not ready" `Quick
             test_service_unavailable_when_not_ready;
+          Alcotest.test_case "vsearch incomplete details" `Quick
+            test_http_vsearch_incomplete_details;
         ] );
     ]
