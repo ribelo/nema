@@ -137,15 +137,17 @@ let rec filter_cypher = function
             "EXISTS { MATCH (d)-[:HasProperty]->(p:Property) WHERE %sp.path = %S AND p.value_type = %S AND p.value = %S }"
             origin_clause path vt (Output.Json.to_string value))
   | Reference { direction; document_path } -> (
+      (* Expand ResolvesTo* separately: Ladybug mishandles relationship-type
+         unions with coalesce inside some EXISTS shapes (see orphans). *)
       match direction with
       | Outgoing ->
           Printf.sprintf
-            "EXISTS { MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target) WHERE coalesce(target.path, target.document_path) = %S AND r.kind IN ['link','embed','property'] }"
-            document_path
+            "(EXISTS { MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document) WHERE td.path = %S AND r.kind IN ['link','embed','property'] } OR EXISTS { MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section) WHERE ts.document_path = %S AND r.kind IN ['link','embed','property'] } OR EXISTS { MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block) WHERE tb.document_path = %S AND r.kind IN ['link','embed','property'] })"
+            document_path document_path document_path
       | Incoming ->
           Printf.sprintf
-            "EXISTS { MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target) WHERE src.path = %S AND coalesce(target.path, target.document_path) = d.path AND r.kind IN ['link','embed','property'] }"
-            document_path)
+            "(EXISTS { MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document) WHERE src.path = %S AND td.path = d.path AND r.kind IN ['link','embed','property'] } OR EXISTS { MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section) WHERE src.path = %S AND ts.document_path = d.path AND r.kind IN ['link','embed','property'] } OR EXISTS { MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block) WHERE src.path = %S AND tb.document_path = d.path AND r.kind IN ['link','embed','property'] })"
+            document_path document_path document_path)
 
 let eligible_chunk_ids conn filter =
   let where =

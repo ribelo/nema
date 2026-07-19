@@ -1384,6 +1384,57 @@ let test_watch_overflow_triggers_rescan () =
           Alcotest.(check bool) "saw b" true (List.mem "b.md" paths)
       | _ -> Alcotest.fail "search array")
 
+let test_reference_filter_section_and_block_targets () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "target.md" "# Target\n\n## Section One\n\nParagraph ^bid\n";
+      upsert "src.md"
+        "# Src\n\nunique_frag_ref_token [[target#Section One]] and [[target#^bid]]\n";
+      upsert "other.md" "# Other\n\nunique_frag_ref_token alone\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "reference",
+                      Output.Json.Object
+                        [
+                          ("direction", Output.Json.String "outgoing");
+                          ("document_path", Output.Json.String "target.md");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_frag_ref_token"
+          ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:3 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string) "only src" "src.md" h.Search.document_path)
+            hits)
+
 let test_self_link_still_orphan_and_filterable () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -3595,6 +3646,8 @@ let () =
             test_tagged_relationship_origin;
           Alcotest.test_case "self-link orphan and filter" `Quick
             test_self_link_still_orphan_and_filterable;
+          Alcotest.test_case "reference filter section and block" `Quick
+            test_reference_filter_section_and_block_targets;
           Alcotest.test_case "kind frontmatter ordinary property" `Quick
             test_kind_frontmatter_is_ordinary_property;
           Alcotest.test_case "rebuild job summary fields" `Quick
