@@ -1,23 +1,36 @@
 # Nema
 
-Markdown parser and query engine for linked notes. Latin for *investigation*.
+Obsidian as a service: a persistent HTTP query layer over one Obsidian-compatible
+Markdown Vault. Latin for *investigation*.
+
+V1 is **query-only**: one Vault, one Service, fixed LadybugDB factual schema,
+loopback HTTP, thin CLI. Markdown is authoritative; the database is disposable
+derived state.
 
 ## Project Structure & Module Organization
 
 Nema is an OCaml 5 library + CLI built with Dune. Public library code lives
 in `lib/nema/`; the CLI entry point lives in `bin/nema/`. Each exported
-module has a paired implementation and interface (`parser.ml` and
+module has a paired implementation and interface (e.g. `parser.ml` /
 `parser.mli`).
 
-Planned core modules in `lib/nema/`: `Position` (source spans), `Ast` (AST
-types), `Frontmatter` (YAML extraction), `Parser` (markdown → AST),
-`Document` (top-level parsed file), `Vault` (filesystem walking),
-`Index` (LadybugDB indexer), `Query` (search + graph traversal).
+Core areas in `lib/nema/`:
 
-Tests live in `lib/nema/test/`. Research experiments live under
-`scratch/`; keep them out of the published library unless deliberately
-promoted. Generated artifacts belong in `_build/` and local switches in
-`_opam/`.
+- **Parse/project**: `Parser`, `Ast`, `Frontmatter`, `Project`, `Vault`
+- **Index**: `Schema`, `Indexer`, `Db`, `Embedding`/`Query_embed`
+- **Query**: `Search`, `Filter`, `Graph_query`, `Cypher`, `Note`
+- **Service**: `Service`, `Gate`, `Health`, `Watcher`/`Inotify`, `Config`,
+  `Service_state`
+
+Tests live in `lib/nema/test/` (`test_nema`, `test_parser_rich`,
+`test_service`, `test_watcher`). Research experiments live under `scratch/`;
+keep them out of the published library unless deliberately promoted. Generated
+artifacts belong in `_build/`; local switches in `_opam/`. Optional local pin
+sources may live under `.vendor/` (gitignored).
+
+Config: `$XDG_CONFIG_HOME/nema/config.toml`. State:
+`$XDG_STATE_HOME/nema/` (db, lock, service-state). Never write `.nema/` into
+the Vault.
 
 ## Reference Code
 
@@ -65,15 +78,20 @@ code and run Dune before submitting changes.
 
 ## Testing Guidelines
 
-Tests use Alcotest. Add focused `let test_* ()` functions in
-`lib/nema/test/test_nema.ml`, then register them in the suite in
-that file.
+Tests use Alcotest across focused suites:
 
-For parser tests: cover both valid and malformed markdown inputs. Test
-roundtrip where possible (parse → emit → parse should be stable). Cover
-edge cases in wikilink parsing (nested brackets, pipes, anchors, headings).
+- `test_nema` — pure filters, payloads, config, errors
+- `test_parser_rich` — CommonMark/Obsidian parse cases
+- `test_service` — indexer/search/cypher/HTTP handler lifecycle
+- `test_watcher` — inotify (skips when watches cannot be armed)
 
-Run `dune runtest --force` before handing off changes.
+Add focused `let test_* ()` functions and register them in the suite. For
+parser tests: valid and malformed inputs, wikilink edge cases, roundtrip where
+stable. For service tests: prefer in-process `Service.handler` over a live
+port when possible; always `Db.close_connection` so Ladybug paths can reopen.
+
+Run `dune runtest --force` before handing off changes. Ensure
+`LD_LIBRARY_PATH` includes `liblbug` when executing Ladybug-backed binaries.
 
 ## Engineering Rules
 
@@ -164,12 +182,19 @@ invariant is wrong. Resolve by editing one of them in the same change.
 
 ## Agent-Specific Instructions
 
-Nema is a **parser and query library**, not an application. It does not
-edit notes, render UI, or manage file I/O beyond reading markdown content
-into memory. Preserve that boundary: the library parses markdown into an
-AST and provides query/traversal over it. Applications own the I/O,
-presentation, and state management.
+Nema is a **query Service + library**, not a note-taking app. V1 does not
+author notes, render UI, expose MCP/auth, manage multiple Vaults, or derive
+graph schemas from kinds. Preserve that boundary.
 
-Do not add dependencies speculatively. Start with `ocaml`, `dune`,
-`alcotest`, and `eta`. Add parsing, YAML, or indexing libraries only when
-the first buildable scaffold exists and domain implementation begins.
+- Library: parse Markdown → project AST → index/query derived graph/search.
+- Service: exclusive DB owner, publication gate, watcher, embedding worker,
+  loopback HTTP.
+- CLI: thin HTTP client for query/lifecycle; only `serve`/`daemon` open the DB;
+  `parse` is local-only.
+
+Do not add dependencies speculatively. Reach for Eta before inventing I/O,
+failure, or concurrency machinery. Prefer deleting superseded paths over
+compatibility shims.
+
+Read [.spec/invariants.md](.spec/invariants.md) and
+[.spec/requirements/](.spec/requirements/) before non-trivial behavior changes.

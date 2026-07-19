@@ -643,6 +643,30 @@ let test_reference_filter_search () =
                 "only hub outgoing to spoke" "hub.md" h.Search.document_path)
             hits)
 
+let test_note_ambiguous_reference () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "a/note.md" "# Note\n\none\n";
+      upsert "b/note.md" "# Note\n\ntwo\n";
+      match Note.show conn ~ref:"note" with
+      | Error (Note.Api err) ->
+          Alcotest.(check string)
+            "ambiguous" "ambiguous_reference"
+            (Error.code_to_string err.code)
+      | Error e -> Alcotest.fail (Note.show_error e)
+      | Ok record ->
+          Alcotest.fail ("expected ambiguous, got " ^ record.path))
+
 let test_property_filter_search () =
   with_db (fun conn embedding ->
       let source =
@@ -1226,6 +1250,8 @@ let () =
             test_property_filter_search;
           Alcotest.test_case "reference filter search" `Quick
             test_reference_filter_search;
+          Alcotest.test_case "ambiguous note ref" `Quick
+            test_note_ambiguous_reference;
         ] );
       ( "cypher",
         [
