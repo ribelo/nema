@@ -175,7 +175,8 @@ let health t =
     ~embedding_last_error:t.worker.last_error
     ~unindexed_documents:(Hashtbl.length t.unindexed)
     ~corpus_last_error:t.corpus_last_error
-    ~vault_unavailable:t.vault_unavailable ()
+    ~vault_unavailable:t.vault_unavailable
+    ?rebuild_required:t.rebuild_required_reason ()
 
 let load_state () =
   match Service_state.load () with

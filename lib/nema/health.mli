@@ -46,5 +46,6 @@ val collect :
   unindexed_documents:int ->
   corpus_last_error:string option ->
   ?vault_unavailable:bool ->
+  ?rebuild_required:string ->
   unit ->
   (t, string) result

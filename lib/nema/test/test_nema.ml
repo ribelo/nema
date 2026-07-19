@@ -25,6 +25,25 @@ let test_filter_path_and_tag () =
   | Ok (Some (Filter.All [ Path _; Tag "inbox" ])) -> ()
   | Ok _ -> Alcotest.fail "unexpected filter shape"
 
+let test_filter_path_under () =
+  let filter =
+    Filter.parse
+      (Some
+         (Output.Json.Object
+            [
+              ( "path",
+                Output.Json.Object
+                  [
+                    ("op", Output.Json.String "under");
+                    ("value", Output.Json.String "notes");
+                  ] );
+            ]))
+  in
+  match filter with
+  | Ok (Some (Filter.Path { op = Path_under; value = "notes" })) -> ()
+  | Ok _ -> Alcotest.fail "unexpected path under filter"
+  | Error e -> Alcotest.fail e
+
 let test_filter_property_and_reference () =
   let property =
     Filter.parse
@@ -165,6 +184,7 @@ let () =
             test_filter_rejects_empty_all;
           Alcotest.test_case "property and reference" `Quick
             test_filter_property_and_reference;
+          Alcotest.test_case "path under" `Quick test_filter_path_under;
         ] );
       ( "search_payload",
         [

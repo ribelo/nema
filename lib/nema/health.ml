@@ -102,7 +102,7 @@ let to_json h =
 let collect conn ~pid ~instance_id ~ready ~watcher_status
     ~watcher_last_event_at ~watcher_last_error ~worker_state ~queue_size
     ~next_batch_at ~embedding_last_error ~unindexed_documents ~corpus_last_error
-    ?(vault_unavailable = false) () =
+    ?(vault_unavailable = false) ?rebuild_required () =
   let current_q =
     Db.Query.raw
       ~cypher:
@@ -148,34 +148,53 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                     "ready"
                 | _ -> "incomplete"
               in
+              let rebuild_check =
+                match rebuild_required with
+                | None -> []
+                | Some reason ->
+                    [
+                      check ~id:"schema" ~status:"unhealthy" ~severity:"error"
+                        ~message:reason
+                        ~remediation:"run `nema rebuild` to recreate the derived index";
+                    ]
+              in
               let checks =
-                [
-                  check ~id:"database" ~status:(if ready then "healthy" else "unhealthy")
-                    ~severity:"error"
-                    ~message:
-                      (if ready then "database is ready"
-                       else "database is not ready")
-                    ~remediation:"run `nema rebuild` if the database is corrupt";
-                  check ~id:"corpus" ~status:(if corpus_status = "healthy" then "healthy" else if corpus_status = "degraded" then "unhealthy" else "unhealthy")
-                    ~severity:"warning"
-                    ~message:("corpus is " ^ corpus_status)
-                    ~remediation:"run `nema sync` or fix malformed Markdown files";
-                  check ~id:"watcher"
-                    ~status:
-                      (if watcher_status = "healthy" then "healthy"
-                       else "unhealthy")
-                    ~severity:"warning" ~message:("watcher is " ^ watcher_status)
-                    ~remediation:"restart the service if watcher events are lost";
-                  check ~id:"embeddings"
-                    ~status:
-                      (if embedding_status = "ready" then "healthy"
-                       else if embedding_status = "unavailable" then "skipped"
-                       else "unhealthy")
-                    ~severity:"info"
-                    ~message:("embeddings are " ^ embedding_status)
-                    ~remediation:
-                      "set OPENROUTER_API_KEY and wait for the embedding worker, or run `nema sync`";
-                ]
+                rebuild_check
+                @ [
+                    check ~id:"database"
+                      ~status:(if ready then "healthy" else "unhealthy")
+                      ~severity:"error"
+                      ~message:
+                        (if ready then "database is ready"
+                         else "database is not ready")
+                      ~remediation:
+                        "run `nema rebuild` if the database is corrupt";
+                    check ~id:"corpus"
+                      ~status:
+                        (if corpus_status = "healthy" then "healthy"
+                         else "unhealthy")
+                      ~severity:"warning"
+                      ~message:("corpus is " ^ corpus_status)
+                      ~remediation:
+                        "run `nema sync` or fix malformed Markdown files";
+                    check ~id:"watcher"
+                      ~status:
+                        (if watcher_status = "healthy" then "healthy"
+                         else "unhealthy")
+                      ~severity:"warning"
+                      ~message:("watcher is " ^ watcher_status)
+                      ~remediation:
+                        "restart the service if watcher events are lost";
+                    check ~id:"embeddings"
+                      ~status:
+                        (if embedding_status = "ready" then "healthy"
+                         else if embedding_status = "unavailable" then "skipped"
+                         else "unhealthy")
+                      ~severity:"info"
+                      ~message:("embeddings are " ^ embedding_status)
+                      ~remediation:
+                        "set OPENROUTER_API_KEY and wait for the embedding worker, or run `nema sync`";
+                  ]
               in
               Ok
                 {

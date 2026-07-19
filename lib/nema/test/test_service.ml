@@ -940,6 +940,64 @@ let test_stale_included_in_default_search () =
                   Alcotest.(check string) "path" "stale.md" hit.document_path;
                   Alcotest.(check bool) "stale flag" true hit.stale)))
 
+let test_schema_mismatch_health_check () =
+  let vault = temp_dir "nema-vault-hc" in
+  let state = temp_dir "nema-state-hc" in
+  let config_home = temp_dir "nema-config-hc" in
+  Unix.putenv "XDG_STATE_HOME" state;
+  Unix.putenv "XDG_CONFIG_HOME" config_home;
+  write_file (Filename.concat vault "a.md") "# A\n\nhealth_schema\n";
+  let cfg =
+    {
+      Config.vault;
+      bind = { host = "127.0.0.1"; port = 0 };
+      embedding =
+        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
+    }
+  in
+  let embedding = Embedding_config.of_config cfg in
+  match Paths.ensure_state_dir () with
+  | Error message -> Alcotest.fail message
+  | Ok () -> (
+      let db_path = Paths.database_path () in
+      (match Db.open_fresh ~path:db_path ~embedding_config:embedding with
+      | Error e -> Alcotest.fail (Db.show_error e)
+      | Ok conn ->
+          (match
+             Db.Connection.exec conn
+               "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = 0"
+           with
+          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+          | Ok () -> ());
+          Db.close_connection conn);
+      match Db.open_existing ~path:db_path ~embedding_config:embedding with
+      | Error e -> Alcotest.fail (Db.show_error e)
+      | Ok { conn; embedding_compatible; rebuild_required } ->
+          Fun.protect
+            ~finally:(fun () -> Db.close_connection conn)
+            (fun () ->
+              let service =
+                Service.create ~config:cfg ~conn ~embedding_compatible
+                  ?rebuild_required ~instance_id:"hc-instance"
+                  ~base_url:"http://127.0.0.1:0" ()
+              in
+              Service.set_ready service false;
+              match Service.health service with
+              | Error message -> Alcotest.fail message
+              | Ok h ->
+                  Alcotest.(check bool) "not ready" false h.Health.ready;
+                  let has_schema =
+                    List.exists
+                      (function
+                        | Output.Json.Object fields -> (
+                            match List.assoc_opt "id" fields with
+                            | Some (Output.Json.String "schema") -> true
+                            | _ -> false)
+                        | _ -> false)
+                      h.checks
+                  in
+                  Alcotest.(check bool) "schema check present" true has_schema))
+
 let test_schema_mismatch_rebuild_resets_meta () =
   (* Simulate a stored schema_version that no longer matches the binary, then
      prove in-place rebuild rewrites Meta so open_existing no longer demands
@@ -1281,6 +1339,8 @@ let () =
             test_rebuild_coalesce_and_search;
           Alcotest.test_case "schema mismatch rebuild" `Quick
             test_schema_mismatch_rebuild_resets_meta;
+          Alcotest.test_case "schema mismatch health" `Quick
+            test_schema_mismatch_health_check;
           Alcotest.test_case "sync coalesce" `Quick test_sync_coalesce;
           Alcotest.test_case "unknown job 404" `Quick test_unknown_job_status_404;
           Alcotest.test_case "unavailable when not ready" `Quick
