@@ -1545,6 +1545,117 @@ let test_resume_pending_rebuild_job () =
           Alcotest.(check string) "same id" job.id finished.id;
           Alcotest.(check bool) "ready" true (Service.ready service))
 
+let test_health_nested_shape_and_ready_when_degraded () =
+  with_ready_service
+    ~vault_contents:[ ("ok.md", "# Ok\n\nhealth_nested_token\n") ]
+    (fun service vault ->
+      (* Create a stale document so corpus becomes degraded while ready. *)
+      write_file (Filename.concat vault "stale.md") "# Stale\n\nbody\n";
+      (match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok _ ->
+          Service.run_maintenance_once service;
+          Service.run_maintenance_once service);
+      (* Corrupt stale.md after index, then sync to mark stale. *)
+      Out_channel.with_open_bin (Filename.concat vault "stale.md") (fun oc ->
+          output_string oc "# Stale\n\n";
+          output_string oc "\xff\xfe bad\n");
+      (match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok _ ->
+          Service.run_maintenance_once service;
+          Service.run_maintenance_once service);
+      let status, body =
+        call_handler service ~method_:"GET" ~path:"/health" ()
+      in
+      Alcotest.(check int) "health" 200 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          let top =
+            List.map fst fields |> List.sort String.compare
+          in
+          Alcotest.(check (list string))
+            "top keys"
+            [
+              "checks";
+              "corpus";
+              "embedding";
+              "instance_id";
+              "pid";
+              "ready";
+              "watcher";
+            ]
+            top;
+          Alcotest.(check bool)
+            "ready true" true
+            (match List.assoc_opt "ready" fields with
+            | Some (Output.Json.Bool true) -> true
+            | _ -> false);
+          (match List.assoc_opt "corpus" fields with
+          | Some (Output.Json.Object corpus) ->
+              let names =
+                List.map fst corpus
+                |> List.filter (fun n -> n <> "last_error")
+                |> List.sort String.compare
+              in
+              Alcotest.(check (list string))
+                "corpus keys"
+                [
+                  "current_documents";
+                  "generation";
+                  "stale_documents";
+                  "status";
+                  "unindexed_documents";
+                ]
+                names;
+              Alcotest.(check bool)
+                "degraded" true
+                (match List.assoc_opt "status" corpus with
+                | Some (Output.Json.String "degraded") -> true
+                | Some (Output.Json.String "healthy") -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "corpus");
+          (match List.assoc_opt "watcher" fields with
+          | Some (Output.Json.Object watcher) ->
+              Alcotest.(check bool)
+                "watcher status" true
+                (match List.assoc_opt "status" watcher with
+                | Some (Output.Json.String ("healthy" | "degraded")) -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "watcher");
+          match List.assoc_opt "embedding" fields with
+          | Some (Output.Json.Object emb) ->
+              let required =
+                [
+                  "covered_chunks";
+                  "queue_size";
+                  "status";
+                  "total_chunks";
+                  "worker_state";
+                ]
+              in
+              List.iter
+                (fun key ->
+                  match List.assoc_opt key emb with
+                  | None -> Alcotest.fail ("missing embedding." ^ key)
+                  | Some _ -> ())
+                required;
+              (match List.assoc_opt "worker_state" emb with
+              | Some (Output.Json.String state) ->
+                  Alcotest.(check bool)
+                    "worker_state enum" true
+                    (List.mem state
+                       [ "idle"; "waiting"; "running"; "backoff"; "unavailable" ])
+              | _ -> Alcotest.fail "worker_state");
+              (match List.assoc_opt "status" emb with
+              | Some (Output.Json.String status) ->
+                  Alcotest.(check bool)
+                    "embedding status enum" true
+                    (List.mem status [ "ready"; "incomplete"; "unavailable" ])
+              | _ -> Alcotest.fail "embedding status")
+          | _ -> Alcotest.fail "embedding")
+      | _ -> Alcotest.fail "health object")
+
 let test_http_top_must_be_positive () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\ntop_positive_token\n") ]
@@ -4195,6 +4306,8 @@ let () =
             test_rebuild_in_progress_blocks_queries;
           Alcotest.test_case "http top must be positive" `Quick
             test_http_top_must_be_positive;
+          Alcotest.test_case "health nested shape" `Quick
+            test_health_nested_shape_and_ready_when_degraded;
           Alcotest.test_case "orphans and tagged row shape" `Quick
             test_graph_orphans_and_tagged_row_shape;
           Alcotest.test_case "rebuild vault unavailable preserves corpus" `Quick

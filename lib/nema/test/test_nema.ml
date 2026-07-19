@@ -447,6 +447,55 @@ let test_error_exit_and_http_matrix () =
         cli (Error.cli_exit code))
     cases
 
+let test_schema_fixed_tables () =
+  let nodes =
+    Schema.node_tables ~embedding_dimensions:8
+    |> List.map (fun (t : Schema.node_table) -> t.name)
+    |> List.sort String.compare
+  in
+  Alcotest.(check (list string))
+    "node tables"
+    [
+      "Block";
+      "Document";
+      "EmbeddingCache";
+      "Meta";
+      "OpaqueContent";
+      "Property";
+      "Reference";
+      "SearchChunk";
+      "Section";
+      "Tag";
+    ]
+    nodes;
+  let rels =
+    Schema.rel_tables ()
+    |> List.map (fun (t : Schema.rel_table) -> t.name)
+    |> List.sort String.compare
+  in
+  Alcotest.(check (list string))
+    "rel tables"
+    [
+      "HasBlock";
+      "HasOpaqueContent";
+      "HasProperty";
+      "HasReference";
+      "HasSearchChunk";
+      "HasSection";
+      "ParentSection";
+      "ParentTag";
+      "ResolvesToBlock";
+      "ResolvesToDocument";
+      "ResolvesToSection";
+      "Tagged";
+    ]
+    rels;
+  let tagged =
+    List.find (fun (t : Schema.rel_table) -> t.name = "Tagged") (Schema.rel_tables ())
+  in
+  Alcotest.(check (list string))
+    "Tagged props" [ "origin" ] (List.map fst tagged.properties)
+
 let test_candidate_depth_bounds () =
   (match Search.candidate_depth ~top:1 ~eligible:1000 with
   | Ok d -> Alcotest.(check int) "min requested 100" 100 d
@@ -642,6 +691,10 @@ let () =
         [
           Alcotest.test_case "candidate depth bounds" `Quick
             test_candidate_depth_bounds;
+        ] );
+      ( "schema",
+        [
+          Alcotest.test_case "fixed tables" `Quick test_schema_fixed_tables;
         ] );
       ( "project",
         [
