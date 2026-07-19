@@ -1257,6 +1257,158 @@ let test_health_check_fields () =
           | _ -> Alcotest.fail "expected non-empty checks")
       | _ -> Alcotest.fail "health object")
 
+let test_document_rename_via_sync () =
+  with_ready_service
+    ~vault_contents:
+      [ ("old.md", "# Old\n\nunique_rename_token lives here\n") ]
+    (fun service vault ->
+      let old_path = Filename.concat vault "old.md" in
+      let new_path = Filename.concat vault "new.md" in
+      Unix.rename old_path new_path;
+      (match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok _ ->
+          Service.run_maintenance_once service;
+          Service.run_maintenance_once service);
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:
+            {|{"query":"unique_rename_token","top":5}|}
+          ()
+      in
+      Alcotest.(check int) "search" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (function
+              | Output.Json.Object fields -> (
+                  match List.assoc_opt "document_path" fields with
+                  | Some (Output.Json.String "new.md") -> ()
+                  | Some (Output.Json.String other) ->
+                      Alcotest.fail ("unexpected path " ^ other)
+                  | _ -> Alcotest.fail "missing path")
+              | _ -> Alcotest.fail "hit shape")
+            hits
+      | _ -> Alcotest.fail "search array");
+      let status, _body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"old.md"}|} ()
+      in
+      Alcotest.(check int) "old gone" 404 status)
+
+let test_property_null_eq_filter () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "nil.md"
+        "---\nempty: null\n---\n# Nil\n\nunique_null_token\n";
+      upsert "str.md"
+        "---\nempty: x\n---\n# Str\n\nunique_null_token\n";
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "property",
+                      Output.Json.Object
+                        [
+                          ("origin", Output.Json.String "frontmatter");
+                          ("path", Output.Json.String "/empty");
+                          ("op", Output.Json.String "eq");
+                          ("value_type", Output.Json.String "null");
+                          ("value", Output.Json.Null);
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_null_token" ~top:10
+          ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:2 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string) "only nil" "nil.md" h.Search.document_path)
+            hits)
+
+let test_path_eq_filter_search () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "notes/a.md" "# A\n\nunique_patheq_token\n";
+      upsert "notes/b.md" "# B\n\nunique_patheq_token\n";
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "path",
+                      Output.Json.Object
+                        [
+                          ("op", Output.Json.String "eq");
+                          ("value", Output.Json.String "notes/a.md");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_patheq_token" ~top:10
+          ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:2 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string)
+                "only a" "notes/a.md" h.Search.document_path)
+            hits)
+
+let test_embedding_worker_unavailable_without_key () =
+  (* Ensure no provider key is visible to the Service. *)
+  Unix.putenv "OPENROUTER_API_KEY" "";
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nx\n") ]
+    (fun service _vault ->
+      match Service.health service with
+      | Error message -> Alcotest.fail message
+      | Ok h ->
+          Alcotest.(check bool) "structurally ready" true h.Health.ready;
+          Alcotest.(check string)
+            "worker unavailable" "unavailable"
+            (Health.worker_state_to_string h.Health.worker_state))
+
 let test_db_lock_single_owner () =
   let state = temp_dir "nema-lock-state" in
   Unix.putenv "XDG_STATE_HOME" state;
@@ -2820,6 +2972,14 @@ let () =
             test_generation_bumps_on_sync_change;
           Alcotest.test_case "db lock single owner" `Quick
             test_db_lock_single_owner;
+          Alcotest.test_case "document rename via sync" `Quick
+            test_document_rename_via_sync;
+          Alcotest.test_case "property null eq filter" `Quick
+            test_property_null_eq_filter;
+          Alcotest.test_case "path eq filter search" `Quick
+            test_path_eq_filter_search;
+          Alcotest.test_case "embedding unavailable without key" `Quick
+            test_embedding_worker_unavailable_without_key;
           Alcotest.test_case "invalid utf8 unindexed" `Quick
             test_invalid_utf8_marks_unindexed;
           Alcotest.test_case "property date eq filter" `Quick
