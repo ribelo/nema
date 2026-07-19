@@ -224,6 +224,54 @@ let json_field name = function
   | Output.Json.Object fields -> List.assoc_opt name fields
   | _ -> None
 
+let test_cypher_bare_relationship_endpoints () =
+  with_db (fun conn embedding ->
+      let source = "# Hub\n\nbody\n" in
+      match
+        Project.of_source ~path:"hub.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          match
+            Indexer.upsert_document conn ~embedding_config:embedding
+              ~now:(Time_util.now_unix ()) doc
+          with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> (
+              match
+                run_cypher
+                  (Cypher.query conn
+                     ~cypher:
+                       "MATCH (:Document {path: 'hub.md'})-[r:HasSection]->(:Section)\n\
+                        RETURN r AS rel LIMIT 1"
+                     ~params:[])
+              with
+              | Error message -> Alcotest.fail message
+              | Ok [] -> Alcotest.fail "expected relationship row"
+              | Ok (row :: _) -> (
+                  match json_field "rel" row with
+                  | Some (Output.Json.Object fields) ->
+                      (match List.assoc_opt "source" fields with
+                      | Some (Output.Json.String "hub.md") -> ()
+                      | Some other ->
+                          Alcotest.fail
+                            ("expected source hub.md, got "
+                           ^ Output.Json.to_string other)
+                      | None -> Alcotest.fail "missing source");
+                      (match List.assoc_opt "target" fields with
+                      | Some (Output.Json.String target) ->
+                          Alcotest.(check bool)
+                            "section pk target" true (String.length target > 0)
+                      | Some other ->
+                          Alcotest.fail
+                            ("expected string target, got "
+                           ^ Output.Json.to_string other)
+                      | None -> Alcotest.fail "missing target")
+                  | Some other ->
+                      Alcotest.fail
+                        ("expected rel object, got " ^ Output.Json.to_string other)
+                  | None -> Alcotest.fail "missing rel"))))
+
 let test_cypher_relationship_endpoints () =
   (* Pure encoder coverage for cyph-tag2. Ladybug Arrow currently fails on some
      mixed node/rel result schemas, so we feed the row encoder constructed
@@ -809,6 +857,8 @@ let () =
           Alcotest.test_case "classifier" `Quick test_cypher_classifier;
           Alcotest.test_case "relationship endpoints" `Quick
             test_cypher_relationship_endpoints;
+          Alcotest.test_case "bare relationship endpoints" `Quick
+            test_cypher_bare_relationship_endpoints;
         ] );
       ( "filter",
         [

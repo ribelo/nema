@@ -48,13 +48,22 @@ val open_existing :
     is required. *)
 
 val value_to_json : Value.t -> Output.Json.t
-val cypher_value_to_json : Value.t -> Output.Json.t
-(** Encode one Ladybug value for Cypher JSON. Relationship [source]/[target]
-    are endpoint primary-key values when the corresponding nodes are present in
-    the same value (e.g. a path). *)
 
-val cypher_row_to_json : (string * Value.t) list -> Output.Json.t
-(** Encode one Cypher result row. Nodes anywhere in the row supply primary-key
-    resolution for relationship endpoints in that row (cyph-tag2). *)
+val cypher_value_to_json :
+  ?pk_by_id:(int64, Output.Json.t) Hashtbl.t -> Value.t -> Output.Json.t
+(** Encode one Ladybug value for Cypher JSON. Relationship [source]/[target]
+    are endpoint primary-key values resolved from [pk_by_id] and any nodes
+    present in the same value. *)
+
+val cypher_row_to_json :
+  ?pk_by_id:(int64, Output.Json.t) Hashtbl.t ->
+  (string * Value.t) list ->
+  Output.Json.t
+(** Encode one Cypher result row. Nodes in the row and optional [pk_by_id]
+    supply primary-key resolution for relationship endpoints (cyph-tag2). *)
+
+val load_primary_key_index :
+  Connection.t -> ((int64, Output.Json.t) Hashtbl.t, error) result
+(** Load every node primary key keyed by packed Ladybug internal id. *)
 val quote_float : float -> (string, string) result
 val vector_literal : float list -> (string, string) result

@@ -417,13 +417,72 @@ let register_node_pks pk_by_id nodes =
           | Some pk -> Hashtbl.replace pk_by_id id pk))
     nodes
 
-let cypher_value_to_json value =
-  let pk_by_id = Hashtbl.create 8 in
+let pack_internal_id_value = function
+  | Value.Int value -> Some value
+  | Value.Map fields | Value.Struct fields -> (
+      let field name =
+        match List.assoc_opt name fields with
+        | Some (Value.Int value) -> Some value
+        | Some (Value.Float value) when Float.is_finite value ->
+            Some (Int64.of_float value)
+        | _ -> None
+      in
+      match (field "table", field "offset") with
+      | Some table_id, Some offset ->
+          Some
+            (Int64.logor
+               (Int64.shift_left table_id 32)
+               (Int64.logand offset 0xffffffffL))
+      | _ -> None)
+  | _ -> None
+
+let load_primary_key_index conn =
+  (* Build internal-id → primary-key map without fetching full nodes. Full
+     Document nodes currently fail Arrow schema export because of JSON props;
+     scalar id(n)/pk projections remain reliable (cyph-tag2). *)
+  let pk_by_id = Hashtbl.create 256 in
+  let rec load = function
+    | [] -> Ok pk_by_id
+    | (table, key) :: rest -> (
+        let cypher =
+          Printf.sprintf
+            "MATCH (n:%s) RETURN id(n) AS iid, n.%s AS pk" table key
+        in
+        let query =
+          Query.raw ~cypher
+            ~decode:Decode.(tuple2 (value "iid") (value "pk"))
+            ()
+        in
+        match Connection.query conn query with
+        | Error cause ->
+            Error (Ladybug { operation = "load cypher endpoint index"; cause })
+        | Ok rows ->
+            List.iter
+              (fun (iid, pk) ->
+                match pack_internal_id_value iid with
+                | None -> ()
+                | Some id ->
+                    Hashtbl.replace pk_by_id id (primary_key_property_to_json pk))
+              rows;
+            load rest)
+  in
+  load (Lazy.force node_primary_key_columns)
+
+let cypher_value_to_json ?pk_by_id value =
+  let pk_by_id =
+    match pk_by_id with
+    | Some table -> table
+    | None -> Hashtbl.create 8
+  in
   register_node_pks pk_by_id (collect_nodes [] value);
   cypher_value_to_json_with pk_by_id value
 
-let cypher_row_to_json (row : (string * Value.t) list) =
-  let pk_by_id = Hashtbl.create 16 in
+let cypher_row_to_json ?pk_by_id (row : (string * Value.t) list) =
+  let pk_by_id =
+    match pk_by_id with
+    | Some table -> table
+    | None -> Hashtbl.create 16
+  in
   List.iter
     (fun (_, value) -> register_node_pks pk_by_id (collect_nodes [] value))
     row;
