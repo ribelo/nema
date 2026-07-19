@@ -1760,6 +1760,127 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_graph_tagged_rejects_hash_and_empty () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "---\ntags: [alpha]\n---\n# A\n\nx\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/tagged"
+          ~body:{|{"tag":"#alpha"}|} ()
+      in
+      Alcotest.(check int) "hash tag" 400 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "invalid_request" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "invalid_request") -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "error")
+      | _ -> Alcotest.fail "envelope");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/tagged"
+          ~body:{|{"tag":""}|} ()
+      in
+      Alcotest.(check int) "empty tag" 400 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "invalid_request empty" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "invalid_request") -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "error")
+      | _ -> Alcotest.fail "envelope")
+
+let test_search_missing_query_rejected () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nx\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search" ~body:"{}" ()
+      in
+      Alcotest.(check int) "missing query" 400 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "invalid_request" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "invalid_request") -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "error")
+      | _ -> Alcotest.fail "envelope")
+
+let test_property_object_exists_not_eq () =
+  with_db (fun conn embedding ->
+      let source =
+        "---\nmeta:\n  nested: true\n---\n# Obj\n\nunique_obj_prop_token\n"
+      in
+      match
+        Project.of_source ~path:"obj.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          let exists =
+            match
+              Filter.parse
+                (Some
+                   (Output.Json.Object
+                      [
+                        ( "property",
+                          Output.Json.Object
+                            [
+                              ("origin", Output.Json.String "frontmatter");
+                              ("path", Output.Json.String "/meta");
+                              ("op", Output.Json.String "exists");
+                            ] );
+                      ]))
+            with
+            | Ok f -> f
+            | Error e -> Alcotest.fail e
+          in
+          (match
+             Search.search conn ~mode:Search.Bm25 ~query:"unique_obj_prop_token"
+               ~top:5 ~filter:exists ~query_vec:None ~embedding_ready:false
+               ~embedding_compatible:true ~provider_available:false ~covered:0
+               ~total:1 ~worker_state:"idle" ~next_batch_at:None
+           with
+          | Error e -> Alcotest.fail (Search.show_error e)
+          | Ok hits ->
+              Alcotest.(check bool) "exists hits" true (hits <> []));
+          match
+            Filter.parse
+              (Some
+                 (Output.Json.Object
+                    [
+                      ( "property",
+                        Output.Json.Object
+                          [
+                            ("origin", Output.Json.String "frontmatter");
+                            ("path", Output.Json.String "/meta");
+                            ("op", Output.Json.String "eq");
+                            ("value_type", Output.Json.String "object");
+                            ( "value",
+                              Output.Json.Object
+                                [ ("nested", Output.Json.Bool true) ] );
+                          ] );
+                    ]))
+          with
+          | Error _ -> ()
+          | Ok _ -> Alcotest.fail "object equality should be rejected"))
+
 let test_graph_links_row_shape_http () =
   with_ready_service
     ~vault_contents:
@@ -4732,6 +4853,12 @@ let () =
             test_neighborhood_depth_default_and_invalid;
           Alcotest.test_case "graph links row shape" `Quick
             test_graph_links_row_shape_http;
+          Alcotest.test_case "tagged rejects hash and empty" `Quick
+            test_graph_tagged_rejects_hash_and_empty;
+          Alcotest.test_case "search missing query rejected" `Quick
+            test_search_missing_query_rejected;
+          Alcotest.test_case "property object exists not eq" `Quick
+            test_property_object_exists_not_eq;
           Alcotest.test_case "note show vault relative path" `Quick
             test_note_show_vault_relative_path_http;
           Alcotest.test_case "search filter unknown member" `Quick
