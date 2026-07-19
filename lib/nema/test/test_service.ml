@@ -1790,6 +1790,85 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_tag_filter_matches_descendants () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "child.md" "# Child\n\n#parent/child unique_tag_desc_token\n";
+      upsert "other.md" "# Other\n\n#unrelated unique_tag_desc_token\n";
+      let filter =
+        match
+          Filter.parse
+            (Some (Output.Json.Object [ ("tag", Output.Json.String "parent") ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_tag_desc_token"
+          ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:2 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string)
+                "only child" "child.md" h.Search.document_path)
+            hits)
+
+let test_neighborhood_sorted_by_distance_then_path () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "hub.md" "# Hub\n\n[[zulu]] and [[alpha]]\n";
+      upsert "alpha.md" "# Alpha\n\nbody\n";
+      upsert "zulu.md" "# Zulu\n\nbody\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      match Graph_query.neighborhood conn ~document_path:"hub.md" ~depth:1 with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          let pairs =
+            List.filter_map
+              (function
+                | Output.Json.Object fields -> (
+                    match
+                      ( List.assoc_opt "document_path" fields,
+                        List.assoc_opt "distance" fields )
+                    with
+                    | Some (Output.Json.String p), Some (Output.Json.Int d) ->
+                        Some (d, p)
+                    | _ -> None)
+                | _ -> None)
+              rows
+          in
+          Alcotest.(check (list (pair int string)))
+            "distance then path"
+            [ (0, "hub.md"); (1, "alpha.md"); (1, "zulu.md") ]
+            pairs)
+
 let test_orphans_sorted_ascending () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -5414,6 +5493,10 @@ let () =
             test_queued_embedding_demand_waiting_vs_eligible;
           Alcotest.test_case "orphans sorted ascending" `Quick
             test_orphans_sorted_ascending;
+          Alcotest.test_case "tag filter matches descendants" `Quick
+            test_tag_filter_matches_descendants;
+          Alcotest.test_case "neighborhood sorted distance then path" `Quick
+            test_neighborhood_sorted_by_distance_then_path;
           Alcotest.test_case "backlinks sort by count then title" `Quick
             test_backlinks_sort_by_count_then_title;
           Alcotest.test_case "rrf k is sixty" `Quick test_rrf_k_is_sixty;
