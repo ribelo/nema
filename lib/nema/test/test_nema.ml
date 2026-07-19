@@ -447,6 +447,26 @@ let test_error_exit_and_http_matrix () =
         cli (Error.cli_exit code))
     cases
 
+let test_candidate_depth_bounds () =
+  (match Search.candidate_depth ~top:1 ~eligible:1000 with
+  | Ok d -> Alcotest.(check int) "min requested 100" 100 d
+  | Error e -> Alcotest.fail (Search.show_error e));
+  (match Search.candidate_depth ~top:30 ~eligible:1000 with
+  | Ok d -> Alcotest.(check int) "5*top" 150 d
+  | Error e -> Alcotest.fail (Search.show_error e));
+  (match Search.candidate_depth ~top:30 ~eligible:40 with
+  | Ok d -> Alcotest.(check int) "eligible cap" 40 d
+  | Error e -> Alcotest.fail (Search.show_error e));
+  (match Search.candidate_depth ~top:0 ~eligible:10 with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "top 0 should fail");
+  match Search.candidate_depth ~top:((max_int / 5) + 1) ~eligible:1000 with
+  | Error (Search.Api err) ->
+      Alcotest.(check string)
+        "invalid_request" "invalid_request" (Error.code_to_string err.code)
+  | Error e -> Alcotest.fail (Search.show_error e)
+  | Ok _ -> Alcotest.fail "overflow top should fail"
+
 let test_embedding_retry_policy () =
   (match Embedding_retry.parse_retry_after "provider said Retry-After: 12" with
   | Some n -> Alcotest.(check (float 1e-6)) "retry-after" 12. n
@@ -617,6 +637,11 @@ let () =
           Alcotest.test_case "batch validation" `Quick
             test_embedding_batch_validation;
           Alcotest.test_case "retry policy" `Quick test_embedding_retry_policy;
+        ] );
+      ( "search",
+        [
+          Alcotest.test_case "candidate depth bounds" `Quick
+            test_candidate_depth_bounds;
         ] );
       ( "project",
         [

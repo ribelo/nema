@@ -1545,6 +1545,75 @@ let test_resume_pending_rebuild_job () =
           Alcotest.(check string) "same id" job.id finished.id;
           Alcotest.(check bool) "ready" true (Service.ready service))
 
+let test_http_top_must_be_positive () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\ntop_positive_token\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:{|{"query":"top_positive_token","top":0}|} ()
+      in
+      Alcotest.(check int) "top 0" 400 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "invalid_request" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "invalid_request") -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "missing error")
+      | _ -> Alcotest.fail "envelope")
+
+let test_graph_orphans_and_tagged_row_shape () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("hub.md", "---\ntags: [alpha]\n---\n# Hub\n\n[[spoke]]\n");
+        ("spoke.md", "# Spoke\n\nbody\n");
+        ("island.md", "# Island\n\nalone\n");
+      ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/orphans"
+          ~body:"{}" ()
+      in
+      Alcotest.(check int) "orphans" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List rows ->
+          Alcotest.(check bool) "has orphan" true (rows <> []);
+          List.iter
+            (function
+              | Output.Json.Object fields ->
+                  (match List.assoc_opt "document_path" fields with
+                  | Some (Output.Json.String _) -> ()
+                  | _ -> Alcotest.fail "orphan missing document_path");
+                  Alcotest.(check int)
+                    "orphan only path" 1 (List.length fields)
+              | _ -> Alcotest.fail "orphan row")
+            rows
+      | _ -> Alcotest.fail "orphans array");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/tagged"
+          ~body:{|{"tag":"alpha"}|} ()
+      in
+      Alcotest.(check int) "tagged" 200 status;
+      match parse_json_body body with
+      | Output.Json.List rows ->
+          Alcotest.(check bool) "has tagged" true (rows <> []);
+          List.iter
+            (function
+              | Output.Json.Object fields ->
+                  let names =
+                    List.map fst fields |> List.sort String.compare
+                  in
+                  Alcotest.(check (list string))
+                    "tagged fields" [ "document_path"; "tag" ] names
+              | _ -> Alcotest.fail "tagged row")
+            rows
+      | _ -> Alcotest.fail "tagged array")
+
 let test_rebuild_in_progress_blocks_queries () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nrebuild_block_token\n") ]
@@ -4124,6 +4193,10 @@ let () =
             test_watch_coalesce_waits_quiet_period;
           Alcotest.test_case "rebuild in progress blocks queries" `Quick
             test_rebuild_in_progress_blocks_queries;
+          Alcotest.test_case "http top must be positive" `Quick
+            test_http_top_must_be_positive;
+          Alcotest.test_case "orphans and tagged row shape" `Quick
+            test_graph_orphans_and_tagged_row_shape;
           Alcotest.test_case "rebuild vault unavailable preserves corpus" `Quick
             test_rebuild_fails_when_vault_unavailable_preserves_corpus;
           Alcotest.test_case "sync vault unavailable no delete" `Quick
