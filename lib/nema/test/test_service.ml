@@ -988,6 +988,116 @@ let test_external_url_not_document_reference () =
               | _ -> ())
             rows)
 
+let test_property_exists_filter () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "has.md" "---\npriority: 1\n---\n# Has\n\nunique_exists_token\n";
+      upsert "no.md" "# No\n\nunique_exists_token\n";
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "property",
+                      Output.Json.Object
+                        [
+                          ("origin", Output.Json.String "frontmatter");
+                          ("path", Output.Json.String "/priority");
+                          ("op", Output.Json.String "exists");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_exists_token" ~top:10
+          ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:2 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string) "only has.md" "has.md" h.Search.document_path)
+            hits)
+
+let test_empty_bm25_query () =
+  with_db (fun conn _embedding ->
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"" ~top:5 ~filter:None
+          ~query_vec:None ~embedding_ready:false ~embedding_compatible:true
+          ~provider_available:false ~covered:0 ~total:0 ~worker_state:"idle"
+          ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok [] -> ()
+      | Ok _ -> Alcotest.fail "expected empty results for empty query")
+
+let test_vault_unavailable_health () =
+  let vault = temp_dir "nema-vault-unavail" in
+  let state = temp_dir "nema-state-unavail" in
+  let config_home = temp_dir "nema-config-unavail" in
+  Unix.putenv "XDG_STATE_HOME" state;
+  Unix.putenv "XDG_CONFIG_HOME" config_home;
+  write_file (Filename.concat vault "a.md") "# A\n\nx\n";
+  let cfg =
+    {
+      Config.vault;
+      bind = { host = "127.0.0.1"; port = 0 };
+      embedding =
+        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
+    }
+  in
+  let embedding = Embedding_config.of_config cfg in
+  match Paths.ensure_state_dir () with
+  | Error message -> Alcotest.fail message
+  | Ok () -> (
+      match
+        Db.open_fresh ~path:(Paths.database_path ()) ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Db.show_error e)
+      | Ok conn ->
+          Fun.protect
+            ~finally:(fun () -> Db.close_connection conn)
+            (fun () ->
+              let service =
+                Service.create ~config:cfg ~conn ~embedding_compatible:true
+                  ~instance_id:"unavail" ~base_url:"http://127.0.0.1:0" ()
+              in
+              (* Remove vault directory so enumeration fails. *)
+              let rec rm p =
+                match Unix.lstat p with
+                | exception _ -> ()
+                | { st_kind = S_DIR; _ } ->
+                    Sys.readdir p
+                    |> Array.iter (fun n -> rm (Filename.concat p n));
+                    (try Unix.rmdir p with _ -> ())
+                | _ -> (try Unix.unlink p with _ -> ())
+              in
+              rm vault;
+              (match Service.startup_reconcile service with
+              | Ok () -> ()
+              | Error _ -> ());
+              match Service.health service with
+              | Error message -> Alcotest.fail message
+              | Ok h ->
+                  Alcotest.(check string)
+                    "corpus unavailable" "unavailable" h.Health.corpus_status))
+
 let test_inline_property_filter_search () =
   with_db (fun conn embedding ->
       let source =
@@ -2278,6 +2388,11 @@ let () =
             test_parent_section_hierarchy;
           Alcotest.test_case "inline property filter search" `Quick
             test_inline_property_filter_search;
+          Alcotest.test_case "property exists filter" `Quick
+            test_property_exists_filter;
+          Alcotest.test_case "empty bm25 query" `Quick test_empty_bm25_query;
+          Alcotest.test_case "vault unavailable health" `Quick
+            test_vault_unavailable_health;
           Alcotest.test_case "search hit backlinks and fields" `Quick
             test_search_hit_backlinks_and_fields;
           Alcotest.test_case "vault skips .obsidian" `Quick
