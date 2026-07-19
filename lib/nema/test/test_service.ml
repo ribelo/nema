@@ -560,8 +560,17 @@ let with_ready_service ~vault_contents f =
   let config_home = temp_dir "nema-config" in
   Unix.putenv "XDG_STATE_HOME" state;
   Unix.putenv "XDG_CONFIG_HOME" config_home;
+  let rec mkdir_p path =
+    if path = "" || path = Filename.dir_sep || Sys.file_exists path then ()
+    else (
+      mkdir_p (Filename.dirname path);
+      try Unix.mkdir path 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
+  in
   List.iter
-    (fun (name, contents) -> write_file (Filename.concat vault name) contents)
+    (fun (name, contents) ->
+      let absolute = Filename.concat vault name in
+      mkdir_p (Filename.dirname absolute);
+      write_file absolute contents)
     vault_contents;
   let cfg =
     {
@@ -978,6 +987,159 @@ let test_external_url_not_document_reference () =
                   | _ -> ())
               | _ -> ())
             rows)
+
+let test_inline_property_filter_search () =
+  with_db (fun conn embedding ->
+      let source =
+        "# Inline\n\nstatus:: open\n\nunique_inline_prop_token body.\n"
+      in
+      let other =
+        "# Other\n\nstatus:: closed\n\nunique_inline_prop_token other.\n"
+      in
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> doc)
+      in
+      let doc = upsert "in.md" source in
+      Alcotest.(check bool)
+        "has inline property" true
+        (List.exists
+           (fun (p : Property.t) -> p.origin = "inline" && p.path = "/status")
+           doc.properties);
+      ignore (upsert "out.md" other);
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "property",
+                      Output.Json.Object
+                        [
+                          ("origin", Output.Json.String "inline");
+                          ("path", Output.Json.String "/status");
+                          ("op", Output.Json.String "eq");
+                          ("value_type", Output.Json.String "string");
+                          ("value", Output.Json.String "open");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_inline_prop_token"
+          ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:2 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string) "only open" "in.md" h.Search.document_path)
+            hits)
+
+let test_search_hit_backlinks_and_fields () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "target.md" "# Target Title\n\nunique_hit_token content.\n";
+      upsert "a.md" "# A\n\n[[target]]\n";
+      upsert "b.md" "# B\n\n[[target]] and again [[target]]\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_hit_token" ~top:5
+          ~filter:None ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:1 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok [] -> Alcotest.fail "expected hit"
+      | Ok (hit :: _) ->
+          Alcotest.(check string) "path" "target.md" hit.document_path;
+          Alcotest.(check string) "title" "Target Title" hit.document_title;
+          Alcotest.(check bool) "not stale" false hit.stale;
+          Alcotest.(check bool)
+            "has search_chunk_id" true (hit.search_chunk_id <> "");
+          Alcotest.(check bool) "has section_id" true (hit.section_id <> "");
+          Alcotest.(check bool) "has score" true (Option.is_some hit.score);
+          Alcotest.(check bool)
+            "has backlinks" true (List.length hit.backlinks >= 2);
+          (* b has more refs than a, so b should sort first by ref count. *)
+          (match hit.backlinks with
+          | (path0, _) :: _ ->
+              Alcotest.(check string) "backlink order" "b.md" path0
+          | [] -> Alcotest.fail "no backlinks");
+          let json = Search.hit_to_json hit in
+          match json with
+          | Output.Json.Object fields ->
+              List.iter
+                (fun key ->
+                  Alcotest.(check bool)
+                    ("field " ^ key) true
+                    (List.mem_assoc key fields))
+                [
+                  "search_chunk_id";
+                  "section_id";
+                  "document_path";
+                  "document_title";
+                  "stale";
+                  "heading";
+                  "heading_breadcrumb";
+                  "byte_start";
+                  "byte_end";
+                  "text";
+                  "backlinks";
+                  "score";
+                ]
+          | _ -> Alcotest.fail "hit json")
+
+let test_vault_skips_obsidian_dir () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("visible.md", "# Visible\n\nunique_visible_token\n");
+        ( ".obsidian/app.md",
+          "# Hidden\n\nunique_hidden_obsidian_token\n" );
+      ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:"{\"query\":\"unique_visible_token\"}" ()
+      in
+      Alcotest.(check int) "visible searchable" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List (_ :: _) -> ()
+      | _ -> Alcotest.fail "expected visible hit");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:"{\"query\":\"unique_hidden_obsidian_token\"}" ()
+      in
+      Alcotest.(check int) "hidden search ok" 200 status;
+      match parse_json_body body with
+      | Output.Json.List [] -> ()
+      | Output.Json.List _ -> Alcotest.fail ".obsidian content was indexed"
+      | _ -> Alcotest.fail "search shape")
 
 let test_parent_section_hierarchy () =
   with_db (fun conn embedding ->
@@ -2065,6 +2227,12 @@ let () =
             test_embed_kind_resolution;
           Alcotest.test_case "parent section hierarchy" `Quick
             test_parent_section_hierarchy;
+          Alcotest.test_case "inline property filter search" `Quick
+            test_inline_property_filter_search;
+          Alcotest.test_case "search hit backlinks and fields" `Quick
+            test_search_hit_backlinks_and_fields;
+          Alcotest.test_case "vault skips .obsidian" `Quick
+            test_vault_skips_obsidian_dir;
           Alcotest.test_case "note show null frontmatter" `Quick
             test_note_show_null_frontmatter;
           Alcotest.test_case "embedding cache reuse on reindex" `Quick
