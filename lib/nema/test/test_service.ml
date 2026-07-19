@@ -474,6 +474,99 @@ let test_service_startup_and_sync () =
           Alcotest.(check bool)
             "has documents" true (h.Health.current_documents > 0))
 
+let test_stale_included_in_default_search () =
+  with_db (fun conn embedding ->
+      let source = "# Stale Note\n\nunique_stale_token lives here.\n" in
+      match
+        Project.of_source ~path:"stale.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          match
+            Indexer.upsert_document conn ~embedding_config:embedding
+              ~now:(Time_util.now_unix ()) doc
+          with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> (
+              (match Indexer.mark_stale conn ~path:"stale.md" with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok () -> ());
+              match
+                Search.search conn ~mode:Search.Bm25 ~query:"unique_stale_token"
+                  ~top:5 ~filter:None ~query_vec:None ~embedding_ready:false
+                  ~embedding_compatible:true ~provider_available:false ~covered:0
+                  ~total:1 ~worker_state:"idle" ~next_batch_at:None
+              with
+              | Error e -> Alcotest.fail (Search.show_error e)
+              | Ok [] -> Alcotest.fail "expected stale document in default search"
+              | Ok (hit :: _) ->
+                  Alcotest.(check string) "path" "stale.md" hit.document_path;
+                  Alcotest.(check bool) "stale flag" true hit.stale)))
+
+let test_rebuild_coalesce_and_search () =
+  with_ready_service
+    ~vault_contents:
+      [ ("a.md", "# A\n\nunique_rebuild_token\n"); ("b.md", "# B\n\nsecond\n") ]
+    (fun service ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/rebuild" ~body:"{}" ()
+      in
+      Alcotest.(check int) "rebuild accepted" 202 status;
+      let first_id =
+        match parse_json_body body with
+        | Output.Json.Object fields -> (
+            match
+              ( List.assoc_opt "kind" fields,
+                List.assoc_opt "id" fields,
+                List.assoc_opt "state" fields )
+            with
+            | ( Some (Output.Json.String "rebuild"),
+                Some (Output.Json.String id),
+                Some (Output.Json.String _) ) ->
+                id
+            | _ -> Alcotest.fail "rebuild accept shape")
+        | _ -> Alcotest.fail "rebuild accept not object"
+      in
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/rebuild" ~body:"{}" ()
+      in
+      Alcotest.(check int) "rebuild coalesce status" 202 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "id" fields with
+          | Some (Output.Json.String id) ->
+              Alcotest.(check string) "coalesced id" first_id id
+          | _ -> Alcotest.fail "missing coalesce id")
+      | _ -> Alcotest.fail "coalesce body");
+      (* Drive the accepted rebuild to completion. *)
+      let rec pump n =
+        if n <= 0 then Alcotest.fail "rebuild did not complete"
+        else (
+          Service.run_maintenance_once service;
+          match Service.job_status service ~kind:Service_state.Rebuild ~id:first_id with
+          | Error e -> Alcotest.fail e.Error.message
+          | Ok job -> (
+              match job.Service_state.state with
+              | Service_state.Completed -> ()
+              | Failed ->
+                  Alcotest.fail
+                    (match job.error with
+                    | Some err -> err.message
+                    | None -> "rebuild failed")
+              | Accepted | Running -> pump (n - 1)))
+      in
+      pump 20;
+      Alcotest.(check bool) "ready after rebuild" true (Service.ready service);
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:"{\"query\":\"unique_rebuild_token\"}" ()
+      in
+      Alcotest.(check int) "search after rebuild" 200 status;
+      match parse_json_body body with
+      | Output.Json.List (_ :: _) -> ()
+      | Output.Json.List [] -> Alcotest.fail "expected hits after rebuild"
+      | _ -> Alcotest.fail "search after rebuild not array")
+
 let test_http_handler_surface () =
   with_ready_service
     ~vault_contents:
@@ -621,6 +714,8 @@ let () =
             test_filter_vector_precondition_errors;
           Alcotest.test_case "graph and note" `Quick
             test_graph_and_note_after_index;
+          Alcotest.test_case "stale in default search" `Quick
+            test_stale_included_in_default_search;
         ] );
       ( "cypher",
         [
@@ -644,5 +739,7 @@ let () =
             test_service_startup_and_sync;
           Alcotest.test_case "http handler surface" `Quick
             test_http_handler_surface;
+          Alcotest.test_case "rebuild coalesce and search" `Quick
+            test_rebuild_coalesce_and_search;
         ] );
     ]
