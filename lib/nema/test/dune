@@ -1,5 +1,15 @@
+(rule
+ (targets liblbug.so liblbug.dylib)
+ (action
+  (bash
+   "lib=%{env:ETA_LADYBUG_LIBRARY=/run/current-system/sw/lib/liblbug.so}; cp -L \"$lib\" liblbug.so && cp -L \"$lib\" liblbug.dylib")))
+
 (tests
- (names test_nema test_parser_rich)
+ (names test_nema test_parser_rich test_service)
  (deps
-  (source_tree fixtures))
- (libraries nema alcotest unix))
+  (source_tree fixtures)
+  liblbug.so
+  liblbug.dylib)
+ (libraries nema alcotest unix)
+ (link_flags
+  (-cclib -Wl,--disable-new-dtags -cclib -Wl,-rpath,$ORIGIN)))

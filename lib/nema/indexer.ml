@@ -554,6 +554,37 @@ let embedding_coverage conn =
   | Ok [] -> Ok (0, 0)
   | Ok _ -> Error (File_error "invalid total row")
 
+let verify_embedding_ready conn ~expected_config_hash =
+  let ( let* ) = Result.bind in
+  let* generation, stored_hash, _eg, _ready = read_meta conn in
+  if not (String.equal stored_hash expected_config_hash) then
+    Error
+      (File_error
+         "embedding_config_hash does not match live configuration; rebuild required")
+  else
+    let* covered, total = embedding_coverage conn in
+    if total < 0 || covered <> total then
+      Error
+        (File_error
+           (Printf.sprintf "embedding coverage incomplete: %d/%d" covered total))
+    else
+      (* Ensure no SearchChunk lacks a vector and every row has a key. *)
+      let bad_q =
+        Db.Query.raw
+          ~cypher:
+            "MATCH (c:SearchChunk) WHERE c.embedding IS NULL OR c.embedding_key IS NULL OR c.embedding_key = '' RETURN count(c) AS bad"
+          ~decode:Db.Decode.(int "bad")
+          ()
+      in
+      match query conn ~operation:"verify embedding completeness" bad_q with
+      | Error _ as error -> error
+      | Ok [ bad ] when bad = 0L -> Ok generation
+      | Ok [ bad ] ->
+          Error
+            (File_error
+               (Printf.sprintf "%Ld search chunks missing embeddings" bad))
+      | Ok _ -> Error (File_error "invalid embedding verification row")
+
 let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
   let q =
     Db.Query.raw

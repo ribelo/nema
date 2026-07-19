@@ -427,11 +427,11 @@ let structural_reconcile t ~force_reparse () =
       Gate.with_write t.gate (fun () -> publish_structural_plan t plan ~now)
 
 let startup_reconcile t =
-
   match structural_reconcile t ~force_reparse:false () with
   | Error _ as error -> error
   | Ok _ ->
-      t.ready <- true;
+      (* Readiness is set only after resume_pending_jobs. *)
+      t.ready <- false;
       Ok ()
 
 
@@ -485,16 +485,18 @@ let rec process_embeddings_once t ~bypass_quiet =
           t.worker.bypass_quiet <- false;
           ignore
             (Gate.with_write t.gate (fun () ->
-                 match Indexer.embedding_coverage t.conn with
-                 | Ok (covered, total)
-                   when covered = total && total >= 0 && t.embedding_compatible ->
-                     (match Indexer.read_generation t.conn with
-                     | Ok generation ->
-                         Indexer.set_embedding_ready t.conn ~ready:true
-                           ~generation:(Some generation)
-                     | Error _ as error -> error)
-                 | Ok _ -> Ok ()
-                 | Error _ as error -> error))
+                 if not t.embedding_compatible then Ok ()
+                 else
+                   match
+                     Indexer.verify_embedding_ready t.conn
+                       ~expected_config_hash:t.embedding_config.hash
+                   with
+                   | Error _ ->
+                       Indexer.set_embedding_ready t.conn ~ready:false
+                         ~generation:None
+                   | Ok generation ->
+                       Indexer.set_embedding_ready t.conn ~ready:true
+                         ~generation:(Some generation)))
       | Ok pending ->
           t.worker.queue_size <- List.length pending;
           let rec take n = function
@@ -514,17 +516,40 @@ let rec process_embeddings_once t ~bypass_quiet =
           | Error message ->
               t.embedding_attempts <- t.embedding_attempts + 1;
               t.worker.last_error <- Some message;
-              if t.embedding_attempts >= 3 then (
-                t.embedding_attempts <- 0;
-                t.worker.state <- Health.Backoff;
-                t.worker.next_batch_at <-
-                  Some (Time_util.to_rfc3339 (now +. 300.)))
-              else (
-                t.worker.state <- Health.Backoff;
-                let delay = Float.pow 2. (float_of_int t.embedding_attempts) in
-                let delay = min 60. delay in
-                t.worker.next_batch_at <-
-                  Some (Time_util.to_rfc3339 (now +. delay)))
+              t.worker.state <- Health.Backoff;
+              let retry_after =
+                let lower = String.lowercase_ascii message in
+                let needle = "retry-after" in
+                if not (String_util.contains_substring ~needle lower) then None
+                else
+                  match String.index_opt lower ':' with
+                  | None -> None
+                  | Some colon ->
+                      let rest =
+                        String.sub lower (colon + 1)
+                          (String.length lower - colon - 1)
+                        |> String.trim
+                      in
+                      let token =
+                        match String.split_on_char ' ' rest with
+                        | t :: _ -> t
+                        | [] -> rest
+                      in
+                      float_of_string_opt token
+              in
+              let delay =
+                match retry_after with
+                | Some seconds when seconds > 0. -> seconds
+                | _ when t.embedding_attempts >= 3 ->
+                    t.embedding_attempts <- 0;
+                    300.
+                | _ ->
+                    let exp = Float.pow 2. (float_of_int t.embedding_attempts) in
+                    let base = min 60. exp in
+                    base *. (0.5 +. Random.float 0.5)
+              in
+              t.worker.next_batch_at <-
+                Some (Time_util.to_rfc3339 (now +. delay))
           | Ok vectors ->
               let items =
                 List.map2
@@ -764,38 +789,56 @@ let run_rebuild_job t (job : Service_state.job) =
       save_state (finish_job (load_state ()) Service_state.Rebuild job)
 
 
-let vault_fingerprint t =
+(** Cheap watch signal: path + mtime. Content hashing happens only when the
+    structural reconcile runs for changed paths. *)
+let vault_mtime_fingerprint t =
   let vault = Vault.make t.config.vault in
   match Vault.walk vault with
-  | Error _ -> None
-  | Ok (files, _) ->
+  | Error error -> Error (Vault.show_error error)
+  | Ok (files, diagnostics) ->
+      if diagnostics <> [] then
+        List.iter
+          (fun d -> prerr_endline ("nema: " ^ Vault.show_error d))
+          diagnostics;
       let parts =
         files
         |> List.map (fun (f : Vault.file) ->
-               match Vault.content_hash_file ~absolute_path:f.absolute_path with
-               | Ok hash -> f.vault_path ^ ":" ^ hash
-               | Error _ -> f.vault_path ^ ":?")
+               f.vault_path ^ ":" ^ Int64.to_string f.mtime_ms)
         |> List.sort String.compare
       in
-      Some (Digest.string (String.concat "\n" parts) |> Digest.to_hex)
+      Ok (Digest.string (String.concat "\n" parts) |> Digest.to_hex)
 
 let maybe_watch_reconcile t =
-  match vault_fingerprint t with
-  | None ->
+  match vault_mtime_fingerprint t with
+  | Error message ->
       t.watcher_status <- "degraded";
-      t.watcher_last_error <- Some "vault enumeration failed during watch"
-  | Some fp ->
-      t.watcher_last_event_at <- Some (Time_util.to_rfc3339 (Time_util.now_unix ()));
+      t.watcher_last_error <- Some message
+  | Ok fp ->
+      t.watcher_last_event_at <-
+        Some (Time_util.to_rfc3339 (Time_util.now_unix ()));
       (match t.last_vault_fingerprint with
       | Some prev when String.equal prev fp ->
           t.watcher_status <- "healthy";
           t.watcher_last_error <- None
       | _ ->
-          t.last_vault_fingerprint <- Some fp;
-          t.watcher_status <- "healthy";
-          t.watcher_last_error <- None;
-          if t.ready && not t.rebuild_in_progress then
-            ignore (structural_reconcile t ~force_reparse:false ()))
+          (* Coalesce: only reconcile after the fingerprint stays stable across
+             one maintenance tick (approx 500ms with the main loop sleep). *)
+          (match t.last_vault_fingerprint with
+          | Some pending when String.starts_with ~prefix:"pending:" pending ->
+              let pending_fp =
+                String.sub pending 8 (String.length pending - 8)
+              in
+              if String.equal pending_fp fp then (
+                t.last_vault_fingerprint <- Some fp;
+                t.watcher_status <- "healthy";
+                t.watcher_last_error <- None;
+                if t.ready && not t.rebuild_in_progress then
+                  ignore (structural_reconcile t ~force_reparse:false ()))
+              else t.last_vault_fingerprint <- Some ("pending:" ^ fp)
+          | _ ->
+              t.last_vault_fingerprint <- Some ("pending:" ^ fp);
+              t.watcher_status <- "healthy";
+              t.watcher_last_error <- None))
 
 
 let run_maintenance_once t =
@@ -1252,6 +1295,9 @@ let handler t request =
            (Error.make ~code:Error.Not_found ~message:"route not found" ()))
 
 let resume_pending_jobs t =
+  (match vault_mtime_fingerprint t with
+  | Ok fp -> t.last_vault_fingerprint <- Some fp
+  | Error _ -> ());
   let state = load_state () in
   (match state.rebuild.active with
   | Some job
@@ -1260,11 +1306,11 @@ let resume_pending_jobs t =
   | _ -> (
       match state.sync.active with
       | Some job
-        when job.state = Service_state.Running || job.state = Service_state.Accepted
-        ->
+        when job.state = Service_state.Running || job.state = Service_state.Accepted ->
           t.worker.bypass_quiet <- true;
           process_embeddings_once t ~bypass_quiet:true
       | _ -> ()));
   if not t.rebuild_in_progress then t.ready <- true
+
 
 let set_ready t value = t.ready <- value
