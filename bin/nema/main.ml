@@ -249,20 +249,7 @@ let parse_cmd =
   let term = Term.(const run $ json $ pretty $ file) in
   Cmd.v (Cmd.info "parse" ~doc:"Parse a markdown file locally." ~exits:exit_infos) term
 
-let acquire_lock () =
-  match Paths.ensure_state_dir () with
-  | Error message -> Error message
-  | Ok () -> (
-      let path = Paths.lock_path () in
-      try
-        let fd = Unix.openfile path [ Unix.O_CREAT; Unix.O_RDWR ] 0o644 in
-        (try
-           Unix.lockf fd Unix.F_TLOCK 0;
-           Ok fd
-         with Unix.Unix_error ((Unix.EAGAIN | Unix.EACCES), _, _) ->
-           Unix.close fd;
-           Error "another Nema service already owns this database")
-      with Unix.Unix_error (_, _, message) -> Error message)
+let acquire_lock () = Paths.try_acquire_db_lock ()
 
 let persist_instance ~instance_id ~base_url =
   let state =

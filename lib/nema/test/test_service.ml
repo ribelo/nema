@@ -1159,6 +1159,91 @@ let test_generation_bumps_on_sync_change () =
       let g1 = generation_of body in
       Alcotest.(check bool) "generation increased" true (g1 > g0))
 
+let test_db_lock_single_owner () =
+  let state = temp_dir "nema-lock-state" in
+  Unix.putenv "XDG_STATE_HOME" state;
+  match Paths.try_acquire_db_lock () with
+  | Error message -> Alcotest.fail message
+  | Ok fd ->
+      Fun.protect
+        ~finally:(fun () -> Paths.release_db_lock fd)
+        (fun () ->
+          (* lockf is process-owned: a second open in this process still
+             succeeds, so probe exclusivity from a child. *)
+          match Unix.fork () with
+          | 0 -> (
+              match Paths.try_acquire_db_lock () with
+              | Ok fd2 ->
+                  Paths.release_db_lock fd2;
+                  exit 2
+              | Error message ->
+                  if
+                    message
+                    = "another Nema service already owns this database"
+                  then exit 0
+                  else exit 3)
+          | child -> (
+              let _, status = Unix.waitpid [] child in
+              match status with
+              | Unix.WEXITED 0 -> ()
+              | Unix.WEXITED 2 -> Alcotest.fail "child acquired lock"
+              | Unix.WEXITED code ->
+                  Alcotest.fail
+                    (Printf.sprintf "child exited %d" code)
+              | _ -> Alcotest.fail "child did not exit cleanly"));
+      match Paths.try_acquire_db_lock () with
+      | Error message -> Alcotest.fail message
+      | Ok fd -> Paths.release_db_lock fd
+
+let test_vault_disjoint_symlink_indexed () =
+  let vault = temp_dir "nema-vault-symlink" in
+  let external_dir = temp_dir "nema-external-md" in
+  write_file (Filename.concat vault "root.md") "# Root\n\nroot token\n";
+  write_file (Filename.concat external_dir "linked.md") "# Linked\n\nlinked token\n";
+  Unix.symlink external_dir (Filename.concat vault "ext");
+  let v = Vault.make vault in
+  match Vault.walk v with
+  | Error e -> Alcotest.fail (Vault.show_error e)
+  | Ok (files, diagnostics) ->
+      Alcotest.(check int) "no diagnostics" 0 (List.length diagnostics);
+      let paths = List.map (fun f -> f.Vault.vault_path) files |> List.sort String.compare in
+      Alcotest.(check (list string))
+        "paths" [ "ext/linked.md"; "root.md" ] paths
+
+let test_vault_file_symlink_excluded () =
+  let vault = temp_dir "nema-vault-file-symlink" in
+  let outside = Filename.temp_file "nema-ext-md" ".md" in
+  write_file outside "# External\n\nx\n";
+  write_file (Filename.concat vault "ok.md") "# Ok\n\nok\n";
+  Unix.symlink outside (Filename.concat vault "alias.md");
+  let v = Vault.make vault in
+  match Vault.walk v with
+  | Error e -> Alcotest.fail (Vault.show_error e)
+  | Ok (files, diagnostics) ->
+      let paths = List.map (fun f -> f.Vault.vault_path) files in
+      Alcotest.(check (list string)) "only real file" [ "ok.md" ] paths;
+      (match diagnostics with
+      | [ Vault.Symlink_excluded { path = "alias.md"; reason } ] ->
+          Alcotest.(check bool)
+            "file symlink reason" true
+            (String.length reason > 0)
+      | _ -> Alcotest.fail "expected one file-symlink diagnostic")
+
+let test_vault_internal_symlink_excluded () =
+  let vault = temp_dir "nema-vault-internal-symlink" in
+  Unix.mkdir (Filename.concat vault "notes") 0o755;
+  write_file (Filename.concat vault "notes/a.md") "# A\n\na\n";
+  Unix.symlink (Filename.concat vault "notes") (Filename.concat vault "dup");
+  let v = Vault.make vault in
+  match Vault.walk v with
+  | Error e -> Alcotest.fail (Vault.show_error e)
+  | Ok (files, diagnostics) ->
+      let paths = List.map (fun f -> f.Vault.vault_path) files in
+      Alcotest.(check (list string)) "only original" [ "notes/a.md" ] paths;
+      (match diagnostics with
+      | [ Vault.Symlink_excluded { path = "dup"; _ } ] -> ()
+      | _ -> Alcotest.fail "expected internal symlink excluded")
+
 let test_property_exists_filter () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -2635,5 +2720,13 @@ let () =
             test_http_invalid_json_body;
           Alcotest.test_case "generation bumps on sync" `Quick
             test_generation_bumps_on_sync_change;
+          Alcotest.test_case "db lock single owner" `Quick
+            test_db_lock_single_owner;
+          Alcotest.test_case "disjoint symlink indexed" `Quick
+            test_vault_disjoint_symlink_indexed;
+          Alcotest.test_case "file symlink excluded" `Quick
+            test_vault_file_symlink_excluded;
+          Alcotest.test_case "internal symlink excluded" `Quick
+            test_vault_internal_symlink_excluded;
         ] );
     ]

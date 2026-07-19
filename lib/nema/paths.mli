@@ -11,3 +11,7 @@ val daemon_log_path : unit -> string
 val lock_path : unit -> string
 val ensure_state_dir : unit -> (unit, string) result
 val ensure_config_dir : unit -> (unit, string) result
+
+(** Non-blocking exclusive lock for single-instance Service ownership. *)
+val try_acquire_db_lock : unit -> (Unix.file_descr, string) result
+val release_db_lock : Unix.file_descr -> unit

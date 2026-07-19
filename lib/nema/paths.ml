@@ -38,3 +38,25 @@ let rec mkdir_p path =
 
 let ensure_state_dir () = mkdir_p (state_dir ())
 let ensure_config_dir () = mkdir_p (config_dir ())
+
+(** Acquire exclusive ownership of the derived database. The returned
+    descriptor must stay open for the process lifetime; closing it releases
+    the lock. *)
+let try_acquire_db_lock () =
+  match ensure_state_dir () with
+  | Error message -> Error message
+  | Ok () -> (
+      let path = lock_path () in
+      try
+        let fd = Unix.openfile path [ Unix.O_CREAT; Unix.O_RDWR ] 0o644 in
+        try
+          Unix.lockf fd Unix.F_TLOCK 0;
+          Ok fd
+        with Unix.Unix_error ((Unix.EAGAIN | Unix.EACCES), _, _) ->
+          Unix.close fd;
+          Error "another Nema service already owns this database"
+      with Unix.Unix_error (_, _, message) -> Error message)
+
+let release_db_lock fd =
+  (try Unix.lockf fd Unix.F_ULOCK 0 with _ -> ());
+  Unix.close fd
