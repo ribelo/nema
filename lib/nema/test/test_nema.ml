@@ -206,6 +206,20 @@ let test_project_title_and_chunks () =
       Alcotest.(check bool) "has sections" true (doc.sections <> []);
       Alcotest.(check bool) "has chunks" true (doc.search_chunks <> [])
 
+let test_project_title_precedence () =
+  let embedding_config =
+    Embedding_config.openrouter ~model:"test" ~dimensions:8
+  in
+  let check path source expected =
+    match Project.of_source ~path ~source ~embedding_config with
+    | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+    | Ok doc -> Alcotest.(check string) path expected doc.title
+  in
+  check "stem-only.md" "no heading here\n" "stem-only";
+  check "h1.md" "# From H1\n\nbody\n" "From H1";
+  check "fm.md" "---\ntitle: From Frontmatter\n---\n# From H1\n\nbody\n"
+    "From Frontmatter"
+
 let () =
   Alcotest.run "nema"
     [
@@ -238,5 +252,7 @@ let () =
         [
           Alcotest.test_case "title and chunks" `Quick
             test_project_title_and_chunks;
+          Alcotest.test_case "title precedence" `Quick
+            test_project_title_precedence;
         ] );
     ]

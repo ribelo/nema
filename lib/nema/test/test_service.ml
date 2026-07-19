@@ -979,6 +979,94 @@ let test_external_url_not_document_reference () =
               | _ -> ())
             rows)
 
+let test_embed_kind_resolution () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "target.md" "# Target\n\nembedded body\n";
+      upsert "source.md" "# Source\n\n![[target]]\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      match Graph_query.links conn ~document_path:"source.md" with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          let has_embed =
+            List.exists
+              (function
+                | Output.Json.Object fields -> (
+                    match
+                      ( List.assoc_opt "kind" fields,
+                        List.assoc_opt "resolved" fields,
+                        List.assoc_opt "target" fields )
+                    with
+                    | ( Some (Output.Json.String "embed"),
+                        Some (Output.Json.Bool true),
+                        Some (Output.Json.Object target) ) -> (
+                        match List.assoc_opt "document_path" target with
+                        | Some (Output.Json.String "target.md") -> true
+                        | _ -> false)
+                    | _ -> false)
+                | _ -> false)
+              rows
+          in
+          Alcotest.(check bool) "embed resolved" true has_embed)
+
+let test_embedding_cache_and_superseded_skip () =
+  with_db (fun conn embedding ->
+      let source = "# Cache\n\nembed me please.\n" in
+      match
+        Project.of_source ~path:"c.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          match doc.search_chunks with
+          | [] -> Alcotest.fail "expected chunk"
+          | chunk :: _ -> (
+              let vector = [ 0.1; 0.2; 0.3; 0.4; 0.5; 0.6; 0.7; 0.8 ] in
+              (match
+                 Indexer.publish_embeddings conn ~embedding_config:embedding
+                   ~items:[ (chunk.id, chunk.embedding_key, vector) ]
+               with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok () -> ());
+              (* Cache row exists. *)
+              let q =
+                Db.Query.raw
+                  ~cypher:
+                    "MATCH (e:EmbeddingCache {key: $key}) RETURN count(e) AS n"
+                  ~params:[ Db.Param.string "key" chunk.embedding_key ]
+                  ~decode:Db.Decode.(int "n")
+                  ()
+              in
+              (match Db.Connection.query conn q with
+              | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+              | Ok [ n ] ->
+                  Alcotest.(check bool) "cache row" true (n > 0L)
+              | Ok _ -> Alcotest.fail "cache count");
+              (* Superseded key is skipped without error. *)
+              match
+                Indexer.publish_embeddings conn ~embedding_config:embedding
+                  ~items:[ (chunk.id, "stale-key", vector) ]
+              with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok () -> ())))
+
 let test_nested_tag_hierarchy () =
   with_db (fun conn embedding ->
       let source = "# Tags\n\n#parent/child and more.\n" in
@@ -1869,6 +1957,10 @@ let () =
             test_opaque_mermaid_indexed;
           Alcotest.test_case "nested tag hierarchy" `Quick
             test_nested_tag_hierarchy;
+          Alcotest.test_case "embed kind resolution" `Quick
+            test_embed_kind_resolution;
+          Alcotest.test_case "embedding cache and superseded" `Quick
+            test_embedding_cache_and_superseded_skip;
           Alcotest.test_case "tag casefold tagged query" `Quick
             test_tag_casefold_and_tagged_query;
           Alcotest.test_case "freshness current excludes stale" `Quick
