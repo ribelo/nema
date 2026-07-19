@@ -1760,6 +1760,69 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_bm25_available_without_embedding_provider () =
+  (* Ensure provider key is absent. *)
+  Unix.putenv "OPENROUTER_API_KEY" "";
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nbm25_without_provider_token\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:{|{"query":"bm25_without_provider_token","top":5}|} ()
+      in
+      Alcotest.(check int) "bm25 ok" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List hits ->
+          Alcotest.(check bool) "has hit" true (hits <> [])
+      | _ -> Alcotest.fail "search array");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/vsearch"
+          ~body:{|{"query":"bm25_without_provider_token"}|} ()
+      in
+      Alcotest.(check int) "vsearch blocked" 503 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "provider unavailable" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "embedding_provider_unavailable") ->
+                    true
+                | _ -> false)
+          | _ -> Alcotest.fail "missing error")
+      | _ -> Alcotest.fail "envelope")
+
+let test_graph_backlinks_row_shape_http () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("target.md", "# Target\n\nbody\n");
+        ("src.md", "# Src\n\n[[target]]\n");
+      ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/backlinks"
+          ~body:{|{"ref":"target.md"}|} ()
+      in
+      Alcotest.(check int) "backlinks" 200 status;
+      match parse_json_body body with
+      | Output.Json.List rows ->
+          Alcotest.(check bool) "has rows" true (rows <> []);
+          List.iter
+            (function
+              | Output.Json.Object fields ->
+                  let names =
+                    List.map fst fields |> List.sort String.compare
+                  in
+                  Alcotest.(check (list string))
+                    "backlink fields"
+                    [ "kind"; "reference_id"; "source_document_path" ]
+                    names
+              | _ -> Alcotest.fail "row")
+            rows
+      | _ -> Alcotest.fail "array")
+
 let test_http_top_must_be_positive () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\ntop_positive_token\n") ]
@@ -4410,6 +4473,10 @@ let () =
             test_rebuild_in_progress_blocks_queries;
           Alcotest.test_case "http top must be positive" `Quick
             test_http_top_must_be_positive;
+          Alcotest.test_case "bm25 without embedding provider" `Quick
+            test_bm25_available_without_embedding_provider;
+          Alcotest.test_case "graph backlinks row shape" `Quick
+            test_graph_backlinks_row_shape_http;
           Alcotest.test_case "embedding generation must match corpus" `Quick
             test_embedding_ready_requires_matching_generation;
           Alcotest.test_case "search hit backlinks cap five" `Quick

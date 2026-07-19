@@ -479,7 +479,11 @@ let test_config_default_toml_roundtrip () =
   | Ok config ->
       Alcotest.(check string) "vault" root config.vault;
       Alcotest.(check int) "port" 6362 config.bind.port;
-      Alcotest.(check int) "dims" 2560 config.embedding.dimensions
+      Alcotest.(check int) "dims" 2560 config.embedding.dimensions;
+      Alcotest.(check string)
+        "default model" "qwen/qwen3-embedding-4b" config.embedding.model;
+      Alcotest.(check int)
+        "default quiet 300s" 300 config.embedding.quiet_period_seconds
 
 let test_output_mode_resolve () =
   (* Force JSON overrides TTY preference when pretty is not forced. *)
