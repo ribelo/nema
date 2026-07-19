@@ -1760,6 +1760,98 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_graph_links_row_shape_http () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("target.md", "# Target\n\nbody\n");
+        ("src.md", "# Src\n\n[[target]]\n");
+      ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/links"
+          ~body:{|{"ref":"src.md"}|} ()
+      in
+      Alcotest.(check int) "links" 200 status;
+      match parse_json_body body with
+      | Output.Json.List rows ->
+          Alcotest.(check bool) "has rows" true (rows <> []);
+          List.iter
+            (function
+              | Output.Json.Object fields ->
+                  let names =
+                    List.map fst fields |> List.sort String.compare
+                  in
+                  Alcotest.(check (list string))
+                    "link fields"
+                    [ "kind"; "raw_target"; "reference_id"; "resolved"; "target" ]
+                    names
+              | _ -> Alcotest.fail "row")
+            rows
+      | _ -> Alcotest.fail "array")
+
+let test_note_show_vault_relative_path_http () =
+  with_ready_service
+    ~vault_contents:[ ("notes/a.md", "# A\n\nbody\n") ]
+    (fun service vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"notes/a.md"}|} ()
+      in
+      Alcotest.(check int) "show" 200 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "path" fields with
+          | Some (Output.Json.String path) ->
+              Alcotest.(check string) "relative" "notes/a.md" path;
+              Alcotest.(check bool)
+                "vault-relative" true (Filename.is_relative path)
+          | _ -> Alcotest.fail "path")
+      | _ -> Alcotest.fail "object");
+      let abs = Filename.concat vault "notes/a.md" in
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:
+            (Output.Json.to_string
+               (Output.Json.Object [ ("ref", Output.Json.String abs) ]))
+          ()
+      in
+      Alcotest.(check int) "absolute rejected" 400 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "invalid_request" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "invalid_request") -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "error")
+      | _ -> Alcotest.fail "envelope")
+
+let test_search_filter_unknown_member_rejected () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nfilter_unknown_token\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:
+            {|{"query":"filter_unknown_token","filter":{"nope":true}}|}
+          ()
+      in
+      Alcotest.(check int) "unknown filter" 400 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "invalid_request" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "invalid_request") -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "error")
+      | _ -> Alcotest.fail "envelope")
+
 let test_neighborhood_depth_default_and_invalid () =
   with_ready_service
     ~vault_contents:
@@ -4638,6 +4730,12 @@ let () =
             test_cypher_params_optional_and_bound;
           Alcotest.test_case "neighborhood depth default and invalid" `Quick
             test_neighborhood_depth_default_and_invalid;
+          Alcotest.test_case "graph links row shape" `Quick
+            test_graph_links_row_shape_http;
+          Alcotest.test_case "note show vault relative path" `Quick
+            test_note_show_vault_relative_path_http;
+          Alcotest.test_case "search filter unknown member" `Quick
+            test_search_filter_unknown_member_rejected;
           Alcotest.test_case "hybrid without embedding provider" `Quick
             test_hybrid_without_embedding_provider;
           Alcotest.test_case "graph and cypher without provider" `Quick
