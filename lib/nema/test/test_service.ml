@@ -979,6 +979,110 @@ let test_external_url_not_document_reference () =
               | _ -> ())
             rows)
 
+let test_parent_section_hierarchy () =
+  with_db (fun conn embedding ->
+      let source = "# Root\n\n## Child\n\nbody\n" in
+      match
+        Project.of_source ~path:"sec.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc ->
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          let q =
+            Db.Query.raw
+              ~cypher:
+                "MATCH (c:Section {heading: 'Child'})-[:ParentSection]->(p:Section)\n\
+                 RETURN p.heading AS parent"
+              ~decode:Db.Decode.(string "parent")
+              ()
+          in
+          match Db.Connection.query conn q with
+          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+          | Ok [ parent ] -> Alcotest.(check string) "parent heading" "Root" parent
+          | Ok [] -> Alcotest.fail "expected ParentSection edge"
+          | Ok _ -> Alcotest.fail "unexpected rows")
+
+let test_note_show_null_frontmatter () =
+  with_db (fun conn embedding ->
+      let source = "# No FM\n\nplain body\n" in
+      match
+        Project.of_source ~path:"nofm.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          match Note.show conn ~ref:"nofm.md" with
+          | Error e -> Alcotest.fail (Note.show_error e)
+          | Ok record ->
+              Alcotest.(check string) "path" "nofm.md" record.path;
+              Alcotest.(check bool)
+                "null frontmatter" true
+                (record.frontmatter = Output.Json.Null);
+              Alcotest.(check bool)
+                "body has heading" true
+                (let n = String.length "No FM" in
+                 let rec loop i =
+                   i + n <= String.length record.body
+                   && (String.sub record.body i n = "No FM" || loop (i + 1))
+                 in
+                 loop 0)))
+
+let test_embedding_cache_reuse_on_reindex () =
+  with_db (fun conn embedding ->
+      let source = "# CacheReuse\n\nstable embedding text.\n" in
+      match
+        Project.of_source ~path:"cr.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          match doc.search_chunks with
+          | [] -> Alcotest.fail "expected chunk"
+          | chunk :: _ -> (
+              let vector = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
+              (match
+                 Indexer.publish_embeddings conn ~embedding_config:embedding
+                   ~items:[ (chunk.id, chunk.embedding_key, vector) ]
+               with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok () -> ());
+              (* Re-upsert identical content: create_search_chunk should attach
+                 cached vector without a provider call. *)
+              (match
+                 Indexer.upsert_document conn ~embedding_config:embedding
+                   ~now:(Time_util.now_unix () +. 1.) doc
+               with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok () -> ());
+              let q =
+                Db.Query.raw
+                  ~cypher:
+                    "MATCH (c:SearchChunk {id: $id}) RETURN c.embedding IS NOT NULL AS has_vec"
+                  ~params:[ Db.Param.string "id" chunk.id ]
+                  ~decode:Db.Decode.(bool "has_vec")
+                  ()
+              in
+              match Db.Connection.query conn q with
+              | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+              | Ok [ true ] -> ()
+              | Ok [ false ] -> Alcotest.fail "expected cached embedding restored"
+              | Ok _ -> Alcotest.fail "unexpected has_vec rows")))
+
 let test_embed_kind_resolution () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -1959,6 +2063,12 @@ let () =
             test_nested_tag_hierarchy;
           Alcotest.test_case "embed kind resolution" `Quick
             test_embed_kind_resolution;
+          Alcotest.test_case "parent section hierarchy" `Quick
+            test_parent_section_hierarchy;
+          Alcotest.test_case "note show null frontmatter" `Quick
+            test_note_show_null_frontmatter;
+          Alcotest.test_case "embedding cache reuse on reindex" `Quick
+            test_embedding_cache_reuse_on_reindex;
           Alcotest.test_case "embedding cache and superseded" `Quick
             test_embedding_cache_and_superseded_skip;
           Alcotest.test_case "tag casefold tagged query" `Quick
