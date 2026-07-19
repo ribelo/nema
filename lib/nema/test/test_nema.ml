@@ -231,6 +231,35 @@ let test_config_rejects_unknown_key () =
   | Error e -> Alcotest.fail (Config.show_error e)
   | Ok _ -> Alcotest.fail "expected unknown key rejected"
 
+let test_config_init_absolute_only () =
+  let config_home = Filename.temp_file "nema-cfghome" "" in
+  Sys.remove config_home;
+  Unix.mkdir config_home 0o755;
+  Unix.putenv "XDG_CONFIG_HOME" config_home;
+  let vault = Filename.temp_file "nema-init-vault" "" in
+  Sys.remove vault;
+  Unix.mkdir vault 0o755;
+  (match Config.init ~absolute_vault_path:"relative/vault" with
+  | Error (Config.Invalid_value { key = "vault"; _ }) -> ()
+  | Error e -> Alcotest.fail (Config.show_error e)
+  | Ok _ -> Alcotest.fail "relative path should fail");
+  let missing = Filename.concat vault "does-not-exist" in
+  (match Config.init ~absolute_vault_path:missing with
+  | Error (Config.Invalid_value { key = "vault"; _ }) -> ()
+  | Error e -> Alcotest.fail (Config.show_error e)
+  | Ok _ -> Alcotest.fail "missing dir should fail");
+  match Config.init ~absolute_vault_path:vault with
+  | Error e -> Alcotest.fail (Config.show_error e)
+  | Ok path -> (
+      Alcotest.(check bool) "config written" true (Sys.file_exists path);
+      (match Config.init ~absolute_vault_path:vault with
+      | Error (Config.Already_initialized _) -> ()
+      | Error e -> Alcotest.fail (Config.show_error e)
+      | Ok _ -> Alcotest.fail "second init should fail");
+      match Config.load () with
+      | Error e -> Alcotest.fail (Config.show_error e)
+      | Ok cfg -> Alcotest.(check string) "vault" vault cfg.vault)
+
 let test_config_default_toml_roundtrip () =
   let root = Filename.temp_file "nema-vault" "" in
   Sys.remove root;
@@ -325,6 +354,8 @@ let () =
             test_config_rejects_unknown_key;
           Alcotest.test_case "rejects non-loopback bind" `Quick
             test_config_rejects_non_loopback_bind;
+          Alcotest.test_case "init absolute only" `Quick
+            test_config_init_absolute_only;
         ] );
       ( "error",
         [ Alcotest.test_case "contract" `Quick test_error_contract ] );

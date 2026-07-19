@@ -1159,6 +1159,104 @@ let test_generation_bumps_on_sync_change () =
       let g1 = generation_of body in
       Alcotest.(check bool) "generation increased" true (g1 > g0))
 
+let test_invalid_utf8_marks_unindexed () =
+  with_ready_service ~vault_contents:[] (fun service vault ->
+      let path = Filename.concat vault "bad.md" in
+      (* Invalid UTF-8 byte sequence. *)
+      Out_channel.with_open_bin path (fun oc ->
+          output_string oc "# Bad\n\n";
+          output_string oc "\xff\xfe not utf8\n");
+      (match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok _ ->
+          Service.run_maintenance_once service;
+          Service.run_maintenance_once service);
+      match Service.health service with
+      | Error message -> Alcotest.fail message
+      | Ok h ->
+          Alcotest.(check bool)
+            "unindexed present" true (h.Health.unindexed_documents >= 1))
+
+let test_property_date_eq_filter () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "day.md"
+        "---\ndue: 2024-05-01\n---\n# Day\n\nunique_date_token\n";
+      upsert "other.md"
+        "---\ndue: 2024-05-02\n---\n# Other\n\nunique_date_token\n";
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "property",
+                      Output.Json.Object
+                        [
+                          ("origin", Output.Json.String "frontmatter");
+                          ("path", Output.Json.String "/due");
+                          ("op", Output.Json.String "eq");
+                          ("value_type", Output.Json.String "date");
+                          ("value", Output.Json.String "2024-05-01");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_date_token" ~top:10
+          ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:2 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string) "only day.md" "day.md" h.Search.document_path)
+            hits)
+
+let test_health_check_fields () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nx\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"GET" ~path:"/health" ()
+      in
+      Alcotest.(check int) "health" 200 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "checks" fields with
+          | Some (Output.Json.List checks) when checks <> [] ->
+              List.iter
+                (function
+                  | Output.Json.Object check ->
+                      let req =
+                        [ "id"; "status"; "severity"; "message"; "remediation" ]
+                      in
+                      List.iter
+                        (fun key ->
+                          match List.assoc_opt key check with
+                          | Some (Output.Json.String _) -> ()
+                          | _ -> Alcotest.fail ("missing check field " ^ key))
+                        req
+                  | _ -> Alcotest.fail "check not object")
+                checks
+          | _ -> Alcotest.fail "expected non-empty checks")
+      | _ -> Alcotest.fail "health object")
+
 let test_db_lock_single_owner () =
   let state = temp_dir "nema-lock-state" in
   Unix.putenv "XDG_STATE_HOME" state;
@@ -2722,6 +2820,12 @@ let () =
             test_generation_bumps_on_sync_change;
           Alcotest.test_case "db lock single owner" `Quick
             test_db_lock_single_owner;
+          Alcotest.test_case "invalid utf8 unindexed" `Quick
+            test_invalid_utf8_marks_unindexed;
+          Alcotest.test_case "property date eq filter" `Quick
+            test_property_date_eq_filter;
+          Alcotest.test_case "health check fields" `Quick
+            test_health_check_fields;
           Alcotest.test_case "disjoint symlink indexed" `Quick
             test_vault_disjoint_symlink_indexed;
           Alcotest.test_case "file symlink excluded" `Quick
