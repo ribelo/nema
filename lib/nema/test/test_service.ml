@@ -1790,6 +1790,76 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_property_wikilink_reference_resolves () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "target.md" "# Target\n\nbody\n";
+      upsert "source.md"
+        "---\nrelated: \"[[target]]\"\n---\n# Source\n\nunique_prop_ref_token\n";
+      upsert "other.md" "# Other\n\nunique_prop_ref_token\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let q =
+        Db.Query.raw
+          ~cypher:
+            "MATCH (d:Document {path: $path})-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(t:Document) WHERE r.kind = 'property' RETURN r.property_path AS property_path, t.path AS target_path, r.origin AS origin"
+          ~params:[ Db.Param.string "path" "source.md" ]
+          ~decode:
+            Db.Decode.(
+              tuple3 (string "property_path") (string "target_path")
+                (string "origin"))
+          ()
+      in
+      (match Db.Connection.query conn q with
+      | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
+      | Ok [] -> Alcotest.fail "expected resolved property reference"
+      | Ok ((property_path, target_path, origin) :: _) ->
+          Alcotest.(check string) "property path" "/related" property_path;
+          Alcotest.(check string) "target" "target.md" target_path;
+          Alcotest.(check string) "origin frontmatter" "frontmatter" origin);
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "reference",
+                      Output.Json.Object
+                        [
+                          ("direction", Output.Json.String "outgoing");
+                          ("document_path", Output.Json.String "target.md");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_prop_ref_token"
+          ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:3 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string)
+                "source only" "source.md" h.Search.document_path)
+            hits)
+
 let test_property_array_exists_not_eq () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -5832,6 +5902,8 @@ let () =
             test_worker_waiting_during_quiet_period;
           Alcotest.test_case "pending applies embedding cache" `Quick
             test_pending_applies_embedding_cache_before_dispatch;
+          Alcotest.test_case "property wikilink reference resolves" `Quick
+            test_property_wikilink_reference_resolves;
           Alcotest.test_case "property array exists not eq" `Quick
             test_property_array_exists_not_eq;
           Alcotest.test_case "property date not coerced from string" `Quick
