@@ -34,3 +34,6 @@ val job_status :
 val health : t -> (Health.t, string) result
 val run_maintenance_once : t -> unit
 val process_embeddings_once : t -> bypass_quiet:bool -> unit
+
+(** Record a watcher event (path change or overflow) for coalesced reconcile. *)
+val observe_watch_event : t -> Watcher.event -> unit

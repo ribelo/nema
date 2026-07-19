@@ -1257,6 +1257,174 @@ let test_health_check_fields () =
           | _ -> Alcotest.fail "expected non-empty checks")
       | _ -> Alcotest.fail "health object")
 
+let test_watch_overflow_triggers_rescan () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nunique_overflow_token\n") ]
+    (fun service vault ->
+      write_file (Filename.concat vault "b.md")
+        "# B\n\nunique_overflow_token two\n";
+      Service.observe_watch_event service
+        { Watcher.vault_path = None; kind = Watcher.Overflow };
+      (match Service.health service with
+      | Error message -> Alcotest.fail message
+      | Ok h ->
+          Alcotest.(check string)
+            "degraded after overflow" "degraded" h.Health.watcher_status);
+      Service.run_maintenance_once service;
+      (match Service.health service with
+      | Error message -> Alcotest.fail message
+      | Ok h ->
+          Alcotest.(check string)
+            "healthy after rescan" "healthy" h.Health.watcher_status);
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:{|{"query":"unique_overflow_token","top":10}|} ()
+      in
+      Alcotest.(check int) "search" 200 status;
+      match parse_json_body body with
+      | Output.Json.List hits ->
+          let paths =
+            List.filter_map
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "document_path" fields with
+                    | Some (Output.Json.String p) -> Some p
+                    | _ -> None)
+                | _ -> None)
+              hits
+            |> List.sort_uniq String.compare
+          in
+          Alcotest.(check bool) "saw a" true (List.mem "a.md" paths);
+          Alcotest.(check bool) "saw b" true (List.mem "b.md" paths)
+      | _ -> Alcotest.fail "search array")
+
+let test_hybrid_search_with_vectors () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> doc)
+      in
+      let doc_a =
+        upsert "a.md" "# Alpha\n\nunique_hybrid_token alpha content\n"
+      in
+      let doc_b =
+        upsert "b.md" "# Beta\n\nunique_hybrid_token beta content\n"
+      in
+      let publish doc vector =
+        match doc.Project.search_chunks with
+        | [] -> Alcotest.fail "chunk"
+        | chunk :: _ -> (
+            match
+              Indexer.publish_embeddings conn ~embedding_config:embedding
+                ~items:[ (chunk.id, chunk.embedding_key, vector) ]
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      publish doc_a [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ];
+      publish doc_b [ 0.; 1.; 0.; 0.; 0.; 0.; 0.; 0. ];
+      let generation =
+        match Indexer.read_generation conn with
+        | Error e -> Alcotest.fail (Indexer.show_error e)
+        | Ok g -> g
+      in
+      (match
+         Indexer.set_embedding_ready conn ~ready:true ~generation:(Some generation)
+       with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let query_vec = [| 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. |] in
+      match
+        Search.search conn ~mode:Search.Hybrid ~query:"unique_hybrid_token"
+          ~top:5 ~filter:None ~query_vec:(Some query_vec) ~embedding_ready:true
+          ~embedding_compatible:true ~provider_available:true ~covered:2
+          ~total:2 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok [] -> Alcotest.fail "expected hybrid hits"
+      | Ok (hit :: _) ->
+          Alcotest.(check bool) "has score" true (Option.is_some hit.score);
+          Alcotest.(check string) "top path" "a.md" hit.document_path)
+
+let test_freshness_stale_only () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "live.md" "# Live\n\nunique_stale_only_token\n";
+      upsert "old.md" "# Old\n\nunique_stale_only_token\n";
+      (match Indexer.mark_stale conn ~path:"old.md" with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [ ("freshness", Output.Json.String "stale") ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_stale_only_token"
+          ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:2 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has stale hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string) "only old" "old.md" h.Search.document_path;
+              Alcotest.(check bool) "stale flag" true h.stale)
+            hits)
+
+let test_graph_neighborhood_http () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("hub.md", "# Hub\n\n[[spoke]]\n");
+        ("spoke.md", "# Spoke\n\nbody\n");
+      ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/neighborhood"
+          ~body:{|{"ref":"hub.md","depth":1}|} ()
+      in
+      Alcotest.(check int) "neighborhood" 200 status;
+      match parse_json_body body with
+      | Output.Json.List nodes ->
+          let paths =
+            List.filter_map
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "document_path" fields with
+                    | Some (Output.Json.String p) -> Some p
+                    | _ -> None)
+                | _ -> None)
+              nodes
+          in
+          Alcotest.(check bool) "hub" true (List.mem "hub.md" paths);
+          Alcotest.(check bool) "spoke" true (List.mem "spoke.md" paths)
+      | _ -> Alcotest.fail "neighborhood list")
+
 let test_document_rename_via_sync () =
   with_ready_service
     ~vault_contents:
@@ -2974,6 +3142,14 @@ let () =
             test_db_lock_single_owner;
           Alcotest.test_case "document rename via sync" `Quick
             test_document_rename_via_sync;
+          Alcotest.test_case "watch overflow rescan" `Quick
+            test_watch_overflow_triggers_rescan;
+          Alcotest.test_case "hybrid search with vectors" `Quick
+            test_hybrid_search_with_vectors;
+          Alcotest.test_case "freshness stale only" `Quick
+            test_freshness_stale_only;
+          Alcotest.test_case "graph neighborhood http" `Quick
+            test_graph_neighborhood_http;
           Alcotest.test_case "property null eq filter" `Quick
             test_property_null_eq_filter;
           Alcotest.test_case "path eq filter search" `Quick
