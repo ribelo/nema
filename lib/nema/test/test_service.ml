@@ -220,6 +220,88 @@ let test_cypher_classifier () =
              in
              contains "not read-only" || contains "mutating" || contains "create"))
 
+let json_field name = function
+  | Output.Json.Object fields -> List.assoc_opt name fields
+  | _ -> None
+
+let test_cypher_relationship_endpoints () =
+  (* Pure encoder coverage for cyph-tag2. Ladybug Arrow currently fails on some
+     mixed node/rel result schemas, so we feed the row encoder constructed
+     values that mirror the driver Value shape. *)
+  let doc : Db.Value.node =
+    {
+      id = Some 1L;
+      labels = [ "Document" ];
+      properties = [ ("path", Db.Value.String "hub.md") ];
+    }
+  in
+  let section : Db.Value.node =
+    {
+      id = Some 2L;
+      labels = [ "Section" ];
+      properties =
+        [
+          ("id", Db.Value.String "sec-1");
+          ("document_path", Db.Value.String "hub.md");
+        ];
+    }
+  in
+  let rel : Db.Value.rel =
+    {
+      id = Some 9L;
+      src = Some 1L;
+      dst = Some 2L;
+      label = Some "HasSection";
+      properties = [];
+    }
+  in
+  let row =
+    [
+      ("rel", Db.Value.Rel rel);
+      ("doc", Db.Value.Node doc);
+      ("section", Db.Value.Node section);
+    ]
+  in
+  let encoded = Db.cypher_row_to_json row in
+  (match json_field "rel" encoded with
+  | Some (Output.Json.Object fields) ->
+      Alcotest.(check bool)
+        "tagged relationship" true
+        (match List.assoc_opt "$type" fields with
+        | Some (Output.Json.String "relationship") -> true
+        | _ -> false);
+      (match List.assoc_opt "source" fields with
+      | Some (Output.Json.String "hub.md") -> ()
+      | Some other ->
+          Alcotest.fail
+            ("expected source hub.md, got " ^ Output.Json.to_string other)
+      | None -> Alcotest.fail "missing source");
+      (match List.assoc_opt "target" fields with
+      | Some (Output.Json.String "sec-1") -> ()
+      | Some other ->
+          Alcotest.fail
+            ("expected target sec-1, got " ^ Output.Json.to_string other)
+      | None -> Alcotest.fail "missing target")
+  | Some other ->
+      Alcotest.fail ("expected rel object, got " ^ Output.Json.to_string other)
+  | None -> Alcotest.fail "missing rel column");
+  let path_row =
+    [ ("p", Db.Value.Path { nodes = [ doc; section ]; rels = [ rel ] }) ]
+  in
+  match json_field "p" (Db.cypher_row_to_json path_row) with
+  | Some (Output.Json.Object fields) -> (
+      match List.assoc_opt "relationships" fields with
+      | Some (Output.Json.List (Output.Json.Object rel_fields :: _)) -> (
+          match List.assoc_opt "source" rel_fields with
+          | Some (Output.Json.String "hub.md") -> ()
+          | Some other ->
+              Alcotest.fail
+                ("path source expected hub.md, got "
+               ^ Output.Json.to_string other)
+          | None -> Alcotest.fail "path missing source")
+      | _ -> Alcotest.fail "path missing relationships")
+  | _ -> Alcotest.fail "path missing"
+
 let test_graph_and_note_after_index () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -326,7 +408,11 @@ let () =
             test_graph_and_note_after_index;
         ] );
       ( "cypher",
-        [ Alcotest.test_case "classifier" `Quick test_cypher_classifier ] );
+        [
+          Alcotest.test_case "classifier" `Quick test_cypher_classifier;
+          Alcotest.test_case "relationship endpoints" `Quick
+            test_cypher_relationship_endpoints;
+        ] );
       ( "filter",
         [
           Alcotest.test_case "freshness and node limit" `Quick

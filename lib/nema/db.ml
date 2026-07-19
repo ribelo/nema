@@ -287,16 +287,70 @@ let table_of_labels = function
   | label :: _ -> label
   | [] -> "Node"
 
-let rec cypher_value_to_json = function
+(* Embedding dimensions only affect SearchChunk column types; primary keys are
+   independent of dimensions. *)
+let node_primary_key_columns =
+  lazy
+    (Schema.node_tables ~embedding_dimensions:1
+    |> List.filter_map (fun (table : Schema.node_table) ->
+           match table.primary_key with
+           | None -> None
+           | Some key -> Some (table.name, key)))
+
+let rec collect_nodes acc = function
+  | Value.Node node -> node :: acc
+  | Value.List values -> List.fold_left collect_nodes acc values
+  | Value.Map fields | Value.Struct fields ->
+      List.fold_left (fun acc (_, value) -> collect_nodes acc value) acc fields
+  | Value.Path path ->
+      List.fold_left (fun acc node -> node :: acc) acc path.Value.nodes
+  | Value.Rel _ | Value.Null | Value.Bool _ | Value.Int _ | Value.Float _
+  | Value.String _ ->
+      acc
+
+let rec primary_key_property_to_json = function
   | Value.Null -> Output.Json.Null
   | Value.Bool value -> Output.Json.Bool value
   | Value.Int value -> json_int64 value
   | Value.Float value -> Output.Json.Float value
   | Value.String value -> Output.Json.String value
-  | Value.List values -> Output.Json.List (List.map cypher_value_to_json values)
+  | Value.List values ->
+      Output.Json.List (List.map primary_key_property_to_json values)
+  | other ->
+      (* Primary keys are scalars in the fixed schema; fall back defensively. *)
+      value_to_json other
+
+let primary_key_json (node : Value.node) =
+  let table = table_of_labels node.Value.labels in
+  match List.assoc_opt table (Lazy.force node_primary_key_columns) with
+  | None -> None
+  | Some key -> (
+      match List.assoc_opt key node.Value.properties with
+      | None -> None
+      | Some value -> Some (primary_key_property_to_json value))
+
+let endpoint_json ~pk_by_id id_opt =
+  match id_opt with
+  | None -> Output.Json.Null
+  | Some id -> (
+      match Hashtbl.find_opt pk_by_id id with
+      | Some value -> value
+      (* Prefer null over leaking Ladybug internal ids (cyph-tag2). *)
+      | None -> Output.Json.Null)
+
+let rec cypher_value_to_json_with pk_by_id = function
+  | Value.Null -> Output.Json.Null
+  | Value.Bool value -> Output.Json.Bool value
+  | Value.Int value -> json_int64 value
+  | Value.Float value -> Output.Json.Float value
+  | Value.String value -> Output.Json.String value
+  | Value.List values ->
+      Output.Json.List (List.map (cypher_value_to_json_with pk_by_id) values)
   | Value.Map fields | Value.Struct fields ->
       Output.Json.Object
-        (List.map (fun (key, value) -> (key, cypher_value_to_json value)) fields)
+        (List.map
+           (fun (key, value) -> (key, cypher_value_to_json_with pk_by_id value))
+           fields)
   | Value.Node node ->
       Output.Json.Object
         [
@@ -305,7 +359,8 @@ let rec cypher_value_to_json = function
           ( "properties",
             Output.Json.Object
               (List.map
-                 (fun (key, value) -> (key, cypher_value_to_json value))
+                 (fun (key, value) ->
+                   (key, cypher_value_to_json_with pk_by_id value))
                  node.Value.properties) );
         ]
   | Value.Rel rel ->
@@ -315,35 +370,67 @@ let rec cypher_value_to_json = function
           ( "table",
             Output.Json.String
               (match rel.Value.label with None -> "REL" | Some label -> label) );
-          ( "source",
-            match rel.Value.src with
-            | None -> Output.Json.Null
-            | Some id -> json_int64 id );
-          ( "target",
-            match rel.Value.dst with
-            | None -> Output.Json.Null
-            | Some id -> json_int64 id );
+          ("source", endpoint_json ~pk_by_id rel.Value.src);
+          ("target", endpoint_json ~pk_by_id rel.Value.dst);
           ( "properties",
             Output.Json.Object
               (List.map
-                 (fun (key, value) -> (key, cypher_value_to_json value))
+                 (fun (key, value) ->
+                   (key, cypher_value_to_json_with pk_by_id value))
                  rel.Value.properties) );
         ]
   | Value.Path path ->
+      (* Paths carry their endpoint nodes; fold them into the PK map first so
+         relationship source/target encode as primary keys (cyph-tag2). *)
+      List.iter
+        (fun (node : Value.node) ->
+          match node.Value.id with
+          | None -> ()
+          | Some id -> (
+              match primary_key_json node with
+              | None -> ()
+              | Some value -> Hashtbl.replace pk_by_id id value))
+        path.Value.nodes;
       Output.Json.Object
         [
           ("$type", Output.Json.String "path");
           ( "nodes",
             Output.Json.List
               (List.map
-                 (fun node -> cypher_value_to_json (Value.Node node))
+                 (fun node -> cypher_value_to_json_with pk_by_id (Value.Node node))
                  path.Value.nodes) );
           ( "relationships",
             Output.Json.List
               (List.map
-                 (fun rel -> cypher_value_to_json (Value.Rel rel))
+                 (fun rel -> cypher_value_to_json_with pk_by_id (Value.Rel rel))
                  path.Value.rels) );
         ]
+
+let register_node_pks pk_by_id nodes =
+  List.iter
+    (fun (node : Value.node) ->
+      match node.Value.id with
+      | None -> ()
+      | Some id -> (
+          match primary_key_json node with
+          | None -> ()
+          | Some pk -> Hashtbl.replace pk_by_id id pk))
+    nodes
+
+let cypher_value_to_json value =
+  let pk_by_id = Hashtbl.create 8 in
+  register_node_pks pk_by_id (collect_nodes [] value);
+  cypher_value_to_json_with pk_by_id value
+
+let cypher_row_to_json (row : (string * Value.t) list) =
+  let pk_by_id = Hashtbl.create 16 in
+  List.iter
+    (fun (_, value) -> register_node_pks pk_by_id (collect_nodes [] value))
+    row;
+  Output.Json.Object
+    (List.map
+       (fun (name, value) -> (name, cypher_value_to_json_with pk_by_id value))
+       row)
 
 let quote_float value =
   if Float.is_finite value then

@@ -49,5 +49,12 @@ val open_existing :
 
 val value_to_json : Value.t -> Output.Json.t
 val cypher_value_to_json : Value.t -> Output.Json.t
+(** Encode one Ladybug value for Cypher JSON. Relationship [source]/[target]
+    are endpoint primary-key values when the corresponding nodes are present in
+    the same value (e.g. a path). *)
+
+val cypher_row_to_json : (string * Value.t) list -> Output.Json.t
+(** Encode one Cypher result row. Nodes anywhere in the row supply primary-key
+    resolution for relationship endpoints in that row (cyph-tag2). *)
 val quote_float : float -> (string, string) result
 val vector_literal : float list -> (string, string) result

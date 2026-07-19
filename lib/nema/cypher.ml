@@ -336,9 +336,7 @@ let rollback conn =
   match Db.Connection.exec conn "ROLLBACK" with
   | Ok () | Error _ -> ()
 
-let row_to_json (row : (string * Db.Value.t) list) =
-  Output.Json.Object
-    (List.map (fun (name, value) -> (name, Db.cypher_value_to_json value)) row)
+let row_to_json (row : (string * Db.Value.t) list) = Db.cypher_row_to_json row
 
 let classify_db_error lexical cause =
   let message = Eta_ladybug.show_error cause in
