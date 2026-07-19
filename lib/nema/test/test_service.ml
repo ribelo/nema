@@ -1790,6 +1790,76 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_local_markdown_link_resolves () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "target.md" "# Target\n\nbody\n";
+      upsert "source.md"
+        "# Source\n\nSee [note](target.md) and [section](target.md#Target).\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let q =
+        Db.Query.raw
+          ~cypher:
+            "MATCH (d:Document {path: $path})-[:HasReference]->(r:Reference) WHERE r.origin = 'markdown_link' OPTIONAL MATCH (r)-[:ResolvesToDocument]->(td:Document) OPTIONAL MATCH (r)-[:ResolvesToSection]->(ts:Section) RETURN r.raw_target AS raw_target, r.kind AS kind, td.path AS doc_path, ts.heading AS heading ORDER BY r.raw_target"
+          ~params:[ Db.Param.string "path" "source.md" ]
+          ~decode:
+            Db.Decode.(
+              tuple2
+                (tuple2 (string "raw_target") (string "kind"))
+                (tuple2 (value "doc_path") (value "heading")))
+          ()
+      in
+      match Db.Connection.query conn q with
+      | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
+      | Ok rows ->
+          Alcotest.(check bool) "has markdown_link refs" true (rows <> []);
+          List.iter
+            (fun ((raw_target, kind), (doc_path, heading)) ->
+              Alcotest.(check string) "kind link" "link" kind;
+              match raw_target with
+              | "target.md" -> (
+                  match doc_path with
+                  | Db.Value.String "target.md" -> ()
+                  | _ -> Alcotest.fail "doc link unresolved")
+              | "target.md#Target" -> (
+                  match (doc_path, heading) with
+                  | _, Db.Value.String "Target" -> ()
+                  | Db.Value.String "target.md", _ -> ()
+                  | _ -> Alcotest.fail "heading link unresolved")
+              | other -> Alcotest.fail ("unexpected raw_target: " ^ other))
+            rows;
+          match Graph_query.links conn ~document_path:"source.md" with
+          | Error e -> Alcotest.fail (Graph_query.show_error e)
+          | Ok links ->
+              let resolved =
+                List.exists
+                  (function
+                    | Output.Json.Object fields -> (
+                        match
+                          ( List.assoc_opt "resolved" fields,
+                            List.assoc_opt "kind" fields )
+                        with
+                        | ( Some (Output.Json.Bool true),
+                            Some (Output.Json.String "link") ) ->
+                            true
+                        | _ -> false)
+                    | _ -> false)
+                  links
+              in
+              Alcotest.(check bool) "graph links resolved" true resolved)
+
 let test_sync_fails_after_embedding_retry_cycle () =
   let vault = temp_dir "nema-vault-sync-fail" in
   let state = temp_dir "nema-state-sync-fail" in
@@ -5988,6 +6058,8 @@ let () =
             test_property_wikilink_reference_resolves;
           Alcotest.test_case "sync fails after embedding retry cycle" `Quick
             test_sync_fails_after_embedding_retry_cycle;
+          Alcotest.test_case "local markdown link resolves" `Quick
+            test_local_markdown_link_resolves;
           Alcotest.test_case "property array exists not eq" `Quick
             test_property_array_exists_not_eq;
           Alcotest.test_case "property date not coerced from string" `Quick
