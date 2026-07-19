@@ -1428,6 +1428,129 @@ let test_rebuild_omits_malformed_documents () =
                 (h.Health.corpus_status = "degraded"
                 || h.Health.unindexed_documents >= 1))
 
+let test_rebuild_in_progress_blocks_queries () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nrebuild_block_token\n") ]
+    (fun service _vault ->
+      match Service.accept_rebuild service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok job ->
+          (* Accepted rebuild must block queries while remaining inspectable. *)
+          let status, body =
+            call_handler service ~method_:"POST" ~path:"/search"
+              ~body:{|{"query":"rebuild_block_token"}|} ()
+          in
+          Alcotest.(check int) "search blocked" 503 status;
+          (match parse_json_body body with
+          | Output.Json.Object fields -> (
+              match List.assoc_opt "error" fields with
+              | Some (Output.Json.Object err) ->
+                  Alcotest.(check bool)
+                    "rebuild_in_progress" true
+                    (match List.assoc_opt "code" err with
+                    | Some (Output.Json.String "rebuild_in_progress") -> true
+                    | _ -> false)
+              | _ -> Alcotest.fail "missing error")
+          | _ -> Alcotest.fail "envelope");
+          let status, _body =
+            call_handler service ~method_:"GET" ~path:"/health" ()
+          in
+          Alcotest.(check int) "health available" 200 status;
+          let status, body =
+            call_handler service ~method_:"GET"
+              ~path:("/rebuild/" ^ job.id) ()
+          in
+          Alcotest.(check int) "rebuild status available" 200 status;
+          (match parse_json_body body with
+          | Output.Json.Object fields ->
+              Alcotest.(check bool)
+                "status id" true
+                (match List.assoc_opt "id" fields with
+                | Some (Output.Json.String id) -> id = job.id
+                | _ -> false)
+          | _ -> Alcotest.fail "status object");
+          (* Finish rebuild so later tests against this fixture are clean. *)
+          let rec pump n =
+            if n <= 0 then Alcotest.fail "rebuild did not complete"
+            else (
+              Service.run_maintenance_once service;
+              match
+                Service.job_status service ~kind:Service_state.Rebuild
+                  ~id:job.id
+              with
+              | Error e -> Alcotest.fail e.Error.message
+              | Ok j -> (
+                  match j.state with
+                  | Service_state.Completed -> ()
+                  | Failed ->
+                      Alcotest.fail
+                        (match j.error with
+                        | Some err -> err.message
+                        | None -> "rebuild failed")
+                  | Accepted | Running -> pump (n - 1)))
+          in
+          pump 40;
+          let status, _body =
+            call_handler service ~method_:"POST" ~path:"/search"
+              ~body:{|{"query":"rebuild_block_token"}|} ()
+          in
+          Alcotest.(check int) "search after rebuild" 200 status)
+
+let test_path_add_resolves_existing_reference () =
+  with_ready_service
+    ~vault_contents:[ ("src.md", "# Src\n\n[[missing_target]]\n") ]
+    (fun service vault ->
+      (* Before target exists, link is unresolved. *)
+      (match
+         call_handler service ~method_:"POST" ~path:"/graph/links"
+           ~body:{|{"ref":"src.md"}|} ()
+       with
+      | status, body ->
+          Alcotest.(check int) "links" 200 status;
+          match parse_json_body body with
+          | Output.Json.List rows ->
+              let resolved =
+                List.exists
+                  (function
+                    | Output.Json.Object fields -> (
+                        match List.assoc_opt "resolved" fields with
+                        | Some (Output.Json.Bool true) -> true
+                        | _ -> false)
+                    | _ -> false)
+                  rows
+              in
+              Alcotest.(check bool) "unresolved before" true (not resolved)
+          | _ -> Alcotest.fail "links array");
+      write_file (Filename.concat vault "missing_target.md")
+        "# Missing Target\n\nnow present\n";
+      Service.observe_watch_event service
+        {
+          Watcher.vault_path = Some "missing_target.md";
+          kind = Watcher.Created;
+        };
+      Unix.sleepf 0.6;
+      Service.run_maintenance_once service;
+      Service.run_maintenance_once service;
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/links"
+          ~body:{|{"ref":"src.md"}|} ()
+      in
+      Alcotest.(check int) "links after" 200 status;
+      match parse_json_body body with
+      | Output.Json.List rows ->
+          let resolved =
+            List.exists
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "resolved" fields with
+                    | Some (Output.Json.Bool true) -> true
+                    | _ -> false)
+                | _ -> false)
+              rows
+          in
+          Alcotest.(check bool) "resolved after add" true resolved
+      | _ -> Alcotest.fail "links array")
+
 let test_watch_coalesce_waits_quiet_period () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\ncoalesce_original\n") ]
@@ -3882,6 +4005,10 @@ let () =
             test_watch_path_event_incremental_reconcile;
           Alcotest.test_case "watch coalesce quiet period" `Quick
             test_watch_coalesce_waits_quiet_period;
+          Alcotest.test_case "rebuild in progress blocks queries" `Quick
+            test_rebuild_in_progress_blocks_queries;
+          Alcotest.test_case "path add resolves reference" `Quick
+            test_path_add_resolves_existing_reference;
           Alcotest.test_case "watch path delete" `Quick
             test_watch_path_delete_removes_document;
           Alcotest.test_case "rebuild omits malformed" `Quick

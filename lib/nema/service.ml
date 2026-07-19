@@ -1155,9 +1155,17 @@ let run_maintenance_once t =
   | Some (`Continue (Rebuild, job)) -> run_rebuild_job t job
 
 
-let guard_query t =
+let rebuild_blocks_queries t =
+  if t.rebuild_in_progress then true
+  else
+    match (load_state ()).rebuild.active with
+    | Some job
+      when job.state = Service_state.Accepted || job.state = Service_state.Running ->
+        true
+    | _ -> false
 
-  if t.rebuild_in_progress then
+let guard_query t =
+  if rebuild_blocks_queries t then
     Error
       (Error.make ~code:Error.Rebuild_in_progress
          ~message:"rebuild is in progress" ())
