@@ -100,9 +100,11 @@ let rec filter_cypher = function
   | Not child -> "NOT (" ^ filter_cypher child ^ ")"
   | Path { op = Path_eq; value } -> Printf.sprintf "d.path = %S" value
   | Path { op = Path_under; value } ->
-      Printf.sprintf
-        "(d.path STARTS WITH %S AND (size(d.path) = %d OR substring(d.path, %d, 1) = '/'))"
-        (value ^ "/") (String.length value) (String.length value)
+      (* Directory membership: exact directory stem or any proper child path.
+         Avoid substring index arithmetic — Ladybug's substring is 1-based and
+         easy to get wrong relative to STARTS WITH. *)
+      Printf.sprintf "(d.path = %S OR d.path STARTS WITH %S)" value
+        (value ^ "/")
   | Tag tag ->
       let key = tag |> Unicode_string.normalize |> Unicode_string.lowercase in
       Printf.sprintf

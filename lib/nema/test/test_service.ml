@@ -592,6 +592,55 @@ let test_service_startup_and_sync () =
           Alcotest.(check bool)
             "has documents" true (h.Health.current_documents > 0))
 
+let test_path_under_filter_search () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "notes/a.md" "# A\n\nunique_under_token nested.\n";
+      upsert "notes/b.md" "# B\n\nunique_under_token also.\n";
+      upsert "root.md" "# Root\n\nunique_under_token top.\n";
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "path",
+                      Output.Json.Object
+                        [
+                          ("op", Output.Json.String "under");
+                          ("value", Output.Json.String "notes");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_under_token" ~top:10
+          ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:3 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hits" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check bool)
+                "under notes/" true
+                (String.starts_with ~prefix:"notes/" h.Search.document_path))
+            hits)
+
 let test_incoming_reference_filter_search () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -1403,6 +1452,8 @@ let () =
             test_note_ambiguous_reference;
           Alcotest.test_case "incoming reference filter" `Quick
             test_incoming_reference_filter_search;
+          Alcotest.test_case "path under filter search" `Quick
+            test_path_under_filter_search;
           Alcotest.test_case "embedding quiet period" `Quick
             test_embedding_quiet_period_eligibility;
         ] );
