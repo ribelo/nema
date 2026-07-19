@@ -31,7 +31,9 @@ type t = {
   mutable http_client : Eta_http.Client.t option;
   mutable effect_runner : effect_runner option;
   gate : Gate.t;
-  jobs_mutex : Mutex.t;
+  jobs_mutex : Eio.Mutex.t;
+  mutable embedding_attempts : int;
+  mutable last_vault_fingerprint : string option;
 }
 
 let create ~config ~conn ~embedding_compatible ~instance_id ~base_url =
@@ -66,7 +68,9 @@ let create ~config ~conn ~embedding_compatible ~instance_id ~base_url =
     http_client = None;
     effect_runner = None;
     gate = Gate.create ();
-    jobs_mutex = Mutex.create ();
+    jobs_mutex = Eio.Mutex.create ();
+    embedding_attempts = 0;
+    last_vault_fingerprint = None;
   }
 
 let set_http_client t client = t.http_client <- Some client
@@ -76,8 +80,8 @@ let base_url t = t.base_url
 let pid t = t.pid
 
 let with_jobs t f =
-  Mutex.lock t.jobs_mutex;
-  Fun.protect ~finally:(fun () -> Mutex.unlock t.jobs_mutex) f
+  Eio.Mutex.lock t.jobs_mutex;
+  Fun.protect ~finally:(fun () -> Eio.Mutex.unlock t.jobs_mutex) f
 
 let set_effect_runner t runner = t.effect_runner <- Some runner
 
@@ -508,10 +512,19 @@ let rec process_embeddings_once t ~bypass_quiet =
           in
           match runner effect with
           | Error message ->
-              t.worker.state <- Health.Backoff;
+              t.embedding_attempts <- t.embedding_attempts + 1;
               t.worker.last_error <- Some message;
-              t.worker.next_batch_at <-
-                Some (Time_util.to_rfc3339 (now +. 300.))
+              if t.embedding_attempts >= 3 then (
+                t.embedding_attempts <- 0;
+                t.worker.state <- Health.Backoff;
+                t.worker.next_batch_at <-
+                  Some (Time_util.to_rfc3339 (now +. 300.)))
+              else (
+                t.worker.state <- Health.Backoff;
+                let delay = Float.pow 2. (float_of_int t.embedding_attempts) in
+                let delay = min 60. delay in
+                t.worker.next_batch_at <-
+                  Some (Time_util.to_rfc3339 (now +. delay)))
           | Ok vectors ->
               let items =
                 List.map2
@@ -538,6 +551,7 @@ let rec process_embeddings_once t ~bypass_quiet =
                   t.worker.state <- Health.Idle;
                   t.worker.last_error <- None;
                   t.worker.next_batch_at <- None;
+                  t.embedding_attempts <- 0;
                   if bypass_quiet || t.worker.bypass_quiet then
                     process_embeddings_once t ~bypass_quiet))
 
@@ -745,6 +759,41 @@ let run_rebuild_job t (job : Service_state.job) =
       in
       save_state (finish_job (load_state ()) Service_state.Rebuild job)
 
+
+let vault_fingerprint t =
+  let vault = Vault.make t.config.vault in
+  match Vault.walk vault with
+  | Error _ -> None
+  | Ok (files, _) ->
+      let parts =
+        files
+        |> List.map (fun (f : Vault.file) ->
+               match Vault.content_hash_file ~absolute_path:f.absolute_path with
+               | Ok hash -> f.vault_path ^ ":" ^ hash
+               | Error _ -> f.vault_path ^ ":?")
+        |> List.sort String.compare
+      in
+      Some (Digest.string (String.concat "\n" parts) |> Digest.to_hex)
+
+let maybe_watch_reconcile t =
+  match vault_fingerprint t with
+  | None ->
+      t.watcher_status <- "degraded";
+      t.watcher_last_error <- Some "vault enumeration failed during watch"
+  | Some fp ->
+      t.watcher_last_event_at <- Some (Time_util.to_rfc3339 (Time_util.now_unix ()));
+      (match t.last_vault_fingerprint with
+      | Some prev when String.equal prev fp ->
+          t.watcher_status <- "healthy";
+          t.watcher_last_error <- None
+      | _ ->
+          t.last_vault_fingerprint <- Some fp;
+          t.watcher_status <- "healthy";
+          t.watcher_last_error <- None;
+          if t.ready && not t.rebuild_in_progress then
+            ignore (structural_reconcile t ~force_reparse:false ()))
+
+
 let run_maintenance_once t =
   let selected =
     with_jobs t (fun () ->
@@ -786,7 +835,7 @@ let run_maintenance_once t =
             | [] -> None))
   in
   match selected with
-  | None -> ()
+  | None -> maybe_watch_reconcile t
   | Some (`Start (Service_state.Sync, job)) -> run_sync_job t job
   | Some (`Start (Rebuild, job)) -> run_rebuild_job t job
   | Some (`Continue (Service_state.Sync, job)) ->
@@ -838,6 +887,7 @@ let run_maintenance_once t =
             save_state
               (finish_job (load_state ()) Service_state.Sync finished))
   | Some (`Continue (Rebuild, job)) -> run_rebuild_job t job
+
 
 let guard_query t =
 
@@ -998,8 +1048,34 @@ let accept_job_response ~kind (job : Service_state.job) =
          ("state", Output.Json.String (job_state_string job.state));
        ])
 
-let with_json_body request f =
-  parse_json_body request |> Eta.Effect.map f
+let with_json_body request f = parse_json_body request |> Eta.Effect.map f
+
+let run_cypher t ~cypher ~params =
+  match t.effect_runner with
+  | None ->
+      error_response
+        (Error.make ~code:Error.Service_unavailable
+           ~message:"effect runtime is not configured" ())
+  | Some { run } ->
+      Gate.with_read t.gate (fun () ->
+          let effect =
+            Cypher.query t.conn ~cypher ~params
+            |> Eta.Effect.map_error Cypher.show_error
+          in
+          match run effect with
+          | Error message ->
+              let code =
+                if
+                  String_util.contains_substring ~needle:"not read-only" message
+                  || String_util.contains_substring ~needle:"mutating Cypher"
+                       message
+                then Error.Cypher_not_read_only
+                else if String_util.contains_substring ~needle:"timed out" message
+                then Error.Cypher_timeout
+                else Error.Internal_error
+              in
+              error_response (Error.make ~code ~message ())
+          | Ok rows -> json_response (Output.Json.List rows))
 
 let handler t request =
   let method_ = String.uppercase_ascii request.Eta_http.Server.Request.method_ in
@@ -1011,7 +1087,7 @@ let handler t request =
         (match Gate.with_read t.gate (fun () -> health t) with
         | Error message ->
             error_response (Error.make ~code:Error.Internal_error ~message ())
-        | Ok health -> json_response (Health.to_json health))
+        | Ok h -> json_response (Health.to_json h))
   | "POST", "/search" ->
       with_json_body request (fun body -> search_handler t Search.Bm25 body)
   | "POST", "/vsearch" ->
@@ -1021,53 +1097,52 @@ let handler t request =
   | "POST", "/sync" ->
       respond
         (match accept_sync t with
-        | Error error -> error_response error
+        | Error e -> error_response e
         | Ok job -> accept_job_response ~kind:"sync" job)
   | "POST", "/rebuild" ->
       respond
         (match accept_rebuild t with
-        | Error error -> error_response error
+        | Error e -> error_response e
         | Ok job -> accept_job_response ~kind:"rebuild" job)
   | "GET", path when String.starts_with ~prefix:"/sync/" path ->
       let id = String.sub path 6 (String.length path - 6) in
       respond
         (match job_status t ~kind:Service_state.Sync ~id with
-        | Error error -> error_response error
+        | Error e -> error_response e
         | Ok job -> json_response (Service_state.job_to_json job))
   | "GET", path when String.starts_with ~prefix:"/rebuild/" path ->
       let id = String.sub path 9 (String.length path - 9) in
       respond
         (match job_status t ~kind:Service_state.Rebuild ~id with
-        | Error error -> error_response error
+        | Error e -> error_response e
         | Ok job -> json_response (Service_state.job_to_json job))
   | "POST", "/note/show" ->
       with_json_body request (function
-        | Error error -> error_response error
+        | Error e -> error_response e
         | Ok body -> (
             match guard_query t with
-            | Error error -> error_response error
+            | Error e -> error_response e
             | Ok () -> (
                 match require_string_field body "ref" with
-                | Error error -> error_response error
+                | Error e -> error_response e
                 | Ok ref_ ->
                     Gate.with_read t.gate (fun () ->
                         match Note.show t.conn ~ref:ref_ with
-                        | Error (Note.Api error) -> error_response error
-                        | Error error ->
+                        | Error (Note.Api e) -> error_response e
+                        | Error e ->
                             error_response
                               (Error.make ~code:Error.Internal_error
-                                 ~message:(Note.show_error error)
-                                 ())
+                                 ~message:(Note.show_error e) ())
                         | Ok record -> json_response (Note.show_to_json record)))))
   | "POST", "/cypher" ->
       with_json_body request (function
-        | Error error -> error_response error
+        | Error e -> error_response e
         | Ok body -> (
             match guard_query t with
-            | Error error -> error_response error
+            | Error e -> error_response e
             | Ok () -> (
                 match require_string_field body "query" with
-                | Error error -> error_response error
+                | Error e -> error_response e
                 | Ok cypher ->
                     let params =
                       match json_field "params" body with
@@ -1087,36 +1162,27 @@ let handler t request =
                             fields
                       | Some _ -> []
                     in
-                    Gate.with_read t.gate (fun () ->
-                        match Cypher.query t.conn ~cypher ~params with
-                        | Error (Cypher.Api error) -> error_response error
-                        | Error error ->
-                            error_response
-                              (Error.make ~code:Error.Internal_error
-                                 ~message:(Cypher.show_error error)
-                                 ())
-                        | Ok rows -> json_response (Output.Json.List rows)))))
+                    run_cypher t ~cypher ~params)))
   | "POST", "/graph/links"
   | "POST", "/graph/backlinks"
   | "POST", "/graph/neighborhood" ->
       let op = path in
       with_json_body request (function
-        | Error error -> error_response error
+        | Error e -> error_response e
         | Ok body -> (
             match guard_query t with
-            | Error error -> error_response error
+            | Error e -> error_response e
             | Ok () -> (
                 match require_string_field body "ref" with
-                | Error error -> error_response error
+                | Error e -> error_response e
                 | Ok ref_ ->
                     Gate.with_read t.gate (fun () ->
                         match Note.show t.conn ~ref:ref_ with
-                        | Error (Note.Api error) -> error_response error
-                        | Error error ->
+                        | Error (Note.Api e) -> error_response e
+                        | Error e ->
                             error_response
                               (Error.make ~code:Error.Internal_error
-                                 ~message:(Note.show_error error)
-                                 ())
+                                 ~message:(Note.show_error e) ())
                         | Ok record -> (
                             let result =
                               match op with
@@ -1130,56 +1196,69 @@ let handler t request =
                                   match
                                     optional_positive_int body "depth" ~default:1
                                   with
-                                  | Error error -> Error (Graph_query.Api error)
+                                  | Error e -> Error (Graph_query.Api e)
                                   | Ok depth ->
                                       Graph_query.neighborhood t.conn
                                         ~document_path:record.path ~depth)
                             in
                             match result with
-                            | Error (Graph_query.Api error) -> error_response error
-                            | Error error ->
+                            | Error (Graph_query.Api e) -> error_response e
+                            | Error e ->
                                 error_response
                                   (Error.make ~code:Error.Internal_error
-                                     ~message:(Graph_query.show_error error)
-                                     ())
+                                     ~message:(Graph_query.show_error e) ())
                             | Ok rows ->
                                 json_response (Output.Json.List rows))))))
   | "POST", "/graph/tagged" ->
       with_json_body request (function
-        | Error error -> error_response error
+        | Error e -> error_response e
         | Ok body -> (
             match guard_query t with
-            | Error error -> error_response error
+            | Error e -> error_response e
             | Ok () -> (
                 match require_string_field body "tag" with
-                | Error error -> error_response error
+                | Error e -> error_response e
                 | Ok tag ->
                     Gate.with_read t.gate (fun () ->
                         match Graph_query.tagged t.conn ~tag with
-                        | Error (Graph_query.Api error) -> error_response error
-                        | Error error ->
+                        | Error (Graph_query.Api e) -> error_response e
+                        | Error e ->
                             error_response
                               (Error.make ~code:Error.Internal_error
-                                 ~message:(Graph_query.show_error error)
-                                 ())
+                                 ~message:(Graph_query.show_error e) ())
                         | Ok rows -> json_response (Output.Json.List rows)))))
   | "POST", "/graph/orphans" ->
       with_json_body request (function
-        | Error error -> error_response error
+        | Error e -> error_response e
         | Ok _ -> (
             match guard_query t with
-            | Error error -> error_response error
+            | Error e -> error_response e
             | Ok () ->
                 Gate.with_read t.gate (fun () ->
                     match Graph_query.orphans t.conn with
-                    | Error (Graph_query.Api error) -> error_response error
-                    | Error error ->
+                    | Error (Graph_query.Api e) -> error_response e
+                    | Error e ->
                         error_response
                           (Error.make ~code:Error.Internal_error
-                             ~message:(Graph_query.show_error error)
-                             ())
+                             ~message:(Graph_query.show_error e) ())
                     | Ok rows -> json_response (Output.Json.List rows))))
   | _ ->
       respond
         (error_response
            (Error.make ~code:Error.Not_found ~message:"route not found" ()))
+
+let resume_pending_jobs t =
+  let state = load_state () in
+  match state.rebuild.active with
+  | Some job
+    when job.state = Service_state.Running || job.state = Service_state.Accepted ->
+      run_rebuild_job t job
+  | _ -> (
+      match state.sync.active with
+      | Some job when job.state = Service_state.Running ->
+          t.worker.bypass_quiet <- true;
+          process_embeddings_once t ~bypass_quiet:true
+      | _ -> ());
+  t.ready <- not t.rebuild_in_progress
+
+let set_ready t value = t.ready <- value

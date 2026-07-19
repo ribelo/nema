@@ -12,4 +12,4 @@ val query :
   Db.Connection.t ->
   cypher:string ->
   params:Db.Param.t list ->
-  (Output.Json.t list, error) result
+  (Output.Json.t list, error) Eta.Effect.t

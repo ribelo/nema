@@ -92,17 +92,17 @@ let bm25_query_text query =
 
 let rec filter_cypher = function
   | Filter.All children ->
-      children |> List.map filter_cypher |> String.concat " AND " |> fun s -> "(" ^ s ^ ")"
+      children |> List.map filter_cypher |> String.concat " AND " |> fun s ->
+      "(" ^ s ^ ")"
   | Any children ->
-      children |> List.map filter_cypher |> String.concat " OR " |> fun s -> "(" ^ s ^ ")"
+      children |> List.map filter_cypher |> String.concat " OR " |> fun s ->
+      "(" ^ s ^ ")"
   | Not child -> "NOT (" ^ filter_cypher child ^ ")"
   | Path { op = Path_eq; value } -> Printf.sprintf "d.path = %S" value
   | Path { op = Path_under; value } ->
       Printf.sprintf
         "(d.path STARTS WITH %S AND (size(d.path) = %d OR substring(d.path, %d, 1) = '/'))"
-        (value ^ "/")
-        (String.length value)
-        (String.length value)
+        (value ^ "/") (String.length value) (String.length value)
   | Tag tag ->
       let key = tag |> Unicode_string.normalize |> Unicode_string.lowercase in
       Printf.sprintf
@@ -198,34 +198,95 @@ let bm25 conn ~query ~top_k ~eligible =
             in
             Ok (take top_k rows)
 
+let cosine_distance (a : float array) (b : float list) =
+  let n = Array.length a in
+  if List.length b <> n then None
+  else
+    let dot = ref 0. in
+    let na = ref 0. in
+    let nb = ref 0. in
+    let ok = ref true in
+    List.iteri
+      (fun i bv ->
+        let av = a.(i) in
+        if not (Float.is_finite av && Float.is_finite bv) then ok := false
+        else (
+          dot := !dot +. (av *. bv);
+          na := !na +. (av *. av);
+          nb := !nb +. (bv *. bv)))
+      b;
+    if (not !ok) || !na = 0. || !nb = 0. then None
+    else Some (1. -. (!dot /. (sqrt !na *. sqrt !nb)))
+
+let parse_embedding_value = function
+  | Db.Value.List values ->
+      let rec loop acc = function
+        | [] -> Some (List.rev acc)
+        | Db.Value.Float f :: rest -> loop (f :: acc) rest
+        | Db.Value.Int i :: rest -> loop (Int64.to_float i :: acc) rest
+        | _ -> None
+      in
+      loop [] values
+  | _ -> None
+
+let vector_search_filtered conn ~query_vec ~top_k ~eligible_ids =
+  if top_k <= 0 || eligible_ids = [] then Ok []
+  else
+    (* Eligible-first retrieval: score only the filtered SearchChunk universe. *)
+    let rec take n = function
+      | [] -> []
+      | _ when n <= 0 -> []
+      | x :: xs -> x :: take (n - 1) xs
+    in
+    let ids = take (max top_k (min (List.length eligible_ids) 10_000)) eligible_ids in
+    let cypher =
+      "MATCH (c:SearchChunk) WHERE c.id IN $ids AND c.embedding IS NOT NULL RETURN c.id AS id, c.embedding AS embedding"
+    in
+    let q =
+      Db.Query.raw ~cypher
+        ~params:[ Db.Param.list "ids" (List.map (fun id -> Db.Value.String id) ids) ]
+        ~decode:Db.Decode.(tuple2 (string "id") (value "embedding"))
+        ()
+    in
+    match Db.Connection.query conn q |> db "filtered vector candidates" with
+    | Error _ as error -> error
+    | Ok rows ->
+        let scored =
+          rows
+          |> List.filter_map (fun (id, embedding_value) ->
+                 match parse_embedding_value embedding_value with
+                 | None -> None
+                 | Some embedding ->
+                     Option.map
+                       (fun distance -> (id, distance))
+                       (cosine_distance query_vec embedding))
+          |> List.sort (fun (id1, d1) (id2, d2) ->
+                 match Float.compare d1 d2 with
+                 | 0 -> String.compare id1 id2
+                 | c -> c)
+        in
+        Ok (take top_k scored)
+
 let vector_search conn ~query_vec ~top_k ~eligible =
   if top_k <= 0 then Ok []
   else
-    match Db.vector_literal (Array.to_list query_vec) with
-    | Error message -> Error (Invalid_value message)
-    | Ok literal ->
-        let cypher =
-          Printf.sprintf
-            "CALL QUERY_VECTOR_INDEX('SearchChunk', 'hnsw_search_chunk_embedding', %s, %d) RETURN node.id AS id, distance ORDER BY distance ASC, node.id ASC"
-            literal top_k
-        in
-        let q =
-          Db.Query.raw ~cypher
-            ~decode:Db.Decode.(tuple2 (string "id") (float "distance"))
-            ()
-        in
-        match Db.Connection.query conn q |> db "query SearchChunk vector" with
-        | Error _ as error -> error
-        | Ok rows ->
-            let rows =
-              match eligible with
-              | None -> rows
-              | Some ids ->
-                  let table = Hashtbl.create (List.length ids) in
-                  List.iter (fun id -> Hashtbl.replace table id ()) ids;
-                  List.filter (fun (id, _) -> Hashtbl.mem table id) rows
+    match eligible with
+    | Some ids -> vector_search_filtered conn ~query_vec ~top_k ~eligible_ids:ids
+    | None -> (
+        match Db.vector_literal (Array.to_list query_vec) with
+        | Error message -> Error (Invalid_value message)
+        | Ok literal ->
+            let cypher =
+              Printf.sprintf
+                "CALL QUERY_VECTOR_INDEX('SearchChunk', 'hnsw_search_chunk_embedding', %s, %d) RETURN node.id AS id, distance ORDER BY distance ASC, node.id ASC"
+                literal top_k
             in
-            Ok rows
+            let q =
+              Db.Query.raw ~cypher
+                ~decode:Db.Decode.(tuple2 (string "id") (float "distance"))
+                ()
+            in
+            Db.Connection.query conn q |> db "query SearchChunk vector")
 
 let rrf ~bm25 ~vector ~top_k =
   let scores = Hashtbl.create 64 in
@@ -327,19 +388,6 @@ let hydrate_hit conn ~id ~score ~distance =
                }))
   | Ok _ -> Ok None
 
-let apply_doc_cap ~top rows =
-  let counts = Hashtbl.create 16 in
-  let rec loop acc = function
-    | [] -> List.rev acc
-    | (id, metric) :: rest ->
-        if List.length acc >= top then List.rev acc
-        else
-          (* metric carries document path after hydrate; cap applied post-hydrate *)
-          loop ((id, metric) :: acc) rest
-  in
-  ignore counts;
-  loop [] rows
-
 let finalize conn ~top ranked ~score_of ~distance_of =
   let rec loop acc counts = function
     | [] -> Ok (List.rev acc)
@@ -387,16 +435,16 @@ let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
     if not embedding_compatible then
       Error
         (Api
-           (Error.make ~code:Rebuild_required
+           (Error.make ~code:Error.Rebuild_required
               ~message:
                 "embedding configuration is incompatible with indexed vectors; run `nema rebuild`"
               ()))
     else if not provider_available then
-      embedding_error ~code:Embedding_provider_unavailable
+      embedding_error ~code:Error.Embedding_provider_unavailable
         ~message:"embedding provider is unavailable" ~covered ~total
         ~worker_state ~next_batch_at
     else if (not embedding_ready) || covered <> total || total = 0 then
-      embedding_error ~code:Embedding_incomplete
+      embedding_error ~code:Error.Embedding_incomplete
         ~message:"embedding coverage is incomplete" ~covered ~total
         ~worker_state ~next_batch_at
     else Ok ()
@@ -427,7 +475,7 @@ let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
         | None ->
             Error
               (Api
-                 (Error.make ~code:Embedding_provider_unavailable
+                 (Error.make ~code:Error.Embedding_provider_unavailable
                     ~message:"query embedding is unavailable" ()))
       in
       let* ranked =
@@ -443,14 +491,16 @@ let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
         | None ->
             Error
               (Api
-                 (Error.make ~code:Embedding_provider_unavailable
+                 (Error.make ~code:Error.Embedding_provider_unavailable
                     ~message:"query embedding is unavailable" ()))
       in
       let* bm25_rows = bm25 conn ~query ~top_k:depth ~eligible:eligible_ids in
       let* vector_rows =
         vector_search conn ~query_vec ~top_k:depth ~eligible:eligible_ids
       in
-      let ranked = rrf ~bm25:bm25_rows ~vector:vector_rows ~top_k:(max top depth) in
+      let ranked =
+        rrf ~bm25:bm25_rows ~vector:vector_rows ~top_k:(max top depth)
+      in
       finalize conn ~top ranked
         ~score_of:(fun score -> Some score)
         ~distance_of:(fun _ -> None)

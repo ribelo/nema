@@ -318,6 +318,8 @@ let rec row_decoder = function
                (Db.Decode.tuple2 (Db.Decode.value field) rest_decoder))
 
 
+
+
 let begin_read_only conn =
   match Db.Connection.exec conn "BEGIN TRANSACTION READ ONLY" with
   | Ok () -> Ok ()
@@ -327,41 +329,64 @@ let begin_read_only conn =
 let commit conn =
   match Db.Connection.exec conn "COMMIT" with
   | Ok () -> Ok ()
-  | Error cause -> Error (Db_error { operation = "commit cypher transaction"; cause })
+  | Error cause ->
+      Error (Db_error { operation = "commit cypher transaction"; cause })
 
-let rollback conn = ignore (Db.Connection.exec conn "ROLLBACK")
+let rollback conn =
+  match Db.Connection.exec conn "ROLLBACK" with
+  | Ok () | Error _ -> ()
 
 let row_to_json (row : (string * Db.Value.t) list) =
   Output.Json.Object
     (List.map (fun (name, value) -> (name, Db.cypher_value_to_json value)) row)
 
+let classify_db_error lexical cause =
+  let message = Eta_ladybug.show_error cause in
+  let lower = String.lowercase_ascii message in
+  if
+    String_util.contains_substring ~needle:"read only" lower
+    || String_util.contains_substring ~needle:"read-only" lower
+  then
+    api_not_ro
+      (match lexical with
+      | Error e -> lexical_message e
+      | Ok () -> "cypher query is not read-only")
+  else Db_error { operation = "cypher query"; cause }
+
 let query conn ~cypher ~params =
   let lexical = validate_read_only cypher in
   match begin_read_only conn with
-  | Error _ as error -> error
+  | Error error -> Eta.Effect.fail error
   | Ok () ->
-      let finish result =
-        (match result with Ok _ -> ignore (commit conn) | Error _ -> rollback conn);
-        result
-      in
-      finish
-        (match (lexical, return_columns cypher) with
-        | Error err, _ -> Error (api_not_ro (lexical_message err))
-        | Ok (), Error err -> Error (api_invalid (lexical_message err))
+      let effect =
+        match (lexical, return_columns cypher) with
+        | Error err, _ -> Eta.Effect.fail (api_not_ro (lexical_message err))
+        | Ok (), Error err ->
+            Eta.Effect.fail (api_invalid (lexical_message err))
         | Ok (), Ok columns -> (
             match row_decoder columns with
-            | Error err -> Error (api_invalid (lexical_message err))
-            | Ok decode -> (
-                match
-                  Db.Connection.query conn
-                    (Db.Query.raw ~cypher ~params ~decode ())
-                with
-                | Ok rows -> Ok (List.map row_to_json rows)
-                | Error cause ->
-                    let message = Eta_ladybug.show_error cause in
-                    let lower = String.lowercase_ascii message in
-                    if
-                      String_util.contains_substring ~needle:"read only" lower
-                      || String_util.contains_substring ~needle:"read-only" lower
-                    then Error (api_not_ro "cypher query is not read-only")
-                    else Error (Db_error { operation = "cypher query"; cause }))))
+            | Error err -> Eta.Effect.fail (api_invalid (lexical_message err))
+            | Ok decode ->
+                Db.Connection.query_with_timeout
+                  ~timeout:(Eta.Duration.seconds 30) conn
+                  (Db.Query.raw ~cypher ~params ~decode ())
+                |> Eta.Effect.map_error (function
+                     | Db.Connection.Timeout ->
+                         Api
+                           (Error.make ~code:Error.Cypher_timeout
+                              ~message:"cypher query timed out after 30 seconds"
+                              ())
+                     | Db.Connection.Ladybug cause ->
+                         classify_db_error lexical cause)
+                |> Eta.Effect.map (List.map row_to_json))
+      in
+      effect
+      |> Eta.Effect.catch (fun error ->
+             rollback conn;
+             Eta.Effect.fail error)
+      |> Eta.Effect.bind (fun rows ->
+             match commit conn with
+             | Ok () -> Eta.Effect.pure rows
+             | Error error ->
+                 rollback conn;
+                 Eta.Effect.fail error)

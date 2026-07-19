@@ -20,6 +20,8 @@ val base_url : t -> string
 val pid : t -> int
 
 val startup_reconcile : t -> (unit, string) result
+val resume_pending_jobs : t -> unit
+val set_ready : t -> bool -> unit
 val handler : t -> Eta_http.Server.handler
 
 val accept_sync : t -> (Service_state.job, Error.t) result

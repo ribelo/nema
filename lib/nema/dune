@@ -4,6 +4,7 @@
  (libraries
   unix
   threads
+  eio
   cmarkit
   eta
   eta_ai

@@ -313,17 +313,8 @@ let run_service ~foreground =
                 Service.create ~config ~conn ~embedding_compatible ~instance_id
                   ~base_url
               in
-              (match Service.startup_reconcile service with
-              | Error message ->
-                  Output.Stderr.error message;
-                  ignore (Db.Connection.close conn);
-                  Unix.close lock_fd;
-                  Output.Exit.code Internal_error
-              | Ok () ->
-                  if not foreground then
-                    prerr_endline
-                      (Printf.sprintf "nema daemon ready at %s (pid %d)" base_url
-                         (Unix.getpid ()));
+              let exit_code =
+                try
                   Eio_main.run (fun env ->
                       Eio.Switch.run (fun sw ->
                           let net = Eio.Stdenv.net env in
@@ -342,36 +333,61 @@ let run_service ~foreground =
                                   match Eta.Runtime.run runtime effect with
                                   | Eta.Exit.Ok value -> Ok value
                                   | Eta.Exit.Error cause -> (
-                                      match Eta.Exit.to_result (Eta.Exit.Error cause) with
+                                      match
+                                        Eta.Exit.to_result
+                                          (Eta.Exit.Error cause)
+                                      with
                                       | Some (Error message) -> Error message
                                       | Some (Ok _) -> Error "unexpected ok"
-                                      | None ->
-                                          Error "effect failed"));
+                                      | None -> Error "effect failed"));
                             };
-                          let addr =
-                            match String.lowercase_ascii config.bind.host with
-                            | "127.0.0.1" | "localhost" ->
-                                `Tcp (Eio.Net.Ipaddr.V4.loopback, config.bind.port)
-                            | "::1" ->
-                                `Tcp (Eio.Net.Ipaddr.V6.loopback, config.bind.port)
-                            | _ ->
-                                `Tcp (Eio.Net.Ipaddr.V4.loopback, config.bind.port)
-                          in
-                          let handler =
-                            Eta_http.Server.Handler.with_default_error_response
-                              (Service.handler service)
-                          in
-                          Eio.Fiber.fork ~sw (fun () ->
-                              while true do
-                                Eio.Time.sleep clock 0.5;
-                                Service.run_maintenance_once service;
-                                Service.process_embeddings_once service
-                                  ~bypass_quiet:false
-                              done);
-                          Eta_http_eio.Server.run_h1 ~sw ~net ~clock ~addr handler));
-                  ignore (Db.Connection.close conn);
-                  Unix.close lock_fd;
-                  0)))
+                          match Service.startup_reconcile service with
+                          | Error message ->
+                              Output.Stderr.error message;
+                              70
+                          | Ok () ->
+                              Service.resume_pending_jobs service;
+                              if not foreground then
+                                prerr_endline
+                                  (Printf.sprintf
+                                     "nema daemon ready at %s (pid %d)" base_url
+                                     (Unix.getpid ()));
+                              let addr =
+                                match String.lowercase_ascii config.bind.host with
+                                | "127.0.0.1" | "localhost" ->
+                                    `Tcp
+                                      ( Eio.Net.Ipaddr.V4.loopback,
+                                        config.bind.port )
+                                | "::1" ->
+                                    `Tcp
+                                      ( Eio.Net.Ipaddr.V6.loopback,
+                                        config.bind.port )
+                                | _ ->
+                                    `Tcp
+                                      ( Eio.Net.Ipaddr.V4.loopback,
+                                        config.bind.port )
+                              in
+                              let handler =
+                                Eta_http.Server.Handler.with_default_error_response
+                                  (Service.handler service)
+                              in
+                              Eio.Fiber.fork ~sw (fun () ->
+                                  while true do
+                                    Eio.Time.sleep clock 0.5;
+                                    Service.run_maintenance_once service;
+                                    Service.process_embeddings_once service
+                                      ~bypass_quiet:false
+                                  done);
+                              Eta_http_eio.Server.run_h1 ~sw ~net ~clock ~addr
+                                handler;
+                              0))
+                with exn ->
+                  Output.Stderr.error ("service failed: " ^ Printexc.to_string exn);
+                  70
+              in
+              ignore (Db.Connection.close conn);
+              Unix.close lock_fd;
+              exit_code))
 
 let serve_cmd =
   let run () = run_service ~foreground:true in
