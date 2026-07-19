@@ -522,6 +522,97 @@ let test_service_startup_and_sync () =
           Alcotest.(check bool)
             "has documents" true (h.Health.current_documents > 0))
 
+let test_unknown_job_status_404 () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\njob404\n") ]
+    (fun service ->
+      let status, body =
+        call_handler service ~method_:"GET" ~path:"/sync/does-not-exist" ()
+      in
+      Alcotest.(check int) "sync unknown" 404 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields ->
+          let code =
+            match List.assoc_opt "error" fields with
+            | Some (Output.Json.Object err) -> List.assoc_opt "code" err
+            | _ -> List.assoc_opt "code" fields
+          in
+          Alcotest.(check bool)
+            "not_found" true
+            (match code with
+            | Some (Output.Json.String "not_found") -> true
+            | _ -> false)
+      | _ -> Alcotest.fail "error envelope");
+      let status, _ =
+        call_handler service ~method_:"GET" ~path:"/rebuild/missing-id" ()
+      in
+      Alcotest.(check int) "rebuild unknown" 404 status)
+
+let test_service_unavailable_when_not_ready () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nready_gate\n") ]
+    (fun service ->
+      Service.set_ready service false;
+      let status, body =
+        call_handler service ~method_:"GET" ~path:"/health" ()
+      in
+      Alcotest.(check int) "health while not ready" 200 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields ->
+          Alcotest.(check bool)
+            "ready false" true
+            (match List.assoc_opt "ready" fields with
+            | Some (Output.Json.Bool false) -> true
+            | _ -> false)
+      | _ -> Alcotest.fail "health object");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:"{\"query\":\"ready_gate\"}" ()
+      in
+      Alcotest.(check int) "search unavailable" 503 status;
+      match parse_json_body body with
+      | Output.Json.Object fields ->
+          let code =
+            match List.assoc_opt "error" fields with
+            | Some (Output.Json.Object err) -> List.assoc_opt "code" err
+            | _ -> None
+          in
+          Alcotest.(check bool)
+            "service_unavailable" true
+            (match code with
+            | Some (Output.Json.String "service_unavailable") -> true
+            | _ -> false)
+      | _ -> Alcotest.fail "error object")
+
+let test_malformed_file_marks_stale_not_delete () =
+  with_db (fun conn embedding ->
+      let path = "broken.md" in
+      let good = "# Good\n\nunique_malformed_token\n" in
+      (match Project.of_source ~path ~source:good ~embedding_config:embedding with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          match
+            Indexer.upsert_document conn ~embedding_config:embedding
+              ~now:(Time_util.now_unix ()) doc
+          with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ()));
+      (match Indexer.mark_stale conn ~path with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      (* Prior content must remain searchable as stale evidence. *)
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_malformed_token"
+          ~top:5 ~filter:None ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0 ~total:1
+          ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok [] -> Alcotest.fail "expected retained stale content"
+      | Ok (hit :: _) ->
+          Alcotest.(check string) "path" path hit.document_path;
+          Alcotest.(check bool) "stale" true hit.stale)
+
 let test_two_chunks_per_document_cap () =
   with_db (fun conn embedding ->
       (* Two sections in one document, both contain the same unique token. *)
@@ -942,6 +1033,8 @@ let () =
             test_stale_included_in_default_search;
           Alcotest.test_case "two chunks per document" `Quick
             test_two_chunks_per_document_cap;
+          Alcotest.test_case "malformed retains stale" `Quick
+            test_malformed_file_marks_stale_not_delete;
         ] );
       ( "cypher",
         [
@@ -972,5 +1065,8 @@ let () =
           Alcotest.test_case "schema mismatch rebuild" `Quick
             test_schema_mismatch_rebuild_resets_meta;
           Alcotest.test_case "sync coalesce" `Quick test_sync_coalesce;
+          Alcotest.test_case "unknown job 404" `Quick test_unknown_job_status_404;
+          Alcotest.test_case "unavailable when not ready" `Quick
+            test_service_unavailable_when_not_ready;
         ] );
     ]
