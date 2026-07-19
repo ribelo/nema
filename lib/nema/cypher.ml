@@ -396,12 +396,14 @@ let query conn ~cypher ~params =
       let effect =
         match lexical with
         | Error ((Mutating_keyword _) as mut) ->
+            (* Prefer the clear mutating-keyword diagnostic when the engine
+               rejects under READ ONLY with an opaque driver error. *)
             effect
             |> Eta.Effect.catch (fun error ->
                    match error with
-                   | Api api when api.code = Error.Cypher_not_read_only ->
-                       Eta.Effect.fail (api_not_ro (lexical_message mut))
-                   | other -> Eta.Effect.fail other)
+                   | Api api when api.code = Error.Cypher_timeout ->
+                       Eta.Effect.fail error
+                   | _ -> Eta.Effect.fail (api_not_ro (lexical_message mut)))
         | _ -> effect
       in
       effect
