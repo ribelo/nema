@@ -72,7 +72,7 @@ the operator to rebuild.
 Always tear down Ladybug connections with `Db.close_connection` in tests so the
 underlying `Database` handle is closed and the path can be reopened in-process.
 
-## eta_ladybug pin
+## eta_ladybug
 
 Nema depends on `eta_ladybug` for LadybugDB access, including:
 
@@ -80,16 +80,12 @@ Nema depends on `eta_ladybug` for LadybugDB access, including:
 - packed internal ids `(table_id << 32) | offset` for Cypher relationship
   endpoint primary-key encoding
 
-Until those land on Eta `master`, pin the Eta branch
-`nema/ladybug-ro-classifier`:
+These APIs live on Eta `master`. Pin `eta_ladybug` with the same local Eta
+checkout used for other Eta packages:
 
 ```sh
-opam pin add eta_ladybug.dev \
-  git+file:///path/to/Eta#nema/ladybug-ro-classifier
+opam pin add eta_ladybug.dev git+file:///path/to/Eta#master
 ```
-
-After the branch merges upstream, drop the branch pin and follow ordinary Eta
-pins.
 
 ## Documentation work
 

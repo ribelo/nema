@@ -1384,6 +1384,110 @@ let test_watch_overflow_triggers_rescan () =
           Alcotest.(check bool) "saw b" true (List.mem "b.md" paths)
       | _ -> Alcotest.fail "search array")
 
+let test_tagged_relationship_origin () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "fm.md" "---\ntags: [alpha]\n---\n# FM\n\nbody\n";
+      upsert "inline.md" "# Inline\n\n#beta\n";
+      let q =
+        Db.Query.raw
+          ~cypher:
+            "MATCH (d:Document)-[r:Tagged]->(t:Tag) RETURN d.path AS path, r.origin AS origin, t.key AS tag ORDER BY path"
+          ~decode:
+            Db.Decode.(tuple3 (string "path") (string "origin") (string "tag"))
+          ()
+      in
+      match Db.Connection.query conn q with
+      | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+      | Ok rows ->
+          let fm =
+            List.find_opt (fun (path, _, _) -> path = "fm.md") rows
+          in
+          let inline =
+            List.find_opt (fun (path, _, _) -> path = "inline.md") rows
+          in
+          (match fm with
+          | Some (_, origin, tag) ->
+              Alcotest.(check string) "fm origin" "frontmatter" origin;
+              Alcotest.(check string) "fm tag" "alpha" tag
+          | None -> Alcotest.fail "missing fm tagged");
+          match inline with
+          | Some (_, origin, tag) ->
+              Alcotest.(check string) "inline origin" "inline" origin;
+              Alcotest.(check string) "inline tag" "beta" tag
+          | None -> Alcotest.fail "missing inline tagged")
+
+let test_rebuild_job_summary_fields () =
+  with_ready_service
+    ~vault_contents:
+      [ ("a.md", "# A\n\nunique_rebuild_summary\n"); ("b.md", "# B\n\ny\n") ]
+    (fun service _vault ->
+      match Service.accept_rebuild service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok job ->
+          let rec pump n =
+            if n <= 0 then Alcotest.fail "rebuild did not complete"
+            else (
+              Service.run_maintenance_once service;
+              match
+                Service.job_status service ~kind:Service_state.Rebuild
+                  ~id:job.Service_state.id
+              with
+              | Error e -> Alcotest.fail e.Error.message
+              | Ok j -> (
+                  match j.state with
+                  | Service_state.Completed -> j
+                  | Failed ->
+                      Alcotest.fail
+                        (match j.error with
+                        | Some err -> err.message
+                        | None -> "rebuild failed")
+                  | Accepted | Running -> pump (n - 1)))
+          in
+          let finished = pump 40 in
+          (match finished.summary with
+          | Some
+              (Service_state.Rebuild_summary
+                 {
+                   documents_indexed;
+                   documents_failed;
+                   sections_indexed;
+                   search_chunks_indexed;
+                   _;
+                 }) ->
+              Alcotest.(check int) "indexed docs" 2 documents_indexed;
+              Alcotest.(check int) "failed" 0 documents_failed;
+              Alcotest.(check bool) "sections" true (sections_indexed >= 2);
+              Alcotest.(check bool) "chunks" true (search_chunks_indexed >= 2)
+          | Some _ -> Alcotest.fail "expected rebuild summary"
+          | None -> Alcotest.fail "missing summary");
+          let status, body =
+            call_handler service ~method_:"GET"
+              ~path:("/rebuild/" ^ job.id) ()
+          in
+          Alcotest.(check int) "status http" 200 status;
+          match parse_json_body body with
+          | Output.Json.Object fields -> (
+              match List.assoc_opt "summary" fields with
+              | Some (Output.Json.Object s) ->
+                  Alcotest.(check bool)
+                    "http documents_indexed" true
+                    (match List.assoc_opt "documents_indexed" s with
+                    | Some (Output.Json.Int 2) -> true
+                    | _ -> false)
+              | _ -> Alcotest.fail "http summary")
+          | _ -> Alcotest.fail "status object")
+
 let test_vector_search_exposes_distance () =
   with_db (fun conn embedding ->
       let source = "# Vec\n\nunique_vector_distance_token\n" in
@@ -3344,6 +3448,10 @@ let () =
             test_hybrid_search_with_vectors;
           Alcotest.test_case "vector search distance" `Quick
             test_vector_search_exposes_distance;
+          Alcotest.test_case "tagged relationship origin" `Quick
+            test_tagged_relationship_origin;
+          Alcotest.test_case "rebuild job summary fields" `Quick
+            test_rebuild_job_summary_fields;
           Alcotest.test_case "property origin any" `Quick
             test_property_origin_any_filter;
           Alcotest.test_case "freshness stale only" `Quick
