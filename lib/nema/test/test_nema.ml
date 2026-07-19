@@ -25,6 +25,46 @@ let test_filter_path_and_tag () =
   | Ok (Some (Filter.All [ Path _; Tag "inbox" ])) -> ()
   | Ok _ -> Alcotest.fail "unexpected filter shape"
 
+let test_filter_singleton_all_and_any () =
+  let all_one =
+    Filter.parse
+      (Some
+         (Output.Json.Object
+            [
+              ( "all",
+                Output.Json.List
+                  [ Output.Json.Object [ ("tag", Output.Json.String "solo") ] ] );
+            ]))
+  in
+  (match all_one with
+  | Ok (Some (Filter.All [ Filter.Tag "solo" ])) -> ()
+  | Ok _ -> Alcotest.fail "unexpected singleton all"
+  | Error e -> Alcotest.fail e);
+  let any_one =
+    Filter.parse
+      (Some
+         (Output.Json.Object
+            [
+              ( "any",
+                Output.Json.List
+                  [
+                    Output.Json.Object
+                      [
+                        ( "path",
+                          Output.Json.Object
+                            [
+                              ("op", Output.Json.String "eq");
+                              ("value", Output.Json.String "a.md");
+                            ] );
+                      ];
+                  ] );
+            ]))
+  in
+  match any_one with
+  | Ok (Some (Filter.Any [ Filter.Path _ ])) -> ()
+  | Ok _ -> Alcotest.fail "unexpected singleton any"
+  | Error e -> Alcotest.fail e
+
 let test_filter_not_and_any () =
   let nested =
     Filter.parse
@@ -739,6 +779,8 @@ let () =
             test_filter_property_and_reference;
           Alcotest.test_case "path under" `Quick test_filter_path_under;
           Alcotest.test_case "not and any" `Quick test_filter_not_and_any;
+          Alcotest.test_case "singleton all and any" `Quick
+            test_filter_singleton_all_and_any;
         ] );
       ( "ids",
         [

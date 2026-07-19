@@ -1760,6 +1760,96 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_cross_kind_job_waits_while_other_runs () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\ncross_kind_token\n") ]
+    (fun service _vault ->
+      match Service.accept_rebuild service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok rebuild -> (
+          match Service.accept_sync service with
+          | Error e -> Alcotest.fail e.Error.message
+          | Ok sync ->
+              Alcotest.(check bool)
+                "different ids" true (rebuild.id <> sync.id);
+              (* Before maintenance, both should be accepted. *)
+              (match
+                 Service.job_status service ~kind:Service_state.Sync ~id:sync.id
+               with
+              | Error e -> Alcotest.fail e.Error.message
+              | Ok j ->
+                  Alcotest.(check bool)
+                    "sync still accepted" true
+                    (match j.state with
+                    | Service_state.Accepted -> true
+                    | _ -> false));
+              (* Drive rebuild to completion; sync must not finish first. *)
+              let rec pump_rebuild n =
+                if n <= 0 then Alcotest.fail "rebuild did not complete"
+                else (
+                  Service.run_maintenance_once service;
+                  match
+                    Service.job_status service ~kind:Service_state.Rebuild
+                      ~id:rebuild.id
+                  with
+                  | Error e -> Alcotest.fail e.Error.message
+                  | Ok j -> (
+                      match j.state with
+                      | Service_state.Completed -> ()
+                      | Failed ->
+                          Alcotest.fail
+                            (match j.error with
+                            | Some err -> err.message
+                            | None -> "rebuild failed")
+                      | Accepted | Running -> (
+                          (* While rebuild active, sync should remain accepted. *)
+                          (match
+                             Service.job_status service ~kind:Service_state.Sync
+                               ~id:sync.id
+                           with
+                          | Error e -> Alcotest.fail e.Error.message
+                          | Ok sj ->
+                              Alcotest.(check bool)
+                                "sync waits" true
+                                (match sj.state with
+                                | Service_state.Accepted -> true
+                                | Service_state.Running
+                                  when j.state = Service_state.Running ->
+                                    false
+                                | Service_state.Completed
+                                  when j.state <> Service_state.Completed ->
+                                    false
+                                | _ -> true));
+                          pump_rebuild (n - 1))))
+              in
+              pump_rebuild 40;
+              (* After rebuild completes, sync can progress. *)
+              let rec pump_sync n =
+                if n <= 0 then ()
+                else (
+                  Service.run_maintenance_once service;
+                  match
+                    Service.job_status service ~kind:Service_state.Sync
+                      ~id:sync.id
+                  with
+                  | Error e -> Alcotest.fail e.Error.message
+                  | Ok j -> (
+                      match j.state with
+                      | Service_state.Accepted -> pump_sync (n - 1)
+                      | Running | Completed | Failed -> ()))
+              in
+              pump_sync 20;
+              match
+                Service.job_status service ~kind:Service_state.Sync ~id:sync.id
+              with
+              | Error e -> Alcotest.fail e.Error.message
+              | Ok j ->
+                  Alcotest.(check bool)
+                    "sync advanced" true
+                    (match j.state with
+                    | Service_state.Accepted -> false
+                    | _ -> true)))
+
 let test_graph_tagged_rejects_hash_and_empty () =
   with_ready_service
     ~vault_contents:[ ("a.md", "---\ntags: [alpha]\n---\n# A\n\nx\n") ]
@@ -4855,6 +4945,8 @@ let () =
             test_graph_links_row_shape_http;
           Alcotest.test_case "tagged rejects hash and empty" `Quick
             test_graph_tagged_rejects_hash_and_empty;
+          Alcotest.test_case "cross kind job waits" `Quick
+            test_cross_kind_job_waits_while_other_runs;
           Alcotest.test_case "search missing query rejected" `Quick
             test_search_missing_query_rejected;
           Alcotest.test_case "property object exists not eq" `Quick
