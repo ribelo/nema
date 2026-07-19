@@ -263,20 +263,12 @@ let test_search_payload_version_constant () =
     Ids.embedding_key ~embedding_config_hash:cfg.hash
       ~payload_version:cfg.payload_version ~search_text:"hello"
   in
-  Alcotest.(check bool)
-    "key embeds version" true
-    (let needle = "search-payload-v1" in
-     let n = String.length needle in
-     let rec loop i =
-       i + n <= String.length key
-       && (String.sub key i n = needle || loop (i + 1))
-     in
-     (* hash may not include plaintext version; ensure version affects key. *)
-     let key2 =
-       Ids.embedding_key ~embedding_config_hash:cfg.hash ~payload_version:"other"
-         ~search_text:"hello"
-     in
-     not (String.equal key key2))
+  (* Version is hashed into the key, so changing it must change the key. *)
+  let key2 =
+    Ids.embedding_key ~embedding_config_hash:cfg.hash ~payload_version:"other"
+      ~search_text:"hello"
+  in
+  Alcotest.(check bool) "version changes key" true (not (String.equal key key2))
 
 let test_embedding_key_includes_payload_version () =
   let key1 =
