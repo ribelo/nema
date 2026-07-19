@@ -66,6 +66,7 @@ val history_limit : int
 val empty : t
 val load : unit -> (t, string) result
 val save : t -> (unit, string) result
+val to_json : t -> Output.Json.t
 val job_to_json : job -> Output.Json.t
 val find_job : t -> kind:job_kind -> id:string -> job option
 val active_job : t -> kind:job_kind -> job option

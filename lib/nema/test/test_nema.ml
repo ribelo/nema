@@ -58,6 +58,82 @@ let test_filter_not_and_any () =
   | Error _ -> ()
   | Ok _ -> Alcotest.fail "expected empty any rejected"
 
+let test_service_state_save_load_roundtrip () =
+  let state_home = Filename.temp_file "nema-ss-home" "" in
+  Sys.remove state_home;
+  Unix.mkdir state_home 0o755;
+  Unix.putenv "XDG_STATE_HOME" state_home;
+  let now = 1_700_000_000. in
+  let state =
+    {
+      Service_state.empty with
+      instance =
+        Some
+          {
+            id = "inst-1";
+            pid = 4242;
+            base_url = "http://127.0.0.1:6362";
+            started_at = now;
+          };
+      sync =
+        {
+          active = None;
+          history =
+            [
+              {
+                Service_state.kind = Service_state.Sync;
+                id = "s-old";
+                state = Service_state.Completed;
+                accepted_at = now;
+                started_at = Some now;
+                finished_at = Some (now +. 1.);
+                generation = Some 3L;
+                summary =
+                  Some
+                    (Service_state.Sync_summary
+                       {
+                         generation = 3L;
+                         documents_added = 1;
+                         documents_updated = 0;
+                         documents_deleted = 0;
+                         documents_failed = 0;
+                         embedded_chunks = 0;
+                         total_chunks = 1;
+                       });
+                error = None;
+              };
+            ];
+        };
+    }
+  in
+  (match Service_state.save state with
+  | Error e -> Alcotest.fail e
+  | Ok () -> ());
+  match Service_state.load () with
+  | Error e -> Alcotest.fail e
+  | Ok loaded -> (
+      (match loaded.instance with
+      | Some inst ->
+          Alcotest.(check string) "id" "inst-1" inst.id;
+          Alcotest.(check int) "pid" 4242 inst.pid;
+          Alcotest.(check string) "url" "http://127.0.0.1:6362" inst.base_url
+      | None -> Alcotest.fail "missing instance");
+      match loaded.sync.history with
+      | [ job ] ->
+          Alcotest.(check string) "job id" "s-old" job.id;
+          Alcotest.(check bool)
+            "completed" true
+            (match job.state with Service_state.Completed -> true | _ -> false)
+      | _ -> Alcotest.fail "history");
+  match Service_state.to_json state with
+  | Output.Json.Object fields ->
+      let names = List.map fst fields |> List.sort String.compare in
+      Alcotest.(check (list string))
+        "root keys"
+        [ "instance"; "rebuild"; "schema_version"; "sync" ]
+        names
+  | _ -> Alcotest.fail "state json"
+
 let test_service_state_history_trim () =
   Alcotest.(check int) "history limit" 100 Service_state.history_limit;
   let make i =
@@ -652,6 +728,8 @@ let () =
             test_service_state_history_trim;
           Alcotest.test_case "job summary shape" `Quick
             test_service_state_instance_shape;
+          Alcotest.test_case "save load roundtrip" `Quick
+            test_service_state_save_load_roundtrip;
         ] );
       ( "search_payload",
         [

@@ -1656,6 +1656,72 @@ let test_health_nested_shape_and_ready_when_degraded () =
           | _ -> Alcotest.fail "embedding")
       | _ -> Alcotest.fail "health object")
 
+let test_embedding_ready_requires_matching_generation () =
+  with_db (fun conn embedding ->
+      let source = "# GenMatch\n\nunique_gen_match_token\n" in
+      match
+        Project.of_source ~path:"g.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          match doc.search_chunks with
+          | [] -> Alcotest.fail "chunk"
+          | chunk :: _ ->
+              let vector = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
+              (match
+                 Indexer.publish_embeddings conn ~embedding_config:embedding
+                   ~items:[ (chunk.id, chunk.embedding_key, vector) ]
+               with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok () -> ());
+              let generation =
+                match Indexer.read_generation conn with
+                | Error e -> Alcotest.fail (Indexer.show_error e)
+                | Ok g -> g
+              in
+              (match
+                 Indexer.set_embedding_ready conn ~ready:true
+                   ~generation:(Some generation)
+               with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok () -> ());
+              (* Bump corpus generation: embeddings become generation-stale. *)
+              (match Indexer.bump_generation conn ~from_generation:generation with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok _ -> ());
+              let embedding_ready =
+                match Indexer.read_meta conn with
+                | Error e -> Alcotest.fail (Indexer.show_error e)
+                | Ok (g, _hash, eg, ready) ->
+                    ready
+                    &&
+                    match eg with
+                    | Some eg -> Int64.equal eg g
+                    | None -> false
+              in
+              Alcotest.(check bool)
+                "not ready after generation bump" true (not embedding_ready);
+              let query_vec = [| 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. |] in
+              match
+                Search.search conn ~mode:Search.Vector
+                  ~query:"unique_gen_match_token" ~top:5 ~filter:None
+                  ~query_vec:(Some query_vec) ~embedding_ready
+                  ~embedding_compatible:true ~provider_available:true ~covered:1
+                  ~total:1 ~worker_state:"idle" ~next_batch_at:None
+              with
+              | Error (Search.Api err) ->
+                  Alcotest.(check string)
+                    "incomplete" "embedding_incomplete"
+                    (Error.code_to_string err.code)
+              | Error e -> Alcotest.fail (Search.show_error e)
+              | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
+
 let test_http_top_must_be_positive () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\ntop_positive_token\n") ]
@@ -4306,6 +4372,8 @@ let () =
             test_rebuild_in_progress_blocks_queries;
           Alcotest.test_case "http top must be positive" `Quick
             test_http_top_must_be_positive;
+          Alcotest.test_case "embedding generation must match corpus" `Quick
+            test_embedding_ready_requires_matching_generation;
           Alcotest.test_case "health nested shape" `Quick
             test_health_nested_shape_and_ready_when_degraded;
           Alcotest.test_case "orphans and tagged row shape" `Quick
