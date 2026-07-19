@@ -1384,6 +1384,110 @@ let test_watch_overflow_triggers_rescan () =
           Alcotest.(check bool) "saw b" true (List.mem "b.md" paths)
       | _ -> Alcotest.fail "search array")
 
+let test_vector_search_exposes_distance () =
+  with_db (fun conn embedding ->
+      let source = "# Vec\n\nunique_vector_distance_token\n" in
+      match
+        Project.of_source ~path:"v.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          match doc.search_chunks with
+          | [] -> Alcotest.fail "chunk"
+          | chunk :: _ ->
+              let vector = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
+              (match
+                 Indexer.publish_embeddings conn ~embedding_config:embedding
+                   ~items:[ (chunk.id, chunk.embedding_key, vector) ]
+               with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok () -> ());
+              let generation =
+                match Indexer.read_generation conn with
+                | Error e -> Alcotest.fail (Indexer.show_error e)
+                | Ok g -> g
+              in
+              (match
+                 Indexer.set_embedding_ready conn ~ready:true
+                   ~generation:(Some generation)
+               with
+              | Error e -> Alcotest.fail (Indexer.show_error e)
+              | Ok () -> ());
+              let query_vec = [| 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. |] in
+              match
+                Search.search conn ~mode:Search.Vector
+                  ~query:"unique_vector_distance_token" ~top:5 ~filter:None
+                  ~query_vec:(Some query_vec) ~embedding_ready:true
+                  ~embedding_compatible:true ~provider_available:true ~covered:1
+                  ~total:1 ~worker_state:"idle" ~next_batch_at:None
+              with
+              | Error e -> Alcotest.fail (Search.show_error e)
+              | Ok [] -> Alcotest.fail "expected vector hit"
+              | Ok (hit :: _) ->
+                  Alcotest.(check bool)
+                    "has distance" true (Option.is_some hit.distance);
+                  Alcotest.(check bool)
+                    "no score on pure vector" true (Option.is_none hit.score);
+                  Alcotest.(check string) "path" "v.md" hit.document_path))
+
+let test_property_origin_any_filter () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "fm.md"
+        "---\nstatus: open\n---\n# FM\n\nunique_origin_any_token\n";
+      upsert "inline.md"
+        "# Inline\n\nstatus:: open\n\nunique_origin_any_token\n";
+      upsert "other.md" "# Other\n\nunique_origin_any_token\n";
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "property",
+                      Output.Json.Object
+                        [
+                          ("origin", Output.Json.String "any");
+                          ("path", Output.Json.String "/status");
+                          ("op", Output.Json.String "exists");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_origin_any_token"
+          ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:3 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          let paths =
+            List.map (fun h -> h.Search.document_path) hits
+            |> List.sort_uniq String.compare
+          in
+          Alcotest.(check bool) "fm" true (List.mem "fm.md" paths);
+          Alcotest.(check bool) "inline" true (List.mem "inline.md" paths);
+          Alcotest.(check bool) "not other" true (not (List.mem "other.md" paths)))
+
 let test_hybrid_search_with_vectors () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -3238,6 +3342,10 @@ let () =
             test_http_default_top_is_twenty;
           Alcotest.test_case "hybrid search with vectors" `Quick
             test_hybrid_search_with_vectors;
+          Alcotest.test_case "vector search distance" `Quick
+            test_vector_search_exposes_distance;
+          Alcotest.test_case "property origin any" `Quick
+            test_property_origin_any_filter;
           Alcotest.test_case "freshness stale only" `Quick
             test_freshness_stale_only;
           Alcotest.test_case "graph neighborhood http" `Quick

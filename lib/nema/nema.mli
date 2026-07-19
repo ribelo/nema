@@ -15,6 +15,7 @@ module Paths = Paths
 module Config = Config
 module Embedding_config = Embedding_config
 module Embedding = Embedding
+module Embedding_retry = Embedding_retry
 module Vault = Vault
 module Note = Note
 module Db = Db

@@ -801,37 +801,11 @@ let rec process_embeddings_once t ~bypass_quiet =
               t.embedding_attempts <- t.embedding_attempts + 1;
               t.worker.last_error <- Some message;
               t.worker.state <- Health.Backoff;
-              let retry_after =
-                let lower = String.lowercase_ascii message in
-                let needle = "retry-after" in
-                if not (String_util.contains_substring ~needle lower) then None
-                else
-                  match String.index_opt lower ':' with
-                  | None -> None
-                  | Some colon ->
-                      let rest =
-                        String.sub lower (colon + 1)
-                          (String.length lower - colon - 1)
-                        |> String.trim
-                      in
-                      let token =
-                        match String.split_on_char ' ' rest with
-                        | t :: _ -> t
-                        | [] -> rest
-                      in
-                      float_of_string_opt token
+              let delay, attempts' =
+                Embedding_retry.next_delay ~attempts:t.embedding_attempts message
+                  ~jitter:(Random.float 1.)
               in
-              let delay =
-                match retry_after with
-                | Some seconds when seconds > 0. -> seconds
-                | _ when t.embedding_attempts >= 3 ->
-                    t.embedding_attempts <- 0;
-                    300.
-                | _ ->
-                    let exp = Float.pow 2. (float_of_int t.embedding_attempts) in
-                    let base = min 60. exp in
-                    base *. (0.5 +. Random.float 0.5)
-              in
+              t.embedding_attempts <- attempts';
               t.worker.next_batch_at <-
                 Some (Time_util.to_rfc3339 (now +. delay))
           | Ok vectors ->

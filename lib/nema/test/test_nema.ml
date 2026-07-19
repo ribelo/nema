@@ -430,6 +430,34 @@ let test_error_exit_and_http_matrix () =
         cli (Error.cli_exit code))
     cases
 
+let test_embedding_retry_policy () =
+  (match Embedding_retry.parse_retry_after "provider said Retry-After: 12" with
+  | Some n -> Alcotest.(check (float 1e-6)) "retry-after" 12. n
+  | None -> Alcotest.fail "expected retry-after");
+  (match Embedding_retry.parse_retry_after "plain failure" with
+  | None -> ()
+  | Some _ -> Alcotest.fail "unexpected retry-after");
+  let d1, a1 =
+    Embedding_retry.next_delay ~attempts:1 "fail" ~jitter:0.0
+  in
+  Alcotest.(check (float 1e-6)) "first delay base" 1. d1;
+  Alcotest.(check int) "attempts stay" 1 a1;
+  let d2, a2 =
+    Embedding_retry.next_delay ~attempts:2 "fail" ~jitter:0.0
+  in
+  Alcotest.(check (float 1e-6)) "second delay" 2. d2;
+  Alcotest.(check int) "attempts2" 2 a2;
+  let d3, a3 =
+    Embedding_retry.next_delay ~attempts:3 "fail" ~jitter:0.0
+  in
+  Alcotest.(check (float 1e-6)) "third becomes cooldown" 300. d3;
+  Alcotest.(check int) "reset attempts" 0 a3;
+  let d_ra, a_ra =
+    Embedding_retry.next_delay ~attempts:3 "Retry-After: 45" ~jitter:0.0
+  in
+  Alcotest.(check (float 1e-6)) "honor retry-after" 45. d_ra;
+  Alcotest.(check int) "keep attempts with retry-after" 3 a_ra
+
 let test_embedding_batch_validation () =
   let ok =
     Query_embed.validate_batch_vectors ~dimensions:2 ~expected_count:2
@@ -538,6 +566,7 @@ let () =
         [
           Alcotest.test_case "batch validation" `Quick
             test_embedding_batch_validation;
+          Alcotest.test_case "retry policy" `Quick test_embedding_retry_policy;
         ] );
       ( "project",
         [
