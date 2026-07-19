@@ -740,6 +740,32 @@ let finish_job state kind job =
   let history = take 100 (job :: slot.history) in
   update_slot state kind (fun _ -> { active = None; history })
 
+let fail_active_sync_embedding t ~message =
+  t.worker.bypass_quiet <- false;
+  with_jobs t (fun () ->
+      let state = load_state () in
+      match state.sync.active with
+      | Some job
+        when job.state = Service_state.Accepted || job.state = Service_state.Running
+        ->
+          let finished =
+            {
+              job with
+              state = Service_state.Failed;
+              finished_at = Some (Time_util.now_unix ());
+              error =
+                Some
+                  {
+                    code =
+                      Error.code_to_string Error.Embedding_provider_unavailable;
+                    message;
+                    details = Output.Json.Null;
+                  };
+            }
+          in
+          save_state (finish_job state Service_state.Sync finished)
+      | _ -> ())
+
 let mark_embedding_idle_or_waiting t ~now =
   match
     Indexer.queued_embedding_demand t.conn
@@ -793,7 +819,10 @@ let rec process_embeddings_once t ~bypass_quiet =
             | Error _ -> false)
         | None -> false
       in
-      if in_backoff then t.worker.state <- Health.Backoff
+      (* Sync-driven work may force immediate retries; scheduled automatic
+         retries still honor next_batch_at backoff. *)
+      if in_backoff && not (bypass_quiet || t.worker.bypass_quiet) then
+        t.worker.state <- Health.Backoff
       else
       match
         Indexer.pending_embeddings t.conn
@@ -829,7 +858,10 @@ let rec process_embeddings_once t ~bypass_quiet =
               in
               t.embedding_attempts <- attempts';
               t.worker.next_batch_at <-
-                Some (Time_util.to_rfc3339 (now +. delay))
+                Some (Time_util.to_rfc3339 (now +. delay));
+              (* sync-sjvr: after a bounded non-Retry-After cycle, fail active Sync
+                 while leaving queued demand for the next automatic cycle. *)
+              if attempts' = 0 then fail_active_sync_embedding t ~message
           | Ok vectors ->
               let items =
                 List.map2

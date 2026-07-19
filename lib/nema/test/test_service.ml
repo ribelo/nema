@@ -1790,6 +1790,88 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_sync_fails_after_embedding_retry_cycle () =
+  let vault = temp_dir "nema-vault-sync-fail" in
+  let state = temp_dir "nema-state-sync-fail" in
+  let config_home = temp_dir "nema-config-sync-fail" in
+  Unix.putenv "XDG_STATE_HOME" state;
+  Unix.putenv "XDG_CONFIG_HOME" config_home;
+  Unix.putenv "OPENROUTER_API_KEY" "test-key-for-sync-fail";
+  write_file (Filename.concat vault "a.md") "# A\n\nneeds_embed_sync_fail\n";
+  let cfg =
+    {
+      Config.vault;
+      bind = { host = "127.0.0.1"; port = 0 };
+      embedding =
+        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
+    }
+  in
+  let embedding = Embedding_config.of_config cfg in
+  match Paths.ensure_state_dir () with
+  | Error message -> Alcotest.fail message
+  | Ok () -> (
+      match
+        Db.open_fresh ~path:(Paths.database_path ()) ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Db.show_error e)
+      | Ok conn ->
+          let service =
+            Service.create ~config:cfg ~conn ~embedding_compatible:true
+              ~instance_id:"sync-fail-instance" ~base_url:"http://127.0.0.1:0"
+              ()
+          in
+          Fun.protect
+            ~finally:(fun () ->
+              Db.close_connection conn;
+              Unix.putenv "OPENROUTER_API_KEY" "")
+            (fun () ->
+              Service.set_effect_runner service
+                { Service.run = (fun _effect -> Error "provider down") };
+              Eio_main.run @@ fun env ->
+              Eio.Switch.run @@ fun sw ->
+              let client =
+                Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+              in
+              Service.set_http_client service client;
+              (match Service.startup_reconcile service with
+              | Error message -> Alcotest.fail message
+              | Ok () -> ());
+              Service.set_ready service true;
+              let job =
+                match Service.accept_sync service with
+                | Error e -> Alcotest.fail e.Error.message
+                | Ok j -> j
+              in
+              (* Start Sync (structural + first embed attempt), then continue
+                 until the bounded retry cycle is exhausted. *)
+              Service.run_maintenance_once service;
+              Service.process_embeddings_once service ~bypass_quiet:true;
+              Service.process_embeddings_once service ~bypass_quiet:true;
+              Service.process_embeddings_once service ~bypass_quiet:true;
+              match
+                Service.job_status service ~kind:Service_state.Sync ~id:job.id
+              with
+              | Error e -> Alcotest.fail e.Error.message
+              | Ok finished ->
+                  Alcotest.(check bool)
+                    "sync failed" true
+                    (finished.Service_state.state = Service_state.Failed);
+                  (match finished.error with
+                  | None -> Alcotest.fail "expected error object"
+                  | Some err ->
+                      Alcotest.(check string)
+                        "code" "embedding_provider_unavailable" err.code;
+                      Alcotest.(check bool)
+                        "message" true (String.length err.message > 0));
+                  (* Queued demand remains for later automatic retry. *)
+                  match Service.health service with
+                  | Error message -> Alcotest.fail message
+                  | Ok h ->
+                      Alcotest.(check bool)
+                        "demand remains" true
+                        (h.Health.queue_size > 0
+                        || h.Health.worker_state = Health.Backoff)))
+
 let test_property_wikilink_reference_resolves () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -5904,6 +5986,8 @@ let () =
             test_pending_applies_embedding_cache_before_dispatch;
           Alcotest.test_case "property wikilink reference resolves" `Quick
             test_property_wikilink_reference_resolves;
+          Alcotest.test_case "sync fails after embedding retry cycle" `Quick
+            test_sync_fails_after_embedding_retry_cycle;
           Alcotest.test_case "property array exists not eq" `Quick
             test_property_array_exists_not_eq;
           Alcotest.test_case "property date not coerced from string" `Quick
