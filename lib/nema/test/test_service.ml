@@ -592,6 +592,97 @@ let test_service_startup_and_sync () =
           Alcotest.(check bool)
             "has documents" true (h.Health.current_documents > 0))
 
+let test_incoming_reference_filter_search () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "hub.md" "# Hub\n\nunique_in_token links [[spoke]].\n";
+      upsert "spoke.md" "# Spoke\n\nunique_in_token target.\n";
+      upsert "other.md" "# Other\n\nunique_in_token alone.\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "reference",
+                      Output.Json.Object
+                        [
+                          ("direction", Output.Json.String "incoming");
+                          ("document_path", Output.Json.String "hub.md");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_in_token" ~top:10
+          ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:3 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "has hit" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string)
+                "only spoke has incoming from hub" "spoke.md"
+                h.Search.document_path)
+            hits)
+
+let test_embedding_quiet_period_eligibility () =
+  with_db (fun conn embedding ->
+      let source = "# Quiet\n\nneeds embedding.\n" in
+      match
+        Project.of_source ~path:"q.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          let now = Time_util.now_unix () in
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding ~now doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          (match
+             Indexer.pending_embeddings conn ~quiet_period_seconds:300
+               ~bypass_quiet:false ~now
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok items ->
+              Alcotest.(check bool)
+                "quiet blocks fresh demand" true (items = []));
+          (match
+             Indexer.pending_embeddings conn ~quiet_period_seconds:300
+               ~bypass_quiet:true ~now
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok items ->
+              Alcotest.(check bool)
+                "bypass includes demand" true (items <> []));
+          match
+            Indexer.pending_embeddings conn ~quiet_period_seconds:300
+              ~bypass_quiet:false ~now:(now +. 400.)
+          with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok items ->
+              Alcotest.(check bool)
+                "elapsed quiet includes demand" true (items <> [])))
+
 let test_reference_filter_search () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -1310,6 +1401,10 @@ let () =
             test_reference_filter_search;
           Alcotest.test_case "ambiguous note ref" `Quick
             test_note_ambiguous_reference;
+          Alcotest.test_case "incoming reference filter" `Quick
+            test_incoming_reference_filter_search;
+          Alcotest.test_case "embedding quiet period" `Quick
+            test_embedding_quiet_period_eligibility;
         ] );
       ( "cypher",
         [

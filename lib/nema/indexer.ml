@@ -607,12 +607,23 @@ let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
                let eligible =
                  if bypass_quiet then true
                  else
-                   match changed_at with
-                   | Db.Value.String rfc -> (
-                       match Time_util.of_rfc3339 rfc with
-                       | Ok changed -> now -. changed >= quiet
-                       | Error _ -> true)
-                   | _ -> true
+                   let changed_unix =
+                     match changed_at with
+                     | Db.Value.String rfc -> (
+                         match Time_util.of_rfc3339 rfc with
+                         | Ok changed -> Some changed
+                         | Error _ -> None)
+                     (* Ladybug TIMESTAMP values decode as microsecond epochs. *)
+                     | Db.Value.Int micros ->
+                         Some (Int64.to_float micros /. 1_000_000.)
+                     | Db.Value.Float value ->
+                         if value > 1e12 then Some (value /. 1_000_000.)
+                         else Some value
+                     | _ -> None
+                   in
+                   match changed_unix with
+                   | None -> true
+                   | Some changed -> now -. changed >= quiet
                in
                if eligible then Some (id, key, text) else None)
       in

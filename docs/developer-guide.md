@@ -69,6 +69,22 @@ Nema does not migrate derived database state. If schema, embedding dimensions,
 embedding config, or index rules change, runtime code fails loudly and tells
 the operator to rebuild.
 
+Always tear down Ladybug connections with `Db.close_connection` in tests so the
+underlying `Database` handle is closed and the path can be reopened in-process.
+
+## eta_ladybug pin
+
+Nema depends on `eta_ladybug` for LadybugDB access. Local development may pin a
+patched tree under `.vendor/eta_ladybug` (gitignored) for:
+
+- `Connection.classify_read_only` (prepared-statement RO classifier)
+- packed internal ids `(table_id << 32) | offset` for Cypher relationship
+  endpoint primary-key encoding
+
+Upstream equivalent commits live on the Eta branch
+`nema/ladybug-ro-classifier`. Prefer merging those upstream and dropping the
+local pin rather than carrying a permanent vendor fork.
+
 ## Documentation work
 
 Docs are Markdown source files. After editing docs, parse the changed files,
