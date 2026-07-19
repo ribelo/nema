@@ -503,6 +503,93 @@ let test_stale_included_in_default_search () =
                   Alcotest.(check string) "path" "stale.md" hit.document_path;
                   Alcotest.(check bool) "stale flag" true hit.stale)))
 
+let test_schema_mismatch_rebuild_resets_meta () =
+  (* Simulate a stored schema_version that no longer matches the binary, then
+     prove in-place rebuild rewrites Meta so open_existing no longer demands
+     rebuild. *)
+  let vault = temp_dir "nema-vault-mm" in
+  let state = temp_dir "nema-state-mm" in
+  let config_home = temp_dir "nema-config-mm" in
+  Unix.putenv "XDG_STATE_HOME" state;
+  Unix.putenv "XDG_CONFIG_HOME" config_home;
+  write_file (Filename.concat vault "a.md") "# A\n\nschema_mismatch_token\n";
+  let cfg =
+    {
+      Config.vault;
+      bind = { host = "127.0.0.1"; port = 0 };
+      embedding =
+        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
+    }
+  in
+  let embedding = Embedding_config.of_config cfg in
+  match Paths.ensure_state_dir () with
+  | Error message -> Alcotest.fail message
+  | Ok () -> (
+      let db_path = Paths.database_path () in
+      (match Db.open_fresh ~path:db_path ~embedding_config:embedding with
+      | Error e -> Alcotest.fail (Db.show_error e)
+      | Ok conn ->
+          (match
+             Db.Connection.exec conn
+               "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = 0"
+           with
+          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+          | Ok () -> ());
+          ignore (Db.Connection.close conn));
+      match Db.open_existing ~path:db_path ~embedding_config:embedding with
+      | Error e -> Alcotest.fail (Db.show_error e)
+      | Ok { conn; embedding_compatible; rebuild_required } ->
+          Alcotest.(check bool) "incompatible embeddings" false embedding_compatible;
+          (match rebuild_required with
+          | None -> Alcotest.fail "expected rebuild_required"
+          | Some _ -> ());
+          let service =
+            Service.create ~config:cfg ~conn ~embedding_compatible
+              ?rebuild_required ~instance_id:"mm-instance"
+              ~base_url:"http://127.0.0.1:0" ()
+          in
+          Fun.protect
+            ~finally:(fun () -> ignore (Db.Connection.close conn))
+            (fun () ->
+              Service.set_ready service false;
+              (match Service.accept_rebuild service with
+              | Error e -> Alcotest.fail e.Error.message
+              | Ok job ->
+                  let rec pump n =
+                    if n <= 0 then Alcotest.fail "rebuild did not complete"
+                    else (
+                      Service.run_maintenance_once service;
+                      match
+                        Service.job_status service ~kind:Service_state.Rebuild
+                          ~id:job.Service_state.id
+                      with
+                      | Error e -> Alcotest.fail e.Error.message
+                      | Ok job -> (
+                          match job.state with
+                          | Service_state.Completed -> ()
+                          | Failed ->
+                              Alcotest.fail
+                                (match job.error with
+                                | Some err -> err.message
+                                | None -> "rebuild failed")
+                          | Accepted | Running -> pump (n - 1)))
+                  in
+                  pump 20);
+              Alcotest.(check bool)
+                "ready after schema rebuild" true (Service.ready service);
+              (* Close and reopen: schema mismatch must be gone. *)
+              ignore (Db.Connection.close conn);
+              match Db.open_existing ~path:db_path ~embedding_config:embedding with
+              | Error e -> Alcotest.fail (Db.show_error e)
+              | Ok status ->
+                  Alcotest.(check bool)
+                    "embedding compatible after rebuild" true
+                    status.Db.embedding_compatible;
+                  (match status.rebuild_required with
+                  | Some reason -> Alcotest.fail ("still rebuild_required: " ^ reason)
+                  | None -> ());
+                  ignore (Db.Connection.close status.conn)))
+
 let test_rebuild_coalesce_and_search () =
   with_ready_service
     ~vault_contents:
@@ -741,5 +828,7 @@ let () =
             test_http_handler_surface;
           Alcotest.test_case "rebuild coalesce and search" `Quick
             test_rebuild_coalesce_and_search;
+          Alcotest.test_case "schema mismatch rebuild" `Quick
+            test_schema_mismatch_rebuild_resets_meta;
         ] );
     ]

@@ -967,8 +967,13 @@ let wipe_corpus_in_place t =
     | [] -> (
         match
           Db.Connection.exec t.conn
-            ~params:[ Db.Param.string "hash" t.embedding_config.hash ]
-            "MATCH (m:Meta {id: 'meta'}) SET m.corpus_generation = 0, m.embedding_ready = false, m.embedding_generation = NULL, m.embedding_config_hash = $hash"
+            ~params:
+              [
+                Db.Param.string "hash" t.embedding_config.hash;
+                Db.Param.int "schema_version"
+                  (Int64.of_int Schema.schema_version);
+              ]
+            "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = $schema_version, m.corpus_generation = 0, m.embedding_ready = false, m.embedding_generation = NULL, m.embedding_config_hash = $hash"
         with
         | Error cause -> Error (Eta_ladybug.show_error cause)
         | Ok () ->
