@@ -1760,6 +1760,104 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_neighborhood_depth_default_and_invalid () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("hub.md", "# Hub\n\n[[spoke]]\n");
+        ("spoke.md", "# Spoke\n\nbody\n");
+      ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/neighborhood"
+          ~body:{|{"ref":"hub.md"}|} ()
+      in
+      Alcotest.(check int) "default depth" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List rows ->
+          let has_seed =
+            List.exists
+              (function
+                | Output.Json.Object fields -> (
+                    match
+                      ( List.assoc_opt "document_path" fields,
+                        List.assoc_opt "distance" fields )
+                    with
+                    | ( Some (Output.Json.String "hub.md"),
+                        Some (Output.Json.Int 0) ) ->
+                        true
+                    | _ -> false)
+                | _ -> false)
+              rows
+          in
+          let has_spoke =
+            List.exists
+              (function
+                | Output.Json.Object fields -> (
+                    match
+                      ( List.assoc_opt "document_path" fields,
+                        List.assoc_opt "distance" fields )
+                    with
+                    | ( Some (Output.Json.String "spoke.md"),
+                        Some (Output.Json.Int 1) ) ->
+                        true
+                    | _ -> false)
+                | _ -> false)
+              rows
+          in
+          Alcotest.(check bool) "seed d0" true has_seed;
+          Alcotest.(check bool) "spoke d1" true has_spoke;
+          List.iter
+            (function
+              | Output.Json.Object fields ->
+                  let names =
+                    List.map fst fields |> List.sort String.compare
+                  in
+                  Alcotest.(check (list string))
+                    "neighborhood fields" [ "distance"; "document_path" ] names
+              | _ -> Alcotest.fail "row")
+            rows
+      | _ -> Alcotest.fail "array");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/neighborhood"
+          ~body:{|{"ref":"hub.md","depth":0}|} ()
+      in
+      Alcotest.(check int) "depth 0" 400 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "invalid_request" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "invalid_request") -> true
+                | _ -> false)
+          | _ -> Alcotest.fail "missing error")
+      | _ -> Alcotest.fail "envelope")
+
+let test_hybrid_without_embedding_provider () =
+  Unix.putenv "OPENROUTER_API_KEY" "";
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nhybrid_no_provider_token\n") ]
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/query"
+          ~body:{|{"query":"hybrid_no_provider_token"}|} ()
+      in
+      Alcotest.(check int) "hybrid blocked" 503 status;
+      match parse_json_body body with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "error" fields with
+          | Some (Output.Json.Object err) ->
+              Alcotest.(check bool)
+                "provider unavailable" true
+                (match List.assoc_opt "code" err with
+                | Some (Output.Json.String "embedding_provider_unavailable") ->
+                    true
+                | _ -> false)
+          | _ -> Alcotest.fail "missing error")
+      | _ -> Alcotest.fail "envelope")
+
 let test_cypher_params_optional_and_bound () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# Alpha\n\ncypher_params_token\n") ]
@@ -4538,6 +4636,10 @@ let () =
             test_bm25_available_without_embedding_provider;
           Alcotest.test_case "cypher params optional and bound" `Quick
             test_cypher_params_optional_and_bound;
+          Alcotest.test_case "neighborhood depth default and invalid" `Quick
+            test_neighborhood_depth_default_and_invalid;
+          Alcotest.test_case "hybrid without embedding provider" `Quick
+            test_hybrid_without_embedding_provider;
           Alcotest.test_case "graph and cypher without provider" `Quick
             test_graph_and_cypher_without_embedding_provider;
           Alcotest.test_case "graph backlinks row shape" `Quick
