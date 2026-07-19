@@ -1790,6 +1790,89 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_shared_embedding_cache_keeps_distinct_chunks () =
+  with_db (fun conn embedding ->
+      let upsert path =
+        let source = "# SameTitle\n\nshared_body_for_embedding_key\n" in
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> doc)
+      in
+      let doc_a = upsert "a.md" in
+      let doc_b = upsert "b.md" in
+      let chunk_of doc =
+        match
+          List.find_opt
+            (fun (c : Project.search_chunk) -> String.trim c.text <> "")
+            doc.Project.search_chunks
+        with
+        | Some c -> c
+        | None -> Alcotest.fail "body chunk"
+      in
+      let ca = chunk_of doc_a in
+      let cb = chunk_of doc_b in
+      Alcotest.(check bool)
+        "shared key" true
+        (String.equal ca.embedding_key cb.embedding_key);
+      Alcotest.(check bool)
+        "distinct ids" true
+        (not (String.equal ca.id cb.id));
+      let vector = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
+      (match
+         Indexer.publish_embeddings conn ~embedding_config:embedding
+           ~items:
+             [
+               (ca.id, ca.embedding_key, vector);
+               (cb.id, cb.embedding_key, vector);
+             ]
+       with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let generation =
+        match Indexer.read_generation conn with
+        | Error e -> Alcotest.fail (Indexer.show_error e)
+        | Ok g -> g
+      in
+      (match
+         Indexer.set_embedding_ready conn ~ready:true ~generation:(Some generation)
+       with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let query_vec = [| 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. |] in
+      match
+        Search.search conn ~mode:Search.Vector ~query:"shared_body_for_embedding_key"
+          ~top:10 ~filter:None ~query_vec:(Some query_vec) ~embedding_ready:true
+          ~embedding_compatible:true ~provider_available:true ~covered:2 ~total:2
+          ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          let ids =
+            List.map (fun h -> h.Search.search_chunk_id) hits
+            |> List.sort_uniq String.compare
+          in
+          Alcotest.(check bool) "hit a" true (List.mem ca.id ids);
+          Alcotest.(check bool) "hit b" true (List.mem cb.id ids);
+          Alcotest.(check bool)
+            "at least two distinct" true (List.length ids >= 2))
+
+let test_rrf_k_is_sixty () =
+  (* Rank-1 contribution is 1/(60+1). *)
+  let fused =
+    Search.rrf ~bm25:[ ("only", 1.0) ] ~vector:[ ("only", 0.0) ] ~top_k:1
+  in
+  match fused with
+  | [ ("only", score) ] ->
+      Alcotest.(check (float 1e-9))
+        "rrf k=60" (1.0 /. 61. +. 1.0 /. 61.) score
+  | _ -> Alcotest.fail "expected single fused row"
+
 let test_search_chunk_embedding_matches_cache () =
   with_db (fun conn embedding ->
       let source = "# MatchCache\n\nunique_cache_eq_token\n" in
@@ -5222,6 +5305,9 @@ let () =
             test_bm25_http_exposes_score_not_distance;
           Alcotest.test_case "search chunk embedding matches cache" `Quick
             test_search_chunk_embedding_matches_cache;
+          Alcotest.test_case "shared cache keeps distinct chunks" `Quick
+            test_shared_embedding_cache_keeps_distinct_chunks;
+          Alcotest.test_case "rrf k is sixty" `Quick test_rrf_k_is_sixty;
           Alcotest.test_case "embedding input changed at updates" `Quick
             test_embedding_input_changed_at_updates_on_key_change;
           Alcotest.test_case "search null and empty filter rejected" `Quick
