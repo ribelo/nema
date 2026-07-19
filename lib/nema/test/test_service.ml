@@ -1257,6 +1257,52 @@ let test_health_check_fields () =
           | _ -> Alcotest.fail "expected non-empty checks")
       | _ -> Alcotest.fail "health object")
 
+let test_sync_detects_content_change_with_same_mtime () =
+  with_ready_service
+    ~vault_contents:
+      [ ("same.md", "# Same\n\nunique_mtime_token original\n") ]
+    (fun service vault ->
+      let path = Filename.concat vault "same.md" in
+      let stats = Unix.stat path in
+      let mtime = stats.Unix.st_mtime in
+      write_file path "# Same\n\nunique_mtime_token changed body\n";
+      (* Preserve mtime so metadata-only skip would miss the edit. *)
+      Unix.utimes path mtime mtime;
+      (match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok _ ->
+          Service.run_maintenance_once service;
+          Service.run_maintenance_once service);
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:{|{"query":"unique_mtime_token changed","top":5}|} ()
+      in
+      Alcotest.(check int) "search" 200 status;
+      match parse_json_body body with
+      | Output.Json.List hits ->
+          Alcotest.(check bool) "found changed content" true (hits <> [])
+      | _ -> Alcotest.fail "search array")
+
+let test_http_default_top_is_twenty () =
+  with_ready_service
+    ~vault_contents:
+      (List.init 25 (fun i ->
+           ( Printf.sprintf "n%02d.md" i,
+             Printf.sprintf "# N%d\n\nunique_default_top_token item%d\n" i i )))
+    (fun service _vault ->
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:{|{"query":"unique_default_top_token"}|} ()
+      in
+      Alcotest.(check int) "search" 200 status;
+      match parse_json_body body with
+      | Output.Json.List hits ->
+          Alcotest.(check bool)
+            "at most default top 20" true
+            (List.length hits <= 20);
+          Alcotest.(check bool) "has hits" true (hits <> [])
+      | _ -> Alcotest.fail "search array")
+
 let test_sync_job_summary_fields () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nx\n") ]
@@ -3186,6 +3232,10 @@ let () =
             test_watch_overflow_triggers_rescan;
           Alcotest.test_case "sync job summary fields" `Quick
             test_sync_job_summary_fields;
+          Alcotest.test_case "sync content-hash despite mtime" `Quick
+            test_sync_detects_content_change_with_same_mtime;
+          Alcotest.test_case "http default top twenty" `Quick
+            test_http_default_top_is_twenty;
           Alcotest.test_case "hybrid search with vectors" `Quick
             test_hybrid_search_with_vectors;
           Alcotest.test_case "freshness stale only" `Quick

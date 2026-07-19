@@ -294,15 +294,9 @@ let plan_structural_changes t ~force_reparse =
           List.iter
             (fun (file : Vault.file) ->
               Hashtbl.replace seen file.vault_path ();
-              let mtime_unchanged =
-                match Hashtbl.find_opt t.file_mtimes file.vault_path with
-                | Some m when Int64.equal m file.mtime_ms -> true
-                | _ -> false
-              in
-              (* Watcher path: if mtime unchanged and we are not force-reparsing,
-                 skip read/hash/reparse entirely (rcn-whsh / rcn-inc1). *)
-              if mtime_unchanged && not force_reparse then ()
-              else
+              (* Full Vault enumeration (startup, Sync, overflow, mtime fallback)
+                 always content-hashes eligible files even when mtime is unchanged
+                 (rcn-hash). Watcher path manifests use [plan_paths] instead. *)
               match Vault.read_file vault ~vault_path:file.vault_path with
               | Error error ->
                   incr failed;
