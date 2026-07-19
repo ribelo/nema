@@ -473,9 +473,8 @@ let rows_need_endpoint_index rows =
   List.exists row_needs_endpoint_index rows
 
 let load_primary_key_index conn =
-  (* Build internal-id → primary-key map without fetching full nodes. Full
-     Document nodes currently fail Arrow schema export because of JSON props;
-     scalar id(n)/pk projections remain reliable (cyph-tag2). *)
+  (* Build internal-id → primary-key map. Prefer scalar projections so we do not
+     depend on full-node Arrow export for endpoint resolution (cyph-tag2). *)
   let pk_by_id = Hashtbl.create 256 in
   let rec load = function
     | [] -> Ok pk_by_id

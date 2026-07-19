@@ -1169,6 +1169,55 @@ let test_parent_section_hierarchy () =
           | Ok [] -> Alcotest.fail "expected ParentSection edge"
           | Ok _ -> Alcotest.fail "unexpected rows")
 
+let test_cypher_returns_document_node () =
+  with_db (fun conn embedding ->
+      let source = "---\ntitle: DocNode\n---\n# H\n\nbody\n" in
+      match
+        Project.of_source ~path:"dn.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          match
+            run_cypher
+              (Cypher.query conn
+                 ~cypher:
+                   "MATCH (d:Document {path: 'dn.md'}) RETURN d AS doc LIMIT 1"
+                 ~params:[])
+          with
+          | Error message -> Alcotest.fail message
+          | Ok [] -> Alcotest.fail "expected document row"
+          | Ok (row :: _) -> (
+              match json_field "doc" row with
+              | Some (Output.Json.Object fields) ->
+                  Alcotest.(check bool)
+                    "tagged node" true
+                    (match List.assoc_opt "$type" fields with
+                    | Some (Output.Json.String "node") -> true
+                    | _ -> false);
+                  Alcotest.(check bool)
+                    "document table" true
+                    (match List.assoc_opt "table" fields with
+                    | Some (Output.Json.String "Document") -> true
+                    | _ -> false);
+                  (match List.assoc_opt "properties" fields with
+                  | Some (Output.Json.Object props) ->
+                      Alcotest.(check bool)
+                        "path prop" true
+                        (match List.assoc_opt "path" props with
+                        | Some (Output.Json.String "dn.md") -> true
+                        | _ -> false)
+                  | _ -> Alcotest.fail "missing properties")
+              | Some other ->
+                  Alcotest.fail
+                    ("expected node object, got " ^ Output.Json.to_string other)
+              | None -> Alcotest.fail "missing doc")))
+
 let test_note_show_null_frontmatter () =
   with_db (fun conn embedding ->
       let source = "# No FM\n\nplain body\n" in
@@ -2235,6 +2284,8 @@ let () =
             test_vault_skips_obsidian_dir;
           Alcotest.test_case "note show null frontmatter" `Quick
             test_note_show_null_frontmatter;
+          Alcotest.test_case "cypher document node export" `Quick
+            test_cypher_returns_document_node;
           Alcotest.test_case "embedding cache reuse on reindex" `Quick
             test_embedding_cache_reuse_on_reindex;
           Alcotest.test_case "embedding cache and superseded" `Quick

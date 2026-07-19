@@ -134,7 +134,7 @@ let rec filter_cypher = function
             | Date -> "date"
           in
           Printf.sprintf
-            "EXISTS { MATCH (d)-[:HasProperty]->(p:Property) WHERE %sp.path = %S AND p.value_type = %S AND p.value = cast(%S AS JSON) }"
+            "EXISTS { MATCH (d)-[:HasProperty]->(p:Property) WHERE %sp.path = %S AND p.value_type = %S AND p.value = %S }"
             origin_clause path vt (Output.Json.to_string value))
   | Reference { direction; document_path } -> (
       match direction with

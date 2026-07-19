@@ -217,7 +217,7 @@ let upsert_document conn ~embedding_config ~now (doc : Project.t) =
           Db.Param.string "frontmatter" (json_literal doc.frontmatter_json);
           Db.Param.string "content_hash" doc.content_hash;
         ]
-      "CREATE (d:Document {path: $path, title: $title, source: $source, frontmatter: CAST($frontmatter, \"JSON\"), content_hash: $content_hash, state: 'current'})"
+      "CREATE (d:Document {path: $path, title: $title, source: $source, frontmatter: $frontmatter, content_hash: $content_hash, state: 'current'})"
   in
   let* () =
     List.fold_left
@@ -290,7 +290,7 @@ let upsert_document conn ~embedding_config ~now (doc : Project.t) =
                     (Property.value_type_to_string property.value_type);
                   Db.Param.string "value" (json_literal property.value);
                 ]
-              "MATCH (d:Document {path: $document_path}) CREATE (p:Property {id: $id, document_path: $document_path, origin: $origin, path: $path, ordinal: $ordinal, value_type: $value_type, value: CAST($value, \"JSON\")}) CREATE (d)-[:HasProperty]->(p)")
+              "MATCH (d:Document {path: $document_path}) CREATE (p:Property {id: $id, document_path: $document_path, origin: $origin, path: $path, ordinal: $ordinal, value_type: $value_type, value: $value}) CREATE (d)-[:HasProperty]->(p)")
       (Ok ()) doc.properties
   in
   let* () =

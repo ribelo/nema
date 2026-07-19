@@ -72,7 +72,7 @@ let show conn ~ref =
             let q =
               Db.Query.raw
                 ~cypher:
-                  "MATCH (d:Document {path: $path}) RETURN d.source AS source, string(d.frontmatter) AS frontmatter"
+                  "MATCH (d:Document {path: $path}) RETURN d.source AS source, d.frontmatter AS frontmatter"
                 ~params:[ Db.Param.string "path" path ]
                 ~decode:Db.Decode.(tuple2 (string "source") (value "frontmatter"))
                 ()

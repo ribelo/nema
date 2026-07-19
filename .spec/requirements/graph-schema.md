@@ -27,7 +27,7 @@ interpretation (see `profiles-and-views`) and in callers, never in the schema.
 - The physical schema shall be fixed and independent of configuration; no configuration shall add, remove, or alter any table, column, or relationship label. ^schm-diif
 - The system shall not store a privileged document classification; a `kind` or `type` present in frontmatter shall be treated as an ordinary property with no schema-level meaning. ^schm-tf6t
 - The system shall identify a Document by its normalized Vault path; when that path changes, the old Document shall be deleted and a new Document created. ^schm-xog7
-- `Document` columns shall be exactly `path STRING PRIMARY KEY`, `title STRING`, `source STRING`, `frontmatter JSON`, `content_hash STRING`, and `state STRING`. ^schm-doc1
+- `Document` columns shall be exactly `path STRING PRIMARY KEY`, `title STRING`, `source STRING`, `frontmatter STRING`, `content_hash STRING`, and `state STRING`, where `frontmatter` stores JSON text (or the JSON null literal) so node values remain exportable through Ladybug Arrow. ^schm-doc1
 - `Document.state` shall be exactly `current` or `stale`, and `Document.frontmatter` shall be JSON null when frontmatter is absent. ^schm-doc2
 - The system shall derive `Document.title` from a string-valued frontmatter `title`, otherwise from the first H1's plain text, otherwise from the Markdown filename stem. ^schm-titl
 - The system shall store `Document.title` for search and graph output as a derived display value and shall not use it as Document identity. ^schm-tdsp
@@ -38,7 +38,7 @@ interpretation (see `profiles-and-views`) and in callers, never in the schema.
 - The system shall project every frontmatter and inline property as a metadata record carrying its RFC 6901 JSON Pointer path, ordinal, and observed type, without coercing values to a declared type. ^schm-vzjn
 - Each Property shall store its `origin`, RFC 6901 `path`, `ordinal`, `value_type`, and one lossless JSON `value`, and the schema shall not add parallel nullable scalar-value or configuration-derived typed columns. ^schm-pval
 - `Property.origin` shall be exactly `frontmatter` or `inline`. ^schm-porg
-- `Property` columns shall be exactly `id STRING PRIMARY KEY`, `document_path STRING`, `origin STRING`, `path STRING`, `ordinal INT64`, `value_type STRING`, and `value JSON`. ^schm-prp1
+- `Property` columns shall be exactly `id STRING PRIMARY KEY`, `document_path STRING`, `origin STRING`, `path STRING`, `ordinal INT64`, `value_type STRING`, and `value STRING`, where `value` stores JSON text for the observed value. ^schm-prp1
 - `Property.value_type` shall be exactly `object`, `array`, `null`, `string`, `number`, `boolean`, or `date`. ^schm-pty1
 - A Property path shall use the empty string for its value root, `/`-prefixed reference tokens, `~0` for a literal `~`, `~1` for a literal `/`, and zero-based decimal array indexes as defined by RFC 6901. ^schm-jp69
 - The system shall project object, array, explicit-null, and scalar Property values so queries can distinguish a missing path from an empty container or explicit null. ^schm-o3jj

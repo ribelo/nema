@@ -16,7 +16,7 @@ type index_def = {
   create_call : string;
 }
 
-let schema_version = 1
+let schema_version = 2
 let search_payload_version = "search-payload-v1"
 
 let node_tables ~embedding_dimensions =
@@ -30,7 +30,8 @@ let node_tables ~embedding_dimensions =
           ("path", "STRING");
           ("title", "STRING");
           ("source", "STRING");
-          ("frontmatter", "JSON");
+          (* STRING JSON text: Ladybug Arrow cannot export JSON columns on nodes. *)
+          ("frontmatter", "STRING");
           ("content_hash", "STRING");
           ("state", "STRING");
         ];
@@ -75,7 +76,8 @@ let node_tables ~embedding_dimensions =
           ("path", "STRING");
           ("ordinal", "INT64");
           ("value_type", "STRING");
-          ("value", "JSON");
+          (* STRING JSON text for Arrow/Cypher node export compatibility. *)
+          ("value", "STRING");
         ];
     };
     {
