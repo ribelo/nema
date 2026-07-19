@@ -315,28 +315,72 @@ let rrf ~bm25 ~vector ~top_k =
   take top_k rows
 
 let hydrate_backlinks conn ~document_path =
-  let cypher =
-    "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target)\n\
-     WHERE coalesce(target.path, target.document_path) = $path\n\
-       AND r.kind IN ['link','embed']\n\
-       AND src.path <> $path\n\
-     RETURN src.path AS path, src.title AS title, count(r) AS refs\n\
-     ORDER BY refs DESC, title ASC, path ASC\n\
-     LIMIT $limit"
+  (* Collect via three direct MATCH branches then aggregate in OCaml. Ladybug
+     drops some ResolvesToBlock rows from EXISTS-OR / relationship-union shapes. *)
+  let branch ~cypher =
+    let q =
+      Db.Query.raw ~cypher
+        ~params:[ Db.Param.string "path" document_path ]
+        ~decode:Db.Decode.(tuple2 (string "path") (string "title"))
+        ()
+    in
+    Db.Connection.query conn q |> db "hydrate backlinks branch"
   in
-  let q =
-    Db.Query.raw ~cypher
-      ~params:
-        [
-          Db.Param.string "path" document_path;
-          Db.Param.int "limit" (Int64.of_int backlinks_cap);
-        ]
-      ~decode:Db.Decode.(tuple2 (string "path") (string "title"))
-      ()
+  let doc_cypher =
+    "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document)\n\
+     WHERE td.path = $path AND r.kind IN ['link','embed'] AND src.path <> $path\n\
+     RETURN src.path AS path, src.title AS title, r.id AS rid"
   in
-  match Db.Connection.query conn q |> db "hydrate backlinks" with
-  | Error _ as error -> error
-  | Ok rows -> Ok rows
+  let sec_cypher =
+    "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section)\n\
+     WHERE ts.document_path = $path AND r.kind IN ['link','embed'] AND src.path <> $path\n\
+     RETURN src.path AS path, src.title AS title, r.id AS rid"
+  in
+  let blk_cypher =
+    "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block)\n\
+     WHERE tb.document_path = $path AND r.kind IN ['link','embed'] AND src.path <> $path\n\
+     RETURN src.path AS path, src.title AS title, r.id AS rid"
+  in
+  (* decode drops rid; count occurrences per source by repeating rows. *)
+  match
+    ( branch ~cypher:doc_cypher,
+      branch ~cypher:sec_cypher,
+      branch ~cypher:blk_cypher )
+  with
+  | Error _ as error, _, _ | _, (Error _ as error), _ | _, _, (Error _ as error)
+    ->
+      error
+  | Ok docs, Ok secs, Ok blks ->
+      let counts = Hashtbl.create 16 in
+      let titles = Hashtbl.create 16 in
+      let add (path, title) =
+        Hashtbl.replace titles path title;
+        let n = Option.value (Hashtbl.find_opt counts path) ~default:0 in
+        Hashtbl.replace counts path (n + 1)
+      in
+      List.iter add docs;
+      List.iter add secs;
+      List.iter add blks;
+      let rows =
+        Hashtbl.fold
+          (fun path n acc ->
+            let title = Hashtbl.find titles path in
+            (path, title, n) :: acc)
+          counts []
+        |> List.sort (fun (p1, t1, n1) (p2, t2, n2) ->
+               match Int.compare n2 n1 with
+               | 0 -> (
+                   match String.compare t1 t2 with
+                   | 0 -> String.compare p1 p2
+                   | c -> c)
+               | c -> c)
+      in
+      let rec take n = function
+        | [] -> []
+        | _ when n <= 0 -> []
+        | (path, title, _) :: rest -> (path, title) :: take (n - 1) rest
+      in
+      Ok (take backlinks_cap rows)
 
 let hydrate_hit conn ~id ~score ~distance =
   let cypher =

@@ -1384,6 +1384,62 @@ let test_watch_overflow_triggers_rescan () =
           Alcotest.(check bool) "saw b" true (List.mem "b.md" paths)
       | _ -> Alcotest.fail "search array")
 
+let test_backlinks_include_section_and_block_targets () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "target.md" "# Target\n\n## Sec\n\nParagraph ^bid\n";
+      upsert "from_sec.md" "# FromSec\n\n[[target#Sec]]\n";
+      upsert "from_block.md" "# FromBlock\n\n[[target#^bid]]\n";
+      upsert "from_doc.md" "# FromDoc\n\n[[target]]\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      (match Graph_query.backlinks conn ~document_path:"target.md" with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          let sources =
+            List.filter_map
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "source_document_path" fields with
+                    | Some (Output.Json.String p) -> Some p
+                    | _ -> None)
+                | _ -> None)
+              rows
+            |> List.sort_uniq String.compare
+          in
+          Alcotest.(check (list string))
+            "all three backlinks"
+            [ "from_block.md"; "from_doc.md"; "from_sec.md" ]
+            sources);
+      match Graph_query.neighborhood conn ~document_path:"target.md" ~depth:1 with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          let paths =
+            List.filter_map
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "document_path" fields with
+                    | Some (Output.Json.String p) -> Some p
+                    | _ -> None)
+                | _ -> None)
+              rows
+          in
+          Alcotest.(check bool) "seed" true (List.mem "target.md" paths);
+          Alcotest.(check bool) "sec" true (List.mem "from_sec.md" paths);
+          Alcotest.(check bool) "block" true (List.mem "from_block.md" paths);
+          Alcotest.(check bool) "doc" true (List.mem "from_doc.md" paths))
+
 let test_reference_filter_section_and_block_targets () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -3648,6 +3704,8 @@ let () =
             test_self_link_still_orphan_and_filterable;
           Alcotest.test_case "reference filter section and block" `Quick
             test_reference_filter_section_and_block_targets;
+          Alcotest.test_case "backlinks section and block targets" `Quick
+            test_backlinks_include_section_and_block_targets;
           Alcotest.test_case "kind frontmatter ordinary property" `Quick
             test_kind_frontmatter_is_ordinary_property;
           Alcotest.test_case "rebuild job summary fields" `Quick

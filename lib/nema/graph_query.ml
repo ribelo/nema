@@ -79,10 +79,19 @@ let links conn ~document_path =
            rows)
 
 let backlinks conn ~document_path =
+  (* UNION rather than EXISTS-OR: Ladybug drops some ResolvesToBlock rows from
+     EXISTS shapes even when direct MATCH finds them. *)
   let cypher =
-    "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target)\n\
-     WHERE coalesce(target.path, target.document_path) = $path\n\
-       AND r.kind IN ['link','embed']\n\
+    "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document)\n\
+     WHERE td.path = $path AND r.kind IN ['link','embed']\n\
+     RETURN r.id AS reference_id, r.kind AS kind, src.path AS source_document_path\n\
+     UNION\n\
+     MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section)\n\
+     WHERE ts.document_path = $path AND r.kind IN ['link','embed']\n\
+     RETURN r.id AS reference_id, r.kind AS kind, src.path AS source_document_path\n\
+     UNION\n\
+     MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block)\n\
+     WHERE tb.document_path = $path AND r.kind IN ['link','embed']\n\
      RETURN r.id AS reference_id, r.kind AS kind, src.path AS source_document_path\n\
      ORDER BY source_document_path, reference_id"
   in
@@ -207,9 +216,17 @@ let neighborhood conn ~document_path ~depth =
     let edge_q =
       Db.Query.raw
         ~cypher:
-          "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->(target)\n\
-           WHERE r.kind IN ['link','embed']\n\
-           RETURN src.path AS src, coalesce(target.path, target.document_path) AS dst"
+          "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document)\n\
+           WHERE r.kind IN ['link','embed'] AND src.path <> td.path\n\
+           RETURN DISTINCT src.path AS src, td.path AS dst\n\
+           UNION\n\
+           MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section)\n\
+           WHERE r.kind IN ['link','embed'] AND src.path <> ts.document_path\n\
+           RETURN DISTINCT src.path AS src, ts.document_path AS dst\n\
+           UNION\n\
+           MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block)\n\
+           WHERE r.kind IN ['link','embed'] AND src.path <> tb.document_path\n\
+           RETURN DISTINCT src.path AS src, tb.document_path AS dst"
         ~decode:Db.Decode.(tuple2 (string "src") (string "dst"))
         ()
     in
