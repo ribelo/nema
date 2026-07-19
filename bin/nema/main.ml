@@ -305,13 +305,13 @@ let run_service ~foreground =
               Unix.close lock_fd;
               Output.Stderr.error (Db.show_error error);
               Output.Exit.code Internal_error
-          | Ok (conn, embedding_compatible) ->
+          | Ok { conn; embedding_compatible; rebuild_required } ->
               let instance_id = Nema.Private.Ids.instance () in
               let base_url = Config.base_url config in
               persist_instance ~instance_id ~base_url;
               let service =
-                Service.create ~config ~conn ~embedding_compatible ~instance_id
-                  ~base_url
+                Service.create ~config ~conn ~embedding_compatible
+                  ?rebuild_required ~instance_id ~base_url ()
               in
               let exit_code =
                 try
@@ -341,7 +341,15 @@ let run_service ~foreground =
                                       | Some (Ok _) -> Error "unexpected ok"
                                       | None -> Error "effect failed"));
                             };
-                          match Service.startup_reconcile service with
+                          let startup =
+                            match rebuild_required with
+                            | Some reason ->
+                                Output.Stderr.error reason;
+                                Service.set_ready service false;
+                                Ok ()
+                            | None -> Service.startup_reconcile service
+                          in
+                          match startup with
                           | Error message ->
                               Output.Stderr.error message;
                               70

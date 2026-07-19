@@ -32,12 +32,20 @@ val open_fresh :
   path:string ->
   embedding_config:Embedding_config.t ->
   (Connection.t, error) result
+type open_status = {
+  conn : Connection.t;
+  embedding_compatible : bool;
+  rebuild_required : string option;
+}
+(** [rebuild_required] is [Some reason] when the stored schema is incompatible.
+    The connection remains open so the Service can accept [POST /rebuild]. *)
+
 val open_existing :
   path:string ->
   embedding_config:Embedding_config.t ->
-  (Connection.t * bool, error) result
-(** Returns [(conn, embedding_ready_compatible)]. [embedding_ready_compatible] is
-    false when dimensions or config hash require rebuild for vector search. *)
+  (open_status, error) result
+(** [embedding_compatible] is false when embedding config hash differs or rebuild
+    is required. *)
 
 val value_to_json : Value.t -> Output.Json.t
 val cypher_value_to_json : Value.t -> Output.Json.t

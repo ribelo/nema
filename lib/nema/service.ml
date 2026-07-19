@@ -34,9 +34,11 @@ type t = {
   jobs_mutex : Eio.Mutex.t;
   mutable embedding_attempts : int;
   mutable last_vault_fingerprint : string option;
+  file_mtimes : (string, int64) Hashtbl.t;
+  mutable rebuild_required_reason : string option;
 }
 
-let create ~config ~conn ~embedding_compatible ~instance_id ~base_url =
+let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~base_url () =
   {
     config;
     conn;
@@ -71,6 +73,8 @@ let create ~config ~conn ~embedding_compatible ~instance_id ~base_url =
     jobs_mutex = Eio.Mutex.create ();
     embedding_attempts = 0;
     last_vault_fingerprint = None;
+    file_mtimes = Hashtbl.create 256;
+    rebuild_required_reason = rebuild_required;
   }
 
 let set_http_client t client = t.http_client <- Some client
@@ -278,6 +282,15 @@ let plan_structural_changes t ~force_reparse =
           List.iter
             (fun (file : Vault.file) ->
               Hashtbl.replace seen file.vault_path ();
+              let mtime_unchanged =
+                match Hashtbl.find_opt t.file_mtimes file.vault_path with
+                | Some m when Int64.equal m file.mtime_ms -> true
+                | _ -> false
+              in
+              (* Watcher path: if mtime unchanged and we are not force-reparsing,
+                 skip read/hash/reparse entirely (rcn-whsh / rcn-inc1). *)
+              if mtime_unchanged && not force_reparse then ()
+              else
               match Vault.read_file vault ~vault_path:file.vault_path with
               | Error error ->
                   incr failed;
@@ -757,6 +770,7 @@ let run_rebuild_job t (job : Service_state.job) =
       in
       save_state (finish_job (load_state ()) Service_state.Rebuild job)
   | Ok summary ->
+      t.rebuild_required_reason <- None;
       t.ready <- true;
       let queue_size =
         match

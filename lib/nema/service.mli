@@ -8,8 +8,10 @@ val create :
   config:Config.t ->
   conn:Db.Connection.t ->
   embedding_compatible:bool ->
+  ?rebuild_required:string ->
   instance_id:string ->
   base_url:string ->
+  unit ->
   t
 
 val set_http_client : t -> Eta_http.Client.t -> unit

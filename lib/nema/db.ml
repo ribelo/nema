@@ -22,6 +22,12 @@ type error =
     }
   | Rebuild_required of string
 
+type open_status = {
+  conn : Connection.t;
+  embedding_compatible : bool;
+  rebuild_required : string option;
+}
+
 let pp_error ppf = function
   | Ladybug { operation; cause } ->
       Format.fprintf ppf "%s: %a" operation Eta_ladybug.pp_error cause
@@ -153,7 +159,8 @@ let open_existing ~path ~embedding_config =
   if not (Sys.file_exists path) then
     match open_fresh ~path ~embedding_config with
     | Error _ as error -> error
-    | Ok conn -> Ok (conn, true)
+    | Ok conn ->
+        Ok { conn; embedding_compatible = true; rebuild_required = None }
   else
     match connect_database "open database" path with
     | Error _ as error -> error
@@ -178,16 +185,28 @@ let open_existing ~path ~embedding_config =
                     (_embedding_generation, _ready) );
                 ] ->
                 let expected = Int64.of_int Schema.schema_version in
-                if schema_version <> expected then (
-                  ignore (Connection.close conn);
-                  Error
-                    (Rebuild_required
-                       (Printf.sprintf
-                          "stored schema_version %Ld is incompatible with %Ld; run `nema rebuild`"
-                          schema_version expected)))
+                if schema_version <> expected then
+                  let reason =
+                    Printf.sprintf
+                      "stored schema_version %Ld is incompatible with %Ld; run `nema rebuild`"
+                      schema_version expected
+                  in
+                  Ok
+                    {
+                      conn;
+                      embedding_compatible = false;
+                      rebuild_required = Some reason;
+                    }
                 else
-                  let compatible = String.equal stored_hash embedding_config.hash in
-                  Ok (conn, compatible)
+                  let compatible =
+                    String.equal stored_hash embedding_config.hash
+                  in
+                  Ok
+                    {
+                      conn;
+                      embedding_compatible = compatible;
+                      rebuild_required = None;
+                    }
             | Ok _ ->
                 ignore (Connection.close conn);
                 Error (Schema_mismatch "multiple Meta rows")))
