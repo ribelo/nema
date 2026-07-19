@@ -884,6 +884,95 @@ let test_reference_filter_search () =
                 "only hub outgoing to spoke" "hub.md" h.Search.document_path)
             hits)
 
+let test_note_rejects_absolute_path () =
+  with_db (fun conn _embedding ->
+      match Note.show conn ~ref:"/tmp/secret.md" with
+      | Error (Note.Api err) ->
+          Alcotest.(check string)
+            "invalid_request" "invalid_request"
+            (Error.code_to_string err.code)
+      | Error e -> Alcotest.fail (Note.show_error e)
+      | Ok _ -> Alcotest.fail "expected absolute path rejected")
+
+let test_heading_fragment_resolution () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "target.md" "# Target\n\n## Section One\n\nbody\n";
+      upsert "source.md" "# Source\n\nSee [[target#Section One]].\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      match Graph_query.links conn ~document_path:"source.md" with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          let resolved_section =
+            List.exists
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "target" fields with
+                    | Some (Output.Json.Object target) -> (
+                        match
+                          ( List.assoc_opt "document_path" target,
+                            List.assoc_opt "section_id" target )
+                        with
+                        | ( Some (Output.Json.String "target.md"),
+                            Some (Output.Json.String sid) ) ->
+                            sid <> ""
+                        | _ -> false)
+                    | _ -> false)
+                | _ -> false)
+              rows
+          in
+          Alcotest.(check bool)
+            "heading resolves to section" true resolved_section)
+
+let test_freshness_current_excludes_stale () =
+  with_db (fun conn embedding ->
+      let source = "# Fresh\n\nunique_fresh_token body.\n" in
+      match
+        Project.of_source ~path:"fresh.md" ~source ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+      | Ok doc -> (
+          (match
+             Indexer.upsert_document conn ~embedding_config:embedding
+               ~now:(Time_util.now_unix ()) doc
+           with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          (match Indexer.mark_stale conn ~path:"fresh.md" with
+          | Error e -> Alcotest.fail (Indexer.show_error e)
+          | Ok () -> ());
+          let filter =
+            match
+              Filter.parse
+                (Some
+                   (Output.Json.Object
+                      [ ("freshness", Output.Json.String "current") ]))
+            with
+            | Ok f -> f
+            | Error e -> Alcotest.fail e
+          in
+          match
+            Search.search conn ~mode:Search.Bm25 ~query:"unique_fresh_token"
+              ~top:5 ~filter ~query_vec:None ~embedding_ready:false
+              ~embedding_compatible:true ~provider_available:false ~covered:0
+              ~total:1 ~worker_state:"idle" ~next_batch_at:None
+          with
+          | Error e -> Alcotest.fail (Search.show_error e)
+          | Ok [] -> ()
+          | Ok _ -> Alcotest.fail "expected no current hits for stale doc"))
+
 let test_note_ambiguous_reference () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -1588,6 +1677,12 @@ let () =
             test_reference_filter_search;
           Alcotest.test_case "ambiguous note ref" `Quick
             test_note_ambiguous_reference;
+          Alcotest.test_case "absolute note ref rejected" `Quick
+            test_note_rejects_absolute_path;
+          Alcotest.test_case "heading fragment resolution" `Quick
+            test_heading_fragment_resolution;
+          Alcotest.test_case "freshness current excludes stale" `Quick
+            test_freshness_current_excludes_stale;
           Alcotest.test_case "incoming reference filter" `Quick
             test_incoming_reference_filter_search;
           Alcotest.test_case "path under filter search" `Quick
