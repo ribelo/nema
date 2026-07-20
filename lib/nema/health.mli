@@ -31,6 +31,9 @@ type t = {
 val worker_state_to_string : worker_state -> string
 val to_json : t -> Output.Json.t
 
+val compact_json : Output.Json.t -> Output.Json.t
+(** Drop the full [checks] array for compact CLI status output. *)
+
 val collect :
   Db.Connection.t ->
   pid:int ->

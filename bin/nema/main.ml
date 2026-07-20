@@ -481,14 +481,14 @@ let status_cmd =
                 | Some (Output.Json.String id), Some (Output.Json.Int pid)
                   when Service_state.identity_matches instance ~instance_id:id
                          ~pid ->
-                    render ~json ~pretty value;
+                    render ~json ~pretty (Health.compact_json value);
                     0
                 | _ ->
                     Output.Stderr.error
                       "running service identity does not match the registry";
                     69)
             | Ok value ->
-                render ~json ~pretty value;
+                render ~json ~pretty (Health.compact_json value);
                 0))
   in
   Cmd.v

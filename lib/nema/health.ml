@@ -45,6 +45,11 @@ let check ~id ~status ~severity ~message ~remediation =
       ("remediation", Output.Json.String remediation);
     ]
 
+let compact_json = function
+  | Output.Json.Object fields ->
+      Output.Json.Object (List.filter (fun (name, _) -> name <> "checks") fields)
+  | other -> other
+
 let to_json h =
   Output.Json.Object
     [

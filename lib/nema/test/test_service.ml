@@ -1790,6 +1790,31 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_health_compact_json_drops_checks () =
+  let full =
+    Output.Json.Object
+      [
+        ("pid", Output.Json.Int 1);
+        ("instance_id", Output.Json.String "i");
+        ("ready", Output.Json.Bool true);
+        ( "checks",
+          Output.Json.List
+            [
+              Output.Json.Object
+                [ ("id", Output.Json.String "corpus") ];
+            ] );
+      ]
+  in
+  match Health.compact_json full with
+  | Output.Json.Object fields ->
+      Alcotest.(check bool)
+        "no checks" true
+        (not (List.mem_assoc "checks" fields));
+      Alcotest.(check bool) "keeps pid" true (List.mem_assoc "pid" fields);
+      Alcotest.(check bool)
+        "keeps ready" true (List.mem_assoc "ready" fields)
+  | _ -> Alcotest.fail "expected object"
+
 let test_search_payload_omits_empty_breadcrumb () =
   let title = "Note Title" in
   let with_bc =
@@ -6214,6 +6239,8 @@ let () =
             test_rebuild_required_blocks_queries;
           Alcotest.test_case "search payload omits empty breadcrumb" `Quick
             test_search_payload_omits_empty_breadcrumb;
+          Alcotest.test_case "health compact json drops checks" `Quick
+            test_health_compact_json_drops_checks;
           Alcotest.test_case "search payload clips with ellipsis" `Quick
             test_search_payload_clips_with_ellipsis;
           Alcotest.test_case "graph links accept basename ref" `Quick
