@@ -3628,7 +3628,7 @@ let test_embedding_input_changed_at_updates_on_key_change () =
             | Ok () -> doc)
       in
       let doc1 =
-        upsert "# Chg\n\nfirst_unique_embedding_text\n" (Time_util.now_unix ())
+        upsert "# Chg\n\nfirst_unique_embedding_text\n" 1_700_000_000.123
       in
       let pick_body_chunk (doc : Project.t) =
         match
@@ -3655,6 +3655,36 @@ let test_embedding_input_changed_at_updates_on_key_change () =
         | Ok _ -> Alcotest.fail "ts1"
       in
       Alcotest.(check string) "stored key1" c1.embedding_key key1;
+      ignore
+        (upsert "# Chg\n\nfirst_unique_embedding_text\n"
+           (Time_util.now_unix () +. 5.));
+      let ts_same =
+        match Db.Connection.query conn q with
+        | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+        | Ok [ (_key, timestamp) ] -> timestamp
+        | Ok _ -> Alcotest.fail "same-key timestamp"
+      in
+      Alcotest.(check bool)
+        "same key preserves timestamp" true (ts1 = ts_same);
+      (match
+         Indexer.publish_embeddings conn ~embedding_config:embedding
+           ~items:
+             [
+               ( c1.id,
+                 c1.embedding_key,
+                 [ 0.1; 0.2; 0.3; 0.4; 0.5; 0.6; 0.7; 0.8 ] );
+             ]
+       with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      let ts_vector =
+        match Db.Connection.query conn q with
+        | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+        | Ok [ (_key, timestamp) ] -> timestamp
+        | Ok _ -> Alcotest.fail "vector timestamp"
+      in
+      Alcotest.(check bool)
+        "vector publication preserves timestamp" true (ts_same = ts_vector);
       let doc2 =
         upsert "# Chg\n\nsecond_unique_embedding_text\n"
           (Time_util.now_unix () +. 10.)
@@ -3677,6 +3707,65 @@ let test_embedding_input_changed_at_updates_on_key_change () =
           Alcotest.(check string) "stored key2" c2.embedding_key key2;
           Alcotest.(check bool) "timestamp changed" true (ts1 <> ts2)
       | Ok _ -> Alcotest.fail "ts2")
+
+let test_invalid_embedding_changed_at_rejected () =
+  with_db (fun conn embedding ->
+      let path = "invalid-changed-at.md" in
+      let doc =
+        match
+          Project.of_source ~path
+            ~source:"# Invalid changed at\n\nqueued embedding\n"
+            ~embedding_config:embedding
+        with
+        | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok doc -> doc
+      in
+      (match
+         Indexer.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) doc
+       with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      let chunk =
+        match doc.search_chunks with
+        | chunk :: _ -> chunk
+        | [] -> Alcotest.fail "missing SearchChunk"
+      in
+      (match
+         Db.Connection.exec conn
+           ~params:[ Db.Param.string "id" chunk.id ]
+           "MATCH (c:SearchChunk {id: $id}) SET c.embedding_input_changed_at = NULL"
+       with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok () -> ());
+      (match
+         Indexer.pending_embeddings conn ~quiet_period_seconds:300
+           ~bypass_quiet:false ~now:(Time_util.now_unix ())
+       with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail "malformed queue timestamp was accepted");
+      (match
+         Indexer.queued_embedding_demand conn ~quiet_period_seconds:300
+           ~now:(Time_util.now_unix ())
+       with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail "malformed queued demand timestamp was accepted");
+      (match
+         Indexer.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix () +. 10.) doc
+       with
+      | Error _ -> ()
+      | Ok () -> Alcotest.fail "reindex replaced malformed timestamp");
+      let query =
+        Db.Query.raw
+          ~cypher:"MATCH (d:Document {path: $path}) RETURN count(d) AS count"
+          ~params:[ Db.Param.string "path" path ]
+          ~decode:Db.Decode.(int "count") ()
+      in
+      match Db.Connection.query conn query with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok [ 1L ] -> ()
+      | Ok _ -> Alcotest.fail "reindex deleted Document before validation")
 
 let test_bm25_http_exposes_score_not_distance () =
   with_ready_service
@@ -7439,6 +7528,8 @@ let () =
           Alcotest.test_case "rrf k is sixty" `Quick test_rrf_k_is_sixty;
           Alcotest.test_case "embedding input changed at updates" `Quick
             test_embedding_input_changed_at_updates_on_key_change;
+          Alcotest.test_case "invalid embedding changed at rejected" `Quick
+            test_invalid_embedding_changed_at_rejected;
           Alcotest.test_case "search null and empty filter rejected" `Quick
             test_search_null_and_empty_filter_rejected;
           Alcotest.test_case "job history newest first" `Quick

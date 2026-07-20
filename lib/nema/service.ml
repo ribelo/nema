@@ -1465,19 +1465,23 @@ let run_rebuild_job t (job : Service_state.job) =
     | Ok () -> plan_and_publish ()
   in
   t.rebuild_in_progress <- false;
+  let invalidate_after_mutation message =
+    t.ready <- false;
+    t.rebuild_required_reason <-
+      Some
+        (message
+       ^ "; partial rebuild left the database inaccessible — run `nema rebuild`");
+    ignore
+      (Db.Connection.exec t.conn
+         "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = 0, m.embedding_ready = false, m.embedding_generation = NULL")
+  in
   match result with
   | Error message ->
       t.ready <- false;
-      if !mutation_began then (
+      if !mutation_began then
         (* rbld-fail / rbld-nold: after mutation begins, keep the partial corpus
            inaccessible and require another Rebuild even across restarts. *)
-        t.rebuild_required_reason <-
-          Some
-            (message
-           ^ "; partial rebuild left the database inaccessible — run `nema rebuild`");
-        ignore
-          (Db.Connection.exec t.conn
-             "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = 0, m.embedding_ready = false, m.embedding_generation = NULL"));
+        invalidate_after_mutation message;
       let job =
         {
           job with
@@ -1496,35 +1500,52 @@ let run_rebuild_job t (job : Service_state.job) =
   | Ok summary ->
       t.rebuild_required_reason <- None;
       t.ready <- true;
-      let queue_size =
-        match
-          Indexer.pending_embeddings t.conn
-            ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
-            ~bypass_quiet:true ~now:(Time_util.now_unix ())
-        with
-        | Ok items -> List.length items
-        | Error _ -> 0
-      in
-      let job =
-        {
-          job with
-          state = Service_state.Completed;
-          finished_at = Some (Time_util.now_unix ());
-          generation = Some summary.generation;
-          summary =
-            Some
-              (Service_state.Rebuild_summary
-                 {
-                   generation = summary.generation;
-                   documents_indexed = summary.documents_indexed;
-                   documents_failed = summary.documents_failed;
-                   sections_indexed = summary.sections_indexed;
-                   search_chunks_indexed = summary.search_chunks_indexed;
-                   embedding_queue_size = queue_size;
-                 });
-        }
-      in
-      save_state (finish_job (load_state ()) Service_state.Rebuild job)
+      (match
+         Indexer.pending_embeddings t.conn
+           ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
+           ~bypass_quiet:true ~now:(Time_util.now_unix ())
+       with
+      | Error error ->
+          let message = Indexer.show_error error in
+          invalidate_after_mutation message;
+          t.corpus_last_error <- Some message;
+          let job =
+            {
+              job with
+              state = Service_state.Failed;
+              finished_at = Some (Time_util.now_unix ());
+              generation = Some summary.generation;
+              error =
+                Some
+                  {
+                    code = "internal_error";
+                    message;
+                    details = Output.Json.Null;
+                  };
+            }
+          in
+          save_state (finish_job (load_state ()) Service_state.Rebuild job)
+      | Ok items ->
+          let job =
+            {
+              job with
+              state = Service_state.Completed;
+              finished_at = Some (Time_util.now_unix ());
+              generation = Some summary.generation;
+              summary =
+                Some
+                  (Service_state.Rebuild_summary
+                     {
+                       generation = summary.generation;
+                       documents_indexed = summary.documents_indexed;
+                       documents_failed = summary.documents_failed;
+                       sections_indexed = summary.sections_indexed;
+                       search_chunks_indexed = summary.search_chunks_indexed;
+                       embedding_queue_size = List.length items;
+                     });
+            }
+          in
+          save_state (finish_job (load_state ()) Service_state.Rebuild job))
 
 
 let run_maintenance_once t =

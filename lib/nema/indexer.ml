@@ -46,6 +46,12 @@ let timestamp_literal t =
   (* Ladybug TIMESTAMP literals via epoch millis string kept simple. *)
   Printf.sprintf "timestamp('%s')" (Time_util.to_rfc3339 t)
 
+let timestamp_micros ~field = function
+  | Db.Value.Int micros -> Ok micros
+  | _ -> Error (File_error (field ^ " must be a TIMESTAMP"))
+
+let micros_to_unix micros = Int64.to_float micros /. 1_000_000.
+
 let delete_document conn ~path =
   let params = [ Db.Param.string "path" path ] in
   let statements =
@@ -151,15 +157,17 @@ let create_search_chunk conn ~now ~previous_key ~previous_changed_at
             | Error message -> failwith ("invalid cached vector: " ^ message)
             | Ok literal -> literal)
       in
-      let changed_at =
+      let changed_at_literal =
         match (previous_key, previous_changed_at) with
-        | Some key, Some ts when String.equal key chunk.embedding_key -> ts
-        | Some _, _ | None, _ -> now
+        | Some key, Some micros when String.equal key chunk.embedding_key ->
+            Printf.sprintf "timestamp('%s')"
+              (Time_util.to_rfc3339_micros micros)
+        | Some _, _ | None, _ -> timestamp_literal now
       in
       let cypher =
         Printf.sprintf
           "MATCH (s:Section {id: $section_id}) CREATE (c:SearchChunk {id: $id, section_id: $section_id, byte_start: $byte_start, byte_end: $byte_end, text: $text, search_text: $search_text, embedding_key: $embedding_key, embedding_input_changed_at: %s, embedding: %s}) CREATE (s)-[:HasSearchChunk]->(c)"
-          (timestamp_literal changed_at) vector_clause
+          changed_at_literal vector_clause
       in
       exec conn ~operation:("create search chunk " ^ chunk.id)
         ~params:
@@ -188,19 +196,17 @@ let load_chunk_keys conn ~path =
   | Error _ as error -> error
   | Ok rows ->
       let by_key = Hashtbl.create (List.length rows) in
-      List.iter
-        (fun (key, changed) ->
-          let ts =
-            match changed with
-            | Db.Value.String rfc -> (
-                match Time_util.of_rfc3339 rfc with
-                | Ok t -> t
-                | Error _ -> Time_util.now_unix ())
-            | _ -> Time_util.now_unix ()
+      List.fold_left
+        (fun result (key, changed) ->
+          let ( let* ) = Result.bind in
+          let* () = result in
+          let* timestamp =
+            timestamp_micros ~field:"SearchChunk.embedding_input_changed_at" changed
           in
-          Hashtbl.replace by_key key ts)
-        rows;
-      Ok by_key
+          Hashtbl.replace by_key key timestamp;
+          Ok ())
+        (Ok ()) rows
+      |> Result.map (fun () -> by_key)
 
 let upsert_document conn ~embedding_config ~now (doc : Project.t) =
   ignore embedding_config;
@@ -635,47 +641,42 @@ let missing_embedding_rows conn =
   in
   query conn ~operation:"pending embeddings" q
 
-let changed_at_unix = function
-  | Db.Value.String rfc -> (
-      match Time_util.of_rfc3339 rfc with
-      | Ok changed -> Some changed
-      | Error _ -> None)
-  (* Ladybug TIMESTAMP values decode as microsecond epochs. *)
-  | Db.Value.Int micros -> Some (Int64.to_float micros /. 1_000_000.)
-  | Db.Value.Float value ->
-      if value > 1e12 then Some (value /. 1_000_000.) else Some value
-  | _ -> None
-
 let pending_embeddings_from_rows rows ~quiet_period_seconds ~bypass_quiet ~now =
   let quiet = float_of_int quiet_period_seconds in
-  rows
-  |> List.filter_map (fun ((id, key, text), changed_at) ->
-         let eligible =
-           if bypass_quiet then true
-           else
-             match changed_at_unix changed_at with
-             | None -> true
-             | Some changed -> now -. changed >= quiet
-         in
-         if eligible then Some (id, key, text) else None)
+  List.fold_left
+    (fun result ((id, key, text), changed_at) ->
+      let ( let* ) = Result.bind in
+      let* pending = result in
+      let* changed_at =
+        timestamp_micros ~field:"SearchChunk.embedding_input_changed_at" changed_at
+      in
+      let changed = micros_to_unix changed_at in
+      let eligible = bypass_quiet || now -. changed >= quiet in
+      Ok (if eligible then (id, key, text) :: pending else pending))
+    (Ok []) rows
+  |> Result.map List.rev
 
 let queued_demand_from_rows rows ~quiet_period_seconds ~now =
   let quiet = float_of_int quiet_period_seconds in
   List.fold_left
-    (fun (eligible, waiting, next_eligible_at) (_row, changed_at) ->
-      match changed_at_unix changed_at with
-      | None -> (eligible + 1, waiting, next_eligible_at)
-      | Some changed when now -. changed >= quiet ->
-          (eligible + 1, waiting, next_eligible_at)
-      | Some changed ->
-          let eligible_at = changed +. quiet in
-          let next_eligible_at =
-            match next_eligible_at with
-            | None -> Some eligible_at
-            | Some current -> Some (min current eligible_at)
-          in
-          (eligible, waiting + 1, next_eligible_at))
-    (0, 0, None) rows
+    (fun result (_row, changed_at) ->
+      let ( let* ) = Result.bind in
+      let* eligible, waiting, next_eligible_at = result in
+      let* changed_at =
+        timestamp_micros ~field:"SearchChunk.embedding_input_changed_at" changed_at
+      in
+      let changed = micros_to_unix changed_at in
+      if now -. changed >= quiet then
+        Ok (eligible + 1, waiting, next_eligible_at)
+      else
+        let eligible_at = changed +. quiet in
+        let next_eligible_at =
+          match next_eligible_at with
+          | None -> Some eligible_at
+          | Some current -> Some (min current eligible_at)
+        in
+        Ok (eligible, waiting + 1, next_eligible_at))
+    (Ok (0, 0, None)) rows
 
 let replace_search_chunk_vector conn ~id ~embedding_key ~vector_literal =
   (* detach-delete and recreate under same id with vector (rcn-vec1). *)
@@ -713,11 +714,10 @@ let replace_search_chunk_vector conn ~id ~embedding_key ~vector_literal =
              (Printf.sprintf "missing parent section %s for search chunk %s"
                 section_id id))
       else
-        let changed =
-          match changed_at with
-          | Db.Value.String value -> value
-          | _ -> Time_util.to_rfc3339 (Time_util.now_unix ())
+        let* changed_at =
+          timestamp_micros ~field:"SearchChunk.embedding_input_changed_at" changed_at
         in
+        let changed = Time_util.to_rfc3339_micros changed_at in
         let* () =
           exec conn ~operation:"delete chunk for replace"
             ~params:[ Db.Param.string "id" id ]
@@ -796,12 +796,12 @@ let materialize_cached_embeddings conn =
 let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
   let ( let* ) = Result.bind in
   let* rows = missing_embedding_rows conn in
-  Ok (pending_embeddings_from_rows rows ~quiet_period_seconds ~bypass_quiet ~now)
+  pending_embeddings_from_rows rows ~quiet_period_seconds ~bypass_quiet ~now
 
 let queued_embedding_demand conn ~quiet_period_seconds ~now =
   let ( let* ) = Result.bind in
   let* rows = missing_embedding_rows conn in
-  Ok (queued_demand_from_rows rows ~quiet_period_seconds ~now)
+  queued_demand_from_rows rows ~quiet_period_seconds ~now
 
 let publish_embeddings conn ~embedding_config ~items =
   let ( let* ) = Result.bind in

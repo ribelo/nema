@@ -423,6 +423,12 @@ let test_time_util_strict_rfc3339 () =
   Alcotest.(check (float 0.000_001))
     "leap second" 1_483_228_800.
     (parse "2016-12-31T23:59:60Z");
+  Alcotest.(check string)
+    "microsecond format" "1970-01-01T00:00:00.123456Z"
+    (Time_util.to_rfc3339_micros 123_456L);
+  Alcotest.(check string)
+    "negative microsecond format" "1969-12-31T23:59:59.999999Z"
+    (Time_util.to_rfc3339_micros (-1L));
   List.iter
     (fun text ->
       match Time_util.of_rfc3339 text with

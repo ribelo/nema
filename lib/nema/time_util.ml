@@ -8,6 +8,20 @@ let to_rfc3339 t =
     (tm.Unix.tm_mon + 1) tm.Unix.tm_mday tm.Unix.tm_hour tm.Unix.tm_min
     tm.Unix.tm_sec millis
 
+let to_rfc3339_micros micros =
+  let million = 1_000_000L in
+  let seconds = Int64.div micros million in
+  let remainder = Int64.rem micros million in
+  let seconds, remainder =
+    if remainder < 0L then
+      (Int64.sub seconds 1L, Int64.add remainder million)
+    else (seconds, remainder)
+  in
+  let tm = Unix.gmtime (Int64.to_float seconds) in
+  Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.%06LdZ"
+    (tm.Unix.tm_year + 1900) (tm.Unix.tm_mon + 1) tm.Unix.tm_mday
+    tm.Unix.tm_hour tm.Unix.tm_min tm.Unix.tm_sec remainder
+
 let of_rfc3339 text =
   let invalid () = Error ("invalid RFC 3339 timestamp: " ^ text) in
   let length = String.length text in
