@@ -1388,28 +1388,28 @@ let guard_query t =
     | None -> Ok ()
 
 let search_handler t mode body =
-  match guard_query t with
+  match body with
   | Error error -> error_response error
-  | Ok () -> (
-      match body with
+  | Ok body -> (
+      match require_string_field body "query" with
       | Error error -> error_response error
-      | Ok body -> (
-          match require_string_field body "query" with
+      | Ok query -> (
+          match optional_positive_int body "top" ~default:20 with
           | Error error -> error_response error
-          | Ok query -> (
-              match optional_positive_int body "top" ~default:20 with
-              | Error error -> error_response error
-              | Ok top -> (
-                  let filter =
-                    match json_field "filter" body with
-                    | None -> Ok None
-                    | Some value -> Filter.parse (Some value)
-                  in
-                  match filter with
-                  | Error message ->
-                      error_response
-                        (Error.make ~code:Error.Invalid_request ~message ())
-                  | Ok filter ->
+          | Ok top -> (
+              let filter =
+                match json_field "filter" body with
+                | None -> Ok None
+                | Some value -> Filter.parse (Some value)
+              in
+              match filter with
+              | Error message ->
+                  error_response
+                    (Error.make ~code:Error.Invalid_request ~message ())
+              | Ok filter -> (
+                  match guard_query t with
+                  | Error error -> error_response error
+                  | Ok () ->
                       let covered, total, embedding_ready, embedding_compatible =
                         Gate.with_read t.gate (fun () ->
                             let covered, total =

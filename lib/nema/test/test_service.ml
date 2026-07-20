@@ -6222,6 +6222,25 @@ let test_service_unavailable_when_not_ready () =
             | Some (Output.Json.Bool false) -> true
             | _ -> false)
       | _ -> Alcotest.fail "health object");
+      List.iter
+        (fun invalid_body ->
+          let status, body =
+            call_handler service ~method_:"POST" ~path:"/search"
+              ~body:invalid_body ()
+          in
+          Alcotest.(check int)
+            "invalid request precedes state" 400 status;
+          match parse_json_body body with
+          | Output.Json.Object fields -> (
+              match List.assoc_opt "error" fields with
+              | Some (Output.Json.Object error) ->
+                  Alcotest.(check bool)
+                    "invalid_request" true
+                    (List.assoc_opt "code" error
+                    = Some (Output.Json.String "invalid_request"))
+              | _ -> Alcotest.fail "missing error")
+          | _ -> Alcotest.fail "expected error object")
+        [ "{"; "{}"; {|{"query":"ready_gate","top":0}|} ];
       let status, body =
         call_handler service ~method_:"POST" ~path:"/search"
           ~body:"{\"query\":\"ready_gate\"}" ()
