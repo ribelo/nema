@@ -1387,6 +1387,24 @@ let guard_query t =
         Error (Error.make ~code:Error.Rebuild_required ~message ())
     | None -> Ok ()
 
+let embedding_snapshot t =
+  let covered, total =
+    match Indexer.embedding_coverage t.conn with
+    | Ok value -> value
+    | Error _ -> (0, 0)
+  in
+  let embedding_ready =
+    match Indexer.read_meta t.conn with
+    | Ok (generation, _hash, eg, ready) ->
+        ready
+        &&
+        (match eg with
+        | Some g -> Int64.equal g generation
+        | None -> false)
+    | Error _ -> false
+  in
+  (covered, total, embedding_ready, t.embedding_compatible)
+
 let search_handler t mode body =
   match body with
   | Error error -> error_response error
@@ -1417,28 +1435,18 @@ let search_handler t mode body =
                   error_response
                     (Error.make ~code:Error.Invalid_request ~message ())
               | None, Ok filter -> (
-                  match guard_query t with
+                  match
+                    Gate.with_read t.gate (fun () ->
+                        match guard_query t with
+                        | Error _ as error -> error
+                        | Ok () -> Ok (embedding_snapshot t))
+                  with
                   | Error error -> error_response error
-                  | Ok () ->
-                      let covered, total, embedding_ready, embedding_compatible =
-                        Gate.with_read t.gate (fun () ->
-                            let covered, total =
-                              match Indexer.embedding_coverage t.conn with
-                              | Ok value -> value
-                              | Error _ -> (0, 0)
-                            in
-                            let embedding_ready =
-                              match Indexer.read_meta t.conn with
-                              | Ok (generation, _hash, eg, ready) ->
-                                  ready
-                                  &&
-                                  (match eg with
-                                  | Some g -> Int64.equal g generation
-                                  | None -> false)
-                              | Error _ -> false
-                            in
-                            (covered, total, embedding_ready, t.embedding_compatible))
-                      in
+                  | Ok
+                      ( covered,
+                        total,
+                        embedding_ready,
+                        embedding_compatible ) ->
                       let has_key = Option.is_some (api_key ()) in
                       let needs_vector =
                         match mode with
@@ -1503,38 +1511,38 @@ let search_handler t mode body =
                                   | Error _ -> (None, false))
                               | _ -> (None, false))
                         in
-                        if needs_vector && not provider_available then
-                          error_response
-                            (Error.make ~code:Error.Embedding_provider_unavailable
-                               ~message:"embedding provider is unavailable"
-                               ~details:
-                                 (Output.Json.Object
-                                    [
-                                      ("covered_chunks", Output.Json.Int covered);
-                                      ("total_chunks", Output.Json.Int total);
-                                    ])
-                               ())
-                        else
-                          Gate.with_read t.gate (fun () ->
-                              match
-                                Search.search t.conn ~mode ~query ~top ~filter
-                                  ~query_vec ~embedding_ready
-                                  ~embedding_compatible
-                                  ~provider_available:true ~covered ~total
-                                  ~worker_state:
-                                    (Health.worker_state_to_string t.worker.state)
-                                  ~next_batch_at:t.worker.next_batch_at
-                              with
-                              | Error (Search.Api error) -> error_response error
-                              | Error error ->
-                                  error_response
-                                    (Error.make ~code:Error.Internal_error
-                                       ~message:(Search.show_error error)
-                                       ())
-                              | Ok hits ->
-                                  json_response
-                                    (Output.Json.List
-                                       (List.map Search.hit_to_json hits)))))))
+                        (* srch-pvpo: the provider call occurs outside the gate.
+                           Re-read all state under one read lease immediately
+                           before retrieval so a newly published generation cannot
+                           reuse the old generation's readiness snapshot. *)
+                        Gate.with_read t.gate (fun () ->
+                            match guard_query t with
+                            | Error error -> error_response error
+                            | Ok () ->
+                                let covered, total, embedding_ready,
+                                    embedding_compatible =
+                                  embedding_snapshot t
+                                in
+                                match
+                                  Search.search t.conn ~mode ~query ~top ~filter
+                                    ~query_vec ~embedding_ready
+                                    ~embedding_compatible ~provider_available
+                                    ~covered ~total
+                                    ~worker_state:
+                                      (Health.worker_state_to_string
+                                         t.worker.state)
+                                    ~next_batch_at:t.worker.next_batch_at
+                                with
+                                | Error (Search.Api error) -> error_response error
+                                | Error error ->
+                                    error_response
+                                      (Error.make ~code:Error.Internal_error
+                                         ~message:(Search.show_error error)
+                                         ())
+                                | Ok hits ->
+                                    json_response
+                                      (Output.Json.List
+                                         (List.map Search.hit_to_json hits)))))))
 
 let job_state_string = function
   | Service_state.Accepted -> "accepted"
