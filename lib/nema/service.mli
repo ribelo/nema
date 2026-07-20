@@ -14,6 +14,10 @@ val create :
   unit ->
   t
 
+val close : t -> unit
+(** Release Service-owned runtime resources. Does not close the caller-owned
+    database connection. *)
+
 val set_http_client : t -> Eta_http.Client.t -> unit
 val set_effect_runner : t -> effect_runner -> unit
 val ready : t -> bool

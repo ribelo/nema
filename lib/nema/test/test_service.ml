@@ -594,7 +594,9 @@ let with_ready_service ~vault_contents f =
               ~instance_id:"test-instance" ~base_url:"http://127.0.0.1:0" ()
           in
           Fun.protect
-            ~finally:(fun () -> Db.close_connection conn)
+            ~finally:(fun () ->
+              Service.close service;
+              Db.close_connection conn)
             (fun () ->
               Service.set_effect_runner service
                 {
@@ -1354,8 +1356,10 @@ let test_watch_path_delete_removes_document () =
       Unix.unlink (Filename.concat vault "gone.md");
       Service.observe_watch_event service
         { Watcher.vault_path = Some "gone.md"; kind = Watcher.Deleted };
+      Service.run_maintenance_once service;
       Unix.sleepf 0.6;
       Service.run_maintenance_once service;
+      Unix.sleepf 0.6;
       Service.run_maintenance_once service;
       let status, _body =
         call_handler service ~method_:"POST" ~path:"/note/show"
@@ -2599,6 +2603,7 @@ let test_sync_fails_after_embedding_retry_cycle () =
           in
           Fun.protect
             ~finally:(fun () ->
+              Service.close service;
               Db.close_connection conn;
               Unix.putenv "OPENROUTER_API_KEY" "")
             (fun () ->
@@ -3089,6 +3094,7 @@ let test_worker_waiting_during_quiet_period () =
           in
           Fun.protect
             ~finally:(fun () ->
+              Service.close service;
               Db.close_connection conn;
               Unix.putenv "OPENROUTER_API_KEY" "")
             (fun () ->
@@ -4475,8 +4481,10 @@ let test_path_add_resolves_existing_reference () =
           Watcher.vault_path = Some "missing_target.md";
           kind = Watcher.Created;
         };
+      Service.run_maintenance_once service;
       Unix.sleepf 0.6;
       Service.run_maintenance_once service;
+      Unix.sleepf 0.6;
       Service.run_maintenance_once service;
       let status, body =
         call_handler service ~method_:"POST" ~path:"/graph/links"
@@ -4562,11 +4570,6 @@ let test_watch_path_event_incremental_reconcile () =
         ("touch.md", "# Touch\n\ntouch_original_token\n");
       ]
     (fun service vault ->
-      let watcher_armed =
-        match Service.health service with
-        | Error message -> Alcotest.fail message
-        | Ok h -> String.equal h.Health.watcher_status "healthy"
-      in
       (* Change two files, but only notify the watcher about one path. *)
       write_file (Filename.concat vault "touch.md")
         "# Touch\n\ntouchchangedalpha\n";
@@ -4580,10 +4583,8 @@ let test_watch_path_event_incremental_reconcile () =
       (* Coalesce quiet period is 500ms. *)
       Unix.sleepf 0.6;
       Service.run_maintenance_once service;
-      (* An armed inotify watcher drains the real writes on the first tick,
-         restarting the 500ms quiet period. Injection-only fallback hosts can
-         flush immediately. *)
-      if watcher_armed then Unix.sleepf 0.6;
+      (* Draining real inotify writes can restart the 500ms quiet period. *)
+      Unix.sleepf 0.6;
       Service.run_maintenance_once service;
       let status, body =
         call_handler service ~method_:"POST" ~path:"/note/show"
@@ -4605,16 +4606,126 @@ let test_watch_path_event_incremental_reconcile () =
                  loop 0)
           | _ -> Alcotest.fail "missing body")
       | _ -> Alcotest.fail "note object");
-      (* Injection-only path manifests do not discover unrelated files. An
-         armed watcher independently observes and reconciles silent.md. *)
+      (* The recursive watcher independently observes and reconciles silent.md. *)
       let status, _body =
         call_handler service ~method_:"POST" ~path:"/note/show"
           ~body:{|{"ref":"silent.md"}|} ()
       in
       Alcotest.(check int)
-        "unrelated path follows watcher mode"
-        (if watcher_armed then 200 else 404)
-        status)
+        "unrelated real event reconciled" 200 status)
+
+let test_watch_populated_directory_move () =
+  with_ready_service ~vault_contents:[] (fun service vault ->
+      (match Service.health service with
+      | Error message -> Alcotest.fail message
+      | Ok h ->
+          if not (String.equal h.Health.watcher_status "healthy") then
+            Alcotest.skip ());
+      let outside = temp_dir "nema-watch-move" in
+      let incoming = Filename.concat outside "incoming" in
+      let nested = Filename.concat incoming "nested" in
+      Unix.mkdir incoming 0o755;
+      Unix.mkdir nested 0o755;
+      write_file (Filename.concat nested "note.md")
+        "# Moved note\n\nmoved_directory_token\n";
+      let inside = Filename.concat vault "incoming" in
+      Unix.rename incoming inside;
+      Service.run_maintenance_once service;
+      Unix.sleepf 0.6;
+      Service.run_maintenance_once service;
+      Unix.sleepf 0.6;
+      Service.run_maintenance_once service;
+      let status, _ =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"incoming/nested/note.md"}|} ()
+      in
+      Alcotest.(check int) "moved-in note indexed" 200 status;
+      Unix.rename inside (Filename.concat outside "moved-out");
+      Service.run_maintenance_once service;
+      Unix.sleepf 0.6;
+      Service.run_maintenance_once service;
+      Unix.sleepf 0.6;
+      Service.run_maintenance_once service;
+      let status, _ =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"incoming/nested/note.md"}|} ()
+      in
+      Alcotest.(check int) "moved-out note deleted" 404 status)
+
+let test_watch_runtime_exclusions () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("alias.md", "# Original\n\noriginal_alias_token\n");
+        ("ineligible.md", "# Ineligible\n\nineligible_token\n");
+        ("parent/child.md", "# Child\n\nchild_token\n");
+      ]
+    (fun service vault ->
+      let outside = Filename.temp_file "nema-runtime-file-link" ".md" in
+      write_file outside "# Outside\n\noutside_alias_token\n";
+      Unix.unlink (Filename.concat vault "alias.md");
+      Unix.symlink outside (Filename.concat vault "alias.md");
+      Unix.unlink (Filename.concat vault "ineligible.md");
+      Unix.mkdir (Filename.concat vault "ineligible.md") 0o755;
+      Unix.unlink (Filename.concat vault "parent/child.md");
+      Unix.rmdir (Filename.concat vault "parent");
+      write_file (Filename.concat vault "parent") "not a directory\n";
+      Unix.mkdir (Filename.concat vault ".obsidian") 0o755;
+      write_file (Filename.concat vault ".obsidian/hidden.md")
+        "# Hidden\n\nhidden_obsidian_token\n";
+      Unix.mkdir (Filename.concat vault "notes") 0o755;
+      Unix.mkdir (Filename.concat vault "notes/.obsidian") 0o755;
+      write_file (Filename.concat vault "notes/.obsidian/nested.md")
+        "# Nested hidden\n\nnested_hidden_obsidian_token\n";
+      Service.observe_watch_event service
+        { Watcher.vault_path = Some "alias.md"; kind = Watcher.Modified };
+      Service.observe_watch_event service
+        { Watcher.vault_path = Some "ineligible.md"; kind = Watcher.Modified };
+      Service.observe_watch_event service
+        {
+          Watcher.vault_path = Some "parent/child.md";
+          kind = Watcher.Modified;
+        };
+      Service.observe_watch_event service
+        {
+          Watcher.vault_path = Some ".obsidian/hidden.md";
+          kind = Watcher.Created;
+        };
+      Service.observe_watch_event service
+        {
+          Watcher.vault_path = Some "notes/.obsidian/nested.md";
+          kind = Watcher.Created;
+        };
+      Service.run_maintenance_once service;
+      Unix.sleepf 0.6;
+      Service.run_maintenance_once service;
+      Unix.sleepf 0.6;
+      Service.run_maintenance_once service;
+      let status, _ =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"alias.md"}|} ()
+      in
+      Alcotest.(check int) "file symlink removes document" 404 status;
+      let status, _ =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"ineligible.md"}|} ()
+      in
+      Alcotest.(check int) "directory replacement removes document" 404 status;
+      let status, _ =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"parent/child.md"}|} ()
+      in
+      Alcotest.(check int) "non-directory parent removes document" 404 status;
+      let status, _ =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":".obsidian/hidden.md"}|} ()
+      in
+      Alcotest.(check int) "obsidian file excluded" 404 status;
+      let status, _ =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"notes/.obsidian/nested.md"}|} ()
+      in
+      Alcotest.(check int) "nested obsidian file excluded" 404 status)
 
 let test_watch_overflow_triggers_rescan () =
   with_ready_service
@@ -4656,6 +4767,29 @@ let test_watch_overflow_triggers_rescan () =
           Alcotest.(check bool) "saw a" true (List.mem "a.md" paths);
           Alcotest.(check bool) "saw b" true (List.mem "b.md" paths)
       | _ -> Alcotest.fail "search array")
+
+let test_watch_overflow_retries_after_vault_returns () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\noverflow_retry_a\n") ]
+    (fun service vault ->
+      let unavailable = vault ^ "-unavailable" in
+      Unix.rename vault unavailable;
+      Service.observe_watch_event service
+        { Watcher.vault_path = None; kind = Watcher.Overflow };
+      Service.run_maintenance_once service;
+      (match Service.health service with
+      | Error message -> Alcotest.fail message
+      | Ok h ->
+          Alcotest.(check string)
+            "recovery remains degraded" "degraded" h.Health.watcher_status);
+      Unix.rename unavailable vault;
+      write_file (Filename.concat vault "b.md") "# B\n\noverflow_retry_b\n";
+      Service.run_maintenance_once service;
+      let status, _ =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:{|{"ref":"b.md"}|} ()
+      in
+      Alcotest.(check int) "retry reconciles returned vault" 200 status)
 
 let test_backlinks_include_section_and_block_targets () =
   with_db (fun conn embedding ->
@@ -6721,7 +6855,9 @@ let test_schema_mismatch_rebuild_resets_meta () =
               ~base_url:"http://127.0.0.1:0" ()
           in
           Fun.protect
-            ~finally:(fun () -> Db.close_connection conn)
+            ~finally:(fun () ->
+              Service.close service;
+              Db.close_connection conn)
             (fun () ->
               Service.set_ready service false;
               (match Service.accept_rebuild service with
@@ -6762,7 +6898,18 @@ let test_schema_mismatch_rebuild_resets_meta () =
                   Alcotest.(check int)
                     "schema_version restored" Schema.schema_version
                     (Int64.to_int version)
-              | Ok _ -> Alcotest.fail "expected one Meta row")))
+              | Ok _ -> Alcotest.fail "expected one Meta row");
+              write_file (Filename.concat vault "after-rebuild.md")
+                "# After rebuild\n\npost_rebuild_watch_token\n";
+              Service.run_maintenance_once service;
+              Unix.sleepf 0.6;
+              Service.run_maintenance_once service;
+              let status, _ =
+                call_handler service ~method_:"POST" ~path:"/note/show"
+                  ~body:{|{"ref":"after-rebuild.md"}|} ()
+              in
+              Alcotest.(check int)
+                "watcher publishes after schema rebuild" 200 status))
 
 let test_rebuild_coalesce_and_search () =
   with_ready_service
@@ -7089,8 +7236,14 @@ let () =
             test_document_rename_via_sync;
           Alcotest.test_case "watch overflow rescan" `Quick
             test_watch_overflow_triggers_rescan;
+          Alcotest.test_case "watch overflow retries" `Quick
+            test_watch_overflow_retries_after_vault_returns;
           Alcotest.test_case "watch path event incremental" `Quick
             test_watch_path_event_incremental_reconcile;
+          Alcotest.test_case "watch populated directory move" `Quick
+            test_watch_populated_directory_move;
+          Alcotest.test_case "watch runtime exclusions" `Quick
+            test_watch_runtime_exclusions;
           Alcotest.test_case "watch coalesce quiet period" `Quick
             test_watch_coalesce_waits_quiet_period;
           Alcotest.test_case "rebuild in progress blocks queries" `Quick

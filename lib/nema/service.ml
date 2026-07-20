@@ -33,11 +33,10 @@ type t = {
   gate : Gate.t;
   jobs_mutex : Eio.Mutex.t;
   mutable embedding_attempts : int;
-  mutable last_vault_fingerprint : string option;
   file_mtimes : (string, int64) Hashtbl.t;
   mutable rebuild_required_reason : string option;
   mutable watcher : Watcher.t option;
-  pending_watch_paths : (string, unit) Hashtbl.t;
+  pending_watch_paths : (string, bool) Hashtbl.t;
   mutable pending_watch_overflow : bool;
   mutable watch_last_event_mono : float option;
   mutable buffering_startup_events : bool;
@@ -86,7 +85,6 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
     gate = Gate.create ();
     jobs_mutex = Eio.Mutex.create ();
     embedding_attempts = 0;
-    last_vault_fingerprint = None;
     file_mtimes = Hashtbl.create 256;
     rebuild_required_reason = rebuild_required;
     watcher = None;
@@ -355,7 +353,7 @@ let plan_structural_changes t ~force_reparse =
           List.iter
             (fun (file : Vault.file) ->
               Hashtbl.replace seen file.vault_path ();
-              (* Full Vault enumeration (startup, Sync, overflow, mtime fallback)
+              (* Full Vault enumeration (startup, Sync, and overflow recovery)
                  always content-hashes eligible files even when mtime is unchanged
                  (rcn-hash). Watcher path manifests use [plan_paths] instead. *)
               match Vault.read_file vault ~vault_path:file.vault_path with
@@ -528,12 +526,15 @@ let start_watcher t =
         t.watcher <- Some w;
         t.watcher_status <- "healthy";
         t.watcher_last_error <- None;
-        t.buffering_startup_events <- true;
         Ok ()
       with Unix.Unix_error (_, _, message) ->
         t.watcher_status <- "degraded";
         t.watcher_last_error <- Some ("inotify unavailable: " ^ message);
         Error ("inotify unavailable: " ^ message))
+
+let is_obsidian_path path =
+  path |> String.split_on_char '/'
+  |> List.exists (String.equal ".obsidian")
 
 let note_watch_event t (ev : Watcher.event) =
   t.watcher_last_event_at <-
@@ -548,9 +549,13 @@ let note_watch_event t (ev : Watcher.event) =
       match ev.vault_path with
       | None -> ()
       | Some path ->
-          if path = "" || String.ends_with ~suffix:".md" path
-             || not (String.contains path '.')
-          then Hashtbl.replace t.pending_watch_paths path ())
+          if
+            not (is_obsidian_path path)
+            && (path = "" || String.ends_with ~suffix:".md" path
+               || not (String.contains path '.'))
+          then
+            Hashtbl.replace t.pending_watch_paths path
+              (ev.kind = Watcher.Deleted))
 
 let drain_watcher t =
   match t.watcher with
@@ -560,7 +565,14 @@ let drain_watcher t =
       List.iter (note_watch_event t) events;
       events
 
-let plan_paths t (paths : string list) =
+let stop_watcher t =
+  match t.watcher with
+  | None -> ()
+  | Some watcher ->
+      Watcher.close watcher;
+      t.watcher <- None
+
+let plan_paths t (paths : (string * bool) list) =
   (* Content-hash only the named vault paths; detect deletes when missing. *)
   let vault = Vault.make t.config.vault in
   match
@@ -585,21 +597,26 @@ let plan_paths t (paths : string list) =
       let mtimes = ref [] in
       let seen = Hashtbl.create 16 in
       List.iter
-        (fun vault_path ->
+        (fun (vault_path, force_delete) ->
           if Hashtbl.mem seen vault_path then ()
           else (
             Hashtbl.add seen vault_path ();
             if not (Filename.check_suffix vault_path ".md") then ()
+            else if force_delete then
+              if Hashtbl.mem existing_tbl vault_path then
+                changes := Delete vault_path :: !changes
             else
               let absolute = Filename.concat t.config.vault vault_path in
-              match Unix.stat absolute with
-              | exception Unix.Unix_error (Unix.ENOENT, _, _) ->
+              match Unix.lstat absolute with
+              | exception Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
                   if Hashtbl.mem existing_tbl vault_path then
                     changes := Delete vault_path :: !changes
               | exception Unix.Unix_error (_, _, message) ->
                   incr failed;
                   failures := (vault_path, message) :: !failures
-              | st when st.Unix.st_kind <> Unix.S_REG -> ()
+              | { Unix.st_kind = (S_DIR | S_CHR | S_BLK | S_LNK | S_FIFO | S_SOCK); _ } ->
+                  if Hashtbl.mem existing_tbl vault_path then
+                    changes := Delete vault_path :: !changes
               | st -> (
                   mtimes :=
                     (vault_path, Int64.of_float (st.Unix.st_mtime *. 1000.))
@@ -672,20 +689,42 @@ let flush_watch_manifest t =
   if t.buffering_startup_events then ()
   else if t.rebuild_in_progress then ()
   else if t.pending_watch_overflow then (
-    t.pending_watch_overflow <- false;
     Hashtbl.clear t.pending_watch_paths;
     t.watcher_status <- "degraded";
-    match structural_reconcile t ~force_reparse:false () with
-    | Error message ->
-        t.watcher_last_error <- Some message
-    | Ok _ ->
-        t.watcher_status <- "healthy";
-        t.watcher_last_error <- None;
-        t.watch_last_event_mono <- None)
+    stop_watcher t;
+    match start_watcher t with
+    | Error message -> t.watcher_last_error <- Some message
+    | Ok () ->
+        t.pending_watch_overflow <- false;
+        t.buffering_startup_events <- true;
+        ignore (drain_watcher t);
+        (match structural_reconcile t ~force_reparse:false () with
+        | Error message ->
+            ignore (drain_watcher t);
+            t.buffering_startup_events <- false;
+            t.pending_watch_overflow <- true;
+            Hashtbl.clear t.pending_watch_paths;
+            t.watcher_status <- "degraded";
+            t.watcher_last_error <- Some message
+        | Ok _ ->
+            ignore (drain_watcher t);
+            t.buffering_startup_events <- false;
+            if t.pending_watch_overflow then (
+              Hashtbl.clear t.pending_watch_paths;
+              t.watcher_status <- "degraded";
+              t.watcher_last_error <-
+                Some "inotify queue overflowed again during recovery")
+            else (
+              t.watcher_status <- "healthy";
+              t.watcher_last_error <- None;
+              if Hashtbl.length t.pending_watch_paths = 0 then
+                t.watch_last_event_mono <- None)))
   else if Hashtbl.length t.pending_watch_paths = 0 then ()
   else
     let paths =
-      Hashtbl.fold (fun p () acc -> p :: acc) t.pending_watch_paths []
+      Hashtbl.fold
+        (fun path force_delete acc -> (path, force_delete) :: acc)
+        t.pending_watch_paths []
     in
     Hashtbl.clear t.pending_watch_paths;
     t.watch_last_event_mono <- None;
@@ -708,43 +747,6 @@ let flush_watch_manifest t =
             t.watcher_status <- "healthy";
             t.watcher_last_error <- None)
 
-let vault_mtime_fingerprint t =
-  let vault = Vault.make t.config.vault in
-  match Vault.walk vault with
-  | Error error -> Error (Vault.show_error error)
-  | Ok (files, diagnostics) ->
-      if diagnostics <> [] then
-        List.iter
-          (fun d -> prerr_endline ("nema: " ^ Vault.show_error d))
-          diagnostics;
-      let parts =
-        files
-        |> List.map (fun (f : Vault.file) ->
-               f.vault_path ^ ":" ^ Int64.to_string f.mtime_ms)
-        |> List.sort String.compare
-      in
-      Ok (Digest.string (String.concat "\n" parts) |> Digest.to_hex)
-
-let maybe_mtime_fallback t =
-  (* Used when inotify could not be armed. *)
-  match vault_mtime_fingerprint t with
-  | Error message ->
-      t.watcher_status <- "degraded";
-      t.watcher_last_error <- Some message
-  | Ok fp ->
-      t.watcher_last_event_at <-
-        Some (Time_util.to_rfc3339 (Time_util.now_unix ()));
-      (match t.last_vault_fingerprint with
-      | Some prev when String.equal prev fp -> ()
-      | Some pending when String.starts_with ~prefix:"pending:" pending ->
-          let pending_fp = String.sub pending 8 (String.length pending - 8) in
-          if String.equal pending_fp fp then (
-            t.last_vault_fingerprint <- Some fp;
-            if t.ready && not t.rebuild_in_progress then
-              ignore (structural_reconcile t ~force_reparse:false ()))
-          else t.last_vault_fingerprint <- Some ("pending:" ^ fp)
-      | _ -> t.last_vault_fingerprint <- Some ("pending:" ^ fp))
-
 let flush_pending_paths_if_quiet t =
   match t.watch_last_event_mono with
   | None when Hashtbl.length t.pending_watch_paths = 0 -> ()
@@ -754,9 +756,9 @@ let flush_pending_paths_if_quiet t =
       if quiet >= 0.5 then flush_watch_manifest t
 
 let maybe_coalesce_watch t =
-  (* Overflow loses event completeness and must rescan immediately, including
-     when the Service is already on the mtime-fallback path. During startup
-     buffering, keep draining into the pending manifest but do not publish. *)
+  (* Overflow loses event completeness and must rescan immediately. During
+     startup buffering, keep draining into the pending manifest but do not
+     publish. *)
   if t.buffering_startup_events then ignore (drain_watcher t)
   else if t.pending_watch_overflow then flush_watch_manifest t
   else (
@@ -765,30 +767,31 @@ let maybe_coalesce_watch t =
     | Some _ -> ignore (drain_watcher t));
     if Hashtbl.length t.pending_watch_paths > 0 then
       flush_pending_paths_if_quiet t
-    else
-      match t.watcher with
-      | None -> maybe_mtime_fallback t
-      | Some _ -> ())
+    else ())
 
 let observe_watch_event t event = note_watch_event t event
 
+let close t = stop_watcher t
+
 
 let startup_reconcile t =
-  ignore (start_watcher t);
-  t.buffering_startup_events <- true;
-  (* Drain any events that arrive during startup enumeration. *)
-  ignore (drain_watcher t);
-  match structural_reconcile t ~force_reparse:false () with
-  | Error _ as error ->
-      t.buffering_startup_events <- false;
-      error
-  | Ok _ ->
+  match start_watcher t with
+  | Error _ as error -> error
+  | Ok () ->
+      t.buffering_startup_events <- true;
+      (* Drain any events that arrive during startup enumeration. *)
       ignore (drain_watcher t);
-      t.buffering_startup_events <- false;
-      flush_watch_manifest t;
-      (* Readiness is set only after resume_pending_jobs. *)
-      t.ready <- false;
-      Ok ()
+      match structural_reconcile t ~force_reparse:false () with
+      | Error _ as error ->
+          t.buffering_startup_events <- false;
+          error
+      | Ok _ ->
+          ignore (drain_watcher t);
+          t.buffering_startup_events <- false;
+          flush_watch_manifest t;
+          (* Readiness is set only after resume_pending_jobs. *)
+          t.ready <- false;
+          Ok ()
 
 
 let finish_job state kind job =
@@ -1233,7 +1236,7 @@ let run_rebuild_job t (job : Service_state.job) =
   in
   save_state state;
   let mutation_began = ref false in
-  let result =
+  let plan_and_publish () =
     (* Plan while still serving the previous generation. *)
     match plan_structural_changes t ~force_reparse:true with
     | Error _ as error -> error
@@ -1261,6 +1264,11 @@ let run_rebuild_job t (job : Service_state.job) =
                | Ok () -> publish_structural_plan t plan ~now)
          with exn ->
            Error ("rebuild failed: " ^ Printexc.to_string exn))
+  in
+  let result =
+    match start_watcher t with
+    | Error _ as error -> error
+    | Ok () -> plan_and_publish ()
   in
   t.rebuild_in_progress <- false;
   match result with
@@ -1780,9 +1788,6 @@ let handler t request =
            (Error.make ~code:Error.Not_found ~message:"route not found" ()))
 
 let resume_pending_jobs t =
-  (match vault_mtime_fingerprint t with
-  | Ok fp -> t.last_vault_fingerprint <- Some fp
-  | Error _ -> ());
   let state = load_state () in
   (match state.rebuild.active with
   | Some job

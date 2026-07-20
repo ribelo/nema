@@ -380,6 +380,7 @@ let run_service ~foreground =
                   Output.Stderr.error ("service failed: " ^ Printexc.to_string exn);
                   70
               in
+              Service.close service;
               Db.close_connection conn;
               Unix.close lock_fd;
               exit_code))

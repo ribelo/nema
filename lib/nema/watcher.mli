@@ -18,7 +18,9 @@ val fd : t -> Unix.file_descr
 val poll : t -> event list
 (** Non-blocking drain of pending kernel events. *)
 
-val note_directory : t -> absolute_dir:string -> vault_prefix:string -> unit
-(** Add a watch for a newly created directory. *)
+val note_directory :
+  t -> absolute_dir:string -> vault_prefix:string -> string list
+(** Add watches for a newly created directory tree and return the Markdown
+    paths already present beneath it. *)
 
 val close : t -> unit
