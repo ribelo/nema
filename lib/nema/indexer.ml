@@ -382,11 +382,31 @@ let read_document_hashes conn =
   in
   query conn ~operation:"read document hashes" q
 
+let aliases_from_property_value = function
+  | Db.Value.String text -> (
+      match Output.Json.parse text with
+      | Ok (Output.Json.String alias) -> [ alias ]
+      | Ok (Output.Json.List values) ->
+          List.filter_map
+            (function Output.Json.String alias -> Some alias | _ -> None)
+            values
+      | _ -> [])
+  | _ -> []
+
 let load_resolve_index conn =
   let q =
     Db.Query.raw
-      ~cypher:"MATCH (d:Document) RETURN d.path AS path, d.title AS title"
-      ~decode:Db.Decode.(tuple2 (string "path") (string "title"))
+      ~cypher:
+        "MATCH (d:Document)\n\
+OPTIONAL MATCH (d)-[:HasProperty]->(p:Property)\n\
+WHERE p IS NULL\n\
+   OR (p.origin = 'frontmatter'\n\
+       AND p.value_type = 'string'\n\
+       AND (p.path = '/aliases' OR p.path STARTS WITH '/aliases/'))\n\
+RETURN d.path AS path, d.title AS title, collect(p.value) AS alias_values"
+      ~decode:
+        Db.Decode.(
+          tuple3 (string "path") (string "title") (value "alias_values"))
       ()
   in
   match query conn ~operation:"load resolve index" q with
@@ -394,8 +414,16 @@ let load_resolve_index conn =
   | Ok rows ->
       let documents =
         List.map
-          (fun (path, title) ->
-            ({ path; title; aliases = [] } : Resolve.document))
+          (fun (path, title, alias_values) ->
+            let aliases =
+              match alias_values with
+              | Db.Value.List values ->
+                  values
+                  |> List.concat_map aliases_from_property_value
+                  |> List.sort_uniq String.compare
+              | other -> aliases_from_property_value other
+            in
+            ({ path; title; aliases } : Resolve.document))
           rows
       in
       Ok (Resolve.build documents)

@@ -87,6 +87,8 @@ let resolve_ref index ref_ =
             let basename = Filename.basename path in
             let candidates =
               Hashtbl.find_all index.by_filename (canonical basename)
+              @ Hashtbl.find_all index.by_alias (canonical path)
+              @ Hashtbl.find_all index.by_alias (canonical basename)
               |> unique_paths
             in
             choose_unique candidates)

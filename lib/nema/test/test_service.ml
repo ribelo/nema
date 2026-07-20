@@ -1790,6 +1790,45 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_frontmatter_alias_resolves_wikilink () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "notes/real.md"
+        "---\naliases: [Nickname, Other Name]\n---\n# Real\n\nbody\n";
+      upsert "src.md" "# Src\n\n[[Nickname]]\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let q =
+        Db.Query.raw
+          ~cypher:
+            "MATCH (d:Document {path: $path})-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(t:Document) RETURN t.path AS target"
+          ~params:[ Db.Param.string "path" "src.md" ]
+          ~decode:Db.Decode.(string "target")
+          ()
+      in
+      (match Db.Connection.query conn q with
+      | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
+      | Ok [ "notes/real.md" ] -> ()
+      | Ok [] -> Alcotest.fail "alias wikilink unresolved"
+      | Ok other ->
+          Alcotest.fail
+            ("expected notes/real.md, got " ^ String.concat "," other));
+      match Note.show conn ~ref:"Nickname" with
+      | Error e -> Alcotest.fail (Note.show_error e)
+      | Ok record ->
+          Alcotest.(check string) "note show alias" "notes/real.md" record.path)
+
 let test_health_compact_json_drops_checks () =
   let full =
     Output.Json.Object
@@ -6241,6 +6280,8 @@ let () =
             test_search_payload_omits_empty_breadcrumb;
           Alcotest.test_case "health compact json drops checks" `Quick
             test_health_compact_json_drops_checks;
+          Alcotest.test_case "frontmatter alias resolves wikilink" `Quick
+            test_frontmatter_alias_resolves_wikilink;
           Alcotest.test_case "search payload clips with ellipsis" `Quick
             test_search_payload_clips_with_ellipsis;
           Alcotest.test_case "graph links accept basename ref" `Quick
