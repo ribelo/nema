@@ -1141,6 +1141,53 @@ let run_rebuild_job t (job : Service_state.job) =
       save_state (finish_job (load_state ()) Service_state.Rebuild job)
 
 
+let continue_running_sync t (job : Service_state.job) =
+  t.worker.bypass_quiet <- true;
+  process_embeddings_once t ~bypass_quiet:true;
+  let covered, total =
+    match Indexer.embedding_coverage t.conn with
+    | Ok value -> value
+    | Error _ -> (0, 0)
+  in
+  let ready =
+    match Indexer.read_meta t.conn with
+    | Ok (_, _, _, ready) -> ready
+    | Error _ -> false
+  in
+  if ready && covered = total then
+    with_jobs t (fun () ->
+        let summary =
+          match job.summary with
+          | Some (Service_state.Sync_summary s) ->
+              Service_state.Sync_summary
+                {
+                  s with
+                  embedded_chunks = covered;
+                  total_chunks = total;
+                  generation = Option.value job.generation ~default:s.generation;
+                }
+          | _ ->
+              Service_state.Sync_summary
+                {
+                  generation = Option.value job.generation ~default:0L;
+                  documents_added = 0;
+                  documents_updated = 0;
+                  documents_deleted = 0;
+                  documents_failed = 0;
+                  embedded_chunks = covered;
+                  total_chunks = total;
+                }
+        in
+        let finished =
+          {
+            job with
+            state = Service_state.Completed;
+            finished_at = Some (Time_util.now_unix ());
+            summary = Some summary;
+          }
+        in
+        save_state (finish_job (load_state ()) Service_state.Sync finished))
+
 let run_maintenance_once t =
   let selected =
     with_jobs t (fun () ->
@@ -1185,54 +1232,7 @@ let run_maintenance_once t =
   | None -> maybe_coalesce_watch t
   | Some (`Start (Service_state.Sync, job)) -> run_sync_job t job
   | Some (`Start (Rebuild, job)) -> run_rebuild_job t job
-  | Some (`Continue (Service_state.Sync, job)) ->
-      t.worker.bypass_quiet <- true;
-      process_embeddings_once t ~bypass_quiet:false;
-      let covered, total =
-        match Indexer.embedding_coverage t.conn with
-        | Ok value -> value
-        | Error _ -> (0, 0)
-      in
-      let ready =
-        match Indexer.read_meta t.conn with
-        | Ok (_, _, _, ready) -> ready
-        | Error _ -> false
-      in
-      if ready && covered = total then
-        with_jobs t (fun () ->
-            let summary =
-              match job.summary with
-              | Some (Service_state.Sync_summary s) ->
-                  Service_state.Sync_summary
-                    {
-                      s with
-                      embedded_chunks = covered;
-                      total_chunks = total;
-                      generation =
-                        Option.value job.generation ~default:s.generation;
-                    }
-              | _ ->
-                  Service_state.Sync_summary
-                    {
-                      generation = Option.value job.generation ~default:0L;
-                      documents_added = 0;
-                      documents_updated = 0;
-                      documents_deleted = 0;
-                      documents_failed = 0;
-                      embedded_chunks = covered;
-                      total_chunks = total;
-                    }
-            in
-            let finished =
-              {
-                job with
-                state = Service_state.Completed;
-                finished_at = Some (Time_util.now_unix ());
-                summary = Some summary;
-              }
-            in
-            save_state
-              (finish_job (load_state ()) Service_state.Sync finished))
+  | Some (`Continue (Service_state.Sync, job)) -> continue_running_sync t job
   | Some (`Continue (Rebuild, job)) -> run_rebuild_job t job
 
 
@@ -1618,10 +1618,12 @@ let resume_pending_jobs t =
       run_rebuild_job t job
   | _ -> (
       match state.sync.active with
-      | Some job
-        when job.state = Service_state.Running || job.state = Service_state.Accepted ->
-          t.worker.bypass_quiet <- true;
-          process_embeddings_once t ~bypass_quiet:true
+      | Some job when job.state = Service_state.Accepted ->
+          (* jobs-rsm1 / sync-rsm1: accepted Sync resumes under the same id with
+             full structural+embed work after startup reconciliation. *)
+          run_sync_job t job
+      | Some job when job.state = Service_state.Running ->
+          continue_running_sync t job
       | _ -> ()));
   if not t.rebuild_in_progress then t.ready <- true
 

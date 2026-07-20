@@ -1542,6 +1542,61 @@ let test_sync_vault_unavailable_does_not_delete () =
           Alcotest.(check string)
             "corpus unavailable" "unavailable" h.Health.corpus_status)
 
+let test_resume_pending_sync_job () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nresume_sync_token\n") ]
+    (fun service vault ->
+      write_file (Filename.concat vault "b.md") "# B\n\nresume_sync_token\n";
+      match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok job ->
+          Alcotest.(check bool)
+            "accepted" true
+            (job.Service_state.state = Service_state.Accepted);
+          (* Simulate restart before the accepted Sync runs. *)
+          Service.set_ready service false;
+          Service.resume_pending_jobs service;
+          let rec pump n =
+            Service.run_maintenance_once service;
+            match
+              Service.job_status service ~kind:Service_state.Sync
+                ~id:job.Service_state.id
+            with
+            | Error e -> Alcotest.fail e.Error.message
+            | Ok j -> (
+                match j.state with
+                | Service_state.Accepted when n > 0 -> pump (n - 1)
+                | _ -> j)
+          in
+          let finished = pump 20 in
+          Alcotest.(check string) "same id" job.id finished.id;
+          Alcotest.(check bool)
+            "left accepted" true
+            (finished.state <> Service_state.Accepted);
+          Alcotest.(check bool) "ready" true (Service.ready service);
+          (* Structural resume indexed the new file. *)
+          let status, body =
+            call_handler service ~method_:"POST" ~path:"/search"
+              ~body:"{\"query\":\"resume_sync_token\"}" ()
+          in
+          Alcotest.(check int) "search ok" 200 status;
+          match parse_json_body body with
+          | Output.Json.List hits ->
+              let paths =
+                List.filter_map
+                  (function
+                    | Output.Json.Object fields -> (
+                        match List.assoc_opt "document_path" fields with
+                        | Some (Output.Json.String p) -> Some p
+                        | _ -> None)
+                    | _ -> None)
+                  hits
+                |> List.sort_uniq String.compare
+              in
+              Alcotest.(check bool)
+                "includes b.md" true (List.mem "b.md" paths)
+          | _ -> Alcotest.fail "expected hit list")
+
 let test_resume_pending_rebuild_job () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nresume_rebuild_token\n") ]
@@ -6447,6 +6502,8 @@ let () =
             test_sync_vault_unavailable_does_not_delete;
           Alcotest.test_case "resume pending rebuild job" `Quick
             test_resume_pending_rebuild_job;
+          Alcotest.test_case "resume pending sync job" `Quick
+            test_resume_pending_sync_job;
           Alcotest.test_case "path add resolves reference" `Quick
             test_path_add_resolves_existing_reference;
           Alcotest.test_case "watch path delete" `Quick
