@@ -93,10 +93,9 @@ let resolve_ref index ref_ =
             in
             choose_unique candidates)
     | Error _ ->
-        let basename = Filename.basename ref_ in
+        (* An arbitrary alias may not be a valid Vault path. Invalid path syntax
+           must not, however, fall back to a guessed basename. *)
         let candidates =
-          Hashtbl.find_all index.by_filename (canonical basename)
-          @ Hashtbl.find_all index.by_alias (canonical ref_)
-          |> unique_paths
+          Hashtbl.find_all index.by_alias (canonical ref_) |> unique_paths
         in
         choose_unique candidates

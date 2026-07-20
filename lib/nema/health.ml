@@ -149,7 +149,10 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
               let corpus_status =
                 if vault_unavailable then "unavailable"
                 else if not ready then "unavailable"
-                else if stale_documents > 0 || unindexed_documents > 0 then
+                else if
+                  stale_documents > 0 || unindexed_documents > 0
+                  || Option.is_some corpus_last_error
+                then
                   "degraded"
                 else "healthy"
               in

@@ -131,6 +131,12 @@ let error_response error =
   json_response ~status:(Error.http_status error.Error.code)
     (Error.envelope error)
 
+let note_internal_error_response t error =
+  let message = Note.show_error error in
+  t.corpus_last_error <- Some message;
+  Output.Stderr.error message;
+  error_response (Error.make ~code:Error.Internal_error ~message ())
+
 let parse_json_body request =
   Eta_http.Server.Body.read_all (Eta_http.Server.Request.body request)
   |> Eta.Effect.map (fun bytes ->
@@ -1921,10 +1927,7 @@ let handler t request =
                         Gate.with_read t.gate (fun () ->
                             match Note.show t.conn ~ref:ref_ with
                             | Error (Note.Api e) -> error_response e
-                            | Error e ->
-                                error_response
-                                  (Error.make ~code:Error.Internal_error
-                                     ~message:(Note.show_error e) ())
+                            | Error e -> note_internal_error_response t e
                             | Ok record ->
                                 json_response (Note.show_to_json record))))))
   | "POST", "/cypher" ->
@@ -1967,10 +1970,7 @@ let handler t request =
                             Gate.with_read t.gate (fun () ->
                                 match Note.show t.conn ~ref:ref_ with
                                 | Error (Note.Api e) -> error_response e
-                                | Error e ->
-                                    error_response
-                                      (Error.make ~code:Error.Internal_error
-                                         ~message:(Note.show_error e) ())
+                                | Error e -> note_internal_error_response t e
                                 | Ok record -> (
                                     let result =
                                       match op with

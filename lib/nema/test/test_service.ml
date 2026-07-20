@@ -897,13 +897,16 @@ let test_reference_filter_search () =
 
 let test_note_rejects_absolute_path () =
   with_db (fun conn _embedding ->
-      match Note.show conn ~ref:"/tmp/secret.md" with
-      | Error (Note.Api err) ->
-          Alcotest.(check string)
-            "invalid_request" "invalid_request"
-            (Error.code_to_string err.code)
-      | Error e -> Alcotest.fail (Note.show_error e)
-      | Ok _ -> Alcotest.fail "expected absolute path rejected")
+      List.iter
+        (fun ref_ ->
+          match Note.show conn ~ref:ref_ with
+          | Error (Note.Api err) ->
+              Alcotest.(check string)
+                ("invalid_request " ^ ref_) "invalid_request"
+                (Error.code_to_string err.code)
+          | Error e -> Alcotest.fail (Note.show_error e)
+          | Ok _ -> Alcotest.fail ("expected absolute path rejected: " ^ ref_))
+        [ "/tmp/secret.md"; "C:\\secret.md"; "C:/secret.md"; "\\\\server\\note.md" ])
 
 let test_block_fragment_resolution () =
   with_db (fun conn embedding ->
@@ -6190,6 +6193,202 @@ let test_note_show_null_frontmatter () =
                  in
                  loop 0)))
 
+let test_note_show_rejects_corrupt_derived_rows () =
+  with_db (fun conn embedding ->
+      let source =
+        "---\ntitle: Hello\ncount: 2\naliases: [Nick]\n---\nBody exactly.\n"
+      in
+      let doc =
+        match
+          Project.of_source ~path:"strict.md" ~source
+            ~embedding_config:embedding
+        with
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok doc -> doc
+      in
+      (match
+         Indexer.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) doc
+       with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      (match Note.show conn ~ref:"strict.md" with
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok record ->
+          Alcotest.(check string) "exact body" "Body exactly.\n" record.body;
+          Alcotest.(check bool)
+            "parsed frontmatter" true
+            (record.frontmatter
+            = Output.Json.Object
+                [
+                  ("title", Output.Json.String "Hello");
+                  ("count", Output.Json.Int 2);
+                  ( "aliases",
+                    Output.Json.List [ Output.Json.String "Nick" ] );
+                ]));
+      (match Indexer.mark_stale conn ~path:"strict.md" with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      (match Note.show conn ~ref:"strict.md" with
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok record ->
+          Alcotest.(check string)
+            "stale retained body" "Body exactly.\n" record.body);
+      (match
+         Db.Connection.exec conn
+           ~params:[ Db.Param.string "value" {|["Ghost"]|} ]
+           "MATCH (:Document {path: 'strict.md'})-[:HasProperty]->(p:Property) WHERE p.path = '/aliases' SET p.value = $value"
+       with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok () -> ());
+      (match Note.show conn ~ref:"Ghost" with
+      | Error (Note.Api error) ->
+          Alcotest.(check string)
+            "derived alias ignored" "not_found"
+            (Error.code_to_string error.code)
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok _ -> Alcotest.fail "derived alias overrode Markdown source");
+      (match Note.show conn ~ref:"Nick" with
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok record ->
+          Alcotest.(check string) "source alias retained" "strict.md" record.path);
+      (match
+         Db.Connection.exec conn
+           ~params:
+             [
+               Db.Param.string "frontmatter"
+                 {|{"title":"Different","count":2,"aliases":["Nick"]}|};
+             ]
+           "MATCH (d:Document {path: 'strict.md'}) SET d.frontmatter = $frontmatter"
+       with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok () -> ());
+      (match Note.show conn ~ref:"strict.md" with
+      | Error (Note.Invalid_data _) -> ()
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok _ -> Alcotest.fail "mismatched frontmatter was accepted");
+      (match
+         Db.Connection.exec conn
+           ~params:[ Db.Param.string "frontmatter" "not-json" ]
+           "MATCH (d:Document {path: 'strict.md'}) SET d.frontmatter = $frontmatter"
+       with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok () -> ());
+      (match Note.show conn ~ref:"strict.md" with
+      | Error (Note.Invalid_data _) -> ()
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok _ -> Alcotest.fail "invalid frontmatter JSON was accepted");
+      (match
+         Db.Connection.exec conn
+           ~params:
+             [
+               Db.Param.string "frontmatter"
+                 {|{"title":"Hello","count":2,"aliases":["Nick"]}|};
+               Db.Param.string "source"
+                 "---\ntitle: |\n  unsupported\n---\nbody\n";
+             ]
+           "MATCH (d:Document {path: 'strict.md'}) SET d.frontmatter = $frontmatter, d.source = $source"
+       with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok () -> ());
+      (match Note.show conn ~ref:"strict.md" with
+      | Error (Note.Invalid_data _) -> ()
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok _ -> Alcotest.fail "invalid persisted Markdown source was accepted");
+      let vault = temp_dir "nema-note-vault" in
+      let state = temp_dir "nema-note-state" in
+      Unix.putenv "XDG_STATE_HOME" state;
+      let config =
+        {
+          Config.vault;
+          bind = { host = "127.0.0.1"; port = 0 };
+          embedding =
+            { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
+        }
+      in
+      let service =
+        Service.create ~config ~conn ~embedding_compatible:true
+          ~instance_id:"note-corruption" ~base_url:"http://127.0.0.1:0" ()
+      in
+      Fun.protect
+        ~finally:(fun () -> Service.close service)
+        (fun () ->
+          Service.set_ready service true;
+          let status, body =
+            call_handler service ~method_:"POST" ~path:"/note/show"
+              ~body:{|{"ref":"strict.md"}|} ()
+          in
+          Alcotest.(check int) "corrupt note HTTP status" 500 status;
+          (match parse_json_body body with
+          | Output.Json.Object [ ("error", Output.Json.Object error) ] ->
+              Alcotest.(check bool)
+                "internal error code" true
+                (List.assoc_opt "code" error
+                = Some (Output.Json.String "internal_error"))
+          | _ -> Alcotest.fail "invalid corruption error envelope");
+          let health_status, health_body =
+            call_handler service ~method_:"GET" ~path:"/health" ()
+          in
+          Alcotest.(check int) "health status" 200 health_status;
+          match parse_json_body health_body with
+          | Output.Json.Object fields -> (
+              match List.assoc_opt "corpus" fields with
+              | Some (Output.Json.Object corpus) ->
+                  Alcotest.(check bool)
+                    "corpus degraded after corruption" true
+                    (List.assoc_opt "status" corpus
+                    = Some (Output.Json.String "degraded"))
+              | _ -> Alcotest.fail "missing health corpus")
+          | _ -> Alcotest.fail "invalid health response"))
+
+let test_note_ref_does_not_guess_invalid_path_basename () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error error -> Alcotest.fail (Indexer.show_error error)
+            | Ok () -> ())
+      in
+      upsert "target.md" "# Target\n\nbody\n";
+      (match Note.show conn ~ref:"../target.md" with
+      | Error (Note.Api error) ->
+          Alcotest.(check string)
+            "not found" "not_found" (Error.code_to_string error.code)
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok _ -> Alcotest.fail "invalid path resolved through basename fallback");
+      upsert "nested.md"
+        "---\naliases:\n  nested: Ghost\n---\n# Nested\n";
+      (match Note.show conn ~ref:"Ghost" with
+      | Error (Note.Api error) ->
+          Alcotest.(check string)
+            "nested alias ignored" "not_found"
+            (Error.code_to_string error.code)
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok _ -> Alcotest.fail "nested alias object was interpreted as an alias");
+      upsert "alias.md"
+        "---\naliases: [\"../Special\"]\n---\n# Alias\n";
+      match Note.show conn ~ref:"../Special" with
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok record ->
+          Alcotest.(check string) "exact arbitrary alias" "alias.md" record.path;
+          (match
+             Db.Connection.exec conn
+               "CREATE (:Document {path: '/tmp/leak.md', title: 'Leak', source: '# Leak', frontmatter: 'null', content_hash: 'bad', state: 'current'})"
+           with
+          | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+          | Ok () -> ());
+          (match Note.show conn ~ref:"target.md" with
+          | Error (Note.Invalid_data _) -> ()
+          | Error error -> Alcotest.fail (Note.show_error error)
+          | Ok _ -> Alcotest.fail "invalid persisted Document path was exposed"))
+
 let test_embedding_cache_reuse_on_reindex () =
   with_db (fun conn embedding ->
       let source = "# CacheReuse\n\nstable embedding text.\n" in
@@ -7483,6 +7682,10 @@ let () =
             test_vault_skips_obsidian_dir;
           Alcotest.test_case "note show null frontmatter" `Quick
             test_note_show_null_frontmatter;
+          Alcotest.test_case "note show rejects corrupt rows" `Quick
+            test_note_show_rejects_corrupt_derived_rows;
+          Alcotest.test_case "note ref rejects basename fallback" `Quick
+            test_note_ref_does_not_guess_invalid_path_basename;
           Alcotest.test_case "cypher document node export" `Quick
             test_cypher_returns_document_node;
           Alcotest.test_case "embedding cache reuse on reindex" `Quick

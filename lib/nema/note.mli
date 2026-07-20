@@ -4,6 +4,7 @@ type error =
       cause : Eta_ladybug.error;
     }
   | Api of Error.t
+  | Invalid_data of string
 
 type show = {
   path : string;
