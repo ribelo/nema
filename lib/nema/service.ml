@@ -987,6 +987,12 @@ let sync_summary_of_job (job : Service_state.job) ~covered ~total ~generation =
           total_chunks = total;
         }
 
+let job_embedding_coverage (job : Service_state.job) =
+  match job.summary with
+  | Some (Service_state.Sync_summary summary) ->
+      (summary.embedded_chunks, summary.total_chunks)
+  | _ -> (0, 0)
+
 let fail_running_sync_unlocked t (job : Service_state.job) ~code ~message ~covered
     ~total =
   let finished =
@@ -1018,17 +1024,26 @@ let fail_running_sync t (job : Service_state.job) ~code ~message ~covered ~total
       fail_running_sync_unlocked t job ~code ~message ~covered ~total)
 
 let fail_active_sync_embedding t ~message =
-  let covered, total =
-    match Indexer.embedding_coverage t.conn with
-    | Ok value -> value
-    | Error _ -> (0, 0)
-  in
   with_jobs t (fun () ->
       let state = load_state () in
       match state.sync.active with
       | Some job when job.state = Service_state.Running ->
-          fail_running_sync_unlocked t job
-            ~code:Error.Embedding_provider_unavailable ~message ~covered ~total
+          let coverage =
+            match Indexer.embedding_coverage t.conn with
+            | Ok value -> Ok value
+            | Error error -> Error (Indexer.show_error error)
+          in
+          (match coverage with
+          | Ok (covered, total) ->
+              fail_running_sync_unlocked t job
+                ~code:Error.Embedding_provider_unavailable ~message ~covered
+                ~total
+          | Error coverage_error ->
+              t.worker.last_error <- Some coverage_error;
+              Output.Stderr.error coverage_error;
+              let covered, total = job_embedding_coverage job in
+              fail_running_sync_unlocked t job ~code:Error.Internal_error
+                ~message:coverage_error ~covered ~total)
       | _ -> ())
 
 let mark_embedding_idle_or_waiting t ~now =
@@ -1036,7 +1051,13 @@ let mark_embedding_idle_or_waiting t ~now =
     Indexer.queued_embedding_demand t.conn
       ~quiet_period_seconds:t.config.embedding.quiet_period_seconds ~now
   with
-  | Error error -> t.worker.last_error <- Some (Indexer.show_error error)
+  | Error error ->
+      let message = Indexer.show_error error in
+      t.worker.last_error <- Some message;
+      t.worker.state <- Health.Backoff;
+      t.worker.next_batch_at <-
+        Some (Time_util.to_rfc3339 (Time_util.now_unix () +. 1.));
+      Output.Stderr.error message
   | Ok (eligible, waiting, next_eligible_at)
     when eligible = 0 && waiting > 0 ->
       t.worker.queue_size <- waiting;
@@ -1053,20 +1074,37 @@ let mark_embedding_idle_or_waiting t ~now =
       t.worker.state <- Health.Idle;
       t.worker.next_batch_at <- None;
       t.worker.bypass_quiet <- false;
-      ignore
-        (Gate.with_write t.gate (fun () ->
-             if not t.embedding_compatible then Ok ()
-             else
-               match
-                 Indexer.verify_embedding_ready t.conn
-                   ~expected_config_hash:t.embedding_config.hash
-               with
-               | Error _ ->
-                   Indexer.set_embedding_ready t.conn ~ready:false
-                     ~generation:None
-               | Ok generation ->
-                   Indexer.set_embedding_ready t.conn ~ready:true
-                     ~generation:(Some generation)))
+      let readiness =
+        Gate.with_write t.gate (fun () ->
+            if not t.embedding_compatible then Ok ()
+            else
+              match
+                Indexer.verify_embedding_ready t.conn
+                  ~expected_config_hash:t.embedding_config.hash
+              with
+              | Error verification_error -> (
+                  match
+                    Indexer.set_embedding_ready t.conn ~ready:false
+                      ~generation:None
+                  with
+                  | Ok () -> Error (Indexer.show_error verification_error)
+                  | Error publication_error ->
+                      Error
+                        (Indexer.show_error verification_error ^ "; "
+                       ^ Indexer.show_error publication_error))
+              | Ok generation -> (
+                  match
+                    Indexer.set_embedding_ready t.conn ~ready:true
+                      ~generation:(Some generation)
+                  with
+                  | Ok () -> Ok ()
+                  | Error error -> Error (Indexer.show_error error)))
+      in
+      (match readiness with
+      | Ok () -> ()
+      | Error message ->
+          t.worker.last_error <- Some message;
+          Output.Stderr.error message)
 
 let materialize_cached_embeddings t =
   Gate.with_write t.gate (fun () ->
@@ -1151,6 +1189,7 @@ and process_embeddings_with_provider t ~bypass_quiet =
           | Error message ->
               t.embedding_attempts <- t.embedding_attempts + 1;
               t.worker.last_error <- Some message;
+              Output.Stderr.error message;
               t.worker.state <- Health.Backoff;
               let delay, attempts' =
                 Embedding_retry.next_delay ~attempts:t.embedding_attempts message
@@ -1186,13 +1225,13 @@ and process_embeddings_with_provider t ~bypass_quiet =
                                   ~generation_at_prepare:
                                     (Some generation_at_prepare)
                                   ~generation_now:(Some generation_now))
-                           then Ok () (* superseded; drop the batch *)
+                           then Ok false (* superseded; drop the batch *)
                            else (
                              match
                                Indexer.publish_embeddings conn
                                  ~embedding_config:t.embedding_config ~items
                              with
-                             | Ok () -> Ok ()
+                             | Ok () -> Ok true
                              | Error error ->
                                  Error
                                    (Eta_ladybug.Invalid_value
@@ -1203,7 +1242,10 @@ and process_embeddings_with_provider t ~bypass_quiet =
                   t.worker.state <- Health.Backoff;
                   t.worker.last_error <- Some message;
                   Error message
-              | Ok () ->
+              | Ok published ->
+                  if published then
+                    t.worker.queue_size <-
+                      max 0 (t.worker.queue_size - List.length batch);
                   t.worker.last_error <- None;
                   t.worker.next_batch_at <- None;
                   t.embedding_attempts <- 0;
@@ -1214,7 +1256,9 @@ and process_embeddings_with_provider t ~bypass_quiet =
                     Ok ())))
 
 let process_embeddings_once t ~bypass_quiet =
-  ignore (process_embeddings_step t ~bypass_quiet)
+  match process_embeddings_step t ~bypass_quiet with
+  | Ok () -> ()
+  | Error message -> Output.Stderr.error message
 
 
 type sync_completion =
@@ -1285,12 +1329,6 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                                   "running Sync changed during embedding publication");
                         t.worker.bypass_quiet <- false;
                         Sync_completed))))
-
-let job_embedding_coverage (job : Service_state.job) =
-  match job.summary with
-  | Some (Service_state.Sync_summary summary) ->
-      (summary.embedded_chunks, summary.total_chunks)
-  | _ -> (0, 0)
 
 let active_running_sync id =
   let state = load_state () in

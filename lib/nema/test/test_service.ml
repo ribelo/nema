@@ -106,6 +106,31 @@ let test_embedding_verify_incomplete () =
                       Alcotest.(check int) "covered" 0 covered;
                       Alcotest.(check bool) "has chunks" true (total > 0))))
 
+let test_health_rejects_stale_embedding_generation () =
+  with_db (fun conn _embedding ->
+      (match
+         Db.Connection.exec conn
+           "MATCH (m:Meta {id: 'meta'}) SET m.embedding_ready = true, m.embedding_generation = 1"
+       with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok () -> ());
+      match
+        Health.collect conn ~pid:1 ~instance_id:"health-generation" ~ready:true
+          ~watcher_status:"healthy" ~watcher_last_event_at:None
+          ~watcher_last_error:None ~worker_state:Health.Idle ~queue_size:0
+          ~next_batch_at:None ~embedding_last_error:None
+          ~embedding_compatible:true ~unindexed_errors:[]
+          ~corpus_last_error:None ()
+      with
+      | Error message -> Alcotest.fail message
+      | Ok health ->
+          Alcotest.(check bool) "structurally ready" true health.ready;
+          Alcotest.(check string)
+            "corpus remains healthy" "healthy" health.corpus_status;
+          Alcotest.(check string)
+            "stale generation is incomplete" "incomplete"
+            health.embedding_status)
+
 let test_filter_vector_precondition_errors () =
   with_db (fun conn _embedding ->
       let incomplete =
@@ -7695,6 +7720,8 @@ let () =
           Alcotest.test_case "index and bm25" `Quick test_index_and_bm25;
           Alcotest.test_case "embedding verify incomplete" `Quick
             test_embedding_verify_incomplete;
+          Alcotest.test_case "health stale embedding generation" `Quick
+            test_health_rejects_stale_embedding_generation;
           Alcotest.test_case "vector preconditions" `Quick
             test_filter_vector_precondition_errors;
           Alcotest.test_case "graph and note" `Quick

@@ -127,16 +127,22 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
   with
   | Error cause, _ | _, Error cause -> Error (Eta_ladybug.show_error cause)
   | Ok current_rows, Ok stale_rows -> (
-      let current =
-        match current_rows with [ value ] -> value | _ -> 0L
-      in
-      let stale = match stale_rows with [ value ] -> value | _ -> 0L in
-      match Indexer.read_meta conn with
-      | Error error -> Error (Indexer.show_error error)
-      | Ok (generation, _hash, _eg, embedding_ready) -> (
-          match Indexer.embedding_coverage conn with
+      match (current_rows, stale_rows) with
+      | [ current ], [ stale ] -> (
+          match Indexer.read_meta conn with
           | Error error -> Error (Indexer.show_error error)
-          | Ok (covered, total) ->
+          | Ok (generation, _hash, embedding_generation, embedding_ready_flag) ->
+              let embedding_ready =
+                embedding_ready_flag
+                &&
+                match embedding_generation with
+                | Some value -> Int64.equal value generation
+                | None -> false
+              in
+              (
+              match Indexer.embedding_coverage conn with
+              | Error error -> Error (Indexer.show_error error)
+              | Ok (covered, total) ->
               let unindexed_errors =
                 List.sort
                   (fun (path1, _) (path2, _) -> String.compare path1 path2)
@@ -265,3 +271,4 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                   embedding_last_error;
                   checks;
                 }))
+      | _ -> Error "health document counts returned invalid row shapes")
