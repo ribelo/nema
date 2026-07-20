@@ -4272,7 +4272,7 @@ let test_graph_links_row_shape_http () =
     ~vault_contents:
       [
         ("target.md", "# Target\n\nbody\n");
-        ("src.md", "# Src\n\n[[target]]\n");
+        ("src.md", "# Src\n\n[[target]], [[missing]], and ![[missing-embed]]\n");
       ]
     (fun service _vault ->
       let status, body =
@@ -4294,7 +4294,53 @@ let test_graph_links_row_shape_http () =
                     [ "kind"; "raw_target"; "reference_id"; "resolved"; "target" ]
                     names
               | _ -> Alcotest.fail "row")
-            rows
+            rows;
+          let find raw_target =
+            List.find_opt
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "raw_target" fields with
+                    | Some (Output.Json.String value) -> value = raw_target
+                    | _ -> false)
+                | _ -> false)
+              rows
+          in
+          let check_unresolved raw_target expected_kind =
+            match find raw_target with
+            | Some (Output.Json.Object fields) ->
+                Alcotest.(check (option string))
+                  (raw_target ^ " kind") (Some expected_kind)
+                  (match List.assoc_opt "kind" fields with
+                  | Some (Output.Json.String value) -> Some value
+                  | _ -> None);
+                Alcotest.(check bool)
+                  (raw_target ^ " unresolved") false
+                  (match List.assoc_opt "resolved" fields with
+                  | Some (Output.Json.Bool value) -> value
+                  | _ -> Alcotest.fail "missing resolved flag");
+                Alcotest.(check bool)
+                  (raw_target ^ " target null") true
+                  (List.assoc_opt "target" fields = Some Output.Json.Null)
+            | _ -> Alcotest.fail ("missing unresolved reference row: " ^ raw_target)
+          in
+          (match find "target" with
+          | Some (Output.Json.Object fields) ->
+              Alcotest.(check bool)
+                "resolved true" true
+                (match List.assoc_opt "resolved" fields with
+                | Some (Output.Json.Bool value) -> value
+                | _ -> Alcotest.fail "missing resolved flag");
+              (match List.assoc_opt "target" fields with
+              | Some (Output.Json.Object target) ->
+                  Alcotest.(check (option string))
+                    "resolved target path" (Some "target.md")
+                    (match List.assoc_opt "document_path" target with
+                    | Some (Output.Json.String value) -> Some value
+                    | _ -> None)
+              | _ -> Alcotest.fail "missing resolved target")
+          | _ -> Alcotest.fail "missing resolved reference row");
+          check_unresolved "missing" "link";
+          check_unresolved "missing-embed" "embed"
       | _ -> Alcotest.fail "array")
 
 let test_note_show_vault_relative_path_http () =
