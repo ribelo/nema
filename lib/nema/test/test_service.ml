@@ -7238,6 +7238,69 @@ let test_malformed_file_marks_stale_not_delete () =
           Alcotest.(check string) "path" path hit.document_path;
           Alcotest.(check bool) "stale" true hit.stale)
 
+let test_stale_document_recovers_with_same_valid_hash () =
+  let valid = "# Recovery\n\nsame_hash_recovery_token\n" in
+  let malformed = "---\nvalue: &anchor 1\n---\n# Recovery\n" in
+  with_ready_service ~vault_contents:[ ("recovery.md", valid) ]
+    (fun service vault ->
+      let path = Filename.concat vault "recovery.md" in
+      let check_counts label ~current ~stale =
+        match Service.health service with
+        | Error message -> Alcotest.fail message
+        | Ok health ->
+            Alcotest.(check int)
+              (label ^ " current") current health.current_documents;
+            Alcotest.(check int)
+              (label ^ " stale") stale health.stale_documents
+      in
+      let sync () =
+        match Service.accept_sync service with
+        | Error error -> Alcotest.fail error.Error.message
+        | Ok job ->
+            let rec await_terminal attempts =
+              if attempts <= 0 then Alcotest.fail "Sync did not finish"
+              else (
+                Service.run_maintenance_once service;
+                match
+                  Service.job_status service ~kind:Service_state.Sync ~id:job.id
+                with
+                | Error error -> Alcotest.fail error.Error.message
+                | Ok terminal
+                  when terminal.state = Service_state.Completed
+                       || terminal.state = Service_state.Failed ->
+                    terminal
+                | Ok _ ->
+                    Unix.sleepf 0.55;
+                    await_terminal (attempts - 1))
+            in
+            await_terminal 6
+      in
+      let watch_modified () =
+        Service.observe_watch_event service
+          { Watcher.vault_path = Some "recovery.md"; kind = Watcher.Modified };
+        Unix.sleepf 0.55;
+        Service.run_maintenance_once service;
+        Unix.sleepf 0.55;
+        Service.run_maintenance_once service
+      in
+      write_file path malformed;
+      ignore (sync ());
+      check_counts "full stale" ~current:0 ~stale:1;
+      write_file path valid;
+      let recovered = sync () in
+      check_counts "full recovered" ~current:1 ~stale:0;
+      (match recovered.summary with
+      | Some (Service_state.Sync_summary summary) ->
+          Alcotest.(check int)
+            "recovery counted as update" 1 summary.documents_updated
+      | _ -> Alcotest.fail "missing recovery Sync summary");
+      write_file path malformed;
+      watch_modified ();
+      check_counts "watch stale" ~current:0 ~stale:1;
+      write_file path valid;
+      watch_modified ();
+      check_counts "watch recovered" ~current:1 ~stale:0)
+
 let test_two_chunks_per_document_cap () =
   with_db (fun conn embedding ->
       (* More than two sections in one document all match the same token. *)
@@ -7891,6 +7954,8 @@ let () =
             test_hybrid_fuses_before_cap_and_top;
           Alcotest.test_case "malformed retains stale" `Quick
             test_malformed_file_marks_stale_not_delete;
+          Alcotest.test_case "stale recovers with same valid hash" `Quick
+            test_stale_document_recovers_with_same_valid_hash;
           Alcotest.test_case "property filter search" `Quick
             test_property_filter_search;
           Alcotest.test_case "reference filter search" `Quick

@@ -401,7 +401,7 @@ let plan_structural_changes t ~force_reparse =
                   let previous = Hashtbl.find_opt existing_tbl file.vault_path in
                   let unchanged =
                     match previous with
-                    | Some (hash, _) when hash = content_hash -> true
+                    | Some (hash, "current") when hash = content_hash -> true
                     | _ -> false
                   in
                   if unchanged && not force_reparse then ()
@@ -683,7 +683,7 @@ let plan_paths t (paths : (string * bool) list) =
                       let previous = Hashtbl.find_opt existing_tbl vault_path in
                       let unchanged =
                         match previous with
-                        | Some (hash, _) when hash = content_hash -> true
+                        | Some (hash, "current") when hash = content_hash -> true
                         | _ -> false
                       in
                       if unchanged then ()
