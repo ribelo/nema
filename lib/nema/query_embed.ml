@@ -23,12 +23,48 @@ let validate_batch_vectors ~dimensions ~expected_count vectors =
     in
     loop [] vectors
 
-let vectors_of_response (response : Eta_ai.Embedding.response) =
+let validate_batch_items ~dimensions ~expected_count items =
+  if List.length items <> expected_count then
+    Error (Embedding_error "embedding provider returned wrong item count")
+  else
+    let ordered = Array.make expected_count None in
+    let rec place = function
+      | [] ->
+          let rec collect index acc =
+            if index = expected_count then
+              validate_batch_vectors ~dimensions ~expected_count (List.rev acc)
+            else
+              match ordered.(index) with
+              | None ->
+                  Error
+                    (Embedding_error
+                       "embedding provider omitted a requested item")
+              | Some vector -> collect (index + 1) (vector :: acc)
+          in
+          collect 0 []
+      | (None, _) :: _ ->
+          Error
+            (Embedding_error "embedding provider returned an item without an index")
+      | (Some index, _) :: _ when index < 0 || index >= expected_count ->
+          Error
+            (Embedding_error
+               "embedding provider returned an out-of-range item index")
+      | (Some index, _) :: _ when Option.is_some ordered.(index) ->
+          Error
+            (Embedding_error "embedding provider returned a duplicate item index")
+      | (Some index, vector) :: rest ->
+          ordered.(index) <- Some vector;
+          place rest
+    in
+    place items
+
+let items_of_response (response : Eta_ai.Embedding.response) =
   let rec loop acc = function
     | [] -> Ok (List.rev acc)
     | embedding :: rest -> (
         match embedding.Eta_ai.Embedding.embedding with
-        | Eta_ai.Embedding.Float vector -> loop (vector :: acc) rest
+        | Eta_ai.Embedding.Float vector ->
+            loop ((embedding.index, vector) :: acc) rest
         | Eta_ai.Embedding.Base64 _ ->
             Error (Embedding_error "embedding provider returned base64 vector"))
   in
@@ -36,11 +72,15 @@ let vectors_of_response (response : Eta_ai.Embedding.response) =
   | [] -> Error (Embedding_error "embedding provider returned no vectors")
   | items -> loop [] items
 
-let vector_of_response response =
-  match vectors_of_response response with
-  | Ok [ vector ] -> Ok (Array.of_list vector)
-  | Ok _ -> Error (Embedding_error "embedding provider returned multiple vectors")
+let vector_of_response ~dimensions response =
+  match items_of_response response with
   | Error _ as error -> error
+  | Ok items -> (
+      match validate_batch_items ~dimensions ~expected_count:1 items with
+      | Ok [ vector ] -> Ok (Array.of_list vector)
+      | Ok _ ->
+          Error (Embedding_error "embedding provider returned multiple vectors")
+      | Error _ as error -> error)
 
 let run_request ~http ~api_key ?routing request =
   Eta_ai_openrouter.embeddings http ~api_key ?routing request
@@ -57,7 +97,8 @@ let embed ~http ~api_key ?routing (config : Embedding_config.t) query =
   in
   run_request ~http ~api_key ?routing request
   |> Eta.Effect.bind (fun response ->
-         Eta.Effect.from_result (vector_of_response response))
+         Eta.Effect.from_result
+           (vector_of_response ~dimensions:config.dimensions response))
 
 let embed_many ~http ~api_key ?routing (config : Embedding_config.t) texts =
   if texts = [] then Eta.Effect.pure []
@@ -68,9 +109,9 @@ let embed_many ~http ~api_key ?routing (config : Embedding_config.t) texts =
     in
     run_request ~http ~api_key ?routing request
     |> Eta.Effect.bind (fun response ->
-           match vectors_of_response response with
+           match items_of_response response with
            | Error _ as error -> Eta.Effect.from_result error
-           | Ok vectors ->
+           | Ok items ->
                Eta.Effect.from_result
-                 (validate_batch_vectors ~dimensions:config.dimensions
-                    ~expected_count:(List.length texts) vectors))
+                 (validate_batch_items ~dimensions:config.dimensions
+                    ~expected_count:(List.length texts) items))

@@ -1060,9 +1060,30 @@ let test_embedding_batch_validation () =
     Query_embed.validate_batch_vectors ~dimensions:2 ~expected_count:1
       [ [ 0.1; Float.nan ] ]
   in
-  match non_finite with
+  (match non_finite with
   | Error (Query_embed.Embedding_error _) -> ()
-  | Ok _ -> Alcotest.fail "expected non-finite error"
+  | Ok _ -> Alcotest.fail "expected non-finite error");
+  let first = [ 1.; 0. ] in
+  let second = [ 0.; 1. ] in
+  (match
+     Query_embed.validate_batch_items ~dimensions:2 ~expected_count:2
+       [ (Some 1, second); (Some 0, first) ]
+   with
+  | Error (Query_embed.Embedding_error message) -> Alcotest.fail message
+  | Ok vectors ->
+      Alcotest.(check (list (list (float 0.))))
+        "provider indices restore request order" [ first; second ] vectors);
+  let expect_invalid name items =
+    match
+      Query_embed.validate_batch_items ~dimensions:2 ~expected_count:2 items
+    with
+    | Error _ -> ()
+    | Ok _ -> Alcotest.fail (name ^ " should fail")
+  in
+  expect_invalid "missing index" [ (None, first); (Some 1, second) ];
+  expect_invalid "duplicate index" [ (Some 0, first); (Some 0, second) ];
+  expect_invalid "out-of-range index"
+    [ (Some 0, first); (Some 2, second) ]
 
 let test_parse_emit_parse_roundtrip () =
   let sources =

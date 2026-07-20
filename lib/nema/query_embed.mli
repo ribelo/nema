@@ -9,6 +9,13 @@ val validate_batch_vectors :
   float list list ->
   (float list list, error) result
 
+(** Validate provider item indices and return vectors in request order. *)
+val validate_batch_items :
+  dimensions:int ->
+  expected_count:int ->
+  (int option * float list) list ->
+  (float list list, error) result
+
 val embed :
   http:Eta_http.Client.t ->
   api_key:Eta_ai.api_key ->
