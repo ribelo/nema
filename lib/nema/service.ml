@@ -1343,16 +1343,15 @@ let guard_query t =
     Error
       (Error.make ~code:Error.Rebuild_in_progress
          ~message:"rebuild is in progress" ())
+  else if not t.ready then
+    Error
+      (Error.make ~code:Error.Service_unavailable
+         ~message:"service is not ready" ())
   else
     match t.rebuild_required_reason with
     | Some message ->
         Error (Error.make ~code:Error.Rebuild_required ~message ())
-    | None ->
-        if not t.ready then
-          Error
-            (Error.make ~code:Error.Service_unavailable
-               ~message:"service is not ready" ())
-        else Ok ()
+    | None -> Ok ()
 
 let search_handler t mode body =
   match guard_query t with
@@ -1420,19 +1419,26 @@ let search_handler t mode body =
                                   ])
                              ())
                       else if needs_vector && not embedding_ready then
+                        let details =
+                          Output.Json.Object
+                            ([
+                               ("covered_chunks", Output.Json.Int covered);
+                               ("total_chunks", Output.Json.Int total);
+                               ( "worker_state",
+                                 Output.Json.String
+                                   (Health.worker_state_to_string
+                                      t.worker.state) );
+                             ]
+                            @
+                            match t.worker.next_batch_at with
+                            | None -> []
+                            | Some value ->
+                                [ ("next_batch_at", Output.Json.String value) ])
+                        in
                         error_response
                           (Error.make ~code:Error.Embedding_incomplete
                              ~message:"embedding coverage is incomplete"
-                             ~details:
-                               (Output.Json.Object
-                                  [
-                                    ("covered_chunks", Output.Json.Int covered);
-                                    ("total_chunks", Output.Json.Int total);
-                                    ( "worker_state",
-                                      Output.Json.String
-                                        (Health.worker_state_to_string
-                                           t.worker.state) );
-                                  ])
+                             ~details
                              ())
                       else
                         let query_vec, provider_available =

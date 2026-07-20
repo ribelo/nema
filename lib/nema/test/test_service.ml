@@ -2456,6 +2456,23 @@ let test_rebuild_required_blocks_queries () =
                       ?rebuild_required ~instance_id:"rbld-req"
                       ~base_url:"http://127.0.0.1:0" ()
                   in
+                  (* service_unavailable precedes rebuild_required when both
+                     preconditions fail (srch-bxaz). *)
+                  let status, body =
+                    call_handler service ~method_:"POST" ~path:"/search"
+                      ~body:"{\"query\":\"unique_rebuild_required_token\"}" ()
+                  in
+                  Alcotest.(check int) "unready status" 503 status;
+                  (match parse_json_body body with
+                  | Output.Json.Object fields -> (
+                      match List.assoc_opt "error" fields with
+                      | Some (Output.Json.Object error) ->
+                          Alcotest.(check bool)
+                            "service_unavailable first" true
+                            (List.assoc_opt "code" error
+                            = Some (Output.Json.String "service_unavailable"))
+                      | _ -> Alcotest.fail "missing error")
+                  | _ -> Alcotest.fail "expected error object");
                   (* Even if readiness is forced, queries stay blocked. *)
                   Service.set_ready service true;
                   let status, body =
@@ -2601,6 +2618,32 @@ let test_sync_fails_after_embedding_retry_cycle () =
               (* Start Sync (structural + first embed attempt), then continue
                  until the bounded retry cycle is exhausted. *)
               Service.run_maintenance_once service;
+              let next_batch_at =
+                match Service.health service with
+                | Error message -> Alcotest.fail message
+                | Ok h -> (
+                    match h.Health.next_batch_at with
+                    | Some value -> value
+                    | None -> Alcotest.fail "expected scheduled retry")
+              in
+              let status, body =
+                call_handler service ~method_:"POST" ~path:"/vsearch"
+                  ~body:{|{"query":"needs_embed_sync_fail"}|} ()
+              in
+              Alcotest.(check int) "incomplete http" 409 status;
+              (match parse_json_body body with
+              | Output.Json.Object fields -> (
+                  match List.assoc_opt "error" fields with
+                  | Some (Output.Json.Object error) -> (
+                      match List.assoc_opt "details" error with
+                      | Some (Output.Json.Object details) ->
+                          Alcotest.(check bool)
+                            "next retry in incomplete details" true
+                            (List.assoc_opt "next_batch_at" details
+                            = Some (Output.Json.String next_batch_at))
+                      | _ -> Alcotest.fail "missing details")
+                  | _ -> Alcotest.fail "missing error")
+              | _ -> Alcotest.fail "expected error object");
               Service.process_embeddings_once service ~bypass_quiet:true;
               Service.process_embeddings_once service ~bypass_quiet:true;
               Service.process_embeddings_once service ~bypass_quiet:true;
