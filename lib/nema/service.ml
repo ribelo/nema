@@ -1623,12 +1623,12 @@ let handler t request =
       with_json_body request (function
         | Error e -> error_response e
         | Ok body -> (
-            match guard_query t with
+            match require_string_field body "ref" with
             | Error e -> error_response e
-            | Ok () -> (
-                match require_string_field body "ref" with
+            | Ok ref_ -> (
+                match guard_query t with
                 | Error e -> error_response e
-                | Ok ref_ ->
+                | Ok () ->
                     Gate.with_read t.gate (fun () ->
                         match Note.show t.conn ~ref:ref_ with
                         | Error (Note.Api e) -> error_response e
@@ -1641,15 +1641,15 @@ let handler t request =
       with_json_body request (function
         | Error e -> error_response e
         | Ok body -> (
-            match guard_query t with
+            match require_string_field body "query" with
             | Error e -> error_response e
-            | Ok () -> (
-                match require_string_field body "query" with
+            | Ok cypher -> (
+                match cypher_params body with
                 | Error e -> error_response e
-                | Ok cypher -> (
-                    match cypher_params body with
+                | Ok params -> (
+                    match guard_query t with
                     | Error e -> error_response e
-                    | Ok params -> run_cypher t ~cypher ~params))))
+                    | Ok () -> run_cypher t ~cypher ~params))))
   | "POST", "/graph/links"
   | "POST", "/graph/backlinks"
   | "POST", "/graph/neighborhood" ->
@@ -1657,12 +1657,20 @@ let handler t request =
       with_json_body request (function
         | Error e -> error_response e
         | Ok body -> (
-            match guard_query t with
+            match require_string_field body "ref" with
             | Error e -> error_response e
-            | Ok () -> (
-                match require_string_field body "ref" with
+            | Ok ref_ -> (
+                let depth =
+                  if String.equal op "/graph/neighborhood" then
+                    optional_positive_int body "depth" ~default:1
+                  else Ok 1
+                in
+                match depth with
                 | Error e -> error_response e
-                | Ok ref_ ->
+                | Ok depth -> (
+                    match guard_query t with
+                    | Error e -> error_response e
+                    | Ok () ->
                     Gate.with_read t.gate (fun () ->
                         match Note.show t.conn ~ref:ref_ with
                         | Error (Note.Api e) -> error_response e
@@ -1679,14 +1687,9 @@ let handler t request =
                               | "/graph/backlinks" ->
                                   Graph_query.backlinks t.conn
                                     ~document_path:record.path
-                              | _ -> (
-                                  match
-                                    optional_positive_int body "depth" ~default:1
-                                  with
-                                  | Error e -> Error (Graph_query.Api e)
-                                  | Ok depth ->
-                                      Graph_query.neighborhood t.conn
-                                        ~document_path:record.path ~depth)
+                              | _ ->
+                                  Graph_query.neighborhood t.conn
+                                    ~document_path:record.path ~depth
                             in
                             match result with
                             | Error (Graph_query.Api e) -> error_response e
@@ -1695,17 +1698,17 @@ let handler t request =
                                   (Error.make ~code:Error.Internal_error
                                      ~message:(Graph_query.show_error e) ())
                             | Ok rows ->
-                                json_response (Output.Json.List rows))))))
+                                json_response (Output.Json.List rows)))))))
   | "POST", "/graph/tagged" ->
       with_json_body request (function
         | Error e -> error_response e
         | Ok body -> (
-            match guard_query t with
+            match require_string_field body "tag" with
             | Error e -> error_response e
-            | Ok () -> (
-                match require_string_field body "tag" with
+            | Ok tag -> (
+                match guard_query t with
                 | Error e -> error_response e
-                | Ok tag ->
+                | Ok () ->
                     Gate.with_read t.gate (fun () ->
                         match Graph_query.tagged t.conn ~tag with
                         | Error (Graph_query.Api e) -> error_response e

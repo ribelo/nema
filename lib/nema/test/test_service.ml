@@ -6241,6 +6241,31 @@ let test_service_unavailable_when_not_ready () =
               | _ -> Alcotest.fail "missing error")
           | _ -> Alcotest.fail "expected error object")
         [ "{"; "{}"; {|{"query":"ready_gate","top":0}|} ];
+      List.iter
+        (fun (path, invalid_body) ->
+          let status, body =
+            call_handler service ~method_:"POST" ~path ~body:invalid_body ()
+          in
+          Alcotest.(check int)
+            (path ^ " validates before state") 400 status;
+          match parse_json_body body with
+          | Output.Json.Object fields -> (
+              match List.assoc_opt "error" fields with
+              | Some (Output.Json.Object error) ->
+                  Alcotest.(check bool)
+                    (path ^ " invalid_request") true
+                    (List.assoc_opt "code" error
+                    = Some (Output.Json.String "invalid_request"))
+              | _ -> Alcotest.fail "missing error")
+          | _ -> Alcotest.fail "expected error object")
+        [
+          ("/note/show", "{}");
+          ("/cypher", {|{"query":"RETURN 1 AS n","params":[]}|});
+          ("/graph/links", "{}");
+          ("/graph/neighborhood", {|{"ref":"a.md","depth":0}|});
+          ("/graph/tagged", "{}");
+          ("/graph/orphans", {|{"unexpected":true}|});
+        ];
       let status, body =
         call_handler service ~method_:"POST" ~path:"/search"
           ~body:"{\"query\":\"ready_gate\"}" ()
