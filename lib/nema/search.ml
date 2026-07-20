@@ -106,7 +106,7 @@ let rec filter_cypher = function
       Printf.sprintf "(d.path = %S OR d.path STARTS WITH %S)" value
         (value ^ "/")
   | Tag tag ->
-      let key = tag |> Unicode_string.normalize |> Unicode_string.lowercase in
+      let key = Unicode_string.casefold tag in
       Printf.sprintf
         "EXISTS { MATCH (d)-[:Tagged]->(t:Tag) WHERE t.key = %S OR t.key STARTS WITH %S }"
         key (key ^ "/")

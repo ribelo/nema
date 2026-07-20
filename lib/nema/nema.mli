@@ -46,4 +46,5 @@ module Private : sig
   module Search_payload = Search_payload
   module Resolve = Resolve
   module Ids = Ids
+  module Tag_catalog = Tag_catalog
 end

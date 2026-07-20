@@ -120,8 +120,7 @@ let title_of ~path ~frontmatter ~blocks =
       | Some title -> title
       | None -> filename_stem path)
 
-let casefold text =
-  text |> Unicode_string.normalize |> Unicode_string.lowercase
+let casefold = Unicode_string.casefold
 
 let tag_ancestors display =
   let parts = String.split_on_char '/' display in
@@ -149,6 +148,25 @@ let frontmatter_tags fields =
   |> List.concat_map (fun display ->
          tag_ancestors display
          |> List.map (fun tag -> { tag with origin = "frontmatter" }))
+
+let tags_of_parts frontmatter_fields inline_values =
+  let inline_tags =
+    inline_values |> List.rev |> List.concat_map tag_ancestors
+    |> List.map (fun tag -> { tag with origin = "inline" })
+  in
+  frontmatter_tags frontmatter_fields @ inline_tags
+
+let tags_of_document (document : Ast.document) =
+  let frontmatter_fields =
+    match document.frontmatter with None -> [] | Some fm -> fm.fields
+  in
+  tags_of_parts frontmatter_fields
+    (Indexer_ast_collect.blocks document.blocks).tags
+
+let tags_of_source source =
+  match Parser.parse source with
+  | Error _ as error -> error
+  | Ok document -> Ok (tags_of_document document)
 
 type heading_seed = {
   level : int;
@@ -569,14 +587,7 @@ let of_source ~path ~source ~embedding_config =
         @ property_references ~path properties
       in
       let opaque = collect_opaque ~path ~source document.blocks in
-      let tags =
-        let inline_tags =
-          collected.tags
-          |> List.concat_map tag_ancestors
-          |> List.map (fun tag -> { tag with origin = "inline" })
-        in
-        frontmatter_tags frontmatter_fields @ inline_tags
-      in
+      let tags = tags_of_parts frontmatter_fields collected.tags in
       let search_chunks =
         build_search_chunks ~title ~embedding_config sections
       in

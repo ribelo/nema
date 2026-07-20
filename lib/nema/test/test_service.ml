@@ -6355,7 +6355,7 @@ let test_nested_tag_hierarchy () =
 
 let test_tag_casefold_and_tagged_query () =
   with_db (fun conn embedding ->
-      let source = "# Case\n\n#ProjectAlpha body.\n" in
+      let source = "# Case\n\n#ProjectAlpha and #Straße body.\n" in
       match
         Project.of_source ~path:"case.md" ~source ~embedding_config:embedding
       with
@@ -6381,7 +6381,118 @@ let test_tag_casefold_and_tagged_query () =
                     | _ -> false)
                   rows
               in
-              Alcotest.(check bool) "tagged casefold" true has)
+              Alcotest.(check bool) "tagged casefold" true has;
+              (match Graph_query.tagged conn ~tag:"STRASSE" with
+              | Error e -> Alcotest.fail (Graph_query.show_error e)
+              | Ok rows ->
+                  Alcotest.(check bool)
+                    "full unicode casefold" true
+                    (List.exists
+                       (function
+                         | Output.Json.Object fields -> (
+                             match List.assoc_opt "document_path" fields with
+                             | Some (Output.Json.String "case.md") -> true
+                             | _ -> false)
+                         | _ -> false)
+                       rows)))
+
+let test_tag_display_recomputed_deterministically () =
+  with_db (fun conn embedding ->
+      let catalog = Private.Tag_catalog.empty () in
+      let reconcile affected =
+        match
+          Indexer.reconcile_tag_displays conn
+            (Private.Tag_catalog.displays catalog affected)
+        with
+        | Error error -> Alcotest.fail (Indexer.show_error error)
+        | Ok () -> ()
+      in
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error error -> Alcotest.fail (Indexer.show_error error)
+            | Ok () ->
+                Private.Tag_catalog.replace catalog ~path doc.tags |> reconcile)
+      in
+      let display key =
+        let q =
+          Db.Query.raw
+            ~cypher:
+              "MATCH (t:Tag {key: $key}) RETURN t.display AS display"
+            ~params:[ Db.Param.string "key" key ]
+            ~decode:Db.Decode.(string "display") ()
+        in
+        match Db.Connection.query conn q with
+        | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+        | Ok [ value ] -> value
+        | Ok _ -> Alcotest.fail ("missing unique tag " ^ key)
+      in
+      upsert "b.md" "# B\n\n#MiXeD\n";
+      upsert "a.md" "# A\n\n#mixed/more\n";
+      Alcotest.(check string)
+        "earliest path wins" "mixed" (display "mixed");
+      upsert "a.md" "# A\n\nno tag\n";
+      Alcotest.(check string)
+        "removed supplier recomputed" "MiXeD" (display "mixed");
+      upsert "a.md" "# A\n\n#MIXED/MORE\n";
+      Alcotest.(check string)
+        "earlier supplier restored" "MIXED" (display "mixed");
+      let affected = Private.Tag_catalog.remove catalog ~path:"a.md" in
+      (match Indexer.delete_document conn ~path:"a.md" with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      reconcile affected;
+      Alcotest.(check string)
+        "deleted supplier recomputed" "MiXeD" (display "mixed");
+      upsert "c.md" "# C\n\n#FirstCase then #firstcase\n";
+      Alcotest.(check string)
+        "first source occurrence wins" "FirstCase" (display "firstcase");
+      upsert "d.md"
+        "---\ntags: [FrontCase]\n---\n# D\n\n#frontcase\n";
+      Alcotest.(check string)
+        "frontmatter precedes body" "FrontCase" (display "frontcase"))
+
+let test_watch_delete_recomputes_tag_display () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("a.md", "# A\n\n#mixed/more\n");
+        ("b.md", "# B\n\n#MiXeD\n");
+      ]
+    (fun service vault ->
+      let display () =
+        let body =
+          {|{"query":"MATCH (t:Tag {key: $key}) RETURN t.display AS display","params":{"key":"mixed"}}|}
+        in
+        let status, response =
+          call_handler service ~method_:"POST" ~path:"/cypher" ~body ()
+        in
+        Alcotest.(check int) "cypher status" 200 status;
+        match parse_json_body response with
+        | Output.Json.List
+            [ Output.Json.Object [ ("display", Output.Json.String value) ] ] ->
+            value
+        | json ->
+            Alcotest.fail
+              ("unexpected tag display response: " ^ Output.Json.to_string json)
+      in
+      Alcotest.(check string) "startup winner" "mixed" (display ());
+      Unix.unlink (Filename.concat vault "a.md");
+      Service.observe_watch_event service
+        { Watcher.vault_path = Some "a.md"; kind = Watcher.Deleted };
+      Unix.sleepf 0.55;
+      Service.run_maintenance_once service;
+      (* The armed watcher may deliver the same delete on the first tick and
+         restart the coalescing quiet period. *)
+      Unix.sleepf 0.55;
+      Service.run_maintenance_once service;
+      Alcotest.(check string) "watch delete winner" "MiXeD" (display ()))
 
 let test_opaque_mermaid_indexed () =
   with_db (fun conn embedding ->
@@ -7380,6 +7491,10 @@ let () =
             test_embedding_cache_and_superseded_skip;
           Alcotest.test_case "tag casefold tagged query" `Quick
             test_tag_casefold_and_tagged_query;
+          Alcotest.test_case "tag display recomputed" `Quick
+            test_tag_display_recomputed_deterministically;
+          Alcotest.test_case "watch delete recomputes tag display" `Quick
+            test_watch_delete_recomputes_tag_display;
           Alcotest.test_case "freshness current excludes stale" `Quick
             test_freshness_current_excludes_stale;
           Alcotest.test_case "incoming reference filter" `Quick

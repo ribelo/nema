@@ -129,7 +129,7 @@ let tagged conn ~tag =
   match validate_tag tag with
   | Error error -> Error (Api error)
   | Ok () ->
-    let key = tag |> Unicode_string.normalize |> Unicode_string.lowercase in
+    let key = Unicode_string.casefold tag in
     let cypher =
       "MATCH (d:Document)-[:Tagged]->(t:Tag)\n\
        WHERE t.key = $key OR t.key STARTS WITH $prefix\n\

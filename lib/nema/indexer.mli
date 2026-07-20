@@ -28,6 +28,14 @@ val read_document_hashes :
   Db.Connection.t -> ((string * string * string) list, error) result
 (** [(path, content_hash, state)] *)
 
+val read_document_sources :
+  Db.Connection.t -> ((string * string) list, error) result
+(** Committed [(path, source)] rows ordered by normalized Vault path. *)
+
+val reconcile_tag_displays :
+  Db.Connection.t -> (string * string option) list -> (unit, error) result
+(** Set deterministic display winners and delete tags with no occurrences. *)
+
 val delete_document : Db.Connection.t -> path:string -> (unit, error) result
 
 val upsert_document :

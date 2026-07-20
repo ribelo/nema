@@ -16,7 +16,7 @@ type index_def = {
   create_call : string;
 }
 
-let schema_version = 2
+let schema_version = 3
 let search_payload_version = "search-payload-v1"
 
 let node_tables ~embedding_dimensions =

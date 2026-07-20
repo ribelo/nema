@@ -100,12 +100,8 @@ let ensure_tag_parents conn ~(tag : Project.tag) =
         (match prefix with
         | None -> go (Some child) rest
         | Some parent ->
-            let child_key =
-              child |> Unicode_string.normalize |> Unicode_string.lowercase
-            in
-            let parent_key =
-              parent |> Unicode_string.normalize |> Unicode_string.lowercase
-            in
+            let child_key = Unicode_string.casefold child in
+            let parent_key = Unicode_string.casefold parent in
             match
               exec conn ~operation:"parent tag"
                 ~params:
@@ -387,6 +383,32 @@ let read_document_hashes conn =
       ()
   in
   query conn ~operation:"read document hashes" q
+
+let read_document_sources conn =
+  let q =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (d:Document) RETURN d.path AS path, d.source AS source ORDER BY path"
+      ~decode:Db.Decode.(tuple2 (string "path") (string "source")) ()
+  in
+  query conn ~operation:"read document sources" q
+
+let reconcile_tag_displays conn displays =
+  List.fold_left
+    (fun result (key, display) ->
+      let ( let* ) = Result.bind in
+      let* () = result in
+      match display with
+      | None ->
+          exec conn ~operation:("delete unused tag " ^ key)
+            ~params:[ Db.Param.string "key" key ]
+            "MATCH (t:Tag {key: $key}) DETACH DELETE t"
+      | Some display ->
+          exec conn ~operation:("update tag display " ^ key)
+            ~params:
+              [ Db.Param.string "key" key; Db.Param.string "display" display ]
+            "MATCH (t:Tag {key: $key}) SET t.display = $display")
+    (Ok ()) displays
 
 let aliases_from_property_value = function
   | Db.Value.String text -> (

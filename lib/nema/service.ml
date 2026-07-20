@@ -40,6 +40,7 @@ type t = {
   mutable pending_watch_overflow : bool;
   mutable watch_last_event_mono : float option;
   mutable buffering_startup_events : bool;
+  mutable tag_catalog : Tag_catalog.t;
 }
 
 let worker_availability ~embedding_compatible =
@@ -92,6 +93,7 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
     pending_watch_overflow = false;
     watch_last_event_mono = None;
     buffering_startup_events = false;
+    tag_catalog = Tag_catalog.empty ();
   }
 
 let set_http_client t client = t.http_client <- Some client
@@ -319,6 +321,28 @@ type structural_plan = {
   mtimes : (string * int64) list;
 }
 
+type staged_tags = {
+  catalog : Tag_catalog.t;
+  displays : (string * string option) list;
+}
+
+let stage_tags ?base t changes =
+  let catalog =
+    match base with
+    | Some catalog -> Tag_catalog.copy catalog
+    | None -> Tag_catalog.copy t.tag_catalog
+  in
+  let affected =
+    List.fold_left
+      (fun affected -> function
+        | Upsert doc ->
+            Tag_catalog.replace catalog ~path:doc.path doc.tags @ affected
+        | Delete path -> Tag_catalog.remove catalog ~path @ affected
+        | Mark_stale _ | Unindexed _ -> affected)
+      [] changes
+  in
+  { catalog; displays = Tag_catalog.displays catalog affected }
+
 let plan_structural_changes t ~force_reparse =
   let vault = Vault.make t.config.vault in
   match Vault.walk vault with
@@ -429,7 +453,7 @@ let plan_structural_changes t ~force_reparse =
               mtimes;
             }
 
-let publish_structural_plan t (plan : structural_plan) ~now =
+let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~now =
   match
     Indexer.publish_with_transaction t.conn (fun conn ->
         let rec apply = function
@@ -457,27 +481,35 @@ let publish_structural_plan t (plan : structural_plan) ~now =
         match apply plan.changes with
         | Error _ as error -> error
         | Ok () -> (
-            match Indexer.resolve_all_references conn with
+            match Indexer.reconcile_tag_displays conn tags.displays with
             | Error error ->
                 Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
             | Ok () -> (
-                match Indexer.read_generation conn with
+                match Indexer.resolve_all_references conn with
                 | Error error ->
                     Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
-                | Ok generation ->
-                    if plan.changes = [] then Ok generation
-                    else
-                      match
-                        Indexer.bump_generation conn ~from_generation:generation
-                      with
-                      | Error error ->
-                          Error
-                            (Eta_ladybug.Invalid_value (Indexer.show_error error))
-                      | Ok generation -> Ok generation)))
+                | Ok () -> (
+                    match Indexer.read_generation conn with
+                    | Error error ->
+                        Error
+                          (Eta_ladybug.Invalid_value (Indexer.show_error error))
+                    | Ok generation ->
+                        if plan.changes = [] then Ok generation
+                        else
+                          match
+                            Indexer.bump_generation conn
+                              ~from_generation:generation
+                          with
+                          | Error error ->
+                              Error
+                                (Eta_ladybug.Invalid_value
+                                   (Indexer.show_error error))
+                          | Ok generation -> Ok generation))))
   with
   | Error (Indexer.Db_error { cause; _ }) -> Error (Eta_ladybug.show_error cause)
   | Error error -> Error (Indexer.show_error error)
   | Ok generation ->
+      t.tag_catalog <- tags.catalog;
       Hashtbl.clear t.unindexed;
       List.iter
         (function
@@ -515,7 +547,8 @@ let structural_reconcile t ~force_reparse () =
   | Error _ as error -> error
   | Ok plan ->
       let now = Time_util.now_unix () in
-      Gate.with_write t.gate (fun () -> publish_structural_plan t plan ~now)
+      let tags = stage_tags t plan.changes in
+      Gate.with_write t.gate (fun () -> publish_structural_plan t plan ~tags ~now)
 
 let start_watcher t =
   match t.watcher with
@@ -797,8 +830,10 @@ let flush_watch_manifest t =
         true
     | Ok plan ->
         let now = Time_util.now_unix () in
+        let tags = stage_tags t plan.changes in
         (match
-           Gate.with_write t.gate (fun () -> publish_structural_plan t plan ~now)
+           Gate.with_write t.gate (fun () ->
+               publish_structural_plan t plan ~tags ~now)
          with
         | Error message ->
             t.pending_watch_overflow <- true;
@@ -858,6 +893,28 @@ let rec flush_startup_watch_manifest t attempts =
     then flush_startup_watch_manifest t (attempts - 1)
     else Ok ())
 
+let bootstrap_tag_catalog t =
+  match Indexer.read_document_sources t.conn with
+  | Error error -> Error (Indexer.show_error error)
+  | Ok documents ->
+      let catalog = Tag_catalog.empty () in
+      let rec add = function
+        | [] ->
+            t.tag_catalog <- catalog;
+            Ok ()
+        | (path, source) :: rest -> (
+            match Project.tags_of_source source with
+            | Error cause ->
+                Error
+                  (Format.asprintf
+                     "stored Document %s cannot rebuild tag occurrences: %a; run `nema rebuild`"
+                     path Parse_error.pp cause)
+            | Ok tags ->
+                ignore (Tag_catalog.replace catalog ~path tags);
+                add rest)
+      in
+      add documents
+
 let startup_reconcile t =
   match start_watcher t with
   | Error _ as error -> error
@@ -865,22 +922,27 @@ let startup_reconcile t =
       t.buffering_startup_events <- true;
       (* Drain any events that arrive during startup enumeration. *)
       ignore (drain_watcher t);
-      match structural_reconcile t ~force_reparse:false () with
+      match bootstrap_tag_catalog t with
       | Error _ as error ->
           t.buffering_startup_events <- false;
           error
-      | Ok summary ->
+      | Ok () -> (
+          match structural_reconcile t ~force_reparse:false () with
+          | Error _ as error ->
+              t.buffering_startup_events <- false;
+              error
+          | Ok summary ->
           (* If a Sync crashed after entering Running but before recording its
              structural result, startup reconciliation is that resumed work. *)
-          merge_running_sync_reconcile t summary;
-          ignore (drain_watcher t);
-          t.buffering_startup_events <- false;
-          (match flush_startup_watch_manifest t 16 with
-          | Error _ as error -> error
-          | Ok () ->
-              (* Readiness is set only after resume_pending_jobs. *)
-              t.ready <- false;
-              Ok ())
+              merge_running_sync_reconcile t summary;
+              ignore (drain_watcher t);
+              t.buffering_startup_events <- false;
+              (match flush_startup_watch_manifest t 16 with
+              | Error _ as error -> error
+              | Ok () ->
+                  (* Readiness is set only after resume_pending_jobs. *)
+                  t.ready <- false;
+                  Ok ()))
 
 
 let finish_job state kind job =
@@ -1447,6 +1509,7 @@ let run_rebuild_job t (job : Service_state.job) =
                    | other -> Some other);
           }
         in
+        let tags = stage_tags ~base:(Tag_catalog.empty ()) t plan.changes in
         let now = Time_util.now_unix () in
         t.rebuild_in_progress <- true;
         t.ready <- false;
@@ -1455,7 +1518,7 @@ let run_rebuild_job t (job : Service_state.job) =
                mutation_began := true;
                match wipe_corpus_in_place t with
                | Error _ as error -> error
-               | Ok () -> publish_structural_plan t plan ~now)
+               | Ok () -> publish_structural_plan t plan ~tags ~now)
          with exn ->
            Error ("rebuild failed: " ^ Printexc.to_string exn))
   in

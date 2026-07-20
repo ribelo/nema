@@ -79,4 +79,7 @@ val of_source :
   embedding_config:Embedding_config.t ->
   (t, Parse_error.t) result
 
+val tags_of_source : string -> (tag list, Parse_error.t) result
+(** Tags in source order, including nested-tag ancestors. *)
+
 val title_of : path:string -> frontmatter:Ast.frontmatter option -> blocks:Ast.block list -> string
