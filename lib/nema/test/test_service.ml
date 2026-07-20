@@ -3958,7 +3958,7 @@ let test_cypher_params_optional_and_bound () =
           ()
       in
       Alcotest.(check int) "with params" 200 status;
-      match parse_json_body body with
+      (match parse_json_body body with
       | Output.Json.List [ Output.Json.Object fields ] -> (
           match List.assoc_opt "path" fields with
           | Some (Output.Json.String "a.md") -> ()
@@ -3968,7 +3968,52 @@ let test_cypher_params_optional_and_bound () =
       | Output.Json.List rows ->
           Alcotest.fail
             (Printf.sprintf "expected one row, got %d" (List.length rows))
-      | _ -> Alcotest.fail "array")
+      | _ -> Alcotest.fail "array");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/cypher"
+          ~body:
+            {|{"query":"RETURN $values AS values, $meta AS meta","params":{"values":[1,2],"meta":{"name":"nema"}}}|}
+          ()
+      in
+      if status <> 200 then
+        Alcotest.failf "container params: HTTP %d: %s" status body;
+      (match parse_json_body body with
+      | Output.Json.List [ Output.Json.Object fields ] ->
+          Alcotest.(check bool)
+            "list preserved" true
+            (List.assoc_opt "values" fields
+            = Some
+                (Output.Json.List
+                   [ Output.Json.Int 1; Output.Json.Int 2 ]));
+          Alcotest.(check bool)
+            "map preserved" true
+            (List.assoc_opt "meta" fields
+            = Some
+                (Output.Json.Object
+                   [ ("name", Output.Json.String "nema") ]))
+      | _ -> Alcotest.fail "container param row");
+      List.iter
+        (fun invalid_params ->
+          let status, body =
+            call_handler service ~method_:"POST" ~path:"/cypher"
+              ~body:
+                (Printf.sprintf
+                   {|{"query":"RETURN 1 AS n","params":%s}|}
+                   invalid_params)
+              ()
+          in
+          Alcotest.(check int) "invalid params" 400 status;
+          match parse_json_body body with
+          | Output.Json.Object fields -> (
+              match List.assoc_opt "error" fields with
+              | Some (Output.Json.Object error) ->
+                  Alcotest.(check bool)
+                    "invalid_request" true
+                    (List.assoc_opt "code" error
+                    = Some (Output.Json.String "invalid_request"))
+              | _ -> Alcotest.fail "error envelope")
+          | _ -> Alcotest.fail "error object")
+        [ "null"; "[]"; {|"not-an-object"|} ])
 
 let test_graph_and_cypher_without_embedding_provider () =
   Unix.putenv "OPENROUTER_API_KEY" "";

@@ -166,6 +166,43 @@ let optional_positive_int obj name ~default =
            ~message:(name ^ " must be a positive integer")
            ())
 
+let rec ladybug_value_of_json = function
+  | Output.Json.Null -> Db.Value.Null
+  | Bool value -> Db.Value.Bool value
+  | Int value -> Db.Value.Int (Int64.of_int value)
+  | Float value -> Db.Value.Float value
+  | String value -> Db.Value.String value
+  | List values -> Db.Value.List (List.map ladybug_value_of_json values)
+  | Object fields ->
+      Db.Value.Map
+        (List.map
+           (fun (name, value) -> (name, ladybug_value_of_json value))
+           fields)
+
+let ladybug_param_of_json name = function
+  | Output.Json.Null -> Db.Param.null name
+  | Bool value -> Db.Param.bool name value
+  | Int value -> Db.Param.int name (Int64.of_int value)
+  | Float value -> Db.Param.float name value
+  | String value -> Db.Param.string name value
+  | List values ->
+      Db.Param.list name (List.map ladybug_value_of_json values)
+  | Object fields ->
+      Db.Param.map name
+        (List.map
+           (fun (field, value) -> (field, ladybug_value_of_json value))
+           fields)
+
+let cypher_params body =
+  match json_field "params" body with
+  | None -> Ok []
+  | Some (Output.Json.Object fields) ->
+      Ok (List.map (fun (name, value) -> ladybug_param_of_json name value) fields)
+  | Some _ ->
+      Error
+        (Error.make ~code:Error.Invalid_request
+           ~message:"params must be an object" ())
+
 let health t =
   let unindexed_errors =
     Hashtbl.to_seq t.unindexed |> List.of_seq
@@ -1559,26 +1596,10 @@ let handler t request =
             | Ok () -> (
                 match require_string_field body "query" with
                 | Error e -> error_response e
-                | Ok cypher ->
-                    let params =
-                      match json_field "params" body with
-                      | None | Some Output.Json.Null -> []
-                      | Some (Output.Json.Object fields) ->
-                          List.map
-                            (fun (name, value) ->
-                              match value with
-                              | Output.Json.Null -> Db.Param.null name
-                              | Bool v -> Db.Param.bool name v
-                              | Int v -> Db.Param.int name (Int64.of_int v)
-                              | Float v -> Db.Param.float name v
-                              | String v -> Db.Param.string name v
-                              | other ->
-                                  Db.Param.string name
-                                    (Output.Json.to_string other))
-                            fields
-                      | Some _ -> []
-                    in
-                    run_cypher t ~cypher ~params)))
+                | Ok cypher -> (
+                    match cypher_params body with
+                    | Error e -> error_response e
+                    | Ok params -> run_cypher t ~cypher ~params))))
   | "POST", "/graph/links"
   | "POST", "/graph/backlinks"
   | "POST", "/graph/neighborhood" ->
