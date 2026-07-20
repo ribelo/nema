@@ -1636,17 +1636,21 @@ let handler t request =
             match require_string_field body "ref" with
             | Error e -> error_response e
             | Ok ref_ -> (
-                match guard_query t with
+                match Note.validate_ref ref_ with
                 | Error e -> error_response e
-                | Ok () ->
-                    Gate.with_read t.gate (fun () ->
-                        match Note.show t.conn ~ref:ref_ with
-                        | Error (Note.Api e) -> error_response e
-                        | Error e ->
-                            error_response
-                              (Error.make ~code:Error.Internal_error
-                                 ~message:(Note.show_error e) ())
-                        | Ok record -> json_response (Note.show_to_json record)))))
+                | Ok () -> (
+                    match guard_query t with
+                    | Error e -> error_response e
+                    | Ok () ->
+                        Gate.with_read t.gate (fun () ->
+                            match Note.show t.conn ~ref:ref_ with
+                            | Error (Note.Api e) -> error_response e
+                            | Error e ->
+                                error_response
+                                  (Error.make ~code:Error.Internal_error
+                                     ~message:(Note.show_error e) ())
+                            | Ok record ->
+                                json_response (Note.show_to_json record))))))
   | "POST", "/cypher" ->
       with_json_body request (function
         | Error e -> error_response e
@@ -1670,45 +1674,48 @@ let handler t request =
             match require_string_field body "ref" with
             | Error e -> error_response e
             | Ok ref_ -> (
-                let depth =
-                  if String.equal op "/graph/neighborhood" then
-                    optional_positive_int body "depth" ~default:1
-                  else Ok 1
-                in
-                match depth with
+                match Note.validate_ref ref_ with
                 | Error e -> error_response e
-                | Ok depth -> (
-                    match guard_query t with
+                | Ok () ->
+                    let depth =
+                      if String.equal op "/graph/neighborhood" then
+                        optional_positive_int body "depth" ~default:1
+                      else Ok 1
+                    in
+                    (match depth with
                     | Error e -> error_response e
-                    | Ok () ->
-                    Gate.with_read t.gate (fun () ->
-                        match Note.show t.conn ~ref:ref_ with
-                        | Error (Note.Api e) -> error_response e
-                        | Error e ->
-                            error_response
-                              (Error.make ~code:Error.Internal_error
-                                 ~message:(Note.show_error e) ())
-                        | Ok record -> (
-                            let result =
-                              match op with
-                              | "/graph/links" ->
-                                  Graph_query.links t.conn
-                                    ~document_path:record.path
-                              | "/graph/backlinks" ->
-                                  Graph_query.backlinks t.conn
-                                    ~document_path:record.path
-                              | _ ->
-                                  Graph_query.neighborhood t.conn
-                                    ~document_path:record.path ~depth
-                            in
-                            match result with
-                            | Error (Graph_query.Api e) -> error_response e
-                            | Error e ->
-                                error_response
-                                  (Error.make ~code:Error.Internal_error
-                                     ~message:(Graph_query.show_error e) ())
-                            | Ok rows ->
-                                json_response (Output.Json.List rows)))))))
+                    | Ok depth -> (
+                        match guard_query t with
+                        | Error e -> error_response e
+                        | Ok () ->
+                            Gate.with_read t.gate (fun () ->
+                                match Note.show t.conn ~ref:ref_ with
+                                | Error (Note.Api e) -> error_response e
+                                | Error e ->
+                                    error_response
+                                      (Error.make ~code:Error.Internal_error
+                                         ~message:(Note.show_error e) ())
+                                | Ok record -> (
+                                    let result =
+                                      match op with
+                                      | "/graph/links" ->
+                                          Graph_query.links t.conn
+                                            ~document_path:record.path
+                                      | "/graph/backlinks" ->
+                                          Graph_query.backlinks t.conn
+                                            ~document_path:record.path
+                                      | _ ->
+                                          Graph_query.neighborhood t.conn
+                                            ~document_path:record.path ~depth
+                                    in
+                                    match result with
+                                    | Error (Graph_query.Api e) -> error_response e
+                                    | Error e ->
+                                        error_response
+                                          (Error.make ~code:Error.Internal_error
+                                             ~message:(Graph_query.show_error e) ())
+                                    | Ok rows ->
+                                        json_response (Output.Json.List rows))))))))
   | "POST", "/graph/tagged" ->
       with_json_body request (function
         | Error e -> error_response e
@@ -1716,17 +1723,21 @@ let handler t request =
             match require_string_field body "tag" with
             | Error e -> error_response e
             | Ok tag -> (
-                match guard_query t with
+                match Graph_query.validate_tag tag with
                 | Error e -> error_response e
-                | Ok () ->
-                    Gate.with_read t.gate (fun () ->
-                        match Graph_query.tagged t.conn ~tag with
-                        | Error (Graph_query.Api e) -> error_response e
-                        | Error e ->
-                            error_response
-                              (Error.make ~code:Error.Internal_error
-                                 ~message:(Graph_query.show_error e) ())
-                        | Ok rows -> json_response (Output.Json.List rows)))))
+                | Ok () -> (
+                    match guard_query t with
+                    | Error e -> error_response e
+                    | Ok () ->
+                        Gate.with_read t.gate (fun () ->
+                            match Graph_query.tagged t.conn ~tag with
+                            | Error (Graph_query.Api e) -> error_response e
+                            | Error e ->
+                                error_response
+                                  (Error.make ~code:Error.Internal_error
+                                     ~message:(Graph_query.show_error e) ())
+                            | Ok rows ->
+                                json_response (Output.Json.List rows))))))
   | "POST", "/graph/orphans" ->
       with_json_body request (function
         | Error e -> error_response e

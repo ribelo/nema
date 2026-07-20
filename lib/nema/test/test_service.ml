@@ -6266,10 +6266,14 @@ let test_service_unavailable_when_not_ready () =
           | _ -> Alcotest.fail "expected error object")
         [
           ("/note/show", "{}");
+          ("/note/show", {|{"ref":"/tmp/a.md"}|});
           ("/cypher", {|{"query":"RETURN 1 AS n","params":[]}|});
           ("/graph/links", "{}");
+          ("/graph/links", {|{"ref":"/tmp/a.md"}|});
           ("/graph/neighborhood", {|{"ref":"a.md","depth":0}|});
           ("/graph/tagged", "{}");
+          ("/graph/tagged", {|{"tag":"#invalid"}|});
+          ("/graph/tagged", {|{"tag":""}|});
           ("/graph/orphans", {|{"unexpected":true}|});
         ];
       let status, body =

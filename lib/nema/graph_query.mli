@@ -7,6 +7,7 @@ type error =
 
 val pp_error : Format.formatter -> error -> unit
 val show_error : error -> string
+val validate_tag : string -> (unit, Error.t) result
 
 val links : Db.Connection.t -> document_path:string -> (Output.Json.t list, error) result
 val backlinks : Db.Connection.t -> document_path:string -> (Output.Json.t list, error) result

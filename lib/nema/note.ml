@@ -75,13 +75,17 @@ let body_after_frontmatter source =
       if start >= String.length source then ""
       else String.sub source start (String.length source - start)
 
-let show conn ~ref =
-  if not (Filename.is_relative ref) then
-    Error
-      (Api
-         (Error.make ~code:Invalid_request
-            ~message:"note ref must not be an absolute filesystem path" ()))
+let validate_ref ref =
+  if Filename.is_relative ref then Ok ()
   else
+    Error
+      (Error.make ~code:Invalid_request
+         ~message:"note ref must not be an absolute filesystem path" ())
+
+let show conn ~ref =
+  match validate_ref ref with
+  | Error error -> Error (Api error)
+  | Ok () ->
     match load_index conn with
     | Error _ as error -> error
     | Ok index -> (

@@ -119,12 +119,16 @@ let backlinks conn ~document_path =
                ])
            rows)
 
-let tagged conn ~tag =
+let validate_tag tag =
   if tag = "" || String.starts_with ~prefix:"#" tag then
     Error
-      (Api
-         (Error.make ~code:Invalid_request ~message:"invalid tag value" ()))
-  else
+      (Error.make ~code:Invalid_request ~message:"invalid tag value" ())
+  else Ok ()
+
+let tagged conn ~tag =
+  match validate_tag tag with
+  | Error error -> Error (Api error)
+  | Ok () ->
     let key = tag |> Unicode_string.normalize |> Unicode_string.lowercase in
     let cypher =
       "MATCH (d:Document)-[:Tagged]->(t:Tag)\n\
