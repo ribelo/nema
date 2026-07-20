@@ -6240,7 +6240,13 @@ let test_service_unavailable_when_not_ready () =
                     = Some (Output.Json.String "invalid_request"))
               | _ -> Alcotest.fail "missing error")
           | _ -> Alcotest.fail "expected error object")
-        [ "{"; "{}"; {|{"query":"ready_gate","top":0}|} ];
+        [
+          "{";
+          "{}";
+          {|{"query":"ready_gate","top":0}|};
+          Printf.sprintf {|{"query":"ready_gate","top":%d}|}
+            ((max_int / 5) + 1);
+        ];
       List.iter
         (fun (path, invalid_body) ->
           let status, body =

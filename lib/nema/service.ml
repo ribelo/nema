@@ -1402,11 +1402,21 @@ let search_handler t mode body =
                 | None -> Ok None
                 | Some value -> Filter.parse (Some value)
               in
-              match filter with
-              | Error message ->
+              let candidate_error =
+                match Search.candidate_depth ~top ~eligible:0 with
+                | Ok _ -> None
+                | Error (Search.Api error) -> Some error
+                | Error error ->
+                    Some
+                      (Error.make ~code:Error.Invalid_request
+                         ~message:(Search.show_error error) ())
+              in
+              match (candidate_error, filter) with
+              | Some error, _ -> error_response error
+              | None, Error message ->
                   error_response
                     (Error.make ~code:Error.Invalid_request ~message ())
-              | Ok filter -> (
+              | None, Ok filter -> (
                   match guard_query t with
                   | Error error -> error_response error
                   | Ok () ->
