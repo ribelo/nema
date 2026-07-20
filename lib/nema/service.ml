@@ -22,6 +22,7 @@ type t = {
   mutable ready : bool;
   mutable rebuild_in_progress : bool;
   unindexed : (string, string) Hashtbl.t;
+  reconciliation_errors : (string, string) Hashtbl.t;
   mutable corpus_last_error : string option;
   mutable vault_unavailable : bool;
   mutable watcher_status : string;
@@ -68,6 +69,7 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
     ready = false;
     rebuild_in_progress = false;
     unindexed = Hashtbl.create 16;
+    reconciliation_errors = Hashtbl.create 16;
     corpus_last_error = None;
     vault_unavailable = false;
     watcher_status = "healthy";
@@ -230,8 +232,8 @@ let require_empty_object = function
            ~message:"request body must be an object" ())
 
 let health t =
-  let unindexed_errors =
-    Hashtbl.to_seq t.unindexed |> List.of_seq
+  let reconciliation_errors =
+    Hashtbl.to_seq t.reconciliation_errors |> List.of_seq
   in
   Health.collect t.conn ~pid:t.pid ~instance_id:t.instance_id ~ready:t.ready
     ~watcher_status:t.watcher_status
@@ -240,7 +242,7 @@ let health t =
     ~queue_size:t.worker.queue_size ~next_batch_at:t.worker.next_batch_at
     ~embedding_last_error:t.worker.last_error
     ~embedding_compatible:t.embedding_compatible
-    ~unindexed_errors
+    ~unindexed_documents:(Hashtbl.length t.unindexed) ~reconciliation_errors
     ~corpus_last_error:t.corpus_last_error
     ~vault_unavailable:t.vault_unavailable
     ?rebuild_required:t.rebuild_required_reason ()
@@ -314,8 +316,11 @@ type pending_change =
   | Mark_stale of string * string
   | Delete of string
   | Unindexed of string * string
+  | Clear_error of string
 
 type structural_plan = {
+  authoritative : bool;
+  force_generation_bump : bool;
   changes : pending_change list;
   added : int;
   updated : int;
@@ -344,7 +349,7 @@ let stage_tags ?base t changes =
         | Upsert doc ->
             Tag_catalog.replace catalog ~path:doc.path doc.tags @ affected
         | Delete path -> Tag_catalog.remove catalog ~path @ affected
-        | Mark_stale _ | Unindexed _ -> affected)
+        | Mark_stale _ | Unindexed _ | Clear_error _ -> affected)
       [] changes
   in
   { catalog; displays = Tag_catalog.displays catalog affected }
@@ -448,6 +453,8 @@ let plan_structural_changes t ~force_reparse =
           in
           Ok
             {
+              authoritative = true;
+              force_generation_bump = false;
               changes = List.rev !changes;
               added = !added;
               updated = !updated;
@@ -482,7 +489,7 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
               | Error error ->
                   Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
               | Ok () -> apply rest)
-          | Unindexed _ :: rest -> apply rest
+          | Unindexed _ :: rest | Clear_error _ :: rest -> apply rest
         in
         match apply plan.changes with
         | Error _ as error -> error
@@ -500,7 +507,15 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
                         Error
                           (Eta_ladybug.Invalid_value (Indexer.show_error error))
                     | Ok generation ->
-                        if plan.changes = [] then Ok generation
+                        let corpus_changed =
+                          plan.force_generation_bump
+                          || List.exists
+                            (function
+                              | Upsert _ | Mark_stale _ | Delete _ -> true
+                              | Unindexed _ | Clear_error _ -> false)
+                            plan.changes
+                        in
+                        if not corpus_changed then Ok generation
                         else
                           match
                             Indexer.bump_generation conn
@@ -516,23 +531,39 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
   | Error error -> Error (Indexer.show_error error)
   | Ok generation ->
       t.tag_catalog <- tags.catalog;
-      Hashtbl.clear t.unindexed;
+      if plan.authoritative then (
+        Hashtbl.clear t.unindexed;
+        Hashtbl.clear t.reconciliation_errors);
       List.iter
         (function
-          | Unindexed (path, message) | Mark_stale (path, message) ->
-              Hashtbl.replace t.unindexed path message
-          | _ -> ())
+          | Unindexed (path, message) ->
+              Hashtbl.replace t.unindexed path message;
+              Hashtbl.replace t.reconciliation_errors path message
+          | Mark_stale (path, message) ->
+              Hashtbl.remove t.unindexed path;
+              Hashtbl.replace t.reconciliation_errors path message
+          | Upsert doc ->
+              Hashtbl.remove t.unindexed doc.path;
+              Hashtbl.remove t.reconciliation_errors doc.path
+          | Delete path ->
+              Hashtbl.remove t.unindexed path;
+              Hashtbl.remove t.reconciliation_errors path
+          | Clear_error path ->
+              Hashtbl.remove t.unindexed path;
+              Hashtbl.remove t.reconciliation_errors path)
         plan.changes;
       List.iter
         (fun (path, mtime) -> Hashtbl.replace t.file_mtimes path mtime)
         plan.mtimes;
       List.iter
         (function
-          | Delete path -> Hashtbl.remove t.file_mtimes path
+          | Delete path | Clear_error path -> Hashtbl.remove t.file_mtimes path
           | _ -> ())
         plan.changes;
       t.corpus_last_error <-
-        (match plan.failures with
+        (Hashtbl.to_seq t.reconciliation_errors |> List.of_seq
+        |> List.sort (fun (path1, _) (path2, _) -> String.compare path1 path2)
+        |> function
         | [] -> None
         | (path, message) :: _ -> Some (path ^ ": " ^ message));
       Ok
@@ -628,6 +659,14 @@ let plan_paths t (paths : (string * bool) list) =
         (fun (path, hash, state) ->
           Hashtbl.replace existing_tbl path (hash, state))
         existing;
+      let removal_change path =
+        if Hashtbl.mem existing_tbl path then Some (Delete path)
+        else if
+          Hashtbl.mem t.unindexed path
+          || Hashtbl.mem t.reconciliation_errors path
+        then Some (Clear_error path)
+        else None
+      in
       let now = Time_util.now_unix () in
       ignore now;
       let changes = ref [] in
@@ -646,8 +685,9 @@ let plan_paths t (paths : (string * bool) list) =
             Hashtbl.add seen vault_path ();
             if not (Filename.check_suffix vault_path ".md") then ()
             else if force_delete then (
-              if Hashtbl.mem existing_tbl vault_path then
-                changes := Delete vault_path :: !changes)
+              match removal_change vault_path with
+              | Some change -> changes := change :: !changes
+              | None -> ())
             else
               let absolute = Filename.concat t.config.vault vault_path in
               let stat =
@@ -656,14 +696,19 @@ let plan_paths t (paths : (string * bool) list) =
               in
               match stat with
               | Error ((Unix.ENOENT | Unix.ENOTDIR), _) ->
-                  if Hashtbl.mem existing_tbl vault_path then
-                    changes := Delete vault_path :: !changes
+                  (match removal_change vault_path with
+                  | Some change -> changes := change :: !changes
+                  | None -> ())
               | Error (_, message) ->
                   incr failed;
-                  failures := (vault_path, message) :: !failures
-              | Ok st when st.Unix.st_kind <> S_REG ->
+                  failures := (vault_path, message) :: !failures;
                   if Hashtbl.mem existing_tbl vault_path then
-                    changes := Delete vault_path :: !changes
+                    changes := Mark_stale (vault_path, message) :: !changes
+                  else changes := Unindexed (vault_path, message) :: !changes
+              | Ok st when st.Unix.st_kind <> S_REG ->
+                  (match removal_change vault_path with
+                  | Some change -> changes := change :: !changes
+                  | None -> ())
               | Ok st -> (
                   mtimes :=
                     (vault_path, Int64.of_float (st.Unix.st_mtime *. 1000.))
@@ -720,6 +765,8 @@ let plan_paths t (paths : (string * bool) list) =
       in
       Ok
         {
+          authoritative = false;
+          force_generation_bump = false;
           changes = List.rev !changes;
           added = !added;
           updated = !updated;
@@ -1544,6 +1591,7 @@ let run_rebuild_job t (job : Service_state.job) =
         let plan =
           {
             plan with
+            force_generation_bump = true;
             changes =
               plan.changes
               |> List.filter_map (function

@@ -57,7 +57,8 @@ val collect :
   next_batch_at:string option ->
   embedding_last_error:string option ->
   embedding_compatible:bool ->
-  unindexed_errors:(string * string) list ->
+  unindexed_documents:int ->
+  reconciliation_errors:(string * string) list ->
   corpus_last_error:string option ->
   ?vault_unavailable:bool ->
   ?rebuild_required:string ->

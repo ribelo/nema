@@ -119,7 +119,8 @@ let test_health_rejects_stale_embedding_generation () =
           ~watcher_status:"healthy" ~watcher_last_event_at:None
           ~watcher_last_error:None ~worker_state:Health.Idle ~queue_size:0
           ~next_batch_at:None ~embedding_last_error:None
-          ~embedding_compatible:true ~unindexed_errors:[]
+          ~embedding_compatible:true ~unindexed_documents:0
+          ~reconciliation_errors:[]
           ~corpus_last_error:None ()
       with
       | Error message -> Alcotest.fail message
@@ -1268,6 +1269,64 @@ let test_invalid_utf8_marks_unindexed () =
       | Ok h ->
           Alcotest.(check bool)
             "unindexed present" true (h.Health.unindexed_documents >= 1))
+
+let test_incremental_reconcile_preserves_unindexed_health () =
+  let malformed = "---\nvalue: &anchor 1\n---\n# Bad\n" in
+  with_ready_service
+    ~vault_contents:
+      [
+        ("bad.md", malformed);
+        ("good.md", "# Good\n\ninitial\n");
+        ("stale.md", "# Stale\n\nlast valid\n");
+      ]
+    (fun service vault ->
+      let reconcile ?(kind = Watcher.Modified) path =
+        Service.observe_watch_event service
+          { Watcher.vault_path = Some path; kind };
+        Unix.sleepf 0.55;
+        Service.run_maintenance_once service;
+        Unix.sleepf 0.55;
+        Service.run_maintenance_once service
+      in
+      let health () =
+        match Service.health service with
+        | Ok health -> health
+        | Error message -> Alcotest.fail message
+      in
+      let initial = health () in
+      Alcotest.(check int)
+        "initial omitted file" 1 initial.unindexed_documents;
+      write_file (Filename.concat vault "good.md") "# Good\n\nchanged\n";
+      reconcile "good.md";
+      let after_unrelated = health () in
+      Alcotest.(check int)
+        "unrelated edit retains omitted file" 1
+        after_unrelated.unindexed_documents;
+      Alcotest.(check bool)
+        "omitted path check retained" true
+        (List.exists
+           (function
+             | Output.Json.Object fields ->
+                 List.assoc_opt "id" fields
+                 = Some (Output.Json.String "unindexed:bad.md")
+             | _ -> false)
+           after_unrelated.checks);
+      write_file (Filename.concat vault "stale.md") malformed;
+      reconcile "stale.md";
+      let after_stale = health () in
+      Alcotest.(check int) "one stale document" 1 after_stale.stale_documents;
+      Alcotest.(check int)
+        "stale is not double-counted as unindexed" 1
+        after_stale.unindexed_documents;
+      Unix.unlink (Filename.concat vault "bad.md");
+      reconcile ~kind:Watcher.Deleted "bad.md";
+      let after_delete = health () in
+      Alcotest.(check int)
+        "deleted omitted file clears diagnostic" 0
+        after_delete.unindexed_documents;
+      Alcotest.(check int64)
+        "diagnostic deletion does not change Corpus generation"
+        after_stale.generation after_delete.generation)
 
 let test_property_date_eq_filter () =
   with_db (fun conn embedding ->
@@ -8261,6 +8320,8 @@ let () =
             test_embedding_worker_unavailable_without_key;
           Alcotest.test_case "invalid utf8 unindexed" `Quick
             test_invalid_utf8_marks_unindexed;
+          Alcotest.test_case "incremental preserves unindexed health" `Quick
+            test_incremental_reconcile_preserves_unindexed_health;
           Alcotest.test_case "property date eq filter" `Quick
             test_property_date_eq_filter;
           Alcotest.test_case "health check fields" `Quick

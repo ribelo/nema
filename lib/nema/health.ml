@@ -126,8 +126,9 @@ let to_json h =
 
 let collect conn ~pid ~instance_id ~ready ~watcher_status
     ~watcher_last_event_at ~watcher_last_error ~worker_state ~queue_size
-    ~next_batch_at ~embedding_last_error ~embedding_compatible ~unindexed_errors
-    ~corpus_last_error ?(vault_unavailable = false) ?rebuild_required () =
+    ~next_batch_at ~embedding_last_error ~embedding_compatible
+    ~unindexed_documents ~reconciliation_errors ~corpus_last_error
+    ?(vault_unavailable = false) ?rebuild_required () =
   let current_q =
     Db.Query.raw
       ~cypher:
@@ -163,12 +164,11 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
               match Indexer.embedding_coverage conn with
               | Error error -> Error (Indexer.show_error error)
               | Ok (covered, total) ->
-              let unindexed_errors =
+              let reconciliation_errors =
                 List.sort
                   (fun (path1, _) (path2, _) -> String.compare path1 path2)
-                  unindexed_errors
+                  reconciliation_errors
               in
-              let unindexed_documents = List.length unindexed_errors in
               let current_documents = Int64.to_int current in
               let stale_documents = Int64.to_int stale in
               let reported_ready = ready && not vault_unavailable in
@@ -223,7 +223,7 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                       ~remediation:
                         ("fix `" ^ path
                        ^ "` and run `nema sync`, or run `nema rebuild`"))
-                  unindexed_errors
+                  reconciliation_errors
               in
               let checks =
                 rebuild_check
