@@ -157,6 +157,49 @@ let test_service_state_identity_matches () =
     "pid mismatch" true
     (not (Service_state.identity_matches instance ~instance_id:"abc" ~pid:1))
 
+let test_service_state_next_job_order () =
+  let job kind state id accepted_at =
+    {
+      Service_state.kind;
+      id;
+      state;
+      accepted_at;
+      started_at = None;
+      finished_at = None;
+      generation = None;
+      summary = None;
+      error = None;
+    }
+  in
+  let select sync rebuild =
+    Service_state.next_job
+      {
+        Service_state.empty with
+        sync = { Service_state.empty.sync with active = sync };
+        rebuild = { Service_state.empty.rebuild with active = rebuild };
+      }
+  in
+  let sync_running = job Service_state.Sync Service_state.Running "sr" 20. in
+  let rebuild_accepted =
+    job Service_state.Rebuild Service_state.Accepted "ra" 10.
+  in
+  (match select (Some sync_running) (Some rebuild_accepted) with
+  | Some (Service_state.Sync, selected) ->
+      Alcotest.(check string) "running wins" "sr" selected.id
+  | _ -> Alcotest.fail "expected running Sync");
+  let sync_early = job Service_state.Sync Service_state.Accepted "se" 1. in
+  let rebuild_late = job Service_state.Rebuild Service_state.Accepted "rl" 2. in
+  (match select (Some sync_early) (Some rebuild_late) with
+  | Some (Service_state.Sync, selected) ->
+      Alcotest.(check string) "earliest accepted wins" "se" selected.id
+  | _ -> Alcotest.fail "expected earliest Sync");
+  let sync_tied = job Service_state.Sync Service_state.Accepted "st" 3. in
+  let rebuild_tied = job Service_state.Rebuild Service_state.Accepted "rt" 3. in
+  match select (Some sync_tied) (Some rebuild_tied) with
+  | Some (Service_state.Rebuild, selected) ->
+      Alcotest.(check string) "rebuild wins tie" "rt" selected.id
+  | _ -> Alcotest.fail "expected tied Rebuild"
+
 let test_service_state_save_load_roundtrip () =
   let state_home = Filename.temp_file "nema-ss-home" "" in
   Sys.remove state_home;
@@ -858,6 +901,8 @@ let () =
             test_service_state_save_load_roundtrip;
           Alcotest.test_case "identity matches" `Quick
             test_service_state_identity_matches;
+          Alcotest.test_case "next job order" `Quick
+            test_service_state_next_job_order;
         ] );
       ( "search_payload",
         [

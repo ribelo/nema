@@ -70,6 +70,9 @@ val to_json : t -> Output.Json.t
 val job_to_json : job -> Output.Json.t
 val find_job : t -> kind:job_kind -> id:string -> job option
 val active_job : t -> kind:job_kind -> job option
+val next_job : t -> (job_kind * job) option
+(** Select the previously running job first. When none is running, select the
+    earliest accepted job, preferring Rebuild only for equal timestamps. *)
 val trim_history : job list -> job list
 
 (** True when health identity matches the persisted instance registry. *)

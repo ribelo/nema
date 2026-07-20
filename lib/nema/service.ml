@@ -1335,50 +1335,19 @@ let run_rebuild_job t (job : Service_state.job) =
 
 let run_maintenance_once t =
   let selected =
-    with_jobs t (fun () ->
-        let state = load_state () in
-        let candidates =
-          [
-            Option.map
-              (fun job -> (Service_state.Rebuild, job))
-              state.rebuild.active;
-            Option.map (fun job -> (Service_state.Sync, job)) state.sync.active;
-          ]
-          |> List.filter_map Fun.id
-        in
-        match
-          List.find_opt
-            (fun (_, (job : Service_state.job)) ->
-              job.state = Service_state.Running)
-            candidates
-        with
-        | Some (kind, job) -> Some (`Continue (kind, job))
-        | None -> (
-            let accepted =
-              candidates
-              |> List.filter (fun (_, (job : Service_state.job)) ->
-                     job.state = Service_state.Accepted)
-              |> List.sort (fun (k1, j1) (k2, j2) ->
-                     match
-                       Float.compare j1.Service_state.accepted_at j2.accepted_at
-                     with
-                     | 0 -> (
-                         match (k1, k2) with
-                         | Service_state.Rebuild, Sync -> -1
-                         | Sync, Rebuild -> 1
-                         | _ -> 0)
-                     | c -> c)
-            in
-            match accepted with
-            | (kind, job) :: _ -> Some (`Start (kind, job))
-            | [] -> None))
+    with_jobs t (fun () -> Service_state.next_job (load_state ()))
   in
   match selected with
   | None -> maybe_coalesce_watch t
-  | Some (`Start (Service_state.Sync, job)) -> run_sync_job t job
-  | Some (`Start (Rebuild, job)) -> run_rebuild_job t job
-  | Some (`Continue (Service_state.Sync, job)) -> continue_running_sync t job
-  | Some (`Continue (Rebuild, job)) -> run_rebuild_job t job
+  | Some (Service_state.Sync, job) -> (
+      match job.state with
+      | Service_state.Accepted -> run_sync_job t job
+      | Running -> continue_running_sync t job
+      | Completed | Failed -> maybe_coalesce_watch t)
+  | Some (Rebuild, job) -> (
+      match job.state with
+      | Accepted | Running -> run_rebuild_job t job
+      | Completed | Failed -> maybe_coalesce_watch t)
 
 
 let rebuild_blocks_queries t =
@@ -1789,19 +1758,20 @@ let handler t request =
 
 let resume_pending_jobs t =
   let state = load_state () in
-  (match state.rebuild.active with
-  | Some job
-    when job.state = Service_state.Running || job.state = Service_state.Accepted ->
-      run_rebuild_job t job
-  | _ -> (
-      match state.sync.active with
-      | Some job when job.state = Service_state.Accepted ->
+  (match Service_state.next_job state with
+  | None -> ()
+  | Some (Service_state.Sync, job) -> (
+      match job.state with
+      | Service_state.Accepted ->
           (* jobs-rsm1 / sync-rsm1: accepted Sync resumes under the same id with
              full structural+embed work after startup reconciliation. *)
           run_sync_job t job
-      | Some job when job.state = Service_state.Running ->
-          continue_running_sync t job
-      | _ -> ()));
+      | Running -> continue_running_sync t job
+      | Completed | Failed -> ())
+  | Some (Rebuild, job) -> (
+      match job.state with
+      | Accepted | Running -> run_rebuild_job t job
+      | Completed | Failed -> ()));
   if
     (not t.rebuild_in_progress)
     && Option.is_none t.rebuild_required_reason

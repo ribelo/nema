@@ -66,6 +66,33 @@ let history_limit = 100
 let empty_slot = { active = None; history = [] }
 let empty = { schema_version; instance = None; sync = empty_slot; rebuild = empty_slot }
 
+let next_job state =
+  let candidates =
+    [
+      Option.map (fun job -> (Rebuild, job)) state.rebuild.active;
+      Option.map (fun job -> (Sync, job)) state.sync.active;
+    ]
+    |> List.filter_map Fun.id
+  in
+  match
+    List.find_opt (fun (_, job) -> job.state = Running) candidates
+  with
+  | Some _ as running -> running
+  | None ->
+      let accepted =
+        candidates
+        |> List.filter (fun (_, job) -> job.state = Accepted)
+        |> List.sort (fun (k1, j1) (k2, j2) ->
+               match Float.compare j1.accepted_at j2.accepted_at with
+               | 0 -> (
+                   match (k1, k2) with
+                   | Rebuild, Sync -> -1
+                   | Sync, Rebuild -> 1
+                   | _ -> 0)
+               | order -> order)
+      in
+      (match accepted with [] -> None | selected :: _ -> Some selected)
+
 let kind_to_string = function Sync -> "sync" | Rebuild -> "rebuild"
 let kind_of_string = function
   | "sync" -> Some Sync

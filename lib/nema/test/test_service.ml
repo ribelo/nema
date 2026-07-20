@@ -1853,6 +1853,68 @@ let test_resume_preserves_sync_waiter_during_rebuild () =
       Alcotest.(check bool)
         "sync started or finished" true (j.state <> Service_state.Accepted))
 
+let pending_job ~kind ~state ~id ~accepted_at =
+  {
+    Service_state.kind;
+    id;
+    state;
+    accepted_at;
+    started_at =
+      (match state with Service_state.Running -> Some accepted_at | _ -> None);
+    finished_at = None;
+    generation = None;
+    summary = None;
+    error = None;
+  }
+
+let save_test_state state =
+  match Service_state.save state with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message
+
+let load_test_state () =
+  match Service_state.load () with
+  | Ok state -> state
+  | Error message -> Alcotest.fail message
+
+let test_resume_running_sync_before_accepted_rebuild () =
+  with_ready_service ~vault_contents:[] (fun service _vault ->
+      let now = Time_util.now_unix () in
+      let sync =
+        pending_job ~kind:Service_state.Sync ~state:Service_state.Running
+          ~id:"running-sync" ~accepted_at:now
+      in
+      let rebuild =
+        pending_job ~kind:Service_state.Rebuild ~state:Service_state.Accepted
+          ~id:"older-accepted-rebuild" ~accepted_at:(now -. 10.)
+      in
+      let persisted = load_test_state () in
+      save_test_state
+        {
+          persisted with
+          sync = { persisted.sync with active = Some sync };
+          rebuild = { persisted.rebuild with active = Some rebuild };
+        };
+      Service.set_ready service false;
+      Service.resume_pending_jobs service;
+      let rebuild_after =
+        match
+          Service.job_status service ~kind:Service_state.Rebuild ~id:rebuild.id
+        with
+        | Ok job -> job
+        | Error error -> Alcotest.fail error.Error.message
+      in
+      Alcotest.(check bool)
+        "accepted rebuild still waits" true
+        (rebuild_after.state = Service_state.Accepted);
+      let sync_after =
+        match Service.job_status service ~kind:Service_state.Sync ~id:sync.id with
+        | Ok job -> job
+        | Error error -> Alcotest.fail error.Error.message
+      in
+      Alcotest.(check bool)
+        "running sync resumed" true (sync_after.state <> Service_state.Running))
+
 let test_resume_pending_sync_job () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nresume_sync_token\n") ]
@@ -7373,6 +7435,8 @@ let () =
             test_empty_vault_sync_completes_without_provider;
           Alcotest.test_case "resume preserves sync waiter during rebuild" `Quick
             test_resume_preserves_sync_waiter_during_rebuild;
+          Alcotest.test_case "resume running sync before accepted rebuild" `Quick
+            test_resume_running_sync_before_accepted_rebuild;
           Alcotest.test_case "path add resolves reference" `Quick
             test_path_add_resolves_existing_reference;
           Alcotest.test_case "watch path delete" `Quick
