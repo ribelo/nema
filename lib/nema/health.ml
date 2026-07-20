@@ -106,8 +106,8 @@ let to_json h =
 
 let collect conn ~pid ~instance_id ~ready ~watcher_status
     ~watcher_last_event_at ~watcher_last_error ~worker_state ~queue_size
-    ~next_batch_at ~embedding_last_error ~unindexed_errors ~corpus_last_error
-    ?(vault_unavailable = false) ?rebuild_required () =
+    ~next_batch_at ~embedding_last_error ~embedding_compatible ~unindexed_errors
+    ~corpus_last_error ?(vault_unavailable = false) ?rebuild_required () =
   let current_q =
     Db.Query.raw
       ~cypher:
@@ -154,7 +154,9 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                 else "healthy"
               in
               let embedding_status =
-                match worker_state with
+                if not embedding_compatible then "unavailable"
+                else
+                  match worker_state with
                 | Unavailable -> "unavailable"
                 | _ when embedding_ready && covered = total && total >= 0 ->
                     "ready"
@@ -170,6 +172,19 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                         ~remediation:"run `nema rebuild` to recreate the derived index";
                     ]
               in
+              let embedding_config_check =
+                match (embedding_compatible, rebuild_required) with
+                | false, None ->
+                    [
+                      check ~id:"embedding_config" ~status:"unhealthy"
+                        ~severity:"error"
+                        ~message:
+                          "embedding configuration is incompatible with the active vector index"
+                        ~remediation:
+                          "run `nema rebuild` to recreate embeddings and the vector index";
+                    ]
+                | _ -> []
+              in
               let unindexed_checks =
                 List.map
                   (fun (path, message) ->
@@ -183,6 +198,7 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
               in
               let checks =
                 rebuild_check
+                @ embedding_config_check
                 @ unindexed_checks
                 @ [
                     check ~id:"database"
@@ -217,7 +233,10 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                       ~severity:"info"
                       ~message:("embeddings are " ^ embedding_status)
                       ~remediation:
-                        "set OPENROUTER_API_KEY and wait for the embedding worker, or run `nema sync`";
+                        (if not embedding_compatible then
+                           "run `nema rebuild` to recreate embeddings and the vector index"
+                         else
+                           "set OPENROUTER_API_KEY and wait for the embedding worker, or run `nema sync`");
                   ]
               in
               Ok

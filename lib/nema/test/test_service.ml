@@ -6380,6 +6380,76 @@ let test_schema_mismatch_health_check () =
                   in
                   Alcotest.(check bool) "schema check present" true has_schema))
 
+let test_embedding_config_mismatch_health_check () =
+  let vault = temp_dir "nema-vault-embedding-hc" in
+  let state = temp_dir "nema-state-embedding-hc" in
+  let config_home = temp_dir "nema-config-embedding-hc" in
+  Unix.putenv "XDG_STATE_HOME" state;
+  Unix.putenv "XDG_CONFIG_HOME" config_home;
+  let old_config =
+    {
+      Config.vault;
+      bind = { host = "127.0.0.1"; port = 0 };
+      embedding =
+        { model = "old-model"; dimensions = 8; quiet_period_seconds = 0 };
+    }
+  in
+  let live_config =
+    {
+      old_config with
+      embedding = { old_config.embedding with model = "new-model" };
+    }
+  in
+  let old_embedding = Embedding_config.of_config old_config in
+  let live_embedding = Embedding_config.of_config live_config in
+  match Paths.ensure_state_dir () with
+  | Error message -> Alcotest.fail message
+  | Ok () -> (
+      let db_path = Paths.database_path () in
+      (match Db.open_fresh ~path:db_path ~embedding_config:old_embedding with
+      | Error e -> Alcotest.fail (Db.show_error e)
+      | Ok conn -> Db.close_connection conn);
+      match Db.open_existing ~path:db_path ~embedding_config:live_embedding with
+      | Error e -> Alcotest.fail (Db.show_error e)
+      | Ok { conn; embedding_compatible; rebuild_required } ->
+          Fun.protect
+            ~finally:(fun () -> Db.close_connection conn)
+            (fun () ->
+              Alcotest.(check bool)
+                "embedding incompatible" false embedding_compatible;
+              Alcotest.(check bool)
+                "structural schema compatible" true
+                (Option.is_none rebuild_required);
+              let service =
+                Service.create ~config:live_config ~conn ~embedding_compatible
+                  ?rebuild_required ~instance_id:"embedding-hc-instance"
+                  ~base_url:"http://127.0.0.1:0" ()
+              in
+              Service.set_ready service true;
+              Service.process_embeddings_once service ~bypass_quiet:true;
+              match Service.health service with
+              | Error message -> Alcotest.fail message
+              | Ok h ->
+                  Alcotest.(check bool)
+                    "structurally ready" true h.Health.ready;
+                  Alcotest.(check string)
+                    "embedding unavailable" "unavailable"
+                    h.Health.embedding_status;
+                  Alcotest.(check bool)
+                    "worker unavailable" true
+                    (h.Health.worker_state = Health.Unavailable);
+                  let has_embedding_config =
+                    List.exists
+                      (function
+                        | Output.Json.Object fields ->
+                            List.assoc_opt "id" fields
+                            = Some (Output.Json.String "embedding_config")
+                        | _ -> false)
+                      h.checks
+                  in
+                  Alcotest.(check bool)
+                    "embedding config check present" true has_embedding_config))
+
 let test_schema_mismatch_rebuild_resets_meta () =
   (* Simulate a stored schema_version that no longer matches the binary, then
      prove in-place rebuild rewrites Meta so open_existing no longer demands
@@ -6772,6 +6842,8 @@ let () =
             test_schema_mismatch_rebuild_resets_meta;
           Alcotest.test_case "schema mismatch health" `Quick
             test_schema_mismatch_health_check;
+          Alcotest.test_case "embedding config mismatch health" `Quick
+            test_embedding_config_mismatch_health_check;
           Alcotest.test_case "sync coalesce" `Quick test_sync_coalesce;
           Alcotest.test_case "unknown job 404" `Quick test_unknown_job_status_404;
           Alcotest.test_case "unavailable when not ready" `Quick

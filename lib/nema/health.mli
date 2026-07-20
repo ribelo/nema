@@ -46,6 +46,7 @@ val collect :
   queue_size:int ->
   next_batch_at:string option ->
   embedding_last_error:string option ->
+  embedding_compatible:bool ->
   unindexed_errors:(string * string) list ->
   corpus_last_error:string option ->
   ?vault_unavailable:bool ->

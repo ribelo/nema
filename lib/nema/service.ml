@@ -43,7 +43,19 @@ type t = {
   mutable buffering_startup_events : bool;
 }
 
+let worker_availability ~embedding_compatible =
+  if not embedding_compatible then
+    ( Health.Unavailable,
+      Some
+        "embedding configuration is incompatible with the active vector index; run `nema rebuild`" )
+  else
+    match Sys.getenv_opt "OPENROUTER_API_KEY" with
+    | None | Some "" ->
+        (Health.Unavailable, Some "OPENROUTER_API_KEY is not set")
+    | Some _ -> (Health.Idle, None)
+
 let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~base_url () =
+  let worker_state, worker_error = worker_availability ~embedding_compatible in
   {
     config;
     conn;
@@ -63,13 +75,10 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
     watcher_last_error = None;
     worker =
       {
-        state =
-          (match Sys.getenv_opt "OPENROUTER_API_KEY" with
-          | None | Some "" -> Health.Unavailable
-          | Some _ -> Health.Idle);
+        state = worker_state;
         queue_size = 0;
         next_batch_at = None;
-        last_error = None;
+        last_error = worker_error;
         bypass_quiet = false;
       };
     http_client = None;
@@ -213,6 +222,7 @@ let health t =
     ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
     ~queue_size:t.worker.queue_size ~next_batch_at:t.worker.next_batch_at
     ~embedding_last_error:t.worker.last_error
+    ~embedding_compatible:t.embedding_compatible
     ~unindexed_errors
     ~corpus_last_error:t.corpus_last_error
     ~vault_unavailable:t.vault_unavailable
@@ -885,6 +895,11 @@ let mark_embedding_idle_or_waiting t ~now =
                      ~generation:(Some generation)))
 
 let rec process_embeddings_once t ~bypass_quiet =
+  if not t.embedding_compatible then (
+    let state, error = worker_availability ~embedding_compatible:false in
+    t.worker.state <- state;
+    t.worker.last_error <- error)
+  else
   match api_key (), t.http_client, t.effect_runner with
   | None, _, _ ->
       t.worker.state <- Health.Unavailable;
@@ -1166,6 +1181,9 @@ let wipe_corpus_in_place t =
         | Error cause -> Error (Eta_ladybug.show_error cause)
         | Ok () ->
             t.embedding_compatible <- true;
+            let state, error = worker_availability ~embedding_compatible:true in
+            t.worker.state <- state;
+            t.worker.last_error <- error;
             Ok ())
     | statement :: rest -> (
         match Db.Connection.exec t.conn statement with
