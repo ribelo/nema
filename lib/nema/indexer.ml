@@ -625,7 +625,7 @@ let missing_embedding_rows conn =
   let q =
     Db.Query.raw
       ~cypher:
-        "MATCH (c:SearchChunk) WHERE c.embedding IS NULL RETURN c.id AS id, c.embedding_key AS embedding_key, c.search_text AS search_text, c.embedding_input_changed_at AS changed_at"
+        "MATCH (c:SearchChunk) WHERE c.embedding IS NULL RETURN c.id AS id, c.embedding_key AS embedding_key, c.search_text AS search_text, c.embedding_input_changed_at AS changed_at ORDER BY c.id ASC"
       ~decode:
         Db.Decode.(
           tuple2
@@ -697,33 +697,49 @@ let replace_search_chunk_vector conn ~id ~embedding_key ~vector_literal =
   | [
    ((section_id, byte_start, byte_end), (text, search_text, changed_at));
   ] ->
-      let changed =
-        match changed_at with
-        | Db.Value.String value -> value
-        | _ -> Time_util.to_rfc3339 (Time_util.now_unix ())
+      let section_q =
+        Db.Query.raw
+          ~cypher:
+            "MATCH (s:Section {id: $section_id}) RETURN count(s) AS count"
+          ~params:[ Db.Param.string "section_id" section_id ]
+          ~decode:Db.Decode.(int "count") ()
       in
-      let* () =
-        exec conn ~operation:"delete chunk for replace"
-          ~params:[ Db.Param.string "id" id ]
-          "MATCH (c:SearchChunk {id: $id}) DETACH DELETE c"
+      let* section_rows =
+        query conn ~operation:"verify chunk section for replace" section_q
       in
-      let cypher =
-        Printf.sprintf
-          "MATCH (s:Section {id: $section_id}) CREATE (c:SearchChunk {id: $id, section_id: $section_id, byte_start: $byte_start, byte_end: $byte_end, text: $text, search_text: $search_text, embedding_key: $embedding_key, embedding_input_changed_at: timestamp('%s'), embedding: %s}) CREATE (s)-[:HasSearchChunk]->(c)"
-          changed vector_literal
-      in
-      exec conn ~operation:"recreate chunk with vector"
-        ~params:
-          [
-            Db.Param.string "id" id;
-            Db.Param.string "section_id" section_id;
-            Db.Param.int "byte_start" byte_start;
-            Db.Param.int "byte_end" byte_end;
-            Db.Param.string "text" text;
-            Db.Param.string "search_text" search_text;
-            Db.Param.string "embedding_key" embedding_key;
-          ]
-        cypher
+      if section_rows <> [ 1L ] then
+        Error
+          (File_error
+             (Printf.sprintf "missing parent section %s for search chunk %s"
+                section_id id))
+      else
+        let changed =
+          match changed_at with
+          | Db.Value.String value -> value
+          | _ -> Time_util.to_rfc3339 (Time_util.now_unix ())
+        in
+        let* () =
+          exec conn ~operation:"delete chunk for replace"
+            ~params:[ Db.Param.string "id" id ]
+            "MATCH (c:SearchChunk {id: $id}) DETACH DELETE c"
+        in
+        let cypher =
+          Printf.sprintf
+            "MATCH (s:Section {id: $section_id}) CREATE (c:SearchChunk {id: $id, section_id: $section_id, byte_start: $byte_start, byte_end: $byte_end, text: $text, search_text: $search_text, embedding_key: $embedding_key, embedding_input_changed_at: timestamp('%s'), embedding: %s}) CREATE (s)-[:HasSearchChunk]->(c)"
+            changed vector_literal
+        in
+        exec conn ~operation:"recreate chunk with vector"
+          ~params:
+            [
+              Db.Param.string "id" id;
+              Db.Param.string "section_id" section_id;
+              Db.Param.int "byte_start" byte_start;
+              Db.Param.int "byte_end" byte_end;
+              Db.Param.string "text" text;
+              Db.Param.string "search_text" search_text;
+              Db.Param.string "embedding_key" embedding_key;
+            ]
+          cypher
   | _ -> Error (File_error ("missing search chunk " ^ id))
 
 let current_chunk_key conn ~id =
@@ -740,6 +756,11 @@ let current_chunk_key conn ~id =
   | Ok [ key ] -> Ok (Some key)
   | Ok [] -> Ok None
   | Ok _ -> Error (File_error ("ambiguous search chunk " ^ id))
+
+let publish_with_transaction conn f =
+  match Db.Connection.transaction conn f with
+  | Ok value -> Ok value
+  | Error cause -> Error (Db_error { operation = "publish transaction"; cause })
 
 let apply_cached_embeddings conn =
   (* Satisfy embd-tf34: never request a provider embedding already in cache.
@@ -766,15 +787,19 @@ let apply_cached_embeddings conn =
                   | Ok () -> Ok (applied + 1)))))
     (Ok 0) rows
 
+let materialize_cached_embeddings conn =
+  publish_with_transaction conn (fun conn ->
+      match apply_cached_embeddings conn with
+      | Ok applied -> Ok applied
+      | Error error -> Error (Eta_ladybug.Invalid_value (show_error error)))
+
 let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
   let ( let* ) = Result.bind in
-  let* _applied = apply_cached_embeddings conn in
   let* rows = missing_embedding_rows conn in
   Ok (pending_embeddings_from_rows rows ~quiet_period_seconds ~bypass_quiet ~now)
 
 let queued_embedding_demand conn ~quiet_period_seconds ~now =
   let ( let* ) = Result.bind in
-  let* _applied = apply_cached_embeddings conn in
   let* rows = missing_embedding_rows conn in
   Ok (queued_demand_from_rows rows ~quiet_period_seconds ~now)
 
@@ -810,9 +835,3 @@ let publish_embeddings conn ~embedding_config ~items =
               replace_search_chunk_vector conn ~id ~embedding_key
                 ~vector_literal:literal))
     (Ok ()) items
-
-
-let publish_with_transaction conn f =
-  match Db.Connection.transaction conn f with
-  | Ok value -> Ok value
-  | Error cause -> Error (Db_error { operation = "publish transaction"; cause })

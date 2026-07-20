@@ -910,12 +910,22 @@ let mark_embedding_idle_or_waiting t ~now =
                    Indexer.set_embedding_ready t.conn ~ready:true
                      ~generation:(Some generation)))
 
+let materialize_cached_embeddings t =
+  Gate.with_write t.gate (fun () ->
+      Indexer.materialize_cached_embeddings t.conn)
+
 let rec process_embeddings_once t ~bypass_quiet =
   if not t.embedding_compatible then (
     let state, error = worker_availability ~embedding_compatible:false in
     t.worker.state <- state;
     t.worker.last_error <- error)
   else
+    match materialize_cached_embeddings t with
+    | Error error ->
+        t.worker.last_error <- Some (Indexer.show_error error)
+    | Ok _ -> process_embeddings_with_provider t ~bypass_quiet
+
+and process_embeddings_with_provider t ~bypass_quiet =
   match api_key (), t.http_client, t.effect_runner with
   | None, _, _ ->
       t.worker.state <- Health.Unavailable;

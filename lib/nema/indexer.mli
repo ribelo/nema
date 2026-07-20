@@ -72,6 +72,10 @@ val verify_embedding_ready :
     embedding and Meta config hash matches, returns the corpus generation to
     publish as embedding_generation. Otherwise [Error]. *)
 
+val materialize_cached_embeddings : Db.Connection.t -> (int, error) result
+(** Transactionally attach cached vectors to current SearchChunks that still
+    have null embeddings. The caller must hold the exclusive publication gate. *)
+
 val pending_embeddings :
   Db.Connection.t ->
   quiet_period_seconds:int ->
