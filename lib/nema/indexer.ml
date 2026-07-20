@@ -497,10 +497,11 @@ let resolve_all_references conn =
 
 let generation_still_current ~generation_at_prepare ~generation_now =
   (* embd-l7v4: a prepared embedding set is only publishable for the same
-     Corpus generation observed before the provider call. *)
+     Corpus generation observed before the provider call. Missing either side
+     means we cannot prove currency, so refuse to publish. *)
   match (generation_at_prepare, generation_now) with
   | Some expected, Some actual -> Int64.equal expected actual
-  | _ -> true
+  | _ -> false
 
 let read_generation conn =
   let q =

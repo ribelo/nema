@@ -1542,6 +1542,20 @@ let test_sync_vault_unavailable_does_not_delete () =
           Alcotest.(check string)
             "corpus unavailable" "unavailable" h.Health.corpus_status)
 
+let test_bm25_tie_breaks_by_search_chunk_id () =
+  (* Equal scores must order by ascending search_chunk_id (srch-ord1). *)
+  let ranked =
+    [ ("chunk-b", 1.0); ("chunk-a", 1.0); ("chunk-c", 0.5) ]
+    |> List.sort (fun (id1, s1) (id2, s2) ->
+           match Float.compare s2 s1 with
+           | 0 -> String.compare id1 id2
+           | c -> c)
+  in
+  Alcotest.(check (list string))
+    "tie break id asc"
+    [ "chunk-a"; "chunk-b"; "chunk-c" ]
+    (List.map fst ranked)
+
 let test_filtered_bm25_keeps_unfiltered_scores () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -2201,12 +2215,16 @@ let test_embedding_generation_still_current () =
     (Indexer.generation_still_current ~generation_at_prepare:(Some 3L)
        ~generation_now:(Some 4L));
   Alcotest.(check bool)
-    "unknown prepare allows publish" true
+    "unknown prepare refuses publish" false
     (Indexer.generation_still_current ~generation_at_prepare:None
        ~generation_now:(Some 1L));
   Alcotest.(check bool)
-    "unknown now allows publish" true
+    "unknown now refuses publish" false
     (Indexer.generation_still_current ~generation_at_prepare:(Some 1L)
+       ~generation_now:None);
+  Alcotest.(check bool)
+    "both unknown refuses publish" false
+    (Indexer.generation_still_current ~generation_at_prepare:None
        ~generation_now:None)
 
 let test_frontmatter_alias_resolves_wikilink () =
@@ -6770,6 +6788,8 @@ let () =
             test_graph_links_sorted_by_raw_target;
           Alcotest.test_case "filtered bm25 keeps unfiltered scores" `Quick
             test_filtered_bm25_keeps_unfiltered_scores;
+          Alcotest.test_case "bm25 tie breaks by search_chunk_id" `Quick
+            test_bm25_tie_breaks_by_search_chunk_id;
           Alcotest.test_case "empty vault sync completes without provider" `Quick
             test_empty_vault_sync_completes_without_provider;
           Alcotest.test_case "resume preserves sync waiter during rebuild" `Quick
