@@ -1790,6 +1790,75 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_rebuild_required_blocks_queries () =
+  let vault = temp_dir "nema-vault-rbld-req" in
+  let state = temp_dir "nema-state-rbld-req" in
+  let config_home = temp_dir "nema-config-rbld-req" in
+  Unix.putenv "XDG_STATE_HOME" state;
+  Unix.putenv "XDG_CONFIG_HOME" config_home;
+  write_file (Filename.concat vault "a.md")
+    "# A\n\nunique_rebuild_required_token\n";
+  let cfg =
+    {
+      Config.vault;
+      bind = { host = "127.0.0.1"; port = 0 };
+      embedding =
+        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
+    }
+  in
+  let embedding = Embedding_config.of_config cfg in
+  match Paths.ensure_state_dir () with
+  | Error message -> Alcotest.fail message
+  | Ok () -> (
+      match
+        Db.open_fresh ~path:(Paths.database_path ()) ~embedding_config:embedding
+      with
+      | Error e -> Alcotest.fail (Db.show_error e)
+      | Ok conn -> (
+          (match
+             Db.Connection.exec conn
+               "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = 0, m.embedding_ready = false"
+           with
+          | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
+          | Ok () -> ());
+          Db.close_connection conn;
+          match
+            Db.open_existing ~path:(Paths.database_path ())
+              ~embedding_config:embedding
+          with
+          | Error e -> Alcotest.fail (Db.show_error e)
+          | Ok { conn; embedding_compatible; rebuild_required } ->
+              Fun.protect
+                ~finally:(fun () -> Db.close_connection conn)
+                (fun () ->
+                  (match rebuild_required with
+                  | None -> Alcotest.fail "expected rebuild_required"
+                  | Some _ -> ());
+                  let service =
+                    Service.create ~config:cfg ~conn ~embedding_compatible
+                      ?rebuild_required ~instance_id:"rbld-req"
+                      ~base_url:"http://127.0.0.1:0" ()
+                  in
+                  (* Even if readiness is forced, queries stay blocked. *)
+                  Service.set_ready service true;
+                  let status, body =
+                    call_handler service ~method_:"POST" ~path:"/search"
+                      ~body:"{\"query\":\"unique_rebuild_required_token\"}" ()
+                  in
+                  Alcotest.(check int) "http status" 409 status;
+                  match Output.Json.parse body with
+                  | Error message -> Alcotest.fail message
+                  | Ok (Output.Json.Object fields) -> (
+                      match List.assoc_opt "error" fields with
+                      | Some (Output.Json.Object err) -> (
+                          match List.assoc_opt "code" err with
+                          | Some (Output.Json.String code) ->
+                              Alcotest.(check string)
+                                "rebuild_required" "rebuild_required" code
+                          | _ -> Alcotest.fail "missing code")
+                      | _ -> Alcotest.fail "missing error")
+                  | Ok _ -> Alcotest.fail "expected object")))
+
 let test_local_markdown_link_resolves () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -6060,6 +6129,8 @@ let () =
             test_sync_fails_after_embedding_retry_cycle;
           Alcotest.test_case "local markdown link resolves" `Quick
             test_local_markdown_link_resolves;
+          Alcotest.test_case "rebuild_required blocks queries" `Quick
+            test_rebuild_required_blocks_queries;
           Alcotest.test_case "property array exists not eq" `Quick
             test_property_array_exists_not_eq;
           Alcotest.test_case "property date not coerced from string" `Quick

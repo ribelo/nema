@@ -1026,6 +1026,7 @@ let run_rebuild_job t (job : Service_state.job) =
         { slot with active = Some job })
   in
   save_state state;
+  let mutation_began = ref false in
   let result =
     (* Plan while still serving the previous generation. *)
     match plan_structural_changes t ~force_reparse:true with
@@ -1048,6 +1049,7 @@ let run_rebuild_job t (job : Service_state.job) =
         t.ready <- false;
         (try
            Gate.with_write t.gate (fun () ->
+               mutation_began := true;
                match wipe_corpus_in_place t with
                | Error _ as error -> error
                | Ok () -> publish_structural_plan t plan ~now)
@@ -1058,6 +1060,16 @@ let run_rebuild_job t (job : Service_state.job) =
   match result with
   | Error message ->
       t.ready <- false;
+      if !mutation_began then (
+        (* rbld-fail / rbld-nold: after mutation begins, keep the partial corpus
+           inaccessible and require another Rebuild even across restarts. *)
+        t.rebuild_required_reason <-
+          Some
+            (message
+           ^ "; partial rebuild left the database inaccessible — run `nema rebuild`");
+        ignore
+          (Db.Connection.exec t.conn
+             "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = 0, m.embedding_ready = false, m.embedding_generation = NULL"));
       let job =
         {
           job with
@@ -1216,11 +1228,16 @@ let guard_query t =
     Error
       (Error.make ~code:Error.Rebuild_in_progress
          ~message:"rebuild is in progress" ())
-  else if not t.ready then
-    Error
-      (Error.make ~code:Error.Service_unavailable
-         ~message:"service is not ready" ())
-  else Ok ()
+  else
+    match t.rebuild_required_reason with
+    | Some message ->
+        Error (Error.make ~code:Error.Rebuild_required ~message ())
+    | None ->
+        if not t.ready then
+          Error
+            (Error.make ~code:Error.Service_unavailable
+               ~message:"service is not ready" ())
+        else Ok ()
 
 let search_handler t mode body =
   match guard_query t with
