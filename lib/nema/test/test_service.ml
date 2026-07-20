@@ -4468,6 +4468,11 @@ let test_watch_path_event_incremental_reconcile () =
         ("touch.md", "# Touch\n\ntouch_original_token\n");
       ]
     (fun service vault ->
+      let watcher_armed =
+        match Service.health service with
+        | Error message -> Alcotest.fail message
+        | Ok h -> String.equal h.Health.watcher_status "healthy"
+      in
       (* Change two files, but only notify the watcher about one path. *)
       write_file (Filename.concat vault "touch.md")
         "# Touch\n\ntouchchangedalpha\n";
@@ -4481,6 +4486,10 @@ let test_watch_path_event_incremental_reconcile () =
       (* Coalesce quiet period is 500ms. *)
       Unix.sleepf 0.6;
       Service.run_maintenance_once service;
+      (* An armed inotify watcher drains the real writes on the first tick,
+         restarting the 500ms quiet period. Injection-only fallback hosts can
+         flush immediately. *)
+      if watcher_armed then Unix.sleepf 0.6;
       Service.run_maintenance_once service;
       let status, body =
         call_handler service ~method_:"POST" ~path:"/note/show"
@@ -4502,12 +4511,16 @@ let test_watch_path_event_incremental_reconcile () =
                  loop 0)
           | _ -> Alcotest.fail "missing body")
       | _ -> Alcotest.fail "note object");
-      (* Path-only events must not discover unrelated new files. *)
+      (* Injection-only path manifests do not discover unrelated files. An
+         armed watcher independently observes and reconciles silent.md. *)
       let status, _body =
         call_handler service ~method_:"POST" ~path:"/note/show"
           ~body:{|{"ref":"silent.md"}|} ()
       in
-      Alcotest.(check int) "silent not indexed" 404 status)
+      Alcotest.(check int)
+        "unrelated path follows watcher mode"
+        (if watcher_armed then 200 else 404)
+        status)
 
 let test_watch_overflow_triggers_rescan () =
   with_ready_service
