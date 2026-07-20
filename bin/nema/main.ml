@@ -191,27 +191,22 @@ let rec wait_for_process_exit pid attempts =
     Unix.sleepf 0.1;
     wait_for_process_exit pid (attempts - 1))
 
-let decode_response body =
+let handle_response ~json ~pretty ~status body =
   match Output.Json.parse body with
   | Error message ->
       Output.Stderr.error ("invalid service response: " ^ message);
       Output.Exit.code Internal_error
-  | Ok (Output.Json.Object fields as json) -> (
-      match List.assoc_opt "error" fields with
-      | Some error_json -> (
-          match Error.of_json error_json with
-          | Error message ->
-              Output.Stderr.error message;
-              Output.Exit.code Internal_error
-          | Ok error ->
-              Output.Stderr.error error.message;
-              Error.cli_exit error.code)
-      | None ->
-          render ~json:false ~pretty:false json;
+  | Ok value -> (
+      match Error.decode_http_response ~status value with
+      | Error message ->
+          Output.Stderr.error ("invalid service response: " ^ message);
+          Output.Exit.code Internal_error
+      | Ok (Error.Http_error error) ->
+          Output.Stderr.error error.message;
+          Error.cli_exit error.code
+      | Ok (Error.Http_success value) ->
+          render ~json ~pretty value;
           0)
-  | Ok json ->
-      render ~json:false ~pretty:false json;
-      0
 
 let with_service f =
   match load_base_url () with
@@ -228,27 +223,8 @@ let client_post ~json ~pretty path body =
           Output.Stderr.error
             (message ^ "; start the service with `nema serve` or `nema daemon`");
           69
-      | Ok (_code, response_body) -> (
-          match Output.Json.parse response_body with
-          | Error message ->
-              Output.Stderr.error ("invalid service response: " ^ message);
-              Output.Exit.code Internal_error
-          | Ok (Output.Json.Object fields as value) -> (
-              match List.assoc_opt "error" fields with
-              | Some error_json -> (
-                  match Error.of_json error_json with
-                  | Error message ->
-                      Output.Stderr.error message;
-                      Output.Exit.code Internal_error
-                  | Ok error ->
-                      Output.Stderr.error error.message;
-                      Error.cli_exit error.code)
-              | None ->
-                  render ~json ~pretty value;
-                  0)
-          | Ok value ->
-              render ~json ~pretty value;
-              0))
+      | Ok (status, response_body) ->
+          handle_response ~json ~pretty ~status response_body)
 
 let client_get ~json ~pretty path =
   with_service (fun base_url ->
@@ -257,27 +233,8 @@ let client_get ~json ~pretty path =
           Output.Stderr.error
             (message ^ "; start the service with `nema serve` or `nema daemon`");
           69
-      | Ok (_code, response_body) -> (
-          match Output.Json.parse response_body with
-          | Error message ->
-              Output.Stderr.error ("invalid service response: " ^ message);
-              Output.Exit.code Internal_error
-          | Ok (Output.Json.Object fields as value) -> (
-              match List.assoc_opt "error" fields with
-              | Some error_json -> (
-                  match Error.of_json error_json with
-                  | Error message ->
-                      Output.Stderr.error message;
-                      Output.Exit.code Internal_error
-                  | Ok error ->
-                      Output.Stderr.error error.message;
-                      Error.cli_exit error.code)
-              | None ->
-                  render ~json ~pretty value;
-                  0)
-          | Ok value ->
-              render ~json ~pretty value;
-              0))
+      | Ok (status, response_body) ->
+          handle_response ~json ~pretty ~status response_body)
 
 let init_path =
   let doc = "Absolute path to the Obsidian Vault." in

@@ -19,6 +19,10 @@ type t = {
   details : Output.Json.t;
 }
 
+type decoded_http_response =
+  | Http_success of Output.Json.t
+  | Http_error of t
+
 val code_to_string : code -> string
 val http_status : code -> int
 val cli_exit : code -> int
@@ -27,3 +31,8 @@ val make : ?details:Output.Json.t -> code:code -> message:string -> unit -> t
 val to_json : t -> Output.Json.t
 val envelope : t -> Output.Json.t
 val of_json : Output.Json.t -> (t, string) result
+
+val decode_http_response :
+  status:int -> Output.Json.t -> (decoded_http_response, string) result
+(** Validate the HTTP status/error-envelope pairing before the CLI renders a
+    response or chooses an exit code. *)

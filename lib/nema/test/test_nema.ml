@@ -893,6 +893,51 @@ let test_error_exit_and_http_matrix () =
         cli (Error.cli_exit code))
     cases
 
+let test_http_response_contract () =
+  let expect_invalid name result =
+    match result with
+    | Error _ -> ()
+    | Ok _ -> Alcotest.fail (name ^ " should be invalid")
+  in
+  let error =
+    Error.make ~code:Error.Embedding_incomplete ~message:"incomplete" ()
+  in
+  (match
+     Error.decode_http_response ~status:200
+       (Output.Json.List [ Output.Json.String "ok" ])
+   with
+  | Ok (Error.Http_success _) -> ()
+  | Error message -> Alcotest.fail message
+  | Ok (Error.Http_error _) -> Alcotest.fail "success decoded as error");
+  (match Error.decode_http_response ~status:409 (Error.envelope error) with
+  | Ok (Error.Http_error decoded) ->
+      Alcotest.(check string) "decoded error" "incomplete" decoded.message
+  | Error message -> Alcotest.fail message
+  | Ok (Error.Http_success _) -> Alcotest.fail "error decoded as success");
+  expect_invalid "error/status mismatch"
+    (Error.decode_http_response ~status:200 (Error.envelope error));
+  expect_invalid "non-error failure status"
+    (Error.decode_http_response ~status:500
+       (Output.Json.Object [ ("ready", Output.Json.Bool false) ]));
+  expect_invalid "missing details"
+    (Error.decode_http_response ~status:409
+       (Output.Json.Object
+          [
+            ( "error",
+              Output.Json.Object
+                [
+                  ("code", Output.Json.String "embedding_incomplete");
+                  ("message", Output.Json.String "incomplete");
+                ] );
+          ]));
+  expect_invalid "extra envelope member"
+    (Error.decode_http_response ~status:409
+       (Output.Json.Object
+          [
+            ("error", Error.to_json error);
+            ("extra", Output.Json.Bool true);
+          ]))
+
 let test_schema_fixed_tables () =
   let nodes =
     Schema.node_tables ~embedding_dimensions:8
@@ -1142,6 +1187,8 @@ let () =
           Alcotest.test_case "contract" `Quick test_error_contract;
           Alcotest.test_case "exit and http matrix" `Quick
             test_error_exit_and_http_matrix;
+          Alcotest.test_case "HTTP response contract" `Quick
+            test_http_response_contract;
         ] );
       ( "output",
         [

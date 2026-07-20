@@ -17,6 +17,10 @@ type t = {
   details : Output.Json.t;
 }
 
+type decoded_http_response =
+  | Http_success of Output.Json.t
+  | Http_error of t
+
 let code_to_string = function
   | Invalid_request -> "invalid_request"
   | Not_found -> "not_found"
@@ -91,16 +95,37 @@ let of_json = function
           (fun (name, value) -> if name = key then Some value else None)
           fields
       in
-      match (find "code", find "message") with
-      | Some (Output.Json.String code), Some (Output.Json.String message) -> (
+      let field_names = List.map fst fields |> List.sort String.compare in
+      match (field_names, find "code", find "message", find "details") with
+      | ( [ "code"; "details"; "message" ],
+          Some (Output.Json.String code),
+          Some (Output.Json.String message),
+          Some details ) -> (
           match code_of_string code with
           | None -> Error ("unknown error code: " ^ code)
-          | Some code ->
-              let details =
-                match find "details" with
-                | None -> Output.Json.Null
-                | Some value -> value
-              in
-              Ok { code; message; details })
-      | _ -> Error "error object requires string code and message")
+          | Some code -> Ok { code; message; details })
+      | _ ->
+          Error
+            "error object must contain exactly string code, string message, and details")
   | _ -> Error "error must be a JSON object"
+
+let decode_http_response ~status json =
+  match json with
+  | Output.Json.Object [ ("error", error_json) ] -> (
+      match of_json error_json with
+      | Error _ as error -> error
+      | Ok error ->
+          let expected = http_status error.code in
+          if status = expected then Ok (Http_error error)
+          else
+            Error
+              (Printf.sprintf
+                 "service error %s used HTTP %d; expected HTTP %d"
+                 (code_to_string error.code) status expected))
+  | Output.Json.Object fields
+    when List.exists (fun (name, _) -> name = "error") fields ->
+      Error "service error envelope must contain exactly one error field"
+  | _ when status >= 200 && status < 300 -> Ok (Http_success json)
+  | _ ->
+      Error
+        (Printf.sprintf "service returned HTTP %d without an error envelope" status)
