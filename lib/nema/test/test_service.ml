@@ -1311,8 +1311,8 @@ let test_sync_job_summary_fields () =
       match Service.accept_sync service with
       | Error e -> Alcotest.fail e.Error.message
       | Ok job ->
-          (* Structural summary is attached after reconcile; embedding coverage
-             may keep the job Running when the provider key is absent. *)
+          (* Structural summary is attached after reconcile. Without a provider,
+             Sync fails with embedding_provider_unavailable rather than hanging. *)
           Service.run_maintenance_once service;
           Service.run_maintenance_once service;
           let status, body =
@@ -1325,8 +1325,8 @@ let test_sync_job_summary_fields () =
               (match List.assoc_opt "state" fields with
               | Some (Output.Json.String state) ->
                   Alcotest.(check bool)
-                    "running or completed" true
-                    (state = "running" || state = "completed")
+                    "terminal or running" true
+                    (state = "running" || state = "completed" || state = "failed")
               | _ -> Alcotest.fail "missing state");
               match List.assoc_opt "summary" fields with
               | Some (Output.Json.Object s) ->
@@ -1541,6 +1541,39 @@ let test_sync_vault_unavailable_does_not_delete () =
       | Ok h ->
           Alcotest.(check string)
             "corpus unavailable" "unavailable" h.Health.corpus_status)
+
+let test_sync_fails_when_embedding_provider_unavailable () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nsync_unavail_token\n") ]
+    (fun service _vault ->
+      (* No OPENROUTER_API_KEY / http client: worker is unavailable. *)
+      match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok job ->
+          Service.run_maintenance_once service;
+          match
+            Service.job_status service ~kind:Service_state.Sync ~id:job.id
+          with
+          | Error e -> Alcotest.fail e.Error.message
+          | Ok finished ->
+              Alcotest.(check bool)
+                "failed" true
+                (finished.Service_state.state = Service_state.Failed);
+              (match finished.error with
+              | None -> Alcotest.fail "expected error"
+              | Some err ->
+                  Alcotest.(check string)
+                    "code" "embedding_provider_unavailable" err.code);
+              (* Structural BM25 still available. *)
+              let status, body =
+                call_handler service ~method_:"POST" ~path:"/search"
+                  ~body:"{\"query\":\"sync_unavail_token\"}" ()
+              in
+              Alcotest.(check int) "bm25 ok" 200 status;
+              match parse_json_body body with
+              | Output.Json.List hits ->
+                  Alcotest.(check bool) "has hits" true (hits <> [])
+              | _ -> Alcotest.fail "expected list")
 
 let test_neighborhood_shortest_hop_unique () =
   with_db (fun conn embedding ->
@@ -6607,6 +6640,8 @@ let () =
             test_resume_pending_sync_job;
           Alcotest.test_case "neighborhood shortest hop unique" `Quick
             test_neighborhood_shortest_hop_unique;
+          Alcotest.test_case "sync fails when embedding provider unavailable"
+            `Quick test_sync_fails_when_embedding_provider_unavailable;
           Alcotest.test_case "resume preserves sync waiter during rebuild" `Quick
             test_resume_preserves_sync_waiter_during_rebuild;
           Alcotest.test_case "path add resolves reference" `Quick

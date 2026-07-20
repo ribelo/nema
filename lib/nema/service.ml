@@ -915,6 +915,91 @@ let rec process_embeddings_once t ~bypass_quiet =
                   else mark_embedding_idle_or_waiting t ~now))
 
 
+let sync_summary_of_job (job : Service_state.job) ~covered ~total ~generation =
+  match job.summary with
+  | Some (Service_state.Sync_summary s) ->
+      Service_state.Sync_summary
+        {
+          s with
+          embedded_chunks = covered;
+          total_chunks = total;
+          generation = Option.value generation ~default:s.generation;
+        }
+  | _ ->
+      Service_state.Sync_summary
+        {
+          generation = Option.value generation ~default:0L;
+          documents_added = 0;
+          documents_updated = 0;
+          documents_deleted = 0;
+          documents_failed = 0;
+          embedded_chunks = covered;
+          total_chunks = total;
+        }
+
+let fail_running_sync t (job : Service_state.job) ~code ~message ~covered ~total =
+  with_jobs t (fun () ->
+      let finished =
+        {
+          job with
+          state = Service_state.Failed;
+          finished_at = Some (Time_util.now_unix ());
+          summary =
+            Some
+              (sync_summary_of_job job ~covered ~total ~generation:job.generation);
+          error =
+            Some
+              {
+                code = Error.code_to_string code;
+                message;
+                details =
+                  Output.Json.Object
+                    [
+                      ("covered_chunks", Output.Json.Int covered);
+                      ("total_chunks", Output.Json.Int total);
+                    ];
+              };
+        }
+      in
+      t.worker.bypass_quiet <- false;
+      save_state (finish_job (load_state ()) Service_state.Sync finished))
+
+let continue_running_sync t (job : Service_state.job) =
+  t.worker.bypass_quiet <- true;
+  process_embeddings_once t ~bypass_quiet:true;
+  let covered, total =
+    match Indexer.embedding_coverage t.conn with
+    | Ok value -> value
+    | Error _ -> (0, 0)
+  in
+  let ready =
+    match Indexer.read_meta t.conn with
+    | Ok (_, _, _, ready) -> ready
+    | Error _ -> false
+  in
+  if ready && covered = total then
+    with_jobs t (fun () ->
+        let finished =
+          {
+            job with
+            state = Service_state.Completed;
+            finished_at = Some (Time_util.now_unix ());
+            summary =
+              Some
+                (sync_summary_of_job job ~covered ~total
+                   ~generation:job.generation);
+          }
+        in
+        t.worker.bypass_quiet <- false;
+        save_state (finish_job (load_state ()) Service_state.Sync finished))
+  else if covered < total && t.worker.state = Health.Unavailable then
+    (* Provider cannot be called; do not leave Sync running forever. *)
+    fail_running_sync t job ~code:Error.Embedding_provider_unavailable
+      ~message:
+        (Option.value t.worker.last_error
+           ~default:"embedding provider is unavailable")
+      ~covered ~total
+
 let run_sync_job t (job : Service_state.job) =
   let state = load_state () in
   let job =
@@ -970,7 +1055,8 @@ let run_sync_job t (job : Service_state.job) =
             total_chunks = total;
           }
       in
-      if ready && covered = total then
+      if ready && covered = total then (
+        t.worker.bypass_quiet <- false;
         let job =
           {
             job with
@@ -980,7 +1066,19 @@ let run_sync_job t (job : Service_state.job) =
             summary = Some sync_summary;
           }
         in
-        save_state (finish_job (load_state ()) Service_state.Sync job)
+        save_state (finish_job (load_state ()) Service_state.Sync job))
+      else if covered < total && t.worker.state = Health.Unavailable then
+        fail_running_sync t
+          {
+            job with
+            generation = Some summary.generation;
+            summary = Some sync_summary;
+          }
+          ~code:Error.Embedding_provider_unavailable
+          ~message:
+            (Option.value t.worker.last_error
+               ~default:"embedding provider is unavailable")
+          ~covered ~total
       else
         (* Keep Sync running until embeddings become complete. *)
         let job =
@@ -1140,53 +1238,6 @@ let run_rebuild_job t (job : Service_state.job) =
       in
       save_state (finish_job (load_state ()) Service_state.Rebuild job)
 
-
-let continue_running_sync t (job : Service_state.job) =
-  t.worker.bypass_quiet <- true;
-  process_embeddings_once t ~bypass_quiet:true;
-  let covered, total =
-    match Indexer.embedding_coverage t.conn with
-    | Ok value -> value
-    | Error _ -> (0, 0)
-  in
-  let ready =
-    match Indexer.read_meta t.conn with
-    | Ok (_, _, _, ready) -> ready
-    | Error _ -> false
-  in
-  if ready && covered = total then
-    with_jobs t (fun () ->
-        let summary =
-          match job.summary with
-          | Some (Service_state.Sync_summary s) ->
-              Service_state.Sync_summary
-                {
-                  s with
-                  embedded_chunks = covered;
-                  total_chunks = total;
-                  generation = Option.value job.generation ~default:s.generation;
-                }
-          | _ ->
-              Service_state.Sync_summary
-                {
-                  generation = Option.value job.generation ~default:0L;
-                  documents_added = 0;
-                  documents_updated = 0;
-                  documents_deleted = 0;
-                  documents_failed = 0;
-                  embedded_chunks = covered;
-                  total_chunks = total;
-                }
-        in
-        let finished =
-          {
-            job with
-            state = Service_state.Completed;
-            finished_at = Some (Time_util.now_unix ());
-            summary = Some summary;
-          }
-        in
-        save_state (finish_job (load_state ()) Service_state.Sync finished))
 
 let run_maintenance_once t =
   let selected =
