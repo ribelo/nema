@@ -845,6 +845,13 @@ let rec process_embeddings_once t ~bypass_quiet =
           in
           let batch = take 32 pending in
           let texts = List.map (fun (_, _, text) -> text) batch in
+          (* embd-l7v4: capture Corpus generation before the provider call so a
+             superseded generation cannot publish this prepared embedding set. *)
+          let generation_at_prepare =
+            match Indexer.read_generation t.conn with
+            | Ok generation -> Some generation
+            | Error _ -> None
+          in
           t.worker.state <- Health.Running;
           let effect =
             Query_embed.embed_many ~http ~api_key t.embedding_config texts
@@ -875,15 +882,26 @@ let rec process_embeddings_once t ~bypass_quiet =
               (match
                  Gate.with_write t.gate (fun () ->
                      Indexer.publish_with_transaction t.conn (fun conn ->
-                         match
-                           Indexer.publish_embeddings conn
-                             ~embedding_config:t.embedding_config ~items
-                         with
-                         | Ok () -> Ok ()
-                         | Error error ->
-                             Error
-                               (Eta_ladybug.Invalid_value
-                                  (Indexer.show_error error))))
+                         let generation_now =
+                           match Indexer.read_generation conn with
+                           | Ok generation -> Some generation
+                           | Error _ -> None
+                         in
+                         if
+                           not
+                             (Indexer.generation_still_current
+                                ~generation_at_prepare ~generation_now)
+                         then Ok () (* superseded; drop the batch *)
+                         else (
+                             match
+                               Indexer.publish_embeddings conn
+                                 ~embedding_config:t.embedding_config ~items
+                             with
+                             | Ok () -> Ok ()
+                             | Error error ->
+                                 Error
+                                   (Eta_ladybug.Invalid_value
+                                      (Indexer.show_error error)))))
                with
               | Error error ->
                   t.worker.state <- Health.Backoff;

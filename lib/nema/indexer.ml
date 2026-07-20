@@ -495,6 +495,13 @@ let resolve_all_references conn =
                     "MATCH (r:Reference {id: $id}), (d:Document {path: $path}) CREATE (r)-[:ResolvesToDocument]->(d)")))
     (Ok ()) rows
 
+let generation_still_current ~generation_at_prepare ~generation_now =
+  (* embd-l7v4: a prepared embedding set is only publishable for the same
+     Corpus generation observed before the provider call. *)
+  match (generation_at_prepare, generation_now) with
+  | Some expected, Some actual -> Int64.equal expected actual
+  | _ -> true
+
 let read_generation conn =
   let q =
     Db.Query.raw

@@ -1790,6 +1790,24 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_embedding_generation_still_current () =
+  Alcotest.(check bool)
+    "same generation" true
+    (Indexer.generation_still_current ~generation_at_prepare:(Some 3L)
+       ~generation_now:(Some 3L));
+  Alcotest.(check bool)
+    "superseded" false
+    (Indexer.generation_still_current ~generation_at_prepare:(Some 3L)
+       ~generation_now:(Some 4L));
+  Alcotest.(check bool)
+    "unknown prepare allows publish" true
+    (Indexer.generation_still_current ~generation_at_prepare:None
+       ~generation_now:(Some 1L));
+  Alcotest.(check bool)
+    "unknown now allows publish" true
+    (Indexer.generation_still_current ~generation_at_prepare:(Some 1L)
+       ~generation_now:None)
+
 let test_frontmatter_alias_resolves_wikilink () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -6282,6 +6300,8 @@ let () =
             test_health_compact_json_drops_checks;
           Alcotest.test_case "frontmatter alias resolves wikilink" `Quick
             test_frontmatter_alias_resolves_wikilink;
+          Alcotest.test_case "embedding generation still current" `Quick
+            test_embedding_generation_still_current;
           Alcotest.test_case "search payload clips with ellipsis" `Quick
             test_search_payload_clips_with_ellipsis;
           Alcotest.test_case "graph links accept basename ref" `Quick

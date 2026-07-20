@@ -46,6 +46,10 @@ val bump_generation :
 
 val read_generation : Db.Connection.t -> (int64, error) result
 
+val generation_still_current :
+  generation_at_prepare:int64 option -> generation_now:int64 option -> bool
+(** False when a prepared embedding batch targets a superseded Corpus generation. *)
+
 val set_embedding_ready :
   Db.Connection.t ->
   ready:bool ->
