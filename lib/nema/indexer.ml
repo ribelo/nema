@@ -587,10 +587,13 @@ let read_meta conn =
   match query conn ~operation:"read meta" q with
   | Error _ as error -> error
   | Ok [ ((g, hash), (eg, ready)) ] ->
-      let eg =
-        match eg with Db.Value.Int value -> Some value | _ -> None
-      in
-      Ok (g, hash, eg, ready)
+      (match eg with
+      | Db.Value.Null -> Ok (g, hash, None, ready)
+      | Db.Value.Int value -> Ok (g, hash, Some value, ready)
+      | _ ->
+          Error
+            (File_error
+               "Meta.embedding_generation must be an INT64 or null"))
   | Ok _ -> Error (File_error "invalid Meta row")
 
 let embedding_coverage conn =
@@ -613,9 +616,9 @@ let embedding_coverage conn =
       match query conn ~operation:"embedding coverage covered" covered_q with
       | Error _ as error -> error
       | Ok [ covered ] -> Ok (Int64.to_int covered, Int64.to_int total)
-      | Ok [] -> Ok (0, Int64.to_int total)
+      | Ok [] -> Error (File_error "missing embedding coverage row")
       | Ok _ -> Error (File_error "invalid covered row"))
-  | Ok [] -> Ok (0, 0)
+  | Ok [] -> Error (File_error "missing embedding total row")
   | Ok _ -> Error (File_error "invalid total row")
 
 let verify_embedding_ready conn ~expected_config_hash =

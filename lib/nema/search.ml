@@ -52,6 +52,17 @@ let candidate_depth ~top ~eligible =
       let requested = max 100 (5 * top) in
       Ok (min eligible requested)
 
+let search_chunk_count conn =
+  let q =
+    Db.Query.raw
+      ~cypher:"MATCH (c:SearchChunk) RETURN count(c) AS total"
+      ~decode:Db.Decode.(int "total") ()
+  in
+  match Db.Connection.query conn q |> db "count BM25 search chunks" with
+  | Error _ as error -> error
+  | Ok [ total ] -> Ok (Int64.to_int total)
+  | Ok _ -> Error (Invalid_value "invalid SearchChunk count row")
+
 let query_separator = function
   | ' ' | '\t' | '\n' | '\r' -> true
   | _ -> false
@@ -503,10 +514,13 @@ let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
     | None -> Ok None
     | Some _ -> Result.map Option.some (eligible_chunk_ids conn filter)
   in
-  let eligible_count =
+  let* eligible_count =
     match eligible_ids with
-    | None -> total
-    | Some ids -> List.length ids
+    | Some ids -> Ok (List.length ids)
+    | None -> (
+        match mode with
+        | Bm25 -> search_chunk_count conn
+        | Vector | Hybrid -> Ok total)
   in
   let* depth = candidate_depth ~top ~eligible:eligible_count in
   match mode with

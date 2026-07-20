@@ -621,6 +621,68 @@ let with_ready_service ~vault_contents f =
               Service.set_ready service true;
               f service vault))
 
+let test_search_snapshot_db_failure_is_internal () =
+  with_db (fun conn embedding ->
+      let doc =
+        match
+          Project.of_source ~path:"snapshot.md"
+            ~source:"# Snapshot\n\nsnapshot_boundary_token\n"
+            ~embedding_config:embedding
+        with
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok doc -> doc
+      in
+      (match
+         Indexer.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) doc
+       with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      let vault = temp_dir "nema-snapshot-vault" in
+      let state = temp_dir "nema-snapshot-state" in
+      Unix.putenv "XDG_STATE_HOME" state;
+      let config =
+        {
+          Config.vault;
+          bind = { host = "127.0.0.1"; port = 0 };
+          embedding =
+            { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
+        }
+      in
+      let service =
+        Service.create ~config ~conn ~embedding_compatible:true
+          ~instance_id:"snapshot-corruption" ~base_url:"http://127.0.0.1:0" ()
+      in
+      Fun.protect
+        ~finally:(fun () -> Service.close service)
+        (fun () ->
+          Service.set_ready service true;
+          (match Db.Connection.exec conn "MATCH (m:Meta) DETACH DELETE m" with
+          | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+          | Ok () -> ());
+          let bm25_status, bm25_body =
+            call_handler service ~method_:"POST" ~path:"/search"
+              ~body:{|{"query":"snapshot_boundary_token"}|} ()
+          in
+          Alcotest.(check int)
+            "BM25 ignores embedding metadata" 200 bm25_status;
+          (match parse_json_body bm25_body with
+          | Output.Json.List (_ :: _) -> ()
+          | _ -> Alcotest.fail "expected BM25 hit");
+          let vector_status, vector_body =
+            call_handler service ~method_:"POST" ~path:"/vsearch"
+              ~body:{|{"query":"snapshot_boundary_token"}|} ()
+          in
+          Alcotest.(check int) "vector metadata failure" 500 vector_status;
+          match parse_json_body vector_body with
+          | Output.Json.Object [ ("error", Output.Json.Object error) ] ->
+              Alcotest.(check bool)
+                "internal_error" true
+                (List.assoc_opt "code" error
+                = Some (Output.Json.String "internal_error"))
+          | _ -> Alcotest.fail "invalid vector error envelope"))
+
 let test_service_startup_and_sync () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nunique_service_token\n") ]
@@ -7729,6 +7791,8 @@ let () =
         [
           Alcotest.test_case "startup and sync" `Quick
             test_service_startup_and_sync;
+          Alcotest.test_case "search snapshot db failure" `Quick
+            test_search_snapshot_db_failure_is_internal;
           Alcotest.test_case "http handler surface" `Quick
             test_http_handler_surface;
           Alcotest.test_case "rebuild coalesce and search" `Quick

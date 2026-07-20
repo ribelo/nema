@@ -1662,22 +1662,31 @@ let guard_query t =
     | None -> Ok ()
 
 let embedding_snapshot t =
-  let covered, total =
-    match Indexer.embedding_coverage t.conn with
-    | Ok value -> value
-    | Error _ -> (0, 0)
+  let ( let* ) = Result.bind in
+  let* covered, total = Indexer.embedding_coverage t.conn in
+  let* generation, _hash, embedding_generation, ready =
+    Indexer.read_meta t.conn
   in
   let embedding_ready =
-    match Indexer.read_meta t.conn with
-    | Ok (generation, _hash, eg, ready) ->
-        ready
-        &&
-        (match eg with
-        | Some g -> Int64.equal g generation
-        | None -> false)
-    | Error _ -> false
+    ready
+    &&
+    match embedding_generation with
+    | Some value -> Int64.equal value generation
+    | None -> false
   in
-  (covered, total, embedding_ready, t.embedding_compatible)
+  Ok (covered, total, embedding_ready, t.embedding_compatible)
+
+let search_embedding_snapshot t ~needs_vector =
+  if not needs_vector || not t.embedding_compatible then
+    Ok (0, 0, false, t.embedding_compatible)
+  else
+    match embedding_snapshot t with
+    | Ok snapshot -> Ok snapshot
+    | Error error ->
+        let message = Indexer.show_error error in
+        t.worker.last_error <- Some message;
+        Output.Stderr.error message;
+        Error (Error.make ~code:Error.Internal_error ~message ())
 
 let search_handler t mode body =
   match body with
@@ -1709,11 +1718,17 @@ let search_handler t mode body =
                   error_response
                     (Error.make ~code:Error.Invalid_request ~message ())
               | None, Ok filter -> (
+                  let needs_vector =
+                    match mode with
+                    | Search.Bm25 -> false
+                    | Search.Vector | Search.Hybrid -> true
+                  in
                   match
                     Gate.with_read t.gate (fun () ->
                         match guard_query t with
                         | Error _ as error -> error
-                        | Ok () -> Ok (embedding_snapshot t))
+                        | Ok () ->
+                            search_embedding_snapshot t ~needs_vector)
                   with
                   | Error error -> error_response error
                   | Ok
@@ -1722,11 +1737,6 @@ let search_handler t mode body =
                         embedding_ready,
                         embedding_compatible ) ->
                       let has_key = Option.is_some (api_key ()) in
-                      let needs_vector =
-                        match mode with
-                        | Search.Bm25 -> false
-                        | Search.Vector | Search.Hybrid -> true
-                      in
                       if needs_vector && not embedding_compatible then
                         error_response
                           (Error.make ~code:Error.Rebuild_required
@@ -1744,7 +1754,10 @@ let search_handler t mode body =
                                     ("total_chunks", Output.Json.Int total);
                                   ])
                              ())
-                      else if needs_vector && not embedding_ready then
+                      else if
+                        needs_vector
+                        && ((not embedding_ready) || covered <> total || total = 0)
+                      then
                         let details =
                           Output.Json.Object
                             ([
@@ -1792,11 +1805,16 @@ let search_handler t mode body =
                         Gate.with_read t.gate (fun () ->
                             match guard_query t with
                             | Error error -> error_response error
-                            | Ok () ->
-                                let covered, total, embedding_ready,
-                                    embedding_compatible =
-                                  embedding_snapshot t
-                                in
+                            | Ok () -> (
+                                match
+                                  search_embedding_snapshot t ~needs_vector
+                                with
+                                | Error error -> error_response error
+                                | Ok
+                                    ( covered,
+                                      total,
+                                      embedding_ready,
+                                      embedding_compatible ) ->
                                 match
                                   Search.search t.conn ~mode ~query ~top ~filter
                                     ~query_vec ~embedding_ready
@@ -1816,7 +1834,7 @@ let search_handler t mode body =
                                 | Ok hits ->
                                     json_response
                                       (Output.Json.List
-                                         (List.map Search.hit_to_json hits)))))))
+                                         (List.map Search.hit_to_json hits))))))))
 
 let job_state_string = function
   | Service_state.Accepted -> "accepted"
