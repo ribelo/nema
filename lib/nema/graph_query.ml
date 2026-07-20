@@ -26,7 +26,7 @@ let links conn ~document_path =
      RETURN r.id AS reference_id, r.kind AS kind, r.raw_target AS raw_target,\n\
             td.path AS doc_path, ts.id AS section_id, ts.document_path AS section_doc,\n\
             tb.block_id AS block_id, tb.document_path AS block_doc\n\
-     ORDER BY r.id"
+     ORDER BY r.raw_target, r.id"
   in
   let q =
     Db.Query.raw ~cypher

@@ -1790,6 +1790,40 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_gate_writer_blocks_new_readers () =
+  Eio_main.run @@ fun env ->
+  let clock = Eio.Stdenv.clock env in
+  Eio.Switch.run @@ fun sw ->
+  let gate = Gate.create () in
+  let writer_holding = Atomic.make false in
+  let reader_entered = Atomic.make false in
+  let release_writer = Atomic.make false in
+  Eio.Fiber.fork ~sw (fun () ->
+      ignore
+        (Gate.with_write gate (fun () ->
+             Atomic.set writer_holding true;
+             while not (Atomic.get release_writer) do
+               Eio.Fiber.yield ()
+             done;
+             ())));
+  while not (Atomic.get writer_holding) do
+    Eio.Fiber.yield ()
+  done;
+  Eio.Fiber.fork ~sw (fun () ->
+      ignore
+        (Gate.with_read gate (fun () ->
+             Atomic.set reader_entered true;
+             ())));
+  Eio.Time.sleep clock 0.05;
+  Alcotest.(check bool)
+    "reader waits for writer" false (Atomic.get reader_entered);
+  Atomic.set release_writer true;
+  let deadline = Unix.gettimeofday () +. 2.0 in
+  while (not (Atomic.get reader_entered)) && Unix.gettimeofday () < deadline do
+    Eio.Fiber.yield ()
+  done;
+  Alcotest.(check bool) "reader proceeds after write" true (Atomic.get reader_entered)
+
 let test_frontmatter_rejects_unsupported_yaml_features () =
   let cases =
     [
@@ -6358,6 +6392,8 @@ let () =
             test_embedding_generation_still_current;
           Alcotest.test_case "frontmatter rejects unsupported yaml" `Quick
             test_frontmatter_rejects_unsupported_yaml_features;
+          Alcotest.test_case "gate writer blocks new readers" `Quick
+            test_gate_writer_blocks_new_readers;
           Alcotest.test_case "ambiguous frontmatter alias ref" `Quick
             test_ambiguous_frontmatter_alias_ref;
           Alcotest.test_case "search payload clips with ellipsis" `Quick
