@@ -438,21 +438,20 @@ let register_node_pks pk_by_id nodes =
     nodes
 
 let pack_internal_id_value = function
-  | Value.Int value -> Some value
   | Value.Map fields | Value.Struct fields -> (
       let field name =
         match List.assoc_opt name fields with
         | Some (Value.Int value) -> Some value
-        | Some (Value.Float value) when Float.is_finite value ->
-            Some (Int64.of_float value)
         | _ -> None
       in
       match (field "table", field "offset") with
-      | Some table_id, Some offset ->
+      | Some table_id, Some offset
+        when table_id >= 0L && table_id <= 0xffffffffL && offset >= 0L
+             && offset <= 0xffffffffL ->
           Some
             (Int64.logor
                (Int64.shift_left table_id 32)
-               (Int64.logand offset 0xffffffffL))
+               offset)
       | _ -> None)
   | _ -> None
 
@@ -492,14 +491,33 @@ let load_primary_key_index conn =
         | Error cause ->
             Error (Ladybug { operation = "load cypher endpoint index"; cause })
         | Ok rows ->
-            List.iter
-              (fun (iid, pk) ->
-                match pack_internal_id_value iid with
-                | None -> ()
-                | Some id ->
-                    Hashtbl.replace pk_by_id id (primary_key_property_to_json pk))
-              rows;
-            load rest)
+            let rec add_rows = function
+              | [] -> load rest
+              | (iid, Value.String pk) :: rows -> (
+                  match pack_internal_id_value iid with
+                  | None ->
+                      Error
+                        (Ladybug
+                           {
+                             operation = "load cypher endpoint index";
+                             cause =
+                               Eta_ladybug.Invalid_value
+                                 ("invalid internal id for " ^ table);
+                           })
+                  | Some id ->
+                      Hashtbl.replace pk_by_id id (Output.Json.String pk);
+                      add_rows rows)
+              | (_iid, _pk) :: _ ->
+                  Error
+                    (Ladybug
+                       {
+                         operation = "load cypher endpoint index";
+                         cause =
+                           Eta_ladybug.Invalid_value
+                             ("invalid primary key for " ^ table);
+                       })
+            in
+            add_rows rows)
   in
   load (Lazy.force node_primary_key_columns)
 
