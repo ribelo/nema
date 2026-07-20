@@ -157,6 +157,43 @@ let test_service_state_identity_matches () =
     "pid mismatch" true
     (not (Service_state.identity_matches instance ~instance_id:"abc" ~pid:1))
 
+let test_health_matches_ready_instance () =
+  let health ~pid ~instance_id ~ready =
+    Output.Json.Object
+      [
+        ("pid", Output.Json.Int pid);
+        ("instance_id", Output.Json.String instance_id);
+        ("ready", Output.Json.Bool ready);
+      ]
+  in
+  let matches =
+    Health.matches_ready_instance ~expected_pid:42 ~expected_instance_id:"svc-1"
+  in
+  Alcotest.(check bool)
+    "ready matching identity" true
+    (matches (health ~pid:42 ~instance_id:"svc-1" ~ready:true));
+  Alcotest.(check bool)
+    "structurally unready" false
+    (matches (health ~pid:42 ~instance_id:"svc-1" ~ready:false));
+  Alcotest.(check bool)
+    "wrong pid" false
+    (matches (health ~pid:41 ~instance_id:"svc-1" ~ready:true));
+  Alcotest.(check bool)
+    "wrong instance" false
+    (matches (health ~pid:42 ~instance_id:"svc-2" ~ready:true));
+  Alcotest.(check bool) "malformed response" false (matches Output.Json.Null);
+  (match
+     Health.decode_instance_status
+       (Output.Json.Object
+          [
+            ("pid", Output.Json.Int 42);
+            ("instance_id", Output.Json.String "svc-1");
+            ("ready", Output.Json.String "true");
+          ])
+   with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "malformed readiness must fail decoding")
+
 let test_service_state_next_job_order () =
   let job kind state id accepted_at =
     {
@@ -1075,6 +1112,8 @@ let () =
             test_service_state_rejects_impossible_jobs;
           Alcotest.test_case "identity matches" `Quick
             test_service_state_identity_matches;
+          Alcotest.test_case "ready health identity" `Quick
+            test_health_matches_ready_instance;
           Alcotest.test_case "next job order" `Quick
             test_service_state_next_job_order;
         ] );

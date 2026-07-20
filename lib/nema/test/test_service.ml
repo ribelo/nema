@@ -578,7 +578,7 @@ let parse_json_body body =
   | Ok json -> json
   | Error message -> Alcotest.fail ("invalid JSON response: " ^ message)
 
-let with_ready_service ~vault_contents f =
+let with_ready_service ?(startup = true) ~vault_contents f =
   (* [f] receives [service] and absolute [vault] path. *)
   let vault = temp_dir "nema-vault" in
   let state = temp_dir "nema-state" in
@@ -639,10 +639,10 @@ let with_ready_service ~vault_contents f =
                           | Some (Ok _) -> Error "unexpected ok"
                           | None -> Error "effect failed"));
                 };
-              (match Service.startup_reconcile service with
-              | Error message -> Alcotest.fail message
-              | Ok () -> ());
-              Service.resume_pending_jobs service;
+              if startup then (
+                match Service.startup_reconcile service with
+                | Error message -> Alcotest.fail message
+                | Ok () -> Service.resume_pending_jobs service);
               Service.set_ready service true;
               f service vault))
 
@@ -1808,6 +1808,25 @@ let test_empty_vault_sync_completes_without_provider () =
                   Alcotest.(check int) "no chunks" 0 s.total_chunks;
                   Alcotest.(check int) "none embedded" 0 s.embedded_chunks
               | _ -> Alcotest.fail "expected sync summary")
+
+let test_startup_rebuild_resume_leaves_sync_for_maintenance () =
+  with_ready_service ~startup:false ~vault_contents:[]
+    (fun service _vault ->
+      match Service.accept_sync service with
+      | Error error -> Alcotest.fail error.Error.message
+      | Ok job ->
+          Service.set_ready service false;
+          Service.resume_pending_rebuild service;
+          Alcotest.(check bool)
+            "structurally ready" true (Service.ready service);
+          match
+            Service.job_status service ~kind:Service_state.Sync ~id:job.id
+          with
+          | Error error -> Alcotest.fail error.Error.message
+          | Ok pending ->
+              Alcotest.(check bool)
+                "sync remains accepted" true
+                (pending.state = Service_state.Accepted))
 
 let test_sync_fails_when_embedding_provider_unavailable () =
   with_ready_service
@@ -7987,6 +8006,8 @@ let () =
             test_bm25_tie_breaks_by_search_chunk_id;
           Alcotest.test_case "empty vault sync completes without provider" `Quick
             test_empty_vault_sync_completes_without_provider;
+          Alcotest.test_case "startup leaves sync for maintenance" `Quick
+            test_startup_rebuild_resume_leaves_sync_for_maintenance;
           Alcotest.test_case "resume preserves sync waiter during rebuild" `Quick
             test_resume_preserves_sync_waiter_during_rebuild;
           Alcotest.test_case "resume running sync before accepted rebuild" `Quick

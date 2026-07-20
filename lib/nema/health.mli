@@ -34,6 +34,16 @@ val to_json : t -> Output.Json.t
 val compact_json : Output.Json.t -> Output.Json.t
 (** Drop the full [checks] array for compact CLI status output. *)
 
+val decode_instance_status :
+  Output.Json.t -> ((int * string * bool), string) result
+(** Decode the process identity and structural-readiness fields required by
+    lifecycle commands. *)
+
+val matches_ready_instance :
+  expected_pid:int -> expected_instance_id:string -> Output.Json.t -> bool
+(** Whether a health response proves the expected Service identity and
+    structural readiness. Embedding readiness is deliberately irrelevant. *)
+
 val collect :
   Db.Connection.t ->
   pid:int ->

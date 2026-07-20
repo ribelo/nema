@@ -95,10 +95,10 @@ let http_post_allow_error url body =
     | _ -> Error "connection failed"
   with Sys_error message -> Error message
 
-let http_get_allow_error url =
+let http_get_allow_error ?(max_time = 30.) url =
   try
     let cmd =
-      Printf.sprintf "curl -sS --max-time 30 -w %s %s"
+      Printf.sprintf "curl -sS --max-time %g -w %s %s" max_time
         (Filename.quote "\n%{http_code}") (Filename.quote url)
     in
     let ic = Unix.open_process_in cmd in
@@ -118,6 +118,78 @@ let http_get_allow_error url =
             | Some code -> Ok (code, body)))
     | _ -> Error "connection failed"
   with Sys_error message -> Error message
+
+type readiness_wait_error =
+  | Readiness_unavailable of string
+  | Invalid_readiness_state of string
+  | Identity_verification_failed of string
+
+let readiness_error_message = function
+  | Readiness_unavailable message
+  | Invalid_readiness_state message
+  | Identity_verification_failed message ->
+      message
+
+let wait_for_ready_instance ~base_url ~expected_pid ~timeout_seconds =
+  let deadline = Unix.gettimeofday () +. timeout_seconds in
+  let rec wait () =
+    let remaining = deadline -. Unix.gettimeofday () in
+    if remaining <= 0. then
+      Error (Readiness_unavailable "service failed to become structurally ready")
+    else
+      match Service_state.load () with
+      | Error message ->
+          Error (Invalid_readiness_state ("invalid service state: " ^ message))
+      | Ok { instance = Some instance; _ }
+        when instance.pid = expected_pid && instance.base_url = base_url -> (
+          match
+            http_get_allow_error ~max_time:(min 0.25 remaining)
+              (base_url ^ "/health")
+          with
+          | Ok (200, body) -> (
+              match Output.Json.parse body with
+              | Error message ->
+                  Error
+                    (Invalid_readiness_state
+                       ("invalid service health response: " ^ message))
+              | Ok health -> (
+                  match Health.decode_instance_status health with
+                  | Error message ->
+                      Error
+                        (Invalid_readiness_state
+                           ("invalid service health response: " ^ message))
+                  | Ok (pid, instance_id, ready) ->
+                      if
+                        ready && pid = expected_pid
+                        && instance_id = instance.id
+                      then Ok ()
+                      else retry ()))
+          | Ok _ | Error _ -> retry ())
+      | Ok _ -> retry ()
+  and retry () =
+    let remaining = deadline -. Unix.gettimeofday () in
+    if remaining <= 0. then
+      Error (Readiness_unavailable "service failed to become structurally ready")
+    else (
+      Unix.sleepf (min 0.1 remaining);
+      wait ())
+  in
+  wait ()
+
+let process_is_running pid =
+  try
+    Unix.kill pid 0;
+    true
+  with
+  | Unix.Unix_error (Unix.ESRCH, _, _) -> false
+  | Unix.Unix_error _ -> true
+
+let rec wait_for_process_exit pid attempts =
+  if not (process_is_running pid) then Ok ()
+  else if attempts <= 0 then Error "timed out waiting for service stop"
+  else (
+    Unix.sleepf 0.1;
+    wait_for_process_exit pid (attempts - 1))
 
 let decode_response body =
   match Output.Json.parse body with
@@ -274,7 +346,7 @@ let persist_instance ~instance_id ~base_url =
   | Ok () -> ()
   | Error message -> failwith message
 
-let run_service ~foreground =
+let run_service () =
   match Config.load () with
   | Error error ->
       Output.Stderr.error (Config.show_error error);
@@ -341,12 +413,10 @@ let run_service ~foreground =
                               Output.Stderr.error message;
                               70
                           | Ok () ->
-                              Service.resume_pending_jobs service;
-                              if not foreground then
-                                prerr_endline
-                                  (Printf.sprintf
-                                     "nema daemon ready at %s (pid %d)" base_url
-                                     (Unix.getpid ()));
+                              (* A Rebuild must finish before queries become
+                                 available. Sync embedding work resumes in the
+                                 maintenance fiber after HTTP is listening. *)
+                              Service.resume_pending_rebuild service;
                               let addr =
                                 match String.lowercase_ascii config.bind.host with
                                 | "127.0.0.1" | "localhost" ->
@@ -386,7 +456,7 @@ let run_service ~foreground =
               exit_code))
 
 let serve_cmd =
-  let run () = run_service ~foreground:true in
+  let run () = run_service () in
   Cmd.v
     (Cmd.info "serve" ~doc:"Run the Nema service in the foreground."
        ~exits:exit_infos)
@@ -413,38 +483,26 @@ let daemon_cmd =
         ignore (Unix.close_process_in ic);
         (* Wait briefly for readiness. *)
         let base_url = Config.base_url config in
-        let expected_pid = int_of_string_opt pid_text in
-        let rec wait n =
-          if n <= 0 then (
-            Output.Stderr.error "daemon failed to become ready";
-            69)
-          else
-            match http_get_allow_error (base_url ^ "/health") with
-            | Ok (200, body) -> (
-                match Output.Json.parse body with
-                | Ok (Output.Json.Object fields) -> (
-                    match
-                      ( List.assoc_opt "pid" fields,
-                        List.assoc_opt "instance_id" fields,
-                        expected_pid )
-                    with
-                    | ( Some (Output.Json.Int pid),
-                        Some (Output.Json.String _),
-                        Some expected )
-                      when pid = expected ->
-                        print_endline pid_text;
-                        0
-                    | _ ->
-                        Unix.sleepf 0.1;
-                        wait (n - 1))
-                | _ ->
-                    Unix.sleepf 0.1;
-                    wait (n - 1))
-            | _ ->
-                Unix.sleepf 0.1;
-                wait (n - 1)
-        in
-        wait 50
+        (match int_of_string_opt pid_text with
+        | None ->
+            Output.Stderr.error "daemon did not return a valid process id";
+            70
+        | Some expected_pid -> (
+            match
+              wait_for_ready_instance ~base_url ~expected_pid
+                ~timeout_seconds:5.
+            with
+            | Ok () ->
+                print_endline pid_text;
+                0
+            | Error error ->
+                Output.Stderr.error
+                  (readiness_error_message error
+                 ^ "; inspect `nema doctor` and run `nema rebuild` if required");
+                (match error with
+                | Readiness_unavailable _ -> 69
+                | Invalid_readiness_state _ -> 70
+                | Identity_verification_failed _ -> 64)))
   in
   Cmd.v
     (Cmd.info "daemon" ~doc:"Start the Nema service in the background."
@@ -474,23 +532,24 @@ let status_cmd =
             | Error message ->
                 Output.Stderr.error message;
                 70
-            | Ok (Output.Json.Object fields as value) -> (
-                match
-                  ( List.assoc_opt "instance_id" fields,
-                    List.assoc_opt "pid" fields )
-                with
-                | Some (Output.Json.String id), Some (Output.Json.Int pid)
+            | Ok (Output.Json.Object _ as value) -> (
+                match Health.decode_instance_status value with
+                | Error message ->
+                    Output.Stderr.error
+                      ("invalid service health response: " ^ message);
+                    70
+                | Ok (pid, id, _ready)
                   when Service_state.identity_matches instance ~instance_id:id
                          ~pid ->
                     render ~json ~pretty (Health.compact_json value);
                     0
-                | _ ->
+                | Ok _ ->
                     Output.Stderr.error
                       "running service identity does not match the registry";
                     69)
-            | Ok value ->
-                render ~json ~pretty (Health.compact_json value);
-                0))
+            | Ok _ ->
+                Output.Stderr.error "invalid service health response";
+                70))
   in
   Cmd.v
     (Cmd.info "status" ~doc:"Show compact service health." ~exits:exit_infos)
@@ -515,11 +574,17 @@ let stop_cmd =
         match http_get_allow_error (instance.base_url ^ "/health") with
         | Ok (200, body) -> (
             match Output.Json.parse body with
-            | Ok (Output.Json.Object fields) -> (
-                match
-                  (List.assoc_opt "instance_id" fields, List.assoc_opt "pid" fields)
-                with
-                | Some (Output.Json.String id), Some (Output.Json.Int pid)
+            | Error message ->
+                Output.Stderr.error
+                  ("invalid health response during stop: " ^ message);
+                70
+            | Ok health -> (
+                match Health.decode_instance_status health with
+                | Error message ->
+                    Output.Stderr.error
+                      ("invalid health response during stop: " ^ message);
+                    70
+                | Ok (pid, id, _ready)
                   when Service_state.identity_matches instance ~instance_id:id
                          ~pid -> (
                     try
@@ -528,13 +593,10 @@ let stop_cmd =
                     with Unix.Unix_error (_, _, message) ->
                       Output.Stderr.error message;
                       70)
-                | _ ->
+                | Ok _ ->
                     Output.Stderr.error
                       "refusing to stop process that failed identity verification";
-                    64)
-            | _ ->
-                Output.Stderr.error "invalid health response during stop";
-                70)
+                    64))
         | _ ->
             Output.Stderr.error
               "service health check failed; refusing to signal stale pid";
@@ -546,52 +608,47 @@ let stop_cmd =
 let restart_cmd =
   let verified_stop (instance : Service_state.instance) =
     match http_get_allow_error (instance.Service_state.base_url ^ "/health") with
-    | Error _ -> Error "service health check failed; refusing to signal stale pid"
+    | Error _ ->
+        Error
+          (Readiness_unavailable
+             "service health check failed; refusing to signal stale pid")
     | Ok (code, _) when code <> 200 ->
-        Error "service health check failed; refusing to signal stale pid"
+        Error
+          (Readiness_unavailable
+             "service health check failed; refusing to signal stale pid")
     | Ok (_, body) -> (
         match Output.Json.parse body with
-        | Error _ -> Error "invalid health response during restart"
-        | Ok (Output.Json.Object fields) -> (
-            match
-              (List.assoc_opt "instance_id" fields, List.assoc_opt "pid" fields)
-            with
-            | Some (Output.Json.String id), Some (Output.Json.Int pid)
+        | Error message ->
+            Error
+              (Invalid_readiness_state
+                 ("invalid health response during restart: " ^ message))
+        | Ok health -> (
+            match Health.decode_instance_status health with
+            | Error message ->
+                Error
+                  (Invalid_readiness_state
+                     ("invalid health response during restart: " ^ message))
+            | Ok (pid, id, _ready)
               when Service_state.identity_matches instance ~instance_id:id ~pid ->
               (
                 match
                   try Ok (Unix.kill pid Sys.sigterm) with
                   | Unix.Unix_error (_, _, message) -> Error message
                 with
-                | Error message -> Error message
-                | Ok () ->
-                    let rec wait n =
-                      if n <= 0 then Error "timed out waiting for service stop"
-                      else
-                        match
-                          http_get_allow_error (instance.base_url ^ "/health")
-                        with
-                        | Error _ -> Ok ()
-                        | Ok (200, body) -> (
-                            match Output.Json.parse body with
-                            | Ok (Output.Json.Object fields) -> (
-                                match List.assoc_opt "pid" fields with
-                                | Some (Output.Json.Int p) when p = pid ->
-                                    Unix.sleepf 0.1;
-                                    wait (n - 1)
-                                | _ -> Ok ())
-                            | _ -> Ok ())
-                        | Ok _ -> Ok ()
-                    in
-                    wait 50)
-            | _ ->
+                | Error message -> Error (Readiness_unavailable message)
+                | Ok () -> (
+                    match wait_for_process_exit pid 50 with
+                    | Ok () -> Ok ()
+                    | Error message -> Error (Readiness_unavailable message)))
+            | Ok _ ->
                 Error
-                  "refusing to restart process that failed identity verification")
-        | Ok _ -> Error "invalid health response during restart")
+                  (Identity_verification_failed
+                     "refusing to restart process that failed identity verification")))
   in
   let start_and_wait () =
     match Config.load () with
-    | Error error -> Error (Config.show_error error)
+    | Error error ->
+        Error (Invalid_readiness_state (Config.show_error error))
     | Ok config ->
         let self =
           if Array.length Sys.argv > 0 then Sys.argv.(0) else "nema"
@@ -607,27 +664,18 @@ let restart_cmd =
         ignore (Unix.close_process_in ic);
         let expected = int_of_string_opt pid_text in
         let base_url = Config.base_url config in
-        let rec wait n =
-          if n <= 0 then Error "restarted service failed readiness"
-          else
-            match http_get_allow_error (base_url ^ "/health") with
-            | Ok (200, body) -> (
-                match Output.Json.parse body with
-                | Ok (Output.Json.Object fields) -> (
-                    match (List.assoc_opt "pid" fields, expected) with
-                    | Some (Output.Json.Int p), Some exp when p = exp ->
-                        Ok pid_text
-                    | _ ->
-                        Unix.sleepf 0.1;
-                        wait (n - 1))
-                | _ ->
-                    Unix.sleepf 0.1;
-                    wait (n - 1))
-            | _ ->
-                Unix.sleepf 0.1;
-                wait (n - 1)
-        in
-        wait 50
+        (match expected with
+        | None ->
+            Error
+              (Invalid_readiness_state
+                 "restarted service did not return a valid process id")
+        | Some expected_pid -> (
+            match
+              wait_for_ready_instance ~base_url ~expected_pid
+                ~timeout_seconds:5.
+            with
+            | Ok () -> Ok pid_text
+            | Error error -> Error error))
   in
   let run () =
     match Service_state.load () with
@@ -639,16 +687,20 @@ let restart_cmd =
         64
     | Ok { instance = Some instance; _ } -> (
         match verified_stop instance with
-        | Error message ->
-            Output.Stderr.error message;
-            if String.starts_with ~prefix:"refusing" message then 64
-            else if String.starts_with ~prefix:"timed out" message then 69
-            else 69
+        | Error error ->
+            Output.Stderr.error (readiness_error_message error);
+            (match error with
+            | Identity_verification_failed _ -> 64
+            | Readiness_unavailable _ -> 69
+            | Invalid_readiness_state _ -> 70)
         | Ok () -> (
             match start_and_wait () with
-            | Error message ->
-                Output.Stderr.error message;
-                69
+            | Error error ->
+                Output.Stderr.error (readiness_error_message error);
+                (match error with
+                | Readiness_unavailable _ -> 69
+                | Invalid_readiness_state _ -> 70
+                | Identity_verification_failed _ -> 64)
             | Ok pid_text ->
                 print_endline pid_text;
                 0))

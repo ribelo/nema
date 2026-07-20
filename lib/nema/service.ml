@@ -2093,6 +2093,13 @@ let handler t request =
         (error_response
            (Error.make ~code:Error.Not_found ~message:"route not found" ()))
 
+let set_ready_after_startup_resume t =
+  if
+    (not t.rebuild_in_progress)
+    && Option.is_none t.rebuild_required_reason
+    && not t.vault_unavailable
+  then t.ready <- true
+
 let resume_pending_jobs t =
   let state = load_state () in
   (match Service_state.next_job state with
@@ -2109,11 +2116,12 @@ let resume_pending_jobs t =
       match job.state with
       | Accepted | Running -> run_rebuild_job t job
       | Completed | Failed -> ()));
-  if
-    (not t.rebuild_in_progress)
-    && Option.is_none t.rebuild_required_reason
-    && not t.vault_unavailable
-  then t.ready <- true
+  set_ready_after_startup_resume t
+
+let resume_pending_rebuild t =
+  match Service_state.next_job (load_state ()) with
+  | Some (Service_state.Rebuild, _) -> resume_pending_jobs t
+  | None | Some (Sync, _) -> set_ready_after_startup_resume t
 
 
 let set_ready t value = t.ready <- value

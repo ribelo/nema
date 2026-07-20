@@ -50,6 +50,26 @@ let compact_json = function
       Output.Json.Object (List.filter (fun (name, _) -> name <> "checks") fields)
   | other -> other
 
+let decode_instance_status = function
+  | Output.Json.Object fields -> (
+      match
+        ( List.assoc_opt "pid" fields,
+          List.assoc_opt "instance_id" fields,
+          List.assoc_opt "ready" fields )
+      with
+      | ( Some (Output.Json.Int pid),
+          Some (Output.Json.String id),
+          Some (Output.Json.Bool ready) ) ->
+          Ok (pid, id, ready)
+      | _ -> Error "health identity fields have invalid shapes")
+  | _ -> Error "health response must be an object"
+
+let matches_ready_instance ~expected_pid ~expected_instance_id json =
+  match decode_instance_status json with
+  | Ok (pid, instance_id, ready) ->
+      ready && pid = expected_pid && instance_id = expected_instance_id
+  | Error _ -> false
+
 let to_json h =
   Output.Json.Object
     [

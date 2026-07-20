@@ -27,6 +27,9 @@ val pid : t -> int
 
 val startup_reconcile : t -> (unit, string) result
 val resume_pending_jobs : t -> unit
+val resume_pending_rebuild : t -> unit
+(** Resume a Rebuild that must finish before the Service begins accepting
+    queries. Pending Sync work is left to background maintenance. *)
 val set_ready : t -> bool -> unit
 val handler : t -> Eta_http.Server.handler
 
