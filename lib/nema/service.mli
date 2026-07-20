@@ -5,6 +5,8 @@ type effect_runner = {
   run_cypher : 'a. ('a, Cypher.error) Eta.Effect.t -> ('a, Cypher.error) result;
 }
 
+type planner_runner = { run : 'a. (unit -> 'a) -> 'a }
+
 val create :
   config:Config.t ->
   conn:Db.Connection.t ->
@@ -21,6 +23,7 @@ val close : t -> unit
 
 val set_http_client : t -> Eta_http.Client.t -> unit
 val set_effect_runner : t -> effect_runner -> unit
+val set_planner_runner : t -> planner_runner -> unit
 val ready : t -> bool
 val instance_id : t -> string
 val base_url : t -> string

@@ -660,6 +660,110 @@ let with_ready_service ?(startup = true) ~vault_contents f =
               Service.set_ready service true;
               f service vault))
 
+let test_vector_search_empty_complete_corpus () =
+  with_db (fun conn _embedding ->
+      match
+        Search.search conn ~mode:Search.Vector ~query:"empty" ~top:1 ~filter:None
+          ~query_vec:(Some [| 0.; 0.; 0.; 0.; 0.; 0.; 0.; 0. |])
+          ~embedding_ready:true ~embedding_compatible:true
+          ~provider_available:true ~covered:0 ~total:0 ~worker_state:"idle"
+          ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits -> Alcotest.(check int) "empty result" 0 (List.length hits))
+
+let test_rebuild_schema_changes_vector_dimensions () =
+  with_db (fun conn _embedding ->
+      let embedding =
+        Embedding_config.openrouter ~model:"rebuild-dimensions" ~dimensions:16
+      in
+      (* Simulate a crash part-way through an earlier replacement. *)
+      List.iter
+        (fun statement ->
+          match Db.Connection.exec conn statement with
+          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+          | Ok () -> ())
+        [
+          "CREATE NODE TABLE Legacy(id STRING, PRIMARY KEY(id))";
+          "CALL CREATE_FTS_INDEX('Document', 'legacy_fts', ['title'])";
+          "DROP TABLE HasSection";
+          "DROP TABLE Meta";
+        ];
+      (match Db.rebuild_schema_in_place conn ~embedding_config:embedding with
+      | Error e -> Alcotest.fail (Db.show_error e)
+      | Ok () -> ());
+      let vector = List.init 16 (fun index -> float_of_int index) in
+      let literal =
+        match Db.vector_literal vector with
+        | Error message -> Alcotest.fail message
+        | Ok literal -> literal
+      in
+      match
+        Db.Connection.exec conn
+          ~params:
+            [
+              Db.Param.string "key" "dimension-proof";
+              Db.Param.string "hash" embedding.hash;
+            ]
+          (Printf.sprintf
+             "CREATE (:EmbeddingCache {key: $key, embedding_config_hash: $hash, vector: %s})"
+             literal)
+      with
+      | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+      | Ok () ->
+          let q =
+            Db.Query.raw ~cypher:"CALL SHOW_TABLES() RETURN name"
+              ~decode:Db.Decode.(string "name") ()
+          in
+          (match Db.Connection.query conn q with
+          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+          | Ok names ->
+              Alcotest.(check bool)
+                "legacy table removed" false (List.mem "Legacy" names)))
+
+let test_partial_rebuild_reopens_for_recovery () =
+  let state = temp_dir "nema-state-partial-rebuild" in
+  Unix.putenv "XDG_STATE_HOME" state;
+  let embedding =
+    Embedding_config.openrouter ~model:"partial-rebuild" ~dimensions:8
+  in
+  (match Paths.ensure_state_dir () with
+  | Error message -> Alcotest.fail message
+  | Ok () -> ());
+  let path = Paths.database_path () in
+  (match Db.open_fresh ~path ~embedding_config:embedding with
+  | Error e -> Alcotest.fail (Db.show_error e)
+  | Ok conn ->
+      List.iter
+        (fun statement ->
+          match Db.Connection.exec conn statement with
+          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+          | Ok () -> ())
+        [
+          "DROP TABLE HasSection";
+          "CREATE NODE TABLE HasSection(id STRING, PRIMARY KEY(id))";
+        ];
+      Db.close_connection conn);
+  match Db.open_existing ~path ~embedding_config:embedding with
+  | Error e -> Alcotest.fail (Db.show_error e)
+  | Ok { conn; rebuild_required; _ } ->
+      Fun.protect
+        ~finally:(fun () -> Db.close_connection conn)
+        (fun () ->
+          Alcotest.(check bool)
+            "rebuild required" true (Option.is_some rebuild_required);
+          match Db.rebuild_schema_in_place conn ~embedding_config:embedding with
+          | Error e -> Alcotest.fail (Db.show_error e)
+          | Ok () ->
+              let q =
+                Db.Query.raw ~cypher:"MATCH (m:Meta) RETURN count(m) AS count"
+                  ~decode:Db.Decode.(int "count") ()
+              in
+              (match Db.Connection.query conn q with
+              | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+              | Ok [ 1L ] -> ()
+              | Ok _ -> Alcotest.fail "expected one recovered Meta row"))
+
 let test_search_snapshot_db_failure_is_internal () =
   with_db (fun conn embedding ->
       let doc =
@@ -853,6 +957,49 @@ let test_path_under_filter_search () =
                 "under notes/" true
                 (String.starts_with ~prefix:"notes/" h.Search.document_path))
             hits)
+
+let test_path_under_excludes_equal_document_path () =
+  with_db (fun conn embedding ->
+      let document =
+        match
+          Project.of_source ~path:"a.md"
+            ~source:"# A\n\nunique_under_equal_token\n"
+            ~embedding_config:embedding
+        with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok document -> document
+      in
+      (match
+         Indexer.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) document
+       with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "path",
+                      Output.Json.Object
+                        [
+                          ("op", Output.Json.String "under");
+                          ("value", Output.Json.String "a.md");
+                        ] );
+                  ]))
+        with
+        | Ok filter -> filter
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_under_equal_token"
+          ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:1 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits -> Alcotest.(check int) "equal path excluded" 0 (List.length hits))
 
 let test_incoming_reference_filter_search () =
   with_db (fun conn embedding ->
@@ -1194,7 +1341,7 @@ let test_property_number_and_boolean_eq () =
                                     ("path", Output.Json.String "/count");
                                     ("op", Output.Json.String "eq");
                                     ("value_type", Output.Json.String "number");
-                                    ("value", Output.Json.Int 3);
+                                    ("value", Output.Json.Float 3.0);
                                   ] );
                             ];
                           Output.Json.Object
@@ -1230,6 +1377,68 @@ let test_property_number_and_boolean_eq () =
             (fun h ->
               Alcotest.(check string) "only num.md" "num.md" h.Search.document_path)
             hits)
+
+let test_large_frontmatter_number_is_lossless () =
+  with_db (fun conn embedding ->
+      let number = "9007199254740993.0" in
+      let canonical_number = "9007199254740993" in
+      let document =
+        match
+          Project.of_source ~path:"large.md"
+            ~source:("---\nn: " ^ number ^ "\n---\n# Large\n\nlarge_number_token\n")
+            ~embedding_config:embedding
+        with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok document -> document
+      in
+      (match document.frontmatter_json with
+      | Output.Json.Object fields ->
+          Alcotest.(check bool)
+            "frontmatter exact" true
+            (List.assoc_opt "n" fields = Some (Output.Json.Number number))
+      | _ -> Alcotest.fail "frontmatter object");
+      Alcotest.(check bool)
+        "property exact" true
+        (List.exists
+           (fun (property : Property.t) ->
+             property.path = "/n"
+             && property.value = Output.Json.Number canonical_number)
+           document.properties);
+      (match
+         Indexer.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) document
+       with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "property",
+                      Output.Json.Object
+                        [
+                          ("origin", Output.Json.String "frontmatter");
+                          ("path", Output.Json.String "/n");
+                          ("op", Output.Json.String "eq");
+                          ("value_type", Output.Json.String "number");
+                          ("value", Output.Json.Number number);
+                        ] );
+                  ]))
+        with
+        | Error e -> Alcotest.fail e
+        | Ok filter -> filter
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"large_number_token" ~top:1
+          ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:1 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok [ hit ] -> Alcotest.(check string) "matched" "large.md" hit.document_path
+      | Ok _ -> Alcotest.fail "large number filter did not match")
 
 let test_generation_bumps_on_sync_change () =
   with_ready_service
@@ -2817,9 +3026,9 @@ let test_local_markdown_link_resolves () =
             | Error e -> Alcotest.fail (Indexer.show_error e)
             | Ok () -> ())
       in
-      upsert "target.md" "# Target\n\nbody\n";
-      upsert "source.md"
-        "# Source\n\nSee [note](target.md) and [section](target.md#Target).\n";
+      upsert "dir/child/target.md" "# Target\n\nbody\n";
+      upsert "dir/source.md"
+        "# Source\n\nSee [note](child/target.md) and [section](child/target.md#Target).\n";
       (match Indexer.resolve_all_references conn with
       | Error e -> Alcotest.fail (Indexer.show_error e)
       | Ok () -> ());
@@ -2827,7 +3036,7 @@ let test_local_markdown_link_resolves () =
         Db.Query.raw
           ~cypher:
             "MATCH (d:Document {path: $path})-[:HasReference]->(r:Reference) WHERE r.origin = 'markdown_link' OPTIONAL MATCH (r)-[:ResolvesToDocument]->(td:Document) OPTIONAL MATCH (r)-[:ResolvesToSection]->(ts:Section) RETURN r.raw_target AS raw_target, r.kind AS kind, td.path AS doc_path, ts.heading AS heading ORDER BY r.raw_target"
-          ~params:[ Db.Param.string "path" "source.md" ]
+          ~params:[ Db.Param.string "path" "dir/source.md" ]
           ~decode:
             Db.Decode.(
               tuple2
@@ -2843,18 +3052,18 @@ let test_local_markdown_link_resolves () =
             (fun ((raw_target, kind), (doc_path, heading)) ->
               Alcotest.(check string) "kind link" "link" kind;
               match raw_target with
-              | "target.md" -> (
+              | "child/target.md" -> (
                   match doc_path with
-                  | Db.Value.String "target.md" -> ()
+                  | Db.Value.String "dir/child/target.md" -> ()
                   | _ -> Alcotest.fail "doc link unresolved")
-              | "target.md#Target" -> (
+              | "child/target.md#Target" -> (
                   match (doc_path, heading) with
                   | _, Db.Value.String "Target" -> ()
-                  | Db.Value.String "target.md", _ -> ()
+                  | Db.Value.String "dir/child/target.md", _ -> ()
                   | _ -> Alcotest.fail "heading link unresolved")
               | other -> Alcotest.fail ("unexpected raw_target: " ^ other))
             rows;
-          match Graph_query.links conn ~document_path:"source.md" with
+          match Graph_query.links conn ~document_path:"dir/source.md" with
           | Error e -> Alcotest.fail (Graph_query.show_error e)
           | Ok links ->
               let resolved =
@@ -2874,7 +3083,7 @@ let test_local_markdown_link_resolves () =
               in
               Alcotest.(check bool) "graph links resolved" true resolved)
 
-let test_sync_fails_after_embedding_retry_cycle () =
+let test_sync_honors_embedding_retry_delay () =
   let vault = temp_dir "nema-vault-sync-fail" in
   let state = temp_dir "nema-state-sync-fail" in
   let config_home = temp_dir "nema-config-sync-fail" in
@@ -2912,7 +3121,8 @@ let test_sync_fails_after_embedding_retry_cycle () =
             (fun () ->
               Service.set_effect_runner service
                 {
-                  Service.run = (fun _effect -> Error "provider down");
+                  Service.run =
+                    (fun _effect -> Error "retry-after: 60 provider down");
                   run_cypher = (fun _effect -> failwith "unused Cypher runner");
                 };
               Eio_main.run @@ fun env ->
@@ -2930,8 +3140,7 @@ let test_sync_fails_after_embedding_retry_cycle () =
                 | Error e -> Alcotest.fail e.Error.message
                 | Ok j -> j
               in
-              (* Start Sync (structural + first embed attempt), then continue
-                 until the bounded retry cycle is exhausted. *)
+              (* Start Sync (structural + first embed attempt). *)
               Service.run_maintenance_once service;
               let next_batch_at =
                 match Service.health service with
@@ -2966,25 +3175,16 @@ let test_sync_fails_after_embedding_retry_cycle () =
                 Service.job_status service ~kind:Service_state.Sync ~id:job.id
               with
               | Error e -> Alcotest.fail e.Error.message
-              | Ok finished ->
+              | Ok running ->
                   Alcotest.(check bool)
-                    "sync failed" true
-                    (finished.Service_state.state = Service_state.Failed);
-                  (match finished.error with
-                  | None -> Alcotest.fail "expected error object"
-                  | Some err ->
-                      Alcotest.(check string)
-                        "code" "embedding_provider_unavailable" err.code;
-                      Alcotest.(check bool)
-                        "message" true (String.length err.message > 0));
-                  (* Queued demand remains for later automatic retry. *)
+                    "sync remains running during Retry-After" true
+                    (running.Service_state.state = Service_state.Running);
                   match Service.health service with
                   | Error message -> Alcotest.fail message
                   | Ok h ->
-                      Alcotest.(check bool)
-                        "demand remains" true
-                        (h.Health.queue_size > 0
-                        || h.Health.worker_state = Health.Backoff)))
+                      Alcotest.(check string)
+                        "retry deadline unchanged" next_batch_at
+                        (Option.value h.Health.next_batch_at ~default:"")))
 
 let test_property_wikilink_reference_resolves () =
   with_db (fun conn embedding ->
@@ -3055,6 +3255,73 @@ let test_property_wikilink_reference_resolves () =
               Alcotest.(check string)
                 "source only" "source.md" h.Search.document_path)
             hits)
+
+let test_repeated_property_references_have_distinct_ids () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok document -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) document
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "target.md" "# Target\n";
+      let source =
+        "---\nleft: \"[[target]]\"\nright: \"[[target]]\"\nnoise: \"[[wrong]] suffix\"\nescaped: \"[[ta\\u0072get]]\"\nmany:\n  - \"[[target]]\"\n  - \"[[target]]\"\nescaped_many:\n  - \"[[ta\\u0072get]]\"\nroot:\n  left: \"[[target]]\"\n  right: \"[[target]]\"\nobjects:\n  - left: \"[[target]]\"\n    right: \"[[target]]\"\n  - left: \"[[target]]\"\n    right: \"[[target]]\"\n\"quoted key\": \"[[target]]\"\n---\n# Source\n\n[[target]]\n"
+      in
+      upsert "source.md" source;
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      let q =
+        Db.Query.raw
+          ~cypher:
+            "MATCH (d:Document {path: $path})-[:HasReference]->(r:Reference) WHERE r.kind = 'property' RETURN r.id AS id, r.property_path AS property_path, r.byte_start AS byte_start, r.byte_end AS byte_end ORDER BY r.id"
+          ~params:[ Db.Param.string "path" "source.md" ]
+          ~decode:
+            Db.Decode.
+              (tuple2
+                 (tuple2 (string "id") (string "property_path"))
+                 (tuple2 (int "byte_start") (int "byte_end")))
+          ()
+      in
+      match Db.Connection.query conn q with
+      | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+      | Ok references ->
+          Alcotest.(check int)
+            "thirteen property references" 13 (List.length references);
+          let ids = List.map (fun ((id, _), _) -> id) references in
+          Alcotest.(check int)
+            "distinct ids" 13
+            (List.length (List.sort_uniq String.compare ids));
+          let ranges =
+            List.map (fun (_, range) -> range) references
+            |> List.sort_uniq compare
+          in
+          Alcotest.(check int) "distinct source ranges" 13 (List.length ranges);
+          List.iter
+            (fun ((_, property_path), (byte_start, byte_end)) ->
+              let byte_start = Int64.to_int byte_start in
+              let byte_end = Int64.to_int byte_end in
+              let slice = String.sub source byte_start (byte_end - byte_start) in
+              Alcotest.(check bool)
+                "reference source slice" true
+                (String.starts_with ~prefix:"[[" slice
+                && String.ends_with ~suffix:"]]" slice
+                && not (String.equal slice "[[wrong]]"));
+              if
+                property_path = "/escaped"
+                || property_path = "/escaped_many/0"
+              then
+                Alcotest.(check string)
+                  "escaped reference source" "[[ta\\u0072get]]" slice;
+              if property_path = "/quoted key" then
+                Alcotest.(check string) "quoted key source" "[[target]]" slice)
+            references)
 
 let test_property_array_exists_not_eq () =
   with_db (fun conn embedding ->
@@ -3640,6 +3907,37 @@ let test_backlinks_sort_by_count_then_title () =
             [ "src_alpha.md"; "src_bravo.md"; "src_charlie.md" ]
             paths)
 
+let test_search_hit_backlinks_include_self_reference () =
+  with_db (fun conn embedding ->
+      let source = "# Self\n\nunique_self_backlink_token [[self]]\n" in
+      let document =
+        match
+          Project.of_source ~path:"self.md" ~source ~embedding_config:embedding
+        with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok document -> document
+      in
+      (match
+         Indexer.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) document
+       with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_self_backlink_token"
+          ~top:1 ~filter:None ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:1 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok [ hit ] ->
+          Alcotest.(check (list (pair string string)))
+            "self backlink" [ ("self.md", "Self") ] hit.backlinks
+      | Ok _ -> Alcotest.fail "expected one search hit")
+
 let test_queued_embedding_demand_waiting_vs_eligible () =
   with_db (fun conn embedding ->
       let source = "# QuietWait\n\nneeds_embedding_for_waiting_state\n" in
@@ -3715,14 +4013,23 @@ let test_shared_embedding_cache_keeps_distinct_chunks () =
       Alcotest.(check bool)
         "distinct ids" true
         (not (String.equal ca.id cb.id));
+      let pending =
+        match
+          Indexer.pending_embeddings conn ~quiet_period_seconds:300
+            ~bypass_quiet:true ~now:(Time_util.now_unix ())
+        with
+        | Error e -> Alcotest.fail (Indexer.show_error e)
+        | Ok pending -> pending
+      in
+      let pending_keys = List.map (fun (_, key, _) -> key) pending in
+      Alcotest.(check int)
+        "one provider input per key"
+        (List.length (List.sort_uniq String.compare pending_keys))
+        (List.length pending_keys);
       let vector = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
       (match
          Indexer.publish_embeddings conn ~embedding_config:embedding
-           ~items:
-             [
-               (ca.id, ca.embedding_key, vector);
-               (cb.id, cb.embedding_key, vector);
-             ]
+           ~items:[ (ca.id, ca.embedding_key, vector) ]
        with
       | Error e -> Alcotest.fail (Indexer.show_error e)
       | Ok () -> ());
@@ -3972,7 +4279,7 @@ let test_bm25_http_exposes_score_not_distance () =
           Alcotest.(check bool)
             "has score" true
             (match List.assoc_opt "score" fields with
-            | Some (Output.Json.Float _ | Output.Json.Int _) -> true
+            | Some (Output.Json.Float _ | Output.Json.Int _ | Output.Json.Number _) -> true
             | _ -> false);
           Alcotest.(check bool)
             "no distance" true
@@ -4890,30 +5197,20 @@ let test_graph_orphans_and_tagged_row_shape () =
             rows
       | _ -> Alcotest.fail "tagged array")
 
-let test_rebuild_in_progress_blocks_queries () =
+let test_accepted_rebuild_serves_previous_generation () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nrebuild_block_token\n") ]
     (fun service _vault ->
       match Service.accept_rebuild service with
       | Error e -> Alcotest.fail e.Error.message
       | Ok job ->
-          (* Accepted rebuild must block queries while remaining inspectable. *)
-          let status, body =
+          (* Acceptance and candidate planning leave the previous committed
+             generation available. Only in-place mutation blocks queries. *)
+          let status, _body =
             call_handler service ~method_:"POST" ~path:"/search"
               ~body:{|{"query":"rebuild_block_token"}|} ()
           in
-          Alcotest.(check int) "search blocked" 503 status;
-          (match parse_json_body body with
-          | Output.Json.Object fields -> (
-              match List.assoc_opt "error" fields with
-              | Some (Output.Json.Object err) ->
-                  Alcotest.(check bool)
-                    "rebuild_in_progress" true
-                    (match List.assoc_opt "code" err with
-                    | Some (Output.Json.String "rebuild_in_progress") -> true
-                    | _ -> false)
-              | _ -> Alcotest.fail "missing error")
-          | _ -> Alcotest.fail "envelope");
+          Alcotest.(check int) "previous generation served" 200 status;
           let status, _body =
             call_handler service ~method_:"GET" ~path:"/health" ()
           in
@@ -5724,6 +6021,18 @@ let test_property_origin_any_filter () =
       upsert "inline.md"
         "# Inline\n\nstatus:: open\n\nunique_origin_any_token\n";
       upsert "other.md" "# Other\n\nunique_origin_any_token\n";
+      (match
+         Db.Connection.exec conn
+           ~params:
+             [
+               Db.Param.string "document_path" "inline.md";
+               Db.Param.string "id" "synthetic-inline-property";
+               Db.Param.string "value" "\"open\"";
+             ]
+           "MATCH (d:Document {path: $document_path}) CREATE (p:Property {id: $id, document_path: $document_path, origin: 'inline', path: '/status', ordinal: 0, value_type: 'string', value: $value}) CREATE (d)-[:HasProperty]->(p)"
+       with
+      | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
+      | Ok () -> ());
       let filter =
         match
           Filter.parse
@@ -6238,64 +6547,40 @@ let test_vault_unavailable_health () =
                   Alcotest.(check string)
                     "corpus unavailable" "unavailable" h.Health.corpus_status))
 
-let test_inline_property_filter_search () =
+let test_dataview_field_remains_uninterpreted_text () =
   with_db (fun conn embedding ->
       let source =
         "# Inline\n\nstatus:: open\n\nunique_inline_prop_token body.\n"
       in
-      let other =
-        "# Other\n\nstatus:: closed\n\nunique_inline_prop_token other.\n"
-      in
-      let upsert path source =
-        match Project.of_source ~path ~source ~embedding_config:embedding with
-        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
-        | Ok doc -> (
-            match
-              Indexer.upsert_document conn ~embedding_config:embedding
-                ~now:(Time_util.now_unix ()) doc
-            with
-            | Error e -> Alcotest.fail (Indexer.show_error e)
-            | Ok () -> doc)
-      in
-      let doc = upsert "in.md" source in
-      Alcotest.(check bool)
-        "has inline property" true
-        (List.exists
-           (fun (p : Property.t) -> p.origin = "inline" && p.path = "/status")
-           doc.properties);
-      ignore (upsert "out.md" other);
-      let filter =
+      let doc =
         match
-          Filter.parse
-            (Some
-               (Output.Json.Object
-                  [
-                    ( "property",
-                      Output.Json.Object
-                        [
-                          ("origin", Output.Json.String "inline");
-                          ("path", Output.Json.String "/status");
-                          ("op", Output.Json.String "eq");
-                          ("value_type", Output.Json.String "string");
-                          ("value", Output.Json.String "open");
-                        ] );
-                  ]))
+          Project.of_source ~path:"in.md" ~source ~embedding_config:embedding
         with
-        | Ok f -> f
-        | Error e -> Alcotest.fail e
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> doc
       in
+      Alcotest.(check bool)
+        "no plugin property" false
+        (List.exists (fun (p : Property.t) -> p.origin = "inline") doc.properties);
+      (match
+         Indexer.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) doc
+       with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
       match
         Search.search conn ~mode:Search.Bm25 ~query:"unique_inline_prop_token"
-          ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+          ~top:10 ~filter:None ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
-          ~total:2 ~worker_state:"idle" ~next_batch_at:None
+          ~total:1 ~worker_state:"idle" ~next_batch_at:None
       with
       | Error e -> Alcotest.fail (Search.show_error e)
       | Ok hits ->
           Alcotest.(check bool) "has hit" true (hits <> []);
           List.iter
             (fun h ->
-              Alcotest.(check string) "only open" "in.md" h.Search.document_path)
+              Alcotest.(check string) "source text indexed" "in.md"
+                h.Search.document_path)
             hits)
 
 let test_search_hit_backlinks_and_fields () =
@@ -6528,7 +6813,7 @@ let test_note_show_rejects_corrupt_derived_rows () =
             = Output.Json.Object
                 [
                   ("title", Output.Json.String "Hello");
-                  ("count", Output.Json.Int 2);
+                  ("count", Output.Json.Number "2");
                   ( "aliases",
                     Output.Json.List [ Output.Json.String "Nick" ] );
                 ]));
@@ -7048,7 +7333,9 @@ let test_heading_fragment_resolution () =
             | Ok () -> ())
       in
       upsert "target.md" "# Target\n\n## Section One\n\nbody\n";
-      upsert "source.md" "# Source\n\nSee [[target#Section One]].\n";
+      upsert "A#B.md" "# Hash target\n";
+      upsert "source.md"
+        "# Source\n\n## Local\n\nSee [[target#Section One]], [[#Local]], and [[A\\#B.md]].\n";
       (match Indexer.resolve_all_references conn with
       | Error e -> Alcotest.fail (Indexer.show_error e)
       | Ok () -> ());
@@ -7073,8 +7360,37 @@ let test_heading_fragment_resolution () =
                 | _ -> false)
               rows
           in
+          let resolved_local_section =
+            List.exists
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "target" fields with
+                    | Some (Output.Json.Object target) ->
+                        List.assoc_opt "document_path" target
+                        = Some (Output.Json.String "source.md")
+                        && List.mem_assoc "section_id" target
+                    | _ -> false)
+                | _ -> false)
+              rows
+          in
+          let resolved_hash_filename =
+            List.exists
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "target" fields with
+                    | Some (Output.Json.Object target) ->
+                        List.assoc_opt "document_path" target
+                        = Some (Output.Json.String "A#B.md")
+                    | _ -> false)
+                | _ -> false)
+              rows
+          in
           Alcotest.(check bool)
-            "heading resolves to section" true resolved_section)
+            "heading resolves to section" true resolved_section;
+          Alcotest.(check bool)
+            "same-note heading resolves" true resolved_local_section;
+          Alcotest.(check bool)
+            "escaped hash filename resolves" true resolved_hash_filename)
 
 let test_freshness_current_excludes_stale () =
   with_db (fun conn embedding ->
@@ -8125,12 +8441,14 @@ let () =
             test_embed_kind_resolution;
           Alcotest.test_case "parent section hierarchy" `Quick
             test_parent_section_hierarchy;
-          Alcotest.test_case "inline property filter search" `Quick
-            test_inline_property_filter_search;
+          Alcotest.test_case "Dataview remains uninterpreted text" `Quick
+            test_dataview_field_remains_uninterpreted_text;
           Alcotest.test_case "property exists filter" `Quick
             test_property_exists_filter;
           Alcotest.test_case "property number and boolean eq" `Quick
             test_property_number_and_boolean_eq;
+          Alcotest.test_case "large frontmatter number is lossless" `Quick
+            test_large_frontmatter_number_is_lossless;
           Alcotest.test_case "not tag filter search" `Quick
             test_not_tag_filter_search;
           Alcotest.test_case "empty bm25 query" `Quick test_empty_bm25_query;
@@ -8164,6 +8482,8 @@ let () =
             test_incoming_reference_filter_search;
           Alcotest.test_case "path under filter search" `Quick
             test_path_under_filter_search;
+          Alcotest.test_case "path under excludes equal path" `Quick
+            test_path_under_excludes_equal_document_path;
           Alcotest.test_case "embedding quiet period" `Quick
             test_embedding_quiet_period_eligibility;
         ] );
@@ -8191,6 +8511,12 @@ let () =
             test_service_startup_and_sync;
           Alcotest.test_case "search snapshot db failure" `Quick
             test_search_snapshot_db_failure_is_internal;
+          Alcotest.test_case "vector search empty complete corpus" `Quick
+            test_vector_search_empty_complete_corpus;
+          Alcotest.test_case "rebuild schema changes vector dimensions" `Quick
+            test_rebuild_schema_changes_vector_dimensions;
+          Alcotest.test_case "partial rebuild reopens for recovery" `Quick
+            test_partial_rebuild_reopens_for_recovery;
           Alcotest.test_case "http handler surface" `Quick
             test_http_handler_surface;
           Alcotest.test_case "rebuild coalesce and search" `Quick
@@ -8231,8 +8557,8 @@ let () =
             test_watch_runtime_exclusions;
           Alcotest.test_case "watch coalesce quiet period" `Quick
             test_watch_coalesce_waits_quiet_period;
-          Alcotest.test_case "rebuild in progress blocks queries" `Quick
-            test_rebuild_in_progress_blocks_queries;
+          Alcotest.test_case "accepted rebuild serves previous generation" `Quick
+            test_accepted_rebuild_serves_previous_generation;
           Alcotest.test_case "http top must be positive" `Quick
             test_http_top_must_be_positive;
           Alcotest.test_case "bm25 without embedding provider" `Quick
@@ -8271,8 +8597,10 @@ let () =
             `Quick test_cached_embedding_materialization_is_transactional;
           Alcotest.test_case "property wikilink reference resolves" `Quick
             test_property_wikilink_reference_resolves;
-          Alcotest.test_case "sync fails after embedding retry cycle" `Quick
-            test_sync_fails_after_embedding_retry_cycle;
+          Alcotest.test_case "repeated property references have distinct ids"
+            `Quick test_repeated_property_references_have_distinct_ids;
+          Alcotest.test_case "sync honors embedding retry delay" `Quick
+            test_sync_honors_embedding_retry_delay;
           Alcotest.test_case "local markdown link resolves" `Quick
             test_local_markdown_link_resolves;
           Alcotest.test_case "rebuild_required blocks queries" `Quick
@@ -8305,6 +8633,8 @@ let () =
             test_neighborhood_sorted_by_distance_then_path;
           Alcotest.test_case "backlinks sort by count then title" `Quick
             test_backlinks_sort_by_count_then_title;
+          Alcotest.test_case "search backlinks include self reference" `Quick
+            test_search_hit_backlinks_include_self_reference;
           Alcotest.test_case "rrf k is sixty" `Quick test_rrf_k_is_sixty;
           Alcotest.test_case "embedding input changed at updates" `Quick
             test_embedding_input_changed_at_updates_on_key_change;

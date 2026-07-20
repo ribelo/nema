@@ -4,12 +4,14 @@ module Json : sig
     | Bool of bool
     | Int of int
     | Float of float
+    | Number of string
     | String of string
     | List of t list
     | Object of (string * t) list
 
   val to_string : ?pretty:bool -> t -> string
   val parse : string -> (t, string) result
+  val equal : t -> t -> bool
 end
 
 module Tty : sig

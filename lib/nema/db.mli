@@ -28,6 +28,9 @@ type error =
     }
   | Rebuild_required of string
 
+val rebuild_schema_in_place :
+  Connection.t -> embedding_config:Embedding_config.t -> (unit, error) result
+
 val pp_error : Format.formatter -> error -> unit
 val show_error : error -> string
 

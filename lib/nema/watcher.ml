@@ -19,7 +19,11 @@ type t = {
   real_by_abs : (string, string) Hashtbl.t;
   (** Vault-relative Markdown paths observed while establishing watches. *)
   known_files : (string, unit) Hashtbl.t;
+  mutable diagnostics : string list;
 }
+
+let diagnostic t ~vault_path message =
+  t.diagnostics <- (vault_path ^ ": " ^ message) :: t.diagnostics
 
 let is_markdown name =
   Filename.check_suffix name ".md"
@@ -65,7 +69,11 @@ let rec add_dir_tree t ~absolute ~vault_prefix ~logical_root_real ~found =
 and add_real_dir_tree t ~absolute ~vault_prefix ~logical_root_real ~found ~real =
   let should_scan =
     match Hashtbl.find_opt t.by_real real with
-    | Some watched -> String.equal watched absolute
+    | Some watched ->
+        if not (String.equal watched absolute) then
+          diagnostic t ~vault_path:vault_prefix
+            "directory target is already reachable through another Vault path";
+        String.equal watched absolute
     | None ->
         let wd =
           match Inotify.add_watch t.fd absolute ~mask:Inotify.mask_watch with
@@ -126,7 +134,10 @@ and add_real_dir_tree t ~absolute ~vault_prefix ~logical_root_real ~found ~real 
                               then
                                 add_dir_tree t ~absolute:child_abs
                                   ~vault_prefix:child_vault
-                                  ~logical_root_real:target_real ~found)
+                                  ~logical_root_real:target_real ~found
+                              else
+                                diagnostic t ~vault_path:child_vault
+                                  "unsupported directory symlink target (inside, parent, or already reachable)")
                       | _ -> ())
                   | { st_kind = S_REG; _ } when is_markdown name ->
                       let is_new =
@@ -157,6 +168,7 @@ let start ~vault_root =
       by_real = Hashtbl.create 64;
       real_by_abs = Hashtbl.create 64;
       known_files = Hashtbl.create 256;
+      diagnostics = [];
     }
   in
   (try
@@ -174,6 +186,11 @@ let start ~vault_root =
 
 let fd t = t.fd
 
+let take_diagnostics t =
+  let diagnostics = List.rev t.diagnostics in
+  t.diagnostics <- [];
+  diagnostics
+
 let note_directory t ~absolute_dir ~vault_prefix =
   let logical_root_real =
     match Unix.lstat absolute_dir with
@@ -182,7 +199,10 @@ let note_directory t ~absolute_dir ~vault_prefix =
         if
           supported_symlink_target t ~logical_root_real:t.root_real target_real
         then Some target_real
-        else None
+        else (
+          diagnostic t ~vault_path:vault_prefix
+            "unsupported directory symlink target (inside, parent, or already reachable)";
+          None)
     | _ -> Some t.root_real
   in
   match logical_root_real with

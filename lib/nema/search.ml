@@ -111,11 +111,7 @@ let rec filter_cypher = function
   | Not child -> "NOT (" ^ filter_cypher child ^ ")"
   | Path { op = Path_eq; value } -> Printf.sprintf "d.path = %S" value
   | Path { op = Path_under; value } ->
-      (* Directory membership: exact directory stem or any proper child path.
-         Avoid substring index arithmetic — Ladybug's substring is 1-based and
-         easy to get wrong relative to STARTS WITH. *)
-      Printf.sprintf "(d.path = %S OR d.path STARTS WITH %S)" value
-        (value ^ "/")
+      Printf.sprintf "d.path STARTS WITH %S" (value ^ "/")
   | Tag tag ->
       let key = Unicode_string.casefold tag in
       Printf.sprintf
@@ -339,17 +335,17 @@ let hydrate_backlinks conn ~document_path =
   in
   let doc_cypher =
     "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document)\n\
-     WHERE td.path = $path AND r.kind IN ['link','embed'] AND src.path <> $path\n\
+     WHERE td.path = $path AND r.kind IN ['link','embed']\n\
      RETURN src.path AS path, src.title AS title, r.id AS rid"
   in
   let sec_cypher =
     "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section)\n\
-     WHERE ts.document_path = $path AND r.kind IN ['link','embed'] AND src.path <> $path\n\
+     WHERE ts.document_path = $path AND r.kind IN ['link','embed']\n\
      RETURN src.path AS path, src.title AS title, r.id AS rid"
   in
   let blk_cypher =
     "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block)\n\
-     WHERE tb.document_path = $path AND r.kind IN ['link','embed'] AND src.path <> $path\n\
+     WHERE tb.document_path = $path AND r.kind IN ['link','embed']\n\
      RETURN src.path AS path, src.title AS title, r.id AS rid"
   in
   (* decode drops rid; count occurrences per source by repeating rows. *)
@@ -502,7 +498,7 @@ let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
       embedding_error ~code:Error.Embedding_provider_unavailable
         ~message:"embedding provider is unavailable" ~covered ~total
         ~worker_state ~next_batch_at
-    else if (not embedding_ready) || covered <> total || total = 0 then
+    else if (not embedding_ready) || covered <> total then
       embedding_error ~code:Error.Embedding_incomplete
         ~message:"embedding coverage is incomplete" ~covered ~total
         ~worker_state ~next_batch_at

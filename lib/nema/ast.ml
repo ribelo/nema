@@ -49,7 +49,6 @@ and inline_value =
   | Embed of wikilink
   | Tag of string
   | Block_id of string
-  | Dataview_field of { key : string; value : inline list }
   | Math_span of string
   | Highlight of inline list
   | Footnote_ref of string
@@ -159,8 +158,6 @@ and equal_inline_value (left : inline_value) (right : inline_value) =
   | Embed left, Embed right -> equal_wikilink left right
   | Tag left, Tag right -> String.equal left right
   | Block_id left, Block_id right -> String.equal left right
-  | Dataview_field left, Dataview_field right ->
-      String.equal left.key right.key && equal_list equal_inline left.value right.value
   | Math_span left, Math_span right -> String.equal left right
   | Highlight left, Highlight right -> equal_list equal_inline left right
   | Footnote_ref left, Footnote_ref right -> String.equal left right

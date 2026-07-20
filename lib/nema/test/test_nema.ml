@@ -630,7 +630,7 @@ let test_search_payload_clip_and_chunk () =
   let text = String.make 40_000 'b' in
   let chunks =
     Search_payload.chunk_section ~section_id:"s1" ~title ~breadcrumb:"" ~text
-      ~byte_start:0
+      ~byte_start:0 ()
   in
   Alcotest.(check bool) "multiple chunks" true (List.length chunks > 1);
   List.iter
@@ -640,6 +640,88 @@ let test_search_payload_clip_and_chunk () =
         true
         (String.length search_text <= Search_payload.max_payload_bytes))
     chunks
+
+let test_search_payload_never_truncates_boundary_bytes () =
+  let budget = Search_payload.max_payload_bytes - 2 in
+  let text = String.make (budget - 1) 'x' ^ "\n\nrest" in
+  let chunks =
+    Search_payload.chunk_section ~section_id:"boundary" ~title:""
+      ~breadcrumb:"" ~text ~byte_start:0 ()
+  in
+  let reconstructed =
+    chunks
+    |> List.map (fun (_id, _start, _end, chunk, _search_text) -> chunk)
+    |> String.concat ""
+  in
+  Alcotest.(check string) "complete source coverage" text reconstructed;
+  List.iter
+    (fun (_id, _start, _end, chunk, search_text) ->
+      Alcotest.(check string) "exact payload" ("\n\n" ^ chunk) search_text;
+      Alcotest.(check bool)
+        "payload bound" true
+        (String.length search_text <= Search_payload.max_payload_bytes))
+    chunks
+
+let test_search_payload_prefers_markdown_block_boundary () =
+  let text = String.make 40_000 'x' in
+  let chunks =
+    Search_payload.chunk_section ~block_boundaries:[ 20_000 ]
+      ~section_id:"blocks" ~title:"" ~breadcrumb:"" ~text ~byte_start:0 ()
+  in
+  match chunks with
+  | (_id, _start, byte_end, _text, _search_text) :: _ ->
+      Alcotest.(check int) "first block boundary" 20_000 byte_end
+  | [] -> Alcotest.fail "expected chunks"
+
+let test_resolve_does_not_invent_timestamp_alias () =
+  let path = "202606191451-nbis.md" in
+  let index =
+    Private.Resolve.build
+      [ { Private.Resolve.path; title = "Timestamp"; aliases = [] } ]
+  in
+  (match Private.Resolve.resolve_ref index "nbis" with
+  | Error `Not_found -> ()
+  | Error `Ambiguous -> Alcotest.fail "unexpected ambiguous timestamp alias"
+  | Ok resolved -> Alcotest.fail ("invented timestamp alias: " ^ resolved));
+  match Private.Resolve.resolve_ref index "202606191451-nbis" with
+  | Ok resolved -> Alcotest.(check string) "actual stem" path resolved
+  | Error _ -> Alcotest.fail "actual filename stem did not resolve"
+
+let test_resolve_prefers_source_directory () =
+  let document path =
+    ({ Private.Resolve.path; title = path; aliases = [] }
+      : Private.Resolve.document)
+  in
+  let index =
+    Private.Resolve.build [ document "target.md"; document "dir/target.md" ]
+  in
+  match
+    Private.Resolve.resolve_document index ~source_path:"dir/source.md" "target"
+  with
+  | Some path -> Alcotest.(check string) "same directory" "dir/target.md" path
+  | None -> Alcotest.fail "source-relative basename did not resolve"
+
+let test_json_number_canonical_equality () =
+  let canonical value =
+    match Private.Json_number.canonical value with
+    | Ok value -> value
+    | Error message -> Alcotest.fail message
+  in
+  Alcotest.(check string) "integer float" "1" (canonical "1.0");
+  Alcotest.(check string) "exponent" "1" (canonical "10e-1");
+  Alcotest.(check string) "trailing zeroes" "1e2" (canonical "100");
+  Alcotest.(check string) "fraction" "1e-2" (canonical "0.0100");
+  Alcotest.(check string)
+    "large exponent" "1e100000000000000000001"
+    (canonical "10e100000000000000000000")
+
+let test_json_rejects_invalid_numbers () =
+  List.iter
+    (fun text ->
+      match Output.Json.parse text with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail ("accepted invalid JSON number: " ^ text))
+    [ "NaN"; "Infinity"; "-Infinity"; "+1"; ".5"; "01" ]
 
 let test_config_rejects_non_loopback_bind () =
   let dir = Filename.temp_file "nema-cfgb" "" in
@@ -656,6 +738,47 @@ let test_config_rejects_non_loopback_bind () =
   | Error (Config.Invalid_value { key = "bind"; _ }) -> ()
   | Error e -> Alcotest.fail (Config.show_error e)
   | Ok _ -> Alcotest.fail "expected non-loopback bind rejected"
+
+let test_config_rejects_malformed_loopback_bind () =
+  let dir = Filename.temp_file "nema-cfg-malformed-bind" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let vault = Filename.concat dir "vault" in
+  Unix.mkdir vault 0o755;
+  let path = Filename.concat dir "config.toml" in
+  let check bind =
+    Out_channel.with_open_bin path (fun oc ->
+        output_string oc
+          (Printf.sprintf "vault = %S\nbind = %S\n" vault bind));
+    match Config.load_file path with
+    | Error (Config.Invalid_value { key = "bind"; _ }) -> ()
+    | Error e -> Alcotest.fail (Config.show_error e)
+    | Ok _ -> Alcotest.fail ("expected malformed bind rejected: " ^ bind)
+  in
+  check "127.invalid:6362";
+  check "127.0.0.1:+6362";
+  check "127.0.0.1:0x18da";
+  check "127.0.0.1:6_362"
+
+let test_config_accepts_loopback_bind_addresses () =
+  let dir = Filename.temp_file "nema-cfg-loopback" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let vault = Filename.concat dir "vault" in
+  Unix.mkdir vault 0o755;
+  let path = Filename.concat dir "config.toml" in
+  let check bind expected_host expected_url =
+    Out_channel.with_open_bin path (fun oc ->
+        output_string oc
+          (Printf.sprintf "vault = %S\nbind = %S\n" vault bind));
+    match Config.load_file path with
+    | Error e -> Alcotest.fail (Config.show_error e)
+    | Ok config ->
+        Alcotest.(check string) "host" expected_host config.bind.host;
+        Alcotest.(check string) "base URL" expected_url (Config.base_url config)
+  in
+  check "127.0.0.2:6362" "127.0.0.2" "http://127.0.0.2:6362";
+  check "[::1]:6362" "::1" "http://[::1]:6362"
 
 let test_config_rejects_unknown_key () =
   let dir = Filename.temp_file "nema-cfg" "" in
@@ -1187,6 +1310,18 @@ let () =
         [
           Alcotest.test_case "clip and chunk" `Quick
             test_search_payload_clip_and_chunk;
+          Alcotest.test_case "boundary bytes are not truncated" `Quick
+            test_search_payload_never_truncates_boundary_bytes;
+          Alcotest.test_case "prefers Markdown block boundary" `Quick
+            test_search_payload_prefers_markdown_block_boundary;
+          Alcotest.test_case "no invented timestamp alias" `Quick
+            test_resolve_does_not_invent_timestamp_alias;
+          Alcotest.test_case "source-directory resolution" `Quick
+            test_resolve_prefers_source_directory;
+          Alcotest.test_case "exact number canonicalization" `Quick
+            test_json_number_canonical_equality;
+          Alcotest.test_case "rejects invalid JSON numbers" `Quick
+            test_json_rejects_invalid_numbers;
         ] );
       ( "time",
         [ Alcotest.test_case "strict RFC 3339" `Quick test_time_util_strict_rfc3339 ] );
@@ -1198,6 +1333,10 @@ let () =
             test_config_rejects_unknown_key;
           Alcotest.test_case "rejects non-loopback bind" `Quick
             test_config_rejects_non_loopback_bind;
+          Alcotest.test_case "rejects malformed loopback bind" `Quick
+            test_config_rejects_malformed_loopback_bind;
+          Alcotest.test_case "accepts loopback bind addresses" `Quick
+            test_config_accepts_loopback_bind_addresses;
           Alcotest.test_case "init absolute only" `Quick
             test_config_init_absolute_only;
           Alcotest.test_case "rejects invalid embedding" `Quick

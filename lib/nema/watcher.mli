@@ -15,6 +15,7 @@ val start : vault_root:string -> t
     (including supported disjoint symlink targets discovered by walk). *)
 
 val fd : t -> Unix.file_descr
+val take_diagnostics : t -> string list
 val poll : t -> event list
 (** Non-blocking drain of pending kernel events. *)
 

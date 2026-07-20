@@ -68,7 +68,7 @@ let validated_parts ~path ~source ~frontmatter_value =
   let ( let* ) = Result.bind in
   let* stored_frontmatter = decode_stored_frontmatter ~path frontmatter_value in
   let* parsed_frontmatter, body = parts_from_source ~path source in
-  if stored_frontmatter <> parsed_frontmatter then
+  if not (Output.Json.equal stored_frontmatter parsed_frontmatter) then
     Error
       (invalid_data
          ("Document " ^ path

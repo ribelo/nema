@@ -75,6 +75,8 @@ let validate_eq_value value_type value =
   | Boolean, Output.Json.Bool _ -> Ok ()
   | Number, Output.Json.Int _ -> Ok ()
   | Number, Output.Json.Float f when Float.is_finite f -> Ok ()
+  | Number, Output.Json.Number value ->
+      Result.map (fun _ -> ()) (Json_number.canonical value)
   | Date, Output.Json.String text ->
       if Frontmatter.is_iso_date text then
         (* Reject impossible calendar dates by round-tripping through Unix. *)
@@ -221,6 +223,13 @@ let rec parse_filter json =
                     | Some (Output.Json.String value_type), Some value ->
                         let* value_type = parse_value_type value_type in
                         let* () = validate_eq_value value_type value in
+                        let* value =
+                          match value_type with
+                          | Number ->
+                              Json_number.canonical (Output.Json.to_string value)
+                              |> Result.map (fun value -> Output.Json.Number value)
+                          | _ -> Ok value
+                        in
                         Ok (Eq (value_type, value))
                     | _ -> Error "eq property filter requires value_type and value")
                 | other -> Error ("unknown property op: " ^ other)

@@ -39,12 +39,6 @@ and emit_inline (inline : Ast.inline) =
           | '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '<' | '>' | '^' | '$' | '=' ->
               Buffer.add_char buffer '\\';
               Buffer.add_char buffer ch
-          | ':'
-            when (i + 1 < len && text.[i + 1] = ':') || (i > 0 && text.[i - 1] = ':') ->
-              (* Escape '::' runs so re-parsing does not read a Dataview field
-                 separator out of ordinary text. *)
-              Buffer.add_char buffer '\\';
-              Buffer.add_char buffer ':'
           | ch -> Buffer.add_char buffer ch)
         text;
       Buffer.contents buffer
@@ -114,7 +108,6 @@ and emit_inline (inline : Ast.inline) =
       "![[" ^ target ^ anchor ^ alias ^ "]]"
   | Tag tag -> "#" ^ tag
   | Block_id id -> "^" ^ id
-  | Dataview_field { key; value } -> key ^ ":: " ^ emit_inlines value
   | Math_span contents -> "$" ^ escape_scalar ['$'] contents ^ "$"
   | Highlight children -> "==" ^ emit_inlines children ^ "=="
   | Footnote_ref label -> "[^" ^ escape_scalar [ ']' ] label ^ "]"

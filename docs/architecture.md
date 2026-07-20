@@ -25,7 +25,7 @@ In scope:
 
 - One Obsidian-compatible Markdown Vault.
 - Frontmatter, wikilinks, embeds, tags, callouts, footnotes, block IDs, math,
-  Mermaid, HTML blocks, and Dataview-style inline fields.
+  Mermaid, and HTML blocks. Community-plugin syntax remains opaque text.
 - BM25, vector, and hybrid (RRF) search over SearchChunks.
 - Graph ops: links, backlinks, tagged, orphans, neighborhood.
 - Read-only Cypher with engine classification.

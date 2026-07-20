@@ -54,7 +54,7 @@ nix develop -c dune exec bin/nema/main.exe -- parse --pretty README.md
 - Vector/hybrid search needs complete embeddings and `OPENROUTER_API_KEY`.
 - BM25, graph, note show, and read-only Cypher work without embeddings.
 - Derived state lives under `$XDG_STATE_HOME/nema/` (not inside the Vault).
-- Linux inotify watching falls back to mtime polling when watches cannot be armed.
+- Linux inotify support is required; startup fails if recursive watches cannot be armed.
 
 ## Why this way
 

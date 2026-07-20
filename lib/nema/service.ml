@@ -10,6 +10,8 @@ type effect_runner = {
   run_cypher : 'a. ('a, Cypher.error) Eta.Effect.t -> ('a, Cypher.error) result;
 }
 
+type planner_runner = { run : 'a. (unit -> 'a) -> 'a }
+
 type t = {
   config : Config.t;
   mutable conn : Db.Connection.t;
@@ -21,6 +23,7 @@ type t = {
   started_at : float;
   mutable ready : bool;
   mutable rebuild_in_progress : bool;
+  mutable rebuild_health : Health.t option;
   unindexed : (string, string) Hashtbl.t;
   reconciliation_errors : (string, string) Hashtbl.t;
   mutable corpus_last_error : string option;
@@ -31,6 +34,7 @@ type t = {
   worker : worker_snapshot;
   mutable http_client : Eta_http.Client.t option;
   mutable effect_runner : effect_runner option;
+  mutable planner_runner : planner_runner;
   gate : Gate.t;
   jobs_mutex : Eio.Mutex.t;
   mutable embedding_attempts : int;
@@ -68,6 +72,7 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
     started_at = Time_util.now_unix ();
     ready = false;
     rebuild_in_progress = false;
+    rebuild_health = None;
     unindexed = Hashtbl.create 16;
     reconciliation_errors = Hashtbl.create 16;
     corpus_last_error = None;
@@ -84,6 +89,7 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
       };
     http_client = None;
     effect_runner = None;
+    planner_runner = { run = (fun f -> f ()) };
     gate = Gate.create ();
     jobs_mutex = Eio.Mutex.create ();
     embedding_attempts = 0;
@@ -108,6 +114,7 @@ let with_jobs t f =
   Fun.protect ~finally:(fun () -> Eio.Mutex.unlock t.jobs_mutex) f
 
 let set_effect_runner t runner = t.effect_runner <- Some runner
+let set_planner_runner t runner = t.planner_runner <- runner
 
 let api_key () =
   match Sys.getenv_opt "OPENROUTER_API_KEY" with
@@ -187,6 +194,10 @@ let rec ladybug_value_of_json = function
   | Bool value -> Db.Value.Bool value
   | Int value -> Db.Value.Int (Int64.of_int value)
   | Float value -> Db.Value.Float value
+  | Number value -> (
+      match Int64.of_string_opt value with
+      | Some value -> Db.Value.Int value
+      | None -> Db.Value.Float (float_of_string value))
   | String value -> Db.Value.String value
   | List values -> Db.Value.List (List.map ladybug_value_of_json values)
   | Object fields ->
@@ -200,6 +211,10 @@ let ladybug_param_of_json name = function
   | Bool value -> Db.Param.bool name value
   | Int value -> Db.Param.int name (Int64.of_int value)
   | Float value -> Db.Param.float name value
+  | Number value -> (
+      match Int64.of_string_opt value with
+      | Some value -> Db.Param.int name value
+      | None -> Db.Param.float name (float_of_string value))
   | String value -> Db.Param.string name value
   | List values ->
       Db.Param.list name (List.map ladybug_value_of_json values)
@@ -353,9 +368,9 @@ let stage_tags ?base t changes =
   in
   { catalog; displays = Tag_catalog.displays catalog affected }
 
-let plan_structural_changes t ~force_reparse =
+let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
   let vault = Vault.make t.config.vault in
-  match Vault.walk vault with
+  match t.planner_runner.run (fun () -> Vault.walk vault) with
   | Error error ->
       t.vault_unavailable <- true;
       t.corpus_last_error <- Some (Vault.show_error error);
@@ -367,7 +382,8 @@ let plan_structural_changes t ~force_reparse =
           prerr_endline ("nema: " ^ Vault.show_error diagnostic))
         diagnostics;
       match
-        Gate.with_read t.gate (fun () -> Indexer.read_document_hashes t.conn)
+        if ignore_existing then Ok []
+        else Gate.with_read t.gate (fun () -> Indexer.read_document_hashes t.conn)
       with
       | Error error -> Error (Indexer.show_error error)
       | Ok existing ->
@@ -390,7 +406,10 @@ let plan_structural_changes t ~force_reparse =
               (* Full Vault enumeration (startup, Sync, and overflow recovery)
                  always content-hashes eligible files even when mtime is unchanged
                  (rcn-hash). Watcher path manifests use [plan_paths] instead. *)
-              match Vault.read_file vault ~vault_path:file.vault_path with
+              match
+                t.planner_runner.run (fun () ->
+                    Vault.read_file vault ~vault_path:file.vault_path)
+              with
               | Error error ->
                   incr failed;
                   let message = Vault.show_error error in
@@ -401,7 +420,9 @@ let plan_structural_changes t ~force_reparse =
                   | None ->
                       changes := Unindexed (file.vault_path, message) :: !changes)
               | Ok source -> (
-                  let content_hash = Ids.content_hash source in
+                  let content_hash =
+                    t.planner_runner.run (fun () -> Ids.content_hash source)
+                  in
                   let previous = Hashtbl.find_opt existing_tbl file.vault_path in
                   let unchanged =
                     match previous with
@@ -411,8 +432,9 @@ let plan_structural_changes t ~force_reparse =
                   if unchanged && not force_reparse then ()
                   else
                     match
-                      Project.of_source ~path:file.vault_path ~source
-                        ~embedding_config:t.embedding_config
+                      t.planner_runner.run (fun () ->
+                          Project.of_source ~path:file.vault_path ~source
+                            ~embedding_config:t.embedding_config)
                     with
                     | Error cause ->
                         incr failed;
@@ -586,6 +608,15 @@ let structural_reconcile t ~force_reparse () =
       let tags = stage_tags t plan.changes in
       Gate.with_write t.gate (fun () -> publish_structural_plan t plan ~tags ~now)
 
+let report_watcher_diagnostics t watcher =
+  match Watcher.take_diagnostics watcher with
+  | [] -> false
+  | diagnostics ->
+      List.iter (fun message -> prerr_endline ("nema: " ^ message)) diagnostics;
+      t.watcher_status <- "degraded";
+      t.watcher_last_error <- Some (List.hd (List.rev diagnostics));
+      true
+
 let start_watcher t =
   match t.watcher with
   | Some _ -> Ok ()
@@ -593,8 +624,9 @@ let start_watcher t =
       try
         let w = Watcher.start ~vault_root:t.config.vault in
         t.watcher <- Some w;
-        t.watcher_status <- "healthy";
-        t.watcher_last_error <- None;
+        if not (report_watcher_diagnostics t w) then (
+          t.watcher_status <- "healthy";
+          t.watcher_last_error <- None);
         Ok ()
       with Unix.Unix_error (_, _, message) ->
         t.watcher_status <- "degraded";
@@ -635,6 +667,7 @@ let drain_watcher t =
   | None -> []
   | Some w ->
       let events = Watcher.poll w in
+      ignore (report_watcher_diagnostics t w);
       List.iter (note_watch_event t) events;
       events
 
@@ -690,8 +723,10 @@ let plan_paths t (paths : (string * bool) list) =
             else
               let absolute = Filename.concat t.config.vault vault_path in
               let stat =
-                try Ok (Unix.lstat absolute)
-                with Unix.Unix_error (error, _, message) -> Error (error, message)
+                t.planner_runner.run (fun () ->
+                    try Ok (Unix.lstat absolute)
+                    with Unix.Unix_error (error, _, message) ->
+                      Error (error, message))
               in
               match stat with
               | Error ((Unix.ENOENT | Unix.ENOTDIR), _) ->
@@ -712,7 +747,10 @@ let plan_paths t (paths : (string * bool) list) =
                   mtimes :=
                     (vault_path, Int64.of_float (st.Unix.st_mtime *. 1000.))
                     :: !mtimes;
-                  match Vault.read_file vault ~vault_path with
+                  match
+                    t.planner_runner.run (fun () ->
+                        Vault.read_file vault ~vault_path)
+                  with
                   | Error error ->
                       incr failed;
                       let message = Vault.show_error error in
@@ -723,7 +761,9 @@ let plan_paths t (paths : (string * bool) list) =
                       | None ->
                           changes := Unindexed (vault_path, message) :: !changes)
                   | Ok source -> (
-                      let content_hash = Ids.content_hash source in
+                      let content_hash =
+                        t.planner_runner.run (fun () -> Ids.content_hash source)
+                      in
                       let previous = Hashtbl.find_opt existing_tbl vault_path in
                       let unchanged =
                         match previous with
@@ -733,8 +773,9 @@ let plan_paths t (paths : (string * bool) list) =
                       if unchanged then ()
                       else
                         match
-                          Project.of_source ~path:vault_path ~source
-                            ~embedding_config:t.embedding_config
+                          t.planner_runner.run (fun () ->
+                              Project.of_source ~path:vault_path ~source
+                                ~embedding_config:t.embedding_config)
                         with
                         | Error cause ->
                             incr failed;
@@ -1191,9 +1232,9 @@ and process_embeddings_with_provider t ~bypass_quiet =
             | Error _ -> false)
         | _ -> false
       in
-      (* Sync-driven work may force immediate retries; scheduled automatic
-         retries still honor next_batch_at backoff. *)
-      if in_backoff && not (bypass_quiet || t.worker.bypass_quiet) then
+      (* Sync bypasses only the embedding quiet period. Provider Retry-After and
+         bounded-cycle backoff remain authoritative. *)
+      if in_backoff then
         (t.worker.state <- Health.Backoff;
          Ok ())
       else
@@ -1520,45 +1561,17 @@ let run_sync_job t (job : Service_state.job) =
                       in
                       save_state state)
 
-let wipe_corpus_in_place t =
-  let wipe =
-    [
-      "MATCH (c:SearchChunk) DETACH DELETE c";
-      "MATCH (s:Section) DETACH DELETE s";
-      "MATCH (b:Block) DETACH DELETE b";
-      "MATCH (p:Property) DETACH DELETE p";
-      "MATCH (r:Reference) DETACH DELETE r";
-      "MATCH (o:OpaqueContent) DETACH DELETE o";
-      "MATCH (d:Document) DETACH DELETE d";
-      "MATCH (tag:Tag) DETACH DELETE tag";
-      "MATCH (e:EmbeddingCache) DETACH DELETE e";
-    ]
-  in
-  let rec wipe_all = function
-    | [] -> (
-        match
-          Db.Connection.exec t.conn
-            ~params:
-              [
-                Db.Param.string "hash" t.embedding_config.hash;
-                Db.Param.int "schema_version"
-                  (Int64.of_int Schema.schema_version);
-              ]
-            "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = $schema_version, m.corpus_generation = 0, m.embedding_ready = false, m.embedding_generation = NULL, m.embedding_config_hash = $hash"
-        with
-        | Error cause -> Error (Eta_ladybug.show_error cause)
-        | Ok () ->
-            t.embedding_compatible <- true;
-            let state, error = worker_availability ~embedding_compatible:true in
-            t.worker.state <- state;
-            t.worker.last_error <- error;
-            Ok ())
-    | statement :: rest -> (
-        match Db.Connection.exec t.conn statement with
-        | Error cause -> Error (Eta_ladybug.show_error cause)
-        | Ok () -> wipe_all rest)
-  in
-  wipe_all wipe
+let rebuild_schema_in_place t =
+  match
+    Db.rebuild_schema_in_place t.conn ~embedding_config:t.embedding_config
+  with
+  | Error error -> Error (Db.show_error error)
+  | Ok () ->
+      t.embedding_compatible <- true;
+      let state, error = worker_availability ~embedding_compatible:true in
+      t.worker.state <- state;
+      t.worker.last_error <- error;
+      Ok ()
 
 let run_rebuild_job t (job : Service_state.job) =
   let state = load_state () in
@@ -1577,7 +1590,9 @@ let run_rebuild_job t (job : Service_state.job) =
   let mutation_began = ref false in
   let plan_and_publish () =
     (* Plan while still serving the previous generation. *)
-    match plan_structural_changes t ~force_reparse:true with
+    match
+      plan_structural_changes ~ignore_existing:true t ~force_reparse:true
+    with
     | Error _ as error -> error
     | Ok plan ->
         let plan =
@@ -1595,12 +1610,22 @@ let run_rebuild_job t (job : Service_state.job) =
         in
         let tags = stage_tags ~base:(Tag_catalog.empty ()) t plan.changes in
         let now = Time_util.now_unix () in
+        t.rebuild_health <-
+          (match health t with
+          | Ok snapshot ->
+              Some
+                {
+                  snapshot with
+                  Health.ready = false;
+                  corpus_status = "unavailable";
+                }
+          | Error _ -> None);
         t.rebuild_in_progress <- true;
         t.ready <- false;
         (try
            Gate.with_write t.gate (fun () ->
                mutation_began := true;
-               match wipe_corpus_in_place t with
+               match rebuild_schema_in_place t with
                | Error _ as error -> error
                | Ok () -> publish_structural_plan t plan ~tags ~now)
          with exn ->
@@ -1612,6 +1637,7 @@ let run_rebuild_job t (job : Service_state.job) =
     | Ok () -> plan_and_publish ()
   in
   t.rebuild_in_progress <- false;
+  t.rebuild_health <- None;
   let invalidate_after_mutation message =
     t.ready <- false;
     t.rebuild_required_reason <-
@@ -1715,14 +1741,7 @@ let run_maintenance_once t =
       | Completed | Failed -> ignore (maybe_coalesce_watch t))
 
 
-let rebuild_blocks_queries t =
-  if t.rebuild_in_progress then true
-  else
-    match (load_state ()).rebuild.active with
-    | Some job
-      when job.state = Service_state.Accepted || job.state = Service_state.Running ->
-        true
-    | _ -> false
+let rebuild_blocks_queries t = t.rebuild_in_progress
 
 let guard_query t =
   if rebuild_blocks_queries t then
@@ -1738,6 +1757,22 @@ let guard_query t =
     | Some message ->
         Error (Error.make ~code:Error.Rebuild_required ~message ())
     | None -> Ok ()
+
+let with_query_read_result t f =
+  match guard_query t with
+  | Error _ as error -> error
+  | Ok () ->
+      Gate.with_read t.gate (fun () ->
+          match guard_query t with Error _ as error -> error | Ok () -> f ())
+
+let with_query_read_response t f =
+  match guard_query t with
+  | Error error -> error_response error
+  | Ok () ->
+      Gate.with_read t.gate (fun () ->
+          match guard_query t with
+          | Error error -> error_response error
+          | Ok () -> f ())
 
 let embedding_snapshot t =
   let ( let* ) = Result.bind in
@@ -1802,11 +1837,8 @@ let search_handler t mode body =
                     | Search.Vector | Search.Hybrid -> true
                   in
                   match
-                    Gate.with_read t.gate (fun () ->
-                        match guard_query t with
-                        | Error _ as error -> error
-                        | Ok () ->
-                            search_embedding_snapshot t ~needs_vector)
+                    with_query_read_result t (fun () ->
+                        search_embedding_snapshot t ~needs_vector)
                   with
                   | Error error -> error_response error
                   | Ok
@@ -1834,7 +1866,7 @@ let search_handler t mode body =
                              ())
                       else if
                         needs_vector
-                        && ((not embedding_ready) || covered <> total || total = 0)
+                        && ((not embedding_ready) || covered <> total)
                       then
                         let details =
                           Output.Json.Object
@@ -1880,10 +1912,7 @@ let search_handler t mode body =
                            Re-read all state under one read lease immediately
                            before retrieval so a newly published generation cannot
                            reuse the old generation's readiness snapshot. *)
-                        Gate.with_read t.gate (fun () ->
-                            match guard_query t with
-                            | Error error -> error_response error
-                            | Ok () -> (
+                        with_query_read_response t (fun () ->
                                 match
                                   search_embedding_snapshot t ~needs_vector
                                 with
@@ -1912,7 +1941,7 @@ let search_handler t mode body =
                                 | Ok hits ->
                                     json_response
                                       (Output.Json.List
-                                         (List.map Search.hit_to_json hits))))))))
+                                         (List.map Search.hit_to_json hits)))))))
 
 let job_state_string = function
   | Service_state.Accepted -> "accepted"
@@ -1938,7 +1967,7 @@ let run_cypher t ~cypher ~params =
         (Error.make ~code:Error.Service_unavailable
            ~message:"effect runtime is not configured" ())
   | Some { run_cypher; _ } ->
-      Gate.with_read t.gate (fun () ->
+      with_query_read_response t (fun () ->
           match run_cypher (Cypher.query t.conn ~cypher ~params) with
           | Error (Cypher.Api error) -> error_response error
           | Error error ->
@@ -1954,10 +1983,17 @@ let handler t request =
   match (method_, path) with
   | "GET", "/health" ->
       respond
-        (match Gate.with_read t.gate (fun () -> health t) with
-        | Error message ->
-            error_response (Error.make ~code:Error.Internal_error ~message ())
-        | Ok h -> json_response (Health.to_json h))
+        (match (t.rebuild_in_progress, t.rebuild_health) with
+        | true, Some health -> json_response (Health.to_json health)
+        | true, None ->
+            error_response
+              (Error.make ~code:Error.Internal_error
+                 ~message:"rebuild health snapshot is unavailable" ())
+        | false, _ -> (
+            match Gate.with_read t.gate (fun () -> health t) with
+            | Error message ->
+                error_response (Error.make ~code:Error.Internal_error ~message ())
+            | Ok h -> json_response (Health.to_json h)))
   | "POST", "/search" ->
       with_json_body request (fun body -> search_handler t Search.Bm25 body)
   | "POST", "/vsearch" ->
@@ -2009,7 +2045,7 @@ let handler t request =
                     match guard_query t with
                     | Error e -> error_response e
                     | Ok () ->
-                        Gate.with_read t.gate (fun () ->
+                        with_query_read_response t (fun () ->
                             match Note.show t.conn ~ref:ref_ with
                             | Error (Note.Api e) -> error_response e
                             | Error e -> note_internal_error_response t e
@@ -2052,7 +2088,7 @@ let handler t request =
                         match guard_query t with
                         | Error e -> error_response e
                         | Ok () ->
-                            Gate.with_read t.gate (fun () ->
+                            with_query_read_response t (fun () ->
                                 match Note.show t.conn ~ref:ref_ with
                                 | Error (Note.Api e) -> error_response e
                                 | Error e -> note_internal_error_response t e
@@ -2090,7 +2126,7 @@ let handler t request =
                     match guard_query t with
                     | Error e -> error_response e
                     | Ok () ->
-                        Gate.with_read t.gate (fun () ->
+                        with_query_read_response t (fun () ->
                             match Graph_query.tagged t.conn ~tag with
                             | Error (Graph_query.Api e) -> error_response e
                             | Error e ->
@@ -2109,7 +2145,7 @@ let handler t request =
                 match guard_query t with
                 | Error e -> error_response e
                 | Ok () ->
-                    Gate.with_read t.gate (fun () ->
+                    with_query_read_response t (fun () ->
                         match Graph_query.orphans t.conn with
                         | Error (Graph_query.Api e) -> error_response e
                         | Error e ->

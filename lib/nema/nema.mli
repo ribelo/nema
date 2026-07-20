@@ -40,11 +40,11 @@ module Time_util = Time_util
 module Unicode_string = Unicode_string
 
 module Private : sig
-  module Slug = Slug
   module Indexer_ast_collect = Indexer_ast_collect
   module Filter = Filter
   module Search_payload = Search_payload
   module Resolve = Resolve
+  module Json_number = Json_number
   module Ids = Ids
   module Tag_catalog = Tag_catalog
 end

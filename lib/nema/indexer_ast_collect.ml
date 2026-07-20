@@ -13,10 +13,6 @@ let inline_text inlines =
         | None -> Buffer.add_string buffer link.target)
     | Tag tag -> Buffer.add_string buffer ("#" ^ tag)
     | Block_id id -> Buffer.add_string buffer ("^" ^ id)
-    | Dataview_field { key; value } ->
-        Buffer.add_string buffer key;
-        Buffer.add_string buffer ":: ";
-        List.iter inline value
     | Footnote_ref label -> Buffer.add_string buffer label
   in
   List.iter inline inlines;
@@ -28,7 +24,6 @@ type t = {
   markdown_links : Ast.wikilink list;
   tags : string list;
   block_ids : (string * Position.t) list;
-  inline_fields : (string * string) list;
 }
 
 let empty =
@@ -38,7 +33,6 @@ let empty =
     markdown_links = [];
     tags = [];
     block_ids = [];
-    inline_fields = [];
   }
 
 let has_markdown_suffix path =
@@ -138,11 +132,6 @@ let rec inline acc ({ Ast.value; _ } : Ast.inline) =
       List.fold_left inline acc children
   | Emphasis children | Strong children | Highlight children
   | Image { alt = children; _ } ->
-      List.fold_left inline acc children
-  | Dataview_field { key; value = children } ->
-      let acc =
-        { acc with inline_fields = (key, inline_text children) :: acc.inline_fields }
-      in
       List.fold_left inline acc children
   | _ -> acc
 

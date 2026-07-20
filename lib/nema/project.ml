@@ -295,13 +295,13 @@ let display_of_link (link : Ast.wikilink) =
   | None -> None
 
 let make_reference ~path ~origin ~kind ~byte_start ~byte_end ~link
-    ?(property_path = None) () =
+    ?(property_path = None) ?(property_ordinal = None) () =
   let fragment_kind, fragment = fragment_of_link link in
   let raw_target = raw_target_of_link link in
   {
     id =
       Ids.reference ~document_path:path ~byte_start ~byte_end ~origin ~kind
-        ~raw_target;
+        ~property_path ~property_ordinal ~raw_target;
     byte_start;
     byte_end;
     origin;
@@ -430,7 +430,6 @@ let collect_inline_references ~path blocks =
     | Emphasis children | Strong children | Highlight children
     | Image { alt = children; _ } ->
         List.iter inline children
-    | Dataview_field { value = children; _ } -> List.iter inline children
     | _ -> ()
   and block (node : Ast.block) =
     match node.value with
@@ -482,7 +481,160 @@ let parse_property_link_string value =
     Some { Ast.target; heading; block; alias = None }
   else None
 
-let property_references ~path properties =
+let property_references ~path ~source ~frontmatter_end properties =
+  let pointer_tokens pointer =
+    let unescape token =
+      let buffer = Buffer.create (String.length token) in
+      let rec loop index =
+        if index < String.length token then
+          if index + 1 < String.length token && token.[index] = '~' then (
+            (match token.[index + 1] with
+            | '0' -> Buffer.add_char buffer '~'
+            | '1' -> Buffer.add_char buffer '/'
+            | char ->
+                Buffer.add_char buffer '~';
+                Buffer.add_char buffer char);
+            loop (index + 2))
+          else (
+            Buffer.add_char buffer token.[index];
+            loop (index + 1))
+      in
+      loop 0;
+      Buffer.contents buffer
+    in
+    match String.split_on_char '/' pointer with
+    | [] | [ _ ] -> []
+    | _ :: tokens -> List.map unescape tokens
+  in
+  let line_end start =
+    let rec loop index =
+      if index >= frontmatter_end || source.[index] = '\n' then index
+      else loop (index + 1)
+    in
+    loop start
+  in
+  let indentation start finish =
+    let rec loop index =
+      if index < finish && source.[index] = ' ' then loop (index + 1)
+      else index - start
+    in
+    loop start
+  in
+  let property_scope property_path =
+    let key_indent start finish indent =
+      let content = start + indent in
+      if content < finish && source.[content] = '-' then
+        let rec skip index =
+          if index < finish && source.[index] = ' ' then skip (index + 1)
+          else index - start
+        in
+        skip (content + 1)
+      else indent
+    in
+    let key_matches start finish indent key =
+      let indent = key_indent start finish indent in
+      let key_start = start + indent in
+      let candidates = [ key; "\"" ^ key ^ "\""; "'" ^ key ^ "'" ] in
+      if
+        List.exists
+          (fun candidate ->
+            let length = String.length candidate in
+            key_start + length < finish
+            && String.sub source key_start length = candidate
+            && source.[key_start + length] = ':')
+          candidates
+      then Some indent
+      else None
+    in
+    let find_key ~first ~last ~parent_indent ~root ~ordinal key =
+      let rec find start count =
+        if start >= last then None
+        else
+          let finish = line_end start in
+          let indent = indentation start finish in
+          let matched_indent = key_matches start finish indent key in
+          let eligible =
+            (if root then indent = 0 else indent > parent_indent)
+            && Option.is_some matched_indent
+          in
+          if eligible && count = ordinal then
+            let indent = Option.get matched_indent in
+            let rec scope_end next =
+              if next >= last then last
+              else
+                let next_finish = line_end next in
+                let next_indent = indentation next next_finish in
+                let content = next + next_indent in
+                if
+                  next_finish > content && next_indent <= indent
+                  && source.[content] <> '#'
+                then next
+                else scope_end (min last (next_finish + 1))
+            in
+            Some
+              ( start,
+                scope_end (min last (finish + 1)),
+                indent )
+          else
+            find (min last (finish + 1))
+              (if eligible then count + 1 else count)
+      in
+      find first 0
+    in
+    let rec narrow (first, last, parent_indent) pending_index = function
+      | [] ->
+          Some
+            ( first,
+              last,
+              Option.value ~default:0 pending_index )
+      | token :: rest -> (
+          match int_of_string_opt token with
+          | Some index -> narrow (first, last, parent_indent) (Some index) rest
+          | None -> (
+              match
+                find_key ~first ~last ~parent_indent ~root:false
+                  ~ordinal:(Option.value ~default:0 pending_index)
+                  token
+              with
+              | None -> None
+              | Some scope -> narrow scope None rest))
+    in
+    match pointer_tokens property_path with
+    | [] -> None
+    | root :: rest -> (
+        match
+          find_key ~first:0 ~last:frontmatter_end ~parent_indent:(-1)
+            ~root:true ~ordinal:0 root
+        with
+        | None -> None
+        | Some scope -> narrow scope None rest)
+  in
+  let find_text ~first ~last ~ordinal needle =
+    let length = String.length needle in
+    let rec loop index count =
+      if index + length > last then None
+      else if String.sub source index length = needle then
+        if count = ordinal then Some (index, index + length)
+        else loop (index + length) (count + 1)
+      else loop (index + 1) count
+    in
+    if length = 0 then None else loop first 0
+  in
+  let find_brackets ~first ~last ordinal =
+    let rec open_bracket index count =
+      if index + 1 >= last then None
+      else if source.[index] = '[' && source.[index + 1] = '[' then
+        if count = ordinal then close_bracket index (index + 2)
+        else open_bracket (index + 2) (count + 1)
+      else open_bracket (index + 1) count
+    and close_bracket start index =
+      if index + 1 >= last then None
+      else if source.[index] = ']' && source.[index + 1] = ']' then
+        Some (start, index + 2)
+      else close_bracket start (index + 1)
+    in
+    open_bracket first 0
+  in
   properties
   |> List.filter_map (fun (property : Property.t) ->
          match property.value with
@@ -490,14 +642,26 @@ let property_references ~path properties =
              match parse_property_link_string value with
              | None -> None
              | Some link ->
+                 let needle = String.trim value in
+                 let byte_start, byte_end =
+                   match property_scope property.path with
+                   | None -> (0, frontmatter_end)
+                   | Some (first, last, ordinal) -> (
+                       match find_text ~first ~last ~ordinal needle with
+                       | Some range -> range
+                       | None ->
+                           Option.value ~default:(0, frontmatter_end)
+                             (find_brackets ~first ~last ordinal))
+                 in
                  Some
                    (make_reference ~path
                       ~origin:
                         (match property.origin with
                         | "inline" -> "inline"
                         | _ -> "frontmatter")
-                      ~kind:"property" ~byte_start:0 ~byte_end:0 ~link
-                      ~property_path:(Some property.path) ()))
+                      ~kind:"property" ~byte_start ~byte_end ~link
+                      ~property_path:(Some property.path)
+                      ~property_ordinal:(Some property.ordinal) ()))
          | _ -> None)
 
 let collect_opaque ~path ~source blocks =
@@ -537,13 +701,21 @@ let collect_opaque ~path ~source blocks =
   List.iter block blocks;
   List.rev !opaque
 
-let build_search_chunks ~title ~(embedding_config : Embedding_config.t) sections
-    =
+let build_search_chunks ~title ~(embedding_config : Embedding_config.t) ~blocks
+    sections =
   sections
   |> List.concat_map (fun (section : section) ->
+         let block_boundaries =
+           blocks
+           |> List.filter_map (fun (block : Ast.block) ->
+                  let stop = Position.end_offset block.position in
+                  if stop > section.byte_start && stop < section.byte_end then
+                    Some (stop - section.byte_start)
+                  else None)
+         in
          Search_payload.chunk_section ~section_id:section.id ~title
-           ~breadcrumb:section.heading_breadcrumb ~text:section.text
-           ~byte_start:section.byte_start
+           ~breadcrumb:section.heading_breadcrumb ~text:section.text ~block_boundaries
+           ~byte_start:section.byte_start ()
          |> List.map (fun (id, byte_start, byte_end, text, search_text) ->
                 let embedding_key =
                   Ids.embedding_key
@@ -579,17 +751,16 @@ let of_source ~path ~source ~embedding_config =
       in
       let properties =
         Property.project_frontmatter ~document_path:path frontmatter_fields
-        @ Property.project_inline ~document_path:path
-            (List.rev collected.inline_fields)
       in
       let references =
         collect_inline_references ~path document.blocks
-        @ property_references ~path properties
+        @ property_references ~path ~source ~frontmatter_end:document.body_start
+            properties
       in
       let opaque = collect_opaque ~path ~source document.blocks in
       let tags = tags_of_parts frontmatter_fields collected.tags in
       let search_chunks =
-        build_search_chunks ~title ~embedding_config sections
+        build_search_chunks ~title ~embedding_config ~blocks:document.blocks sections
       in
       let frontmatter_json =
         match document.frontmatter with

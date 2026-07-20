@@ -763,17 +763,6 @@ let obsidian_tag_at text index =
   in
   loop (index + 1)
 
-let dataview_key text =
-  let key = String.trim text in
-  if
-    key = ""
-    || String.exists
-         (function ' ' | '\t' | '\n' | '[' | ']' -> true | _ -> false)
-         key
-  then
-    None
-  else Some key
-
 let merge_text_inlines inlines =
   let rec loop acc = function
     | [] -> List.rev acc
@@ -973,46 +962,6 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
               let item = inline (pos (base + index) (base + close + 1)) (Footnote_ref label) in
               loop (close + 1) (close + 1) (item :: acc)
           | _ -> loop (index + 1) text_start acc)
-      | '[' when allow_dataview && (
-          match find_closing_label text index with
-          | Some close
-            when close > index + 3
-                 && (close + 1 >= len
-                    || (text.[close + 1] <> '(' && text.[close + 1] <> '[')) ->
-              let inner = String.sub text (index + 1) (close - index - 1) in
-              find_from inner 0 "::" <> None
-          | _ -> false) -> (
-          match find_closing_label text index with
-          | Some close ->
-              let inner = String.sub text (index + 1) (close - index - 1) in
-              (match find_from inner 0 "::" with
-              | Some sep -> (
-                  match dataview_key (String.sub inner 0 sep) with
-                  | None -> loop (close + 1) text_start acc
-                  | Some key ->
-                      let raw_value =
-                        String.sub inner (sep + 2) (String.length inner - sep - 2)
-                      in
-                      let value_text = String.trim raw_value in
-                      let leading =
-                        String.length raw_value - String.length (String.trim raw_value)
-                      in
-                      let acc = emit_text text_start index acc in
-                      let item =
-                        inline (pos (base + index) (base + close + 1))
-                          (Dataview_field
-                                 {
-                                   key;
-                                   value =
-                                     parse_inlines ~references
-                                       ~allow_dataview:false
-                                       ~base:(base + index + 1 + sep + 2 + leading)
-                                       value_text;
-                                 })
-                      in
-                      loop (close + 1) (close + 1) (item :: acc))
-              | None -> loop (index + 1) text_start acc)
-          | None -> loop (index + 1) text_start acc)
       | '[' -> (
           match find_closing_label text index with
           | None -> loop (index + 1) text_start acc
@@ -1260,25 +1209,6 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
               let acc = emit_text text_start index acc in
               let item = inline (pos (base + index) (base + stop)) (Tag tag) in
               loop stop stop (item :: acc))
-      | ':' when allow_dataview && index + 1 < len && text.[index + 1] = ':' ->
-          let key = String.sub text text_start (index - text_start) |> dataview_key in
-          (match key with
-          | Some key ->
-            let raw_value = String.sub text (index + 2) (len - index - 2) in
-            let value_text = String.trim raw_value in
-            let leading = String.length raw_value - String.length (String.trim raw_value) in
-            let item =
-              inline (pos (base + text_start) (base + len))
-                (Dataview_field
-                   {
-                     key;
-                     value =
-                       parse_inlines ~references ~allow_dataview:false
-                         ~base:(base + index + 2 + leading) value_text;
-                   })
-            in
-            List.rev (item :: acc)
-          | None -> loop (index + 1) text_start acc)
       | _ -> loop (index + 1) text_start acc
   in
   loop 0 0 []
@@ -1322,12 +1252,6 @@ let rec extract_trailing_block_id inlines =
   match List.rev inlines |> drop_reversed_trailing_space with
   | ({ Ast.value = Block_id id; _ } : Ast.inline) :: rest ->
       (List.rev (trim_reversed_trailing_space rest), Some id)
-  | ({ Ast.value = Dataview_field field; position } : Ast.inline) :: rest -> (
-      match extract_trailing_block_id field.value with
-      | value, Some id ->
-          let item = { Ast.position; value = Dataview_field { field with value } } in
-          (List.rev (item :: rest), Some id)
-      | _, None -> (inlines, None))
   | ({ Ast.value = Emphasis children; position } : Ast.inline) :: rest ->
       trim_container position rest (fun children -> Ast.Emphasis children) children
   | ({ Ast.value = Strong children; position } : Ast.inline) :: rest ->

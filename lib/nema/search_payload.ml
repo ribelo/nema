@@ -35,21 +35,31 @@ let is_block_boundary text index =
   || index >= String.length text
   || (text.[index] = '\n' && index + 1 < String.length text && text.[index + 1] = '\n')
 
-let find_split text ~budget ~from =
+let find_split text ~budget ~from ~block_boundaries =
   let limit = min (String.length text) (from + budget) in
   if limit >= String.length text then String.length text
   else
-    let rec loop i best =
-      if i <= from then
-        match best with
-        | Some index -> index + 2
-        | None ->
-            let hard = utf8_prev_boundary text limit in
-            if hard <= from then limit else hard
-      else if is_block_boundary text i then loop (i - 1) (Some i)
-      else loop (i - 1) best
-    in
-    loop (limit - 1) None
+    match
+      List.fold_left
+        (fun best boundary ->
+          if boundary > from && boundary <= limit then max best boundary else best)
+        0 block_boundaries
+    with
+    | boundary when boundary > from -> boundary
+    | _ ->
+        let rec loop i best =
+          if i <= from then
+            match best with
+            | Some index -> index + 2
+            | None ->
+                let hard = utf8_prev_boundary text limit in
+                if hard <= from then limit else hard
+          else if is_block_boundary text i then loop (i - 1) (Some i)
+          else loop (i - 1) best
+        in
+        (* A blank-line split consumes both newline bytes, so its first byte must be
+           at most [limit - 2]. *)
+        loop (limit - 2) None
 
 let header_budget ~title ~breadcrumb =
   let title = clip_utf8 ~max_bytes:max_title_bytes title in
@@ -59,7 +69,8 @@ let header_budget ~title ~breadcrumb =
   in
   max 1 (max_payload_bytes - String.length header)
 
-let chunk_section ~section_id ~title ~breadcrumb ~text ~byte_start =
+let chunk_section ?(block_boundaries = []) ~section_id ~title ~breadcrumb ~text
+    ~byte_start () =
   let budget = header_budget ~title ~breadcrumb in
   if text = "" then
     let search_text = make_search_text ~title ~breadcrumb ~text:"" in
@@ -69,7 +80,7 @@ let chunk_section ~section_id ~title ~breadcrumb ~text ~byte_start =
     let rec loop offset acc =
       if offset >= String.length text then List.rev acc
       else
-        let stop = find_split text ~budget ~from:offset in
+        let stop = find_split text ~budget ~from:offset ~block_boundaries in
         let stop = if stop <= offset then min (String.length text) (offset + 1) else stop in
         let chunk_text = String.sub text offset (stop - offset) in
         let abs_start = byte_start + offset in

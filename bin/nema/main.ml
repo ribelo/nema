@@ -34,90 +34,57 @@ let render ~json ~pretty value =
   | Pretty -> print_endline (Output.Json.to_string ~pretty:true value)
 
 let load_base_url () =
-  match Config.load () with
-  | Ok config -> Ok (Config.base_url config)
-  | Error error -> Error (Config.show_error error)
+  match Service_state.load () with
+  | Ok { instance = Some instance; _ } -> Ok instance.base_url
+  | Ok { instance = None; _ } -> Error "service is not registered"
+  | Error message -> Error ("invalid service state: " ^ message)
 
-let http_get url =
+let http_request ?body ?(max_time = 30.) ~method_ url =
   try
-    let uri = url in
-    let cmd = Printf.sprintf "curl -sS -f --max-time 30 %s" (Filename.quote uri) in
-    let ic = Unix.open_process_in cmd in
-    let body = In_channel.input_all ic in
-    match Unix.close_process_in ic with
-    | Unix.WEXITED 0 -> Ok body
-    | _ -> Error "connection failed"
-  with Sys_error message -> Error message
-
-let http_post url body =
-  try
-    let cmd =
-      Printf.sprintf
-        "curl -sS -f --max-time 30 -H %s -d %s %s"
-        (Filename.quote "content-type: application/json")
-        (Filename.quote body) (Filename.quote url)
+    Eio_main.run @@ fun env ->
+    Eio.Switch.run @@ fun sw ->
+    let clock = Eio.Stdenv.clock env in
+    Eio.Time.with_timeout_exn clock max_time @@ fun () ->
+    let client =
+      Eta_http_eio.Client.make_h1_direct ~sw ~net:(Eio.Stdenv.net env)
+        ~max_response_body_bytes:max_int ()
     in
-    let ic = Unix.open_process_in cmd in
-    let body = In_channel.input_all ic in
-    match Unix.close_process_in ic with
-    | Unix.WEXITED 0 -> Ok body
-    | Unix.WEXITED 22 ->
-        (* curl -f treats HTTP errors as 22; still return body if any via non -f *)
-        Error "http_error"
-    | _ -> Error "connection failed"
-  with Sys_error message -> Error message
+    let headers, request_body =
+      match body with
+      | None -> (Eta_http.Core.Header.empty, Eta_http.Request.Empty)
+      | Some body ->
+          ( Eta_http.Core.Header.unsafe_of_list
+              [ ("content-type", "application/json") ],
+            Eta_http.Request.Fixed [ Bytes.of_string body ] )
+    in
+    let request =
+      Eta_http.Request.make ~headers ~body:request_body method_ url
+    in
+    let effect =
+      Eta_http.Client.request client request
+      |> Eta.Effect.bind (fun (response : Eta_http.Response.t) ->
+             Eta_http.Body.Stream.read_all ~max_bytes:max_int response.body
+             |> Eta.Effect.map (fun body ->
+                    (response.status, Bytes.to_string body)))
+    in
+    let runtime = Eta_eio.Runtime.create ~sw ~clock () in
+    match Eta.Runtime.run runtime effect with
+    | Eta.Exit.Ok response -> Ok response
+    | Eta.Exit.Error cause -> (
+        match Eta.Exit.to_result (Eta.Exit.Error cause) with
+        | Some (Error error) -> Error (Eta_http.Error.to_string error)
+        | Some (Ok _) -> Error "unexpected HTTP runtime result"
+        | None -> Error "HTTP request failed")
+  with
+  | Eio.Time.Timeout -> Error "connection timed out"
+  | Eio.Io _ -> Error "connection failed"
+  | Sys_error message -> Error message
 
 let http_post_allow_error url body =
-  try
-    let cmd =
-      Printf.sprintf
-        "curl -sS --max-time 30 -H %s -d %s -w %s %s"
-        (Filename.quote "content-type: application/json")
-        (Filename.quote body)
-        (Filename.quote "\n%{http_code}")
-        (Filename.quote url)
-    in
-    let ic = Unix.open_process_in cmd in
-    let text = In_channel.input_all ic in
-    match Unix.close_process_in ic with
-    | Unix.WEXITED 0 | Unix.WEXITED 22 -> (
-        match String.rindex_opt text '\n' with
-        | None -> Error "connection failed"
-        | Some index ->
-            let body = String.sub text 0 index in
-            let code =
-              String.sub text (index + 1) (String.length text - index - 1)
-              |> String.trim
-            in
-            (match int_of_string_opt code with
-            | None -> Error "connection failed"
-            | Some code -> Ok (code, body)))
-    | _ -> Error "connection failed"
-  with Sys_error message -> Error message
+  http_request ~body ~method_:"POST" url
 
 let http_get_allow_error ?(max_time = 30.) url =
-  try
-    let cmd =
-      Printf.sprintf "curl -sS --max-time %g -w %s %s" max_time
-        (Filename.quote "\n%{http_code}") (Filename.quote url)
-    in
-    let ic = Unix.open_process_in cmd in
-    let text = In_channel.input_all ic in
-    match Unix.close_process_in ic with
-    | Unix.WEXITED 0 | Unix.WEXITED 22 -> (
-        match String.rindex_opt text '\n' with
-        | None -> Error "connection failed"
-        | Some index ->
-            let body = String.sub text 0 index in
-            let code =
-              String.sub text (index + 1) (String.length text - index - 1)
-              |> String.trim
-            in
-            (match int_of_string_opt code with
-            | None -> Error "connection failed"
-            | Some code -> Ok (code, body)))
-    | _ -> Error "connection failed"
-  with Sys_error message -> Error message
+  http_request ~max_time ~method_:"GET" url
 
 type readiness_wait_error =
   | Readiness_unavailable of string
@@ -190,6 +157,36 @@ let rec wait_for_process_exit pid attempts =
   else (
     Unix.sleepf 0.1;
     wait_for_process_exit pid (attempts - 1))
+
+let spawn_daemon ~log_path =
+  try
+    (* Reserve the standard descriptor numbers before opening descriptors that
+       must survive redirection. This also handles callers that closed 0/1/2. *)
+    let guards =
+      List.init 3 (fun _ ->
+          Unix.openfile "/dev/null" [ Unix.O_RDWR ] 0)
+    in
+    let null = Unix.openfile "/dev/null" [ Unix.O_RDWR ] 0 in
+    let log =
+      Unix.openfile log_path [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_APPEND ] 0o600
+    in
+    match Unix.fork () with
+    | 0 ->
+        ignore (Unix.setsid ());
+        List.iter Unix.close guards;
+        Unix.dup2 null Unix.stdin;
+        Unix.dup2 log Unix.stdout;
+        Unix.dup2 log Unix.stderr;
+        Unix.close null;
+        Unix.close log;
+        let self = if Array.length Sys.argv > 0 then Sys.argv.(0) else "nema" in
+        Unix.execvp self [| self; "serve" |]
+    | pid ->
+        List.iter Unix.close guards;
+        Unix.close null;
+        Unix.close log;
+        Ok pid
+  with Unix.Unix_error (error, _, _) -> Error (Unix.error_message error)
 
 let handle_response ~json ~pretty ~status body =
   match Output.Json.parse body with
@@ -339,6 +336,12 @@ let run_service () =
                             Eta_http_eio.Client.make_h1 ~sw ~net ()
                           in
                           Service.set_http_client service client;
+                          let domain_mgr = Eio.Stdenv.domain_mgr env in
+                          Service.set_planner_runner service
+                            {
+                              Service.run =
+                                (fun f -> Eio.Domain_manager.run domain_mgr f);
+                            };
                           let runtime =
                             Eta_eio.Runtime.create ~sw ~clock ()
                           in
@@ -385,17 +388,14 @@ let run_service () =
                               Service.resume_pending_rebuild service;
                               let addr =
                                 match String.lowercase_ascii config.bind.host with
-                                | "127.0.0.1" | "localhost" ->
+                                | "localhost" ->
                                     `Tcp
                                       ( Eio.Net.Ipaddr.V4.loopback,
                                         config.bind.port )
-                                | "::1" ->
+                                | host ->
                                     `Tcp
-                                      ( Eio.Net.Ipaddr.V6.loopback,
-                                        config.bind.port )
-                                | _ ->
-                                    `Tcp
-                                      ( Eio.Net.Ipaddr.V4.loopback,
+                                      ( Eio_unix.Net.Ipaddr.of_unix
+                                          (Unix.inet_addr_of_string host),
                                         config.bind.port )
                               in
                               let handler =
@@ -437,29 +437,19 @@ let daemon_cmd =
     | Ok config ->
         let log_path = Paths.daemon_log_path () in
         ignore (Paths.ensure_state_dir ());
-        let self =
-          if Array.length Sys.argv > 0 then Sys.argv.(0) else "nema"
-        in
-        let cmd =
-          Printf.sprintf "nohup %s serve >>%s 2>&1 & echo $!"
-            (Filename.quote self) (Filename.quote log_path)
-        in
-        let ic = Unix.open_process_in cmd in
-        let pid_text = String.trim (In_channel.input_all ic) in
-        ignore (Unix.close_process_in ic);
         (* Wait briefly for readiness. *)
         let base_url = Config.base_url config in
-        (match int_of_string_opt pid_text with
-        | None ->
-            Output.Stderr.error "daemon did not return a valid process id";
+        (match spawn_daemon ~log_path with
+        | Error message ->
+            Output.Stderr.error ("failed to start daemon: " ^ message);
             70
-        | Some expected_pid -> (
+        | Ok expected_pid -> (
             match
               wait_for_ready_instance ~base_url ~expected_pid
                 ~timeout_seconds:5.
             with
             | Ok () ->
-                print_endline pid_text;
+                print_endline (string_of_int expected_pid);
                 0
             | Error error ->
                 Output.Stderr.error
@@ -485,40 +475,64 @@ let status_cmd =
         Output.Stderr.error "no running service is registered";
         69
     | Ok { instance = Some instance; _ } -> (
+        let process_alive = process_is_running instance.pid in
+        let report ~http_healthy ~identity_matches health =
+          render ~json ~pretty
+            (Output.Json.Object
+               [
+                 ("process_alive", Output.Json.Bool process_alive);
+                 ("http_healthy", Output.Json.Bool http_healthy);
+                 ("identity_matches", Output.Json.Bool identity_matches);
+                 ("health", health);
+               ])
+        in
         match http_get_allow_error (instance.base_url ^ "/health") with
         | Error message ->
+            report ~http_healthy:false ~identity_matches:false Output.Json.Null;
             Output.Stderr.error
               (message ^ "; start the service with `nema serve` or `nema daemon`");
             69
         | Ok (code, body) when code < 200 || code >= 300 ->
+            report ~http_healthy:false ~identity_matches:false Output.Json.Null;
             Output.Stderr.error ("service health HTTP " ^ string_of_int code);
             69
         | Ok (_, body) -> (
             match Output.Json.parse body with
             | Error message ->
+                report ~http_healthy:false ~identity_matches:false Output.Json.Null;
                 Output.Stderr.error message;
                 70
             | Ok (Output.Json.Object _ as value) -> (
                 match Health.decode_instance_status value with
                 | Error message ->
+                    report ~http_healthy:false ~identity_matches:false
+                      Output.Json.Null;
                     Output.Stderr.error
                       ("invalid service health response: " ^ message);
                     70
-                | Ok (pid, id, _ready)
-                  when Service_state.identity_matches instance ~instance_id:id
-                         ~pid ->
-                    render ~json ~pretty (Health.compact_json value);
-                    0
-                | Ok _ ->
-                    Output.Stderr.error
-                      "running service identity does not match the registry";
-                    69)
+                | Ok (pid, id, _ready) ->
+                    let identity_matches =
+                      Service_state.identity_matches instance ~instance_id:id
+                        ~pid
+                    in
+                    report ~http_healthy:true ~identity_matches
+                      (Health.compact_json value);
+                    if process_alive && identity_matches then 0
+                    else (
+                      Output.Stderr.error
+                        (if not process_alive then
+                           "registered service process is not live"
+                         else
+                           "running service identity does not match the registry");
+                      69))
             | Ok _ ->
+                report ~http_healthy:false ~identity_matches:false Output.Json.Null;
                 Output.Stderr.error "invalid service health response";
                 70))
   in
   Cmd.v
-    (Cmd.info "status" ~doc:"Show compact service health." ~exits:exit_infos)
+    (Cmd.info "status" ~doc:"Show process, HTTP, and identity status."
+       ~exits:exit_infos)
     Term.(const run $ json $ pretty)
 
 let doctor_cmd =
@@ -616,31 +630,20 @@ let restart_cmd =
     | Error error ->
         Error (Invalid_readiness_state (Config.show_error error))
     | Ok config ->
-        let self =
-          if Array.length Sys.argv > 0 then Sys.argv.(0) else "nema"
-        in
         let log_path = Paths.daemon_log_path () in
         ignore (Paths.ensure_state_dir ());
-        let cmd =
-          Printf.sprintf "nohup %s serve >>%s 2>&1 & echo $!"
-            (Filename.quote self) (Filename.quote log_path)
-        in
-        let ic = Unix.open_process_in cmd in
-        let pid_text = String.trim (In_channel.input_all ic) in
-        ignore (Unix.close_process_in ic);
-        let expected = int_of_string_opt pid_text in
         let base_url = Config.base_url config in
-        (match expected with
-        | None ->
+        (match spawn_daemon ~log_path with
+        | Error message ->
             Error
               (Invalid_readiness_state
-                 "restarted service did not return a valid process id")
-        | Some expected_pid -> (
+                 ("failed to restart service: " ^ message))
+        | Ok expected_pid -> (
             match
               wait_for_ready_instance ~base_url ~expected_pid
                 ~timeout_seconds:5.
             with
-            | Ok () -> Ok pid_text
+            | Ok () -> Ok (string_of_int expected_pid)
             | Error error -> Error error))
   in
   let run () =

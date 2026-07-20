@@ -22,5 +22,3 @@ val value_type_of_string : string -> value_type option
 val yaml_to_json : Ast.yaml -> Output.Json.t
 val project_frontmatter :
   document_path:string -> (string * Ast.yaml) list -> t list
-val project_inline :
-  document_path:string -> (string * string) list -> t list

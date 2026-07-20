@@ -104,12 +104,6 @@ and of_inline (inline : Ast.inline) =
     | Embed link -> [ ("kind", String "embed"); ("link", wikilink link) ]
     | Tag tag -> [ ("kind", String "tag"); ("tag", String tag) ]
     | Block_id block_id -> [ ("kind", String "block_id"); ("block_id", String block_id) ]
-    | Dataview_field { key; value } ->
-        [
-          ("kind", String "dataview_field");
-          ("key", String key);
-          ("value", List (List.map of_inline value));
-        ]
     | Math_span contents -> [ ("kind", String "math_span"); ("contents", String contents) ]
     | Highlight children ->
         [ ("kind", String "highlight"); ("children", List (List.map of_inline children)) ]

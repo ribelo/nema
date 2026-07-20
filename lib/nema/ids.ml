@@ -13,7 +13,8 @@ let property ~document_path ~origin ~path ~ordinal =
   digest
     [ "property"; document_path; origin; path; string_of_int ordinal ]
 
-let reference ~document_path ~byte_start ~byte_end ~origin ~kind ~raw_target =
+let reference ~document_path ~byte_start ~byte_end ~origin ~property_path
+    ~property_ordinal ~kind ~raw_target =
   digest
     [
       "reference";
@@ -21,6 +22,8 @@ let reference ~document_path ~byte_start ~byte_end ~origin ~kind ~raw_target =
       string_of_int byte_start;
       string_of_int byte_end;
       origin;
+      Option.value property_path ~default:"";
+      Option.fold ~none:"" ~some:string_of_int property_ordinal;
       kind;
       raw_target;
     ]

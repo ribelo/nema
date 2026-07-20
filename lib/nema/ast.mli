@@ -49,7 +49,6 @@ and inline_value =
   | Embed of wikilink
   | Tag of string
   | Block_id of string
-  | Dataview_field of { key : string; value : inline list }
   | Math_span of string
   | Highlight of inline list
   | Footnote_ref of string

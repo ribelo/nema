@@ -6,7 +6,6 @@ type t = {
   markdown_links : Ast.wikilink list;
   tags : string list;
   block_ids : (string * Position.t) list;
-  inline_fields : (string * string) list;
 }
 
 val empty : t

@@ -15,29 +15,7 @@ let error_at ~start_offset ~line_start ~line_length message =
 let trim = String.trim
 
 let is_number text =
-  let len = String.length text in
-  (* phase 0 = integer part, 1 = fraction; the exponent is consumed inline. *)
-  let rec loop i seen_digit phase =
-    if i = len then seen_digit
-    else
-      match (text.[i], phase) with
-      | ('0' .. '9'), _ -> loop (i + 1) true phase
-      | ('-' | '+'), 0 when i = 0 -> loop (i + 1) seen_digit phase
-      | '.', 0 -> loop (i + 1) seen_digit 1
-      | ('e' | 'E'), (0 | 1) when seen_digit ->
-          let j =
-            if i + 1 < len && (text.[i + 1] = '-' || text.[i + 1] = '+') then i + 2
-            else i + 1
-          in
-          let rec exponent k saw_digit =
-            if k < len && text.[k] >= '0' && text.[k] <= '9' then exponent (k + 1) true
-            else (k, saw_digit)
-          in
-          let stop, saw_digit = exponent j false in
-          saw_digit && stop = len
-      | _ -> false
-  in
-  len > 0 && loop 0 false 0
+  Result.is_ok (Json_number.canonical text)
 
 let is_iso_date text =
   String.length text = 10

@@ -81,8 +81,6 @@ let rec inline_of_legacy (inline : Ast.inline) : R.inline =
           }
     | Tag tag -> Tag tag
     | Block_id id -> Block_id id
-    | Dataview_field { key; value } ->
-        Dataview_field { key; value = List.map inline_of_legacy value }
     | Math_span tex -> Math_span { display = false; tex }
     | Highlight children -> Highlight (List.map inline_of_legacy children)
     | Footnote_ref label -> Footnote_ref label
@@ -487,8 +485,6 @@ let rec legacy_inline (inline : R.inline) : Ast.inline =
           }
     | Tag tag -> Tag tag
     | Block_id id -> Block_id id
-    | Dataview_field { key; value } ->
-        Dataview_field { key; value = List.map legacy_inline value }
     | Highlight children -> Highlight (List.map legacy_inline children)
     | Footnote_ref label -> Footnote_ref label
     | Strikethrough children -> Emphasis (List.map legacy_inline children)

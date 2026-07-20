@@ -467,31 +467,45 @@ let resolve_all_references conn =
   let q =
     Db.Query.raw
       ~cypher:
-        "MATCH (r:Reference) RETURN r.id AS id, r.raw_target AS raw_target, r.fragment_kind AS fragment_kind, r.fragment AS fragment"
+        "MATCH (r:Reference) RETURN r.id AS id, r.document_path AS source_path, r.origin AS origin, r.raw_target AS raw_target, r.fragment_kind AS fragment_kind, r.fragment AS fragment"
       ~decode:
         Db.Decode.(
-          tuple2 (string "id")
+          tuple2
+            (tuple3 (string "id") (string "source_path") (string "origin"))
             (tuple3 (string "raw_target") (string "fragment_kind")
                (value "fragment")))
       ()
   in
   let* rows = query conn ~operation:"load references" q in
   List.fold_left
-    (fun acc (id, (raw_target, fragment_kind, fragment_value)) ->
+    (fun acc
+         ((id, source_path, origin), (raw_target, fragment_kind, fragment_value)) ->
       match acc with
       | Error _ as error -> error
       | Ok () ->
-          let target =
-            match String.index_opt raw_target '#' with
-            | None -> raw_target
-            | Some index -> String.sub raw_target 0 index
-          in
           let fragment =
             match fragment_value with
             | Db.Value.String value -> Some value
             | _ -> None
           in
-          (match Resolve.resolve_document index target with
+          let target =
+            let suffix =
+              match (fragment_kind, fragment) with
+              | "heading", Some value -> Some ("#" ^ value)
+              | "block", Some value -> Some ("#^" ^ value)
+              | _ -> None
+            in
+            match suffix with
+            | Some suffix when String.ends_with ~suffix raw_target ->
+                String.sub raw_target 0
+                  (String.length raw_target - String.length suffix)
+            | _ -> raw_target
+          in
+          (match
+             Resolve.resolve_document
+               ~source_relative:(String.equal origin "markdown_link")
+               index ~source_path target
+           with
           | None -> Ok ()
           | Some document_path -> (
               match (fragment_kind, fragment) with
@@ -668,6 +682,7 @@ let missing_embedding_rows conn =
 
 let pending_embeddings_from_rows rows ~quiet_period_seconds ~bypass_quiet ~now =
   let quiet = float_of_int quiet_period_seconds in
+  let seen = Hashtbl.create (List.length rows) in
   List.fold_left
     (fun result ((id, key, text), changed_at) ->
       let ( let* ) = Result.bind in
@@ -677,7 +692,10 @@ let pending_embeddings_from_rows rows ~quiet_period_seconds ~bypass_quiet ~now =
       in
       let changed = micros_to_unix changed_at in
       let eligible = bypass_quiet || now -. changed >= quiet in
-      Ok (if eligible then (id, key, text) :: pending else pending))
+      if eligible && not (Hashtbl.mem seen key) then (
+        Hashtbl.add seen key ();
+        Ok ((id, key, text) :: pending))
+      else Ok pending)
     (Ok []) rows
   |> Result.map List.rev
 
@@ -782,6 +800,16 @@ let current_chunk_key conn ~id =
   | Ok [] -> Ok None
   | Ok _ -> Error (File_error ("ambiguous search chunk " ^ id))
 
+let current_chunk_ids_by_key conn ~embedding_key =
+  let q =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (c:SearchChunk) WHERE c.embedding_key = $embedding_key RETURN c.id AS id ORDER BY c.id"
+      ~params:[ Db.Param.string "embedding_key" embedding_key ]
+      ~decode:Db.Decode.(string "id") ()
+  in
+  query conn ~operation:"read chunks for embedding key" q
+
 let publish_with_transaction conn f =
   match Db.Connection.transaction conn f with
   | Ok value -> Ok value
@@ -830,16 +858,19 @@ let queued_embedding_demand conn ~quiet_period_seconds ~now =
 
 let publish_embeddings conn ~embedding_config ~items =
   let ( let* ) = Result.bind in
+  let published_keys = Hashtbl.create (List.length items) in
   List.fold_left
     (fun acc (id, embedding_key, vector) ->
       match acc with
       | Error _ as error -> error
+      | Ok () when Hashtbl.mem published_keys embedding_key -> Ok ()
       | Ok () ->
           let* current = current_chunk_key conn ~id in
           (match current with
           | None -> Ok () (* superseded/deleted *)
           | Some key when not (String.equal key embedding_key) -> Ok ()
           | Some _ ->
+              Hashtbl.add published_keys embedding_key ();
               let* literal =
                 match Db.vector_literal vector with
                 | Ok literal -> Ok literal
@@ -857,6 +888,11 @@ let publish_embeddings conn ~embedding_config ~items =
                      "MERGE (e:EmbeddingCache {key: $key}) SET e.embedding_config_hash = $hash, e.vector = %s"
                      literal)
               in
-              replace_search_chunk_vector conn ~id ~embedding_key
-                ~vector_literal:literal))
+              let* ids = current_chunk_ids_by_key conn ~embedding_key in
+              List.fold_left
+                (fun result id ->
+                  let* () = result in
+                  replace_search_chunk_vector conn ~id ~embedding_key
+                    ~vector_literal:literal)
+                (Ok ()) ids))
     (Ok ()) items

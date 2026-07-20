@@ -145,6 +145,305 @@ let bootstrap conn ~embedding_config =
   in
   run (Schema.ddl ~embedding_dimensions:embedding_config.dimensions)
 
+let catalog_tables conn =
+  let statement = "CALL SHOW_TABLES() RETURN *" in
+  match Connection.query_rows conn statement with
+  | Error cause -> Error (Bootstrap_failed { statement; cause })
+  | Ok rows ->
+      List.fold_left
+        (fun result row ->
+          let ( let* ) = Result.bind in
+          let* tables = result in
+          match (Row.string "name" row, Row.string "type" row) with
+          | Some name, Some kind -> Ok ((name, kind) :: tables)
+          | _ -> Error (Schema_mismatch "invalid SHOW_TABLES row"))
+        (Ok []) rows
+      |> Result.map List.rev
+
+let catalog_strings conn statement =
+  match Connection.query_rows conn statement with
+  | Error cause -> Error (Bootstrap_failed { statement; cause })
+  | Ok rows ->
+      Ok
+        (List.concat_map
+           (fun row ->
+             List.filter_map
+               (function _, Value.String value -> Some value | _ -> None)
+               row)
+           rows)
+
+let row_string_any names row =
+  List.find_map (fun name -> Row.string name row) names
+
+let row_value_any names row =
+  List.find_map (fun name -> Row.get name row) names
+
+type catalog_index = {
+  table_name : string;
+  index_name : string;
+  index_type : string;
+  property_names : string list;
+}
+
+let catalog_indexes conn =
+  let statement = "CALL SHOW_INDEXES() RETURN *" in
+  match Connection.query_rows conn statement with
+  | Error cause -> Error (Bootstrap_failed { statement; cause })
+  | Ok rows ->
+      let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | row :: rest -> (
+            match
+              ( row_string_any [ "table_name"; "table name" ] row,
+                row_string_any [ "index_name"; "index name" ] row,
+                row_string_any [ "index_type"; "index type" ] row,
+                row_value_any [ "property_names"; "property names" ] row )
+            with
+            | ( Some table_name,
+                Some index_name,
+                Some index_type,
+                Some (Value.List property_values) ) -> (
+                match
+                  List.fold_left
+                    (fun result -> function
+                      | Value.String value ->
+                          Result.map (fun values -> value :: values) result
+                      | _ -> Error ())
+                    (Ok []) property_values
+                with
+                | Ok property_names ->
+                    loop
+                      ({
+                         table_name;
+                         index_name;
+                         index_type;
+                         property_names = List.rev property_names;
+                       }
+                      :: acc)
+                      rest
+                | Error () ->
+                    Error (Schema_mismatch "invalid SHOW_INDEXES row"))
+            | _ -> Error (Schema_mismatch "invalid SHOW_INDEXES row"))
+      in
+      loop [] rows
+
+type catalog_column = {
+  column_name : string;
+  column_type : string;
+  primary_key : bool;
+}
+
+let catalog_columns conn table_name =
+  let statement = Printf.sprintf "CALL TABLE_INFO('%s') RETURN *" table_name in
+  match Connection.query_rows conn statement with
+  | Error cause -> Error (Bootstrap_failed { statement; cause })
+  | Ok rows ->
+      let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | row :: rest -> (
+            match (Row.string "name" row, Row.string "type" row) with
+            | Some column_name, Some column_type ->
+                let primary_key =
+                  match Row.bool "primary key" row with
+                  | Some value -> value
+                  | None ->
+                      Option.value ~default:false (Row.bool "primary_key" row)
+                in
+                loop ({ column_name; column_type; primary_key } :: acc) rest
+            | _ ->
+                Error
+                  (Schema_mismatch ("invalid TABLE_INFO row for " ^ table_name)))
+      in
+      loop [] rows
+
+let catalog_connection conn table_name =
+  let statement =
+    Printf.sprintf "CALL SHOW_CONNECTION('%s') RETURN *" table_name
+  in
+  match Connection.query_rows conn statement with
+  | Error cause -> Error (Bootstrap_failed { statement; cause })
+  | Ok [ row ] -> (
+      match
+        ( row_string_any [ "source table name"; "source_table_name" ] row,
+          row_string_any
+            [ "destination table name"; "destination_table_name" ]
+            row )
+      with
+      | Some source, Some destination -> Ok (source, destination)
+      | _ ->
+          Error
+            (Schema_mismatch ("invalid SHOW_CONNECTION row for " ^ table_name)))
+  | Ok _ ->
+      Error
+        (Schema_mismatch
+           ("invalid SHOW_CONNECTION row count for " ^ table_name))
+
+let physical_schema_error conn ~embedding_dimensions =
+  match catalog_tables conn with
+  | Error error -> Some (show_error error)
+  | Ok tables ->
+      let nodes = Schema.node_tables ~embedding_dimensions in
+      let relationships = Schema.rel_tables () in
+      let actual =
+        List.map (fun (name, kind) -> (name, String.uppercase_ascii kind)) tables
+        |> List.sort compare
+      in
+      let expected =
+        (List.map (fun (table : Schema.node_table) -> (table.name, "NODE")) nodes
+        @ List.map
+            (fun (table : Schema.rel_table) -> (table.name, "REL"))
+            relationships)
+        |> List.sort compare
+      in
+      if actual <> expected then Some "physical table schema is incomplete or unexpected"
+      else
+        let validate_columns table_name expected =
+          match catalog_columns conn table_name with
+          | Error message -> Error message
+          | Ok actual ->
+              let normalize columns =
+                List.map
+                  (fun column ->
+                    ( column.column_name,
+                      String.uppercase_ascii column.column_type,
+                      column.primary_key ))
+                  columns
+                |> List.sort compare
+              in
+              if normalize actual = normalize expected then Ok ()
+              else Error (Schema_mismatch (table_name ^ " columns differ"))
+        in
+        let node_error =
+          List.find_map
+            (fun (table : Schema.node_table) ->
+              let expected =
+                List.map
+                  (fun (name, column_type) ->
+                    {
+                      column_name = name;
+                      column_type;
+                      primary_key =
+                        Option.equal String.equal table.primary_key (Some name);
+                    })
+                  table.columns
+              in
+              match validate_columns table.name expected with
+              | Ok () -> None
+              | Error error -> Some (show_error error))
+            nodes
+        in
+        match node_error with
+        | Some message -> Some message
+        | None ->
+            let relationship_error =
+              List.find_map
+                (fun (table : Schema.rel_table) ->
+                  let expected =
+                    List.map
+                      (fun (name, column_type) ->
+                        {
+                          column_name = name;
+                          column_type;
+                          primary_key = false;
+                        })
+                      table.properties
+                  in
+                  match validate_columns table.name expected with
+                  | Error error -> Some (show_error error)
+                  | Ok () -> (
+                      match catalog_connection conn table.name with
+                      | Ok (source, destination)
+                        when source = table.from_table
+                             && destination = table.to_table ->
+                          None
+                      | Ok _ -> Some (table.name ^ " endpoints differ")
+                      | Error error -> Some (show_error error)))
+                relationships
+            in
+            (match relationship_error with
+            | Some message -> Some message
+            | None -> (
+                match catalog_indexes conn with
+                | Error error -> Some (show_error error)
+                | Ok indexes ->
+                    let is_type needle index =
+                      String_util.contains_substring ~needle
+                        (String.uppercase_ascii index.index_type)
+                    in
+                    let valid = function
+                      | {
+                          table_name = "SearchChunk";
+                          index_name = "fts_search_chunk_text";
+                          property_names = [ "search_text" ];
+                          _;
+                        } as index ->
+                          is_type "FTS" index
+                      | {
+                          table_name = "SearchChunk";
+                          index_name = "hnsw_search_chunk_embedding";
+                          property_names = [ "embedding" ];
+                          _;
+                        } as index ->
+                          is_type "HNSW" index || is_type "VECTOR" index
+                      | _ -> false
+                    in
+                    if List.length indexes = 2 && List.for_all valid indexes then None
+                    else Some "physical search indexes differ"))
+
+let rebuild_schema_in_place conn
+    ~(embedding_config : Embedding_config.t) =
+  let ( let* ) = Result.bind in
+  let* tables = catalog_tables conn in
+  let* indexes = catalog_indexes conn in
+  let rel_tables, node_tables =
+    List.partition
+      (fun (_, kind) -> String.equal (String.uppercase_ascii kind) "REL")
+      tables
+  in
+  let quote value =
+    "'" ^ String.concat "\\'" (String.split_on_char '\'' value) ^ "'"
+  in
+  let drop_index index =
+    let index_type = String.uppercase_ascii index.index_type in
+    if String_util.contains_substring ~needle:"FTS" index_type then
+      Ok
+        ("CALL DROP_FTS_INDEX(" ^ quote index.table_name ^ ", "
+       ^ quote index.index_name ^ ")")
+    else if
+      String_util.contains_substring ~needle:"HNSW" index_type
+      || String_util.contains_substring ~needle:"VECTOR" index_type
+    then
+      Ok
+        ("CALL DROP_VECTOR_INDEX(" ^ quote index.table_name ^ ", "
+       ^ quote index.index_name ^ ")")
+    else
+      Error
+        (Schema_mismatch
+           ("cannot rebuild database with unsupported index " ^ index.index_name))
+  in
+  let* index_statements =
+    List.fold_left
+      (fun result index ->
+        let* statements = result in
+        let* statement = drop_index index in
+        Ok (statement :: statements))
+      (Ok []) indexes
+    |> Result.map List.rev
+  in
+  let statements =
+    index_statements
+    @ List.map (fun (name, _) -> "DROP TABLE " ^ name) rel_tables
+    @ List.map (fun (name, _) -> "DROP TABLE " ^ name) node_tables
+  in
+  let rec drop = function
+    | [] -> bootstrap conn ~embedding_config
+    | statement :: rest ->
+        (match exec_bootstrap conn statement with
+        | Ok () -> drop rest
+        | Error _ as error -> error)
+  in
+  drop statements
+
 let open_fresh ~path ~embedding_config =
   match connect_database "open fresh database" path with
   | Error _ as error -> error
@@ -192,13 +491,22 @@ let open_existing ~path ~embedding_config =
         | Ok () -> (
             match read_meta conn with
             | Error cause ->
-                close_connection conn;
-                Error (Ladybug { operation = "read Meta row"; cause })
+                Ok
+                  {
+                    conn;
+                    embedding_compatible = false;
+                    rebuild_required =
+                      Some
+                        ("cannot read Meta row: " ^ Eta_ladybug.show_error cause
+                       ^ "; run `nema rebuild`");
+                  }
             | Ok [] ->
-                close_connection conn;
-                Error
-                  (Schema_mismatch
-                     "missing Meta row; run `nema rebuild` after deleting the database")
+                Ok
+                  {
+                    conn;
+                    embedding_compatible = false;
+                    rebuild_required = Some "missing Meta row; run `nema rebuild`";
+                  }
             | Ok
                 [
                   ( (schema_version, _generation, stored_hash),
@@ -221,12 +529,25 @@ let open_existing ~path ~embedding_config =
                   let compatible =
                     String.equal stored_hash embedding_config.hash
                   in
-                  Ok
-                    {
-                      conn;
-                      embedding_compatible = compatible;
-                      rebuild_required = None;
-                    }
+                  (match
+                     physical_schema_error conn
+                       ~embedding_dimensions:embedding_config.dimensions
+                   with
+                  | Some reason ->
+                      Ok
+                        {
+                          conn;
+                          embedding_compatible = false;
+                          rebuild_required =
+                            Some (reason ^ "; run `nema rebuild`");
+                        }
+                  | None ->
+                      Ok
+                        {
+                          conn;
+                          embedding_compatible = compatible;
+                          rebuild_required = None;
+                        })
             | Ok _ ->
                 close_connection conn;
                 Error (Schema_mismatch "multiple Meta rows")))

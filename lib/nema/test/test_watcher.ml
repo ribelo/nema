@@ -168,6 +168,9 @@ let test_watcher_excludes_internal_directory_symlink () =
   Fun.protect
     ~finally:(fun () -> Nema.Watcher.close w)
     (fun () ->
+      Alcotest.(check bool)
+        "internal symlink diagnostic" true
+        (Nema.Watcher.take_diagnostics w <> []);
       Out_channel.with_open_bin note (fun oc -> output_string oc "# changed\n");
       Unix.sleepf 0.2;
       let events = Nema.Watcher.poll w in
@@ -251,6 +254,9 @@ let test_watcher_directory_symlink_retarget () =
                  && event.kind = Nema.Watcher.Deleted)
                events))
         [ "linked/same.md"; "linked/new.md" ];
+      Alcotest.(check bool)
+        "retarget diagnostic" true
+        (Nema.Watcher.take_diagnostics w <> []);
       Alcotest.(check bool)
         "unsupported retarget emits no duplicate" false
         (List.exists

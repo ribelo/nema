@@ -23,7 +23,7 @@ Installed builds expose the same surface as `nema COMMAND`.
 | `parse FILE` | Parse one Markdown file locally | No | No |
 | `serve` | Run Service in the foreground | Yes | — |
 | `daemon` | Start Service in the background | Yes | — |
-| `status` | Compact health | No | Yes |
+| `status` | Process liveness, HTTP health, and registry identity | No | Yes |
 | `doctor` | Full health checks | No | Yes |
 | `stop` | Stop identity-verified daemon | No | Yes |
 | `restart` | Restart daemon | No | Yes |

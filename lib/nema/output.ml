@@ -4,30 +4,52 @@ module Json = struct
     | Bool of bool
     | Int of int
     | Float of float
+    | Number of string
     | String of string
     | List of t list
     | Object of (string * t) list
 
-  let rec to_yojson = function
+  let rec to_yojson : t -> Yojson.Raw.t = function
     | Null -> `Null
     | Bool value -> `Bool value
-    | Int value -> `Int value
-    | Float value -> `Float value
-    | String value -> `String value
+    | Int value -> `Intlit (string_of_int value)
+    | Float value ->
+        `Floatlit (Yojson.Safe.to_string (`Float value))
+    | Number value ->
+        (match Json_number.canonical value with
+        | Error message -> invalid_arg message
+        | Ok _ ->
+            if String.exists (function '.' | 'e' | 'E' -> true | _ -> false) value
+            then `Floatlit value
+            else `Intlit value)
+    | String value ->
+        `Stringlit (Yojson.Safe.to_string (`String value))
     | List values -> `List (List.map to_yojson values)
     | Object fields ->
         `Assoc (List.map (fun (key, value) -> (key, to_yojson value)) fields)
 
   let to_string ?(pretty = false) value =
-    if pretty then Yojson.Safe.pretty_to_string (to_yojson value)
-    else Yojson.Safe.to_string (to_yojson value)
+    if pretty then Yojson.Raw.pretty_to_string (to_yojson value)
+    else Yojson.Raw.to_string (to_yojson value)
 
   let rec of_yojson = function
     | `Null -> Null
     | `Bool value -> Bool value
-    | `Int value -> Int value
-    | `Intlit value | `String value -> String value
-    | `Float value -> Float value
+    | `Intlit value -> (
+        match int_of_string_opt value with
+        | Some value -> Int value
+        | None -> (
+            match Json_number.canonical value with
+            | Ok _ -> Number value
+            | Error message -> raise (Yojson.Json_error message)))
+    | `Floatlit value -> (
+        match Json_number.canonical value with
+        | Ok _ -> Number value
+        | Error message -> raise (Yojson.Json_error message))
+    | `Stringlit literal -> (
+        match Yojson.Basic.from_string literal with
+        | `String value -> String value
+        | _ -> failwith "invalid JSON string literal")
     | `List values -> List (List.map of_yojson values)
     | `Assoc fields ->
         Object (List.map (fun (key, value) -> (key, of_yojson value)) fields)
@@ -41,8 +63,32 @@ module Json = struct
         Object fields
 
   let parse text =
-    try Ok (Yojson.Basic.from_string text |> of_yojson)
-    with Yojson.Json_error message -> Error message
+    try Ok (Yojson.Raw.from_string text |> of_yojson)
+    with Yojson.Json_error message | Invalid_argument message -> Error message
+
+  let rec equal left right =
+    let canonical = function
+      | Int value -> Json_number.canonical (string_of_int value)
+      | Float value when Float.is_finite value ->
+          Json_number.canonical (Yojson.Safe.to_string (`Float value))
+      | Number value -> Json_number.canonical value
+      | _ -> Error "not a number"
+    in
+    match (left, right) with
+    | Null, Null -> true
+    | Bool left, Bool right -> Bool.equal left right
+    | (Int _ | Float _ | Number _), (Int _ | Float _ | Number _) ->
+        canonical left = canonical right
+    | String left, String right -> String.equal left right
+    | List left, List right ->
+        List.length left = List.length right && List.for_all2 equal left right
+    | Object left, Object right ->
+        List.length left = List.length right
+        && List.for_all2
+             (fun (left_key, left_value) (right_key, right_value) ->
+               String.equal left_key right_key && equal left_value right_value)
+             left right
+    | _ -> false
 end
 
 module Tty = struct

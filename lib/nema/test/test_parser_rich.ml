@@ -25,7 +25,6 @@ let literal_text (inlines : R.inline list) =
     | R.Embed _ -> "Embed"
     | R.Tag _ -> "Tag"
     | R.Block_id _ -> "Block_id"
-    | R.Dataview_field _ -> "Dataview_field"
     | R.Highlight _ -> "Highlight"
     | R.Footnote_ref _ -> "Footnote_ref"
   in

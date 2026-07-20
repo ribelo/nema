@@ -10,6 +10,8 @@ val reference :
   byte_start:int ->
   byte_end:int ->
   origin:string ->
+  property_path:string option ->
+  property_ordinal:int option ->
   kind:string ->
   raw_target:string ->
   string

@@ -120,14 +120,43 @@ let reject_unknown ~prefix known table =
 
 let is_loopback_host host =
   let host = String.lowercase_ascii host in
-  host = "127.0.0.1" || host = "localhost" || host = "::1"
-  || String.starts_with ~prefix:"127." host
+  let is_octet value =
+    value <> ""
+    && String.for_all (function '0' .. '9' -> true | _ -> false) value
+    &&
+    match int_of_string_opt value with
+    | Some value -> value >= 0 && value <= 255
+    | None -> false
+  in
+  host = "localhost" || host = "::1"
+  ||
+  match String.split_on_char '.' host with
+  | "127" :: rest -> List.length rest = 3 && List.for_all is_octet rest
+  | _ -> false
 
 let parse_bind text =
-  match String.split_on_char ':' text with
-  | [ host; port ] when host <> "" && port <> "" -> (
-      match int_of_string_opt port with
-      | None -> invalid "bind" "port must be an integer"
+  let host_and_port =
+    if String.starts_with ~prefix:"[" text then
+      match String.index_opt text ']' with
+      | Some close
+        when close + 1 < String.length text && text.[close + 1] = ':' ->
+          Some
+            ( String.sub text 1 (close - 1),
+              String.sub text (close + 2) (String.length text - close - 2) )
+      | _ -> None
+    else
+      match String.split_on_char ':' text with
+      | [ host; port ] -> Some (host, port)
+      | _ -> None
+  in
+  match host_and_port with
+  | Some (host, port) when host <> "" && port <> "" -> (
+      match
+        if String.for_all (function '0' .. '9' -> true | _ -> false) port then
+          int_of_string_opt port
+        else None
+      with
+      | None -> invalid "bind" "port must be a decimal integer"
       | Some port when port <= 0 || port > 65535 ->
           invalid "bind" "port must be between 1 and 65535"
       | Some port when not (is_loopback_host host) ->
@@ -235,4 +264,8 @@ let init ~absolute_vault_path =
         with Sys_error message -> Error (Io_error message))
 
 let base_url config =
-  Printf.sprintf "http://%s:%d" config.bind.host config.bind.port
+  let host =
+    if String.contains config.bind.host ':' then "[" ^ config.bind.host ^ "]"
+    else config.bind.host
+  in
+  Printf.sprintf "http://%s:%d" host config.bind.port
