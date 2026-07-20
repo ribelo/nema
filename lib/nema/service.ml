@@ -744,30 +744,72 @@ let finish_job state kind job =
   let history = take 100 (job :: slot.history) in
   update_slot state kind (fun _ -> { active = None; history })
 
-let fail_active_sync_embedding t ~message =
+let sync_summary_of_job (job : Service_state.job) ~covered ~total ~generation =
+  match job.summary with
+  | Some (Service_state.Sync_summary s) ->
+      Service_state.Sync_summary
+        {
+          s with
+          embedded_chunks = covered;
+          total_chunks = total;
+          generation = Option.value generation ~default:s.generation;
+        }
+  | _ ->
+      Service_state.Sync_summary
+        {
+          generation = Option.value generation ~default:0L;
+          documents_added = 0;
+          documents_updated = 0;
+          documents_deleted = 0;
+          documents_failed = 0;
+          embedded_chunks = covered;
+          total_chunks = total;
+        }
+
+let fail_running_sync_unlocked t (job : Service_state.job) ~code ~message ~covered
+    ~total =
+  let finished =
+    {
+      job with
+      state = Service_state.Failed;
+      finished_at = Some (Time_util.now_unix ());
+      summary =
+        Some (sync_summary_of_job job ~covered ~total ~generation:job.generation);
+      error =
+        Some
+          {
+            code = Error.code_to_string code;
+            message;
+            details =
+              Output.Json.Object
+                [
+                  ("covered_chunks", Output.Json.Int covered);
+                  ("total_chunks", Output.Json.Int total);
+                ];
+          };
+    }
+  in
   t.worker.bypass_quiet <- false;
+  save_state (finish_job (load_state ()) Service_state.Sync finished)
+
+let fail_running_sync t (job : Service_state.job) ~code ~message ~covered ~total =
+  with_jobs t (fun () ->
+      fail_running_sync_unlocked t job ~code ~message ~covered ~total)
+
+let fail_active_sync_embedding t ~message =
+  let covered, total =
+    match Indexer.embedding_coverage t.conn with
+    | Ok value -> value
+    | Error _ -> (0, 0)
+  in
   with_jobs t (fun () ->
       let state = load_state () in
       match state.sync.active with
       | Some job
         when job.state = Service_state.Accepted || job.state = Service_state.Running
         ->
-          let finished =
-            {
-              job with
-              state = Service_state.Failed;
-              finished_at = Some (Time_util.now_unix ());
-              error =
-                Some
-                  {
-                    code =
-                      Error.code_to_string Error.Embedding_provider_unavailable;
-                    message;
-                    details = Output.Json.Null;
-                  };
-            }
-          in
-          save_state (finish_job state Service_state.Sync finished)
+          fail_running_sync_unlocked t job
+            ~code:Error.Embedding_provider_unavailable ~message ~covered ~total
       | _ -> ())
 
 let mark_embedding_idle_or_waiting t ~now =
@@ -914,55 +956,6 @@ let rec process_embeddings_once t ~bypass_quiet =
                     process_embeddings_once t ~bypass_quiet
                   else mark_embedding_idle_or_waiting t ~now))
 
-
-let sync_summary_of_job (job : Service_state.job) ~covered ~total ~generation =
-  match job.summary with
-  | Some (Service_state.Sync_summary s) ->
-      Service_state.Sync_summary
-        {
-          s with
-          embedded_chunks = covered;
-          total_chunks = total;
-          generation = Option.value generation ~default:s.generation;
-        }
-  | _ ->
-      Service_state.Sync_summary
-        {
-          generation = Option.value generation ~default:0L;
-          documents_added = 0;
-          documents_updated = 0;
-          documents_deleted = 0;
-          documents_failed = 0;
-          embedded_chunks = covered;
-          total_chunks = total;
-        }
-
-let fail_running_sync t (job : Service_state.job) ~code ~message ~covered ~total =
-  with_jobs t (fun () ->
-      let finished =
-        {
-          job with
-          state = Service_state.Failed;
-          finished_at = Some (Time_util.now_unix ());
-          summary =
-            Some
-              (sync_summary_of_job job ~covered ~total ~generation:job.generation);
-          error =
-            Some
-              {
-                code = Error.code_to_string code;
-                message;
-                details =
-                  Output.Json.Object
-                    [
-                      ("covered_chunks", Output.Json.Int covered);
-                      ("total_chunks", Output.Json.Int total);
-                    ];
-              };
-        }
-      in
-      t.worker.bypass_quiet <- false;
-      save_state (finish_job (load_state ()) Service_state.Sync finished))
 
 let ensure_embedding_ready_if_complete t =
   (* When there is no remaining embedding demand, mark ready under the gate even

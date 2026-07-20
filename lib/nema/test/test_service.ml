@@ -1542,6 +1542,73 @@ let test_sync_vault_unavailable_does_not_delete () =
           Alcotest.(check string)
             "corpus unavailable" "unavailable" h.Health.corpus_status)
 
+let test_filtered_bm25_keeps_unfiltered_scores () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "keep.md" "# Keep\n\nunique_bm25_score_token alpha\n";
+      upsert "drop.md" "# Drop\n\nunique_bm25_score_token beta\n";
+      let unfiltered =
+        match
+          Search.search conn ~mode:Search.Bm25 ~query:"unique_bm25_score_token"
+            ~top:10 ~filter:None ~query_vec:None ~embedding_ready:false
+            ~embedding_compatible:true ~provider_available:false ~covered:0
+            ~total:2 ~worker_state:"idle" ~next_batch_at:None
+        with
+        | Error e -> Alcotest.fail (Search.show_error e)
+        | Ok hits -> hits
+      in
+      let keep_score =
+        List.find_map
+          (fun h ->
+            if h.Search.document_path = "keep.md" then h.score else None)
+          unfiltered
+      in
+      let filter =
+        match
+          Filter.parse
+            (Some
+               (Output.Json.Object
+                  [
+                    ( "path",
+                      Output.Json.Object
+                        [
+                          ("op", Output.Json.String "eq");
+                          ("value", Output.Json.String "keep.md");
+                        ] );
+                  ]))
+        with
+        | Ok f -> f
+        | Error e -> Alcotest.fail e
+      in
+      match
+        Search.search conn ~mode:Search.Bm25 ~query:"unique_bm25_score_token"
+          ~top:10 ~filter ~query_vec:None ~embedding_ready:false
+          ~embedding_compatible:true ~provider_available:false ~covered:0
+          ~total:2 ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error e -> Alcotest.fail (Search.show_error e)
+      | Ok hits ->
+          Alcotest.(check bool) "only keep" true (hits <> []);
+          List.iter
+            (fun h ->
+              Alcotest.(check string) "path" "keep.md" h.Search.document_path;
+              match (keep_score, h.score) with
+              | Some expected, Some actual ->
+                  Alcotest.(check (float 1e-9))
+                    "score unchanged by filter" expected actual
+              | _ -> Alcotest.fail "missing scores")
+            hits)
+
 let test_graph_links_sorted_by_raw_target () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -6701,6 +6768,8 @@ let () =
             `Quick test_sync_fails_when_embedding_provider_unavailable;
           Alcotest.test_case "graph links sorted by raw_target" `Quick
             test_graph_links_sorted_by_raw_target;
+          Alcotest.test_case "filtered bm25 keeps unfiltered scores" `Quick
+            test_filtered_bm25_keeps_unfiltered_scores;
           Alcotest.test_case "empty vault sync completes without provider" `Quick
             test_empty_vault_sync_completes_without_provider;
           Alcotest.test_case "resume preserves sync waiter during rebuild" `Quick
