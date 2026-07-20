@@ -212,6 +212,17 @@ let cypher_params body =
         (Error.make ~code:Error.Invalid_request
            ~message:"params must be an object" ())
 
+let require_empty_object = function
+  | Output.Json.Object [] -> Ok ()
+  | Object _ ->
+      Error
+        (Error.make ~code:Error.Invalid_request
+           ~message:"request body must be an empty object" ())
+  | _ ->
+      Error
+        (Error.make ~code:Error.Invalid_request
+           ~message:"request body must be an object" ())
+
 let health t =
   let unindexed_errors =
     Hashtbl.to_seq t.unindexed |> List.of_seq
@@ -1577,15 +1588,25 @@ let handler t request =
   | "POST", "/query" ->
       with_json_body request (fun body -> search_handler t Search.Hybrid body)
   | "POST", "/sync" ->
-      respond
-        (match accept_sync t with
+      with_json_body request (function
         | Error e -> error_response e
-        | Ok job -> accept_job_response ~kind:"sync" job)
+        | Ok body -> (
+            match require_empty_object body with
+            | Error e -> error_response e
+            | Ok () -> (
+                match accept_sync t with
+                | Error e -> error_response e
+                | Ok job -> accept_job_response ~kind:"sync" job)))
   | "POST", "/rebuild" ->
-      respond
-        (match accept_rebuild t with
+      with_json_body request (function
         | Error e -> error_response e
-        | Ok job -> accept_job_response ~kind:"rebuild" job)
+        | Ok body -> (
+            match require_empty_object body with
+            | Error e -> error_response e
+            | Ok () -> (
+                match accept_rebuild t with
+                | Error e -> error_response e
+                | Ok job -> accept_job_response ~kind:"rebuild" job)))
   | "GET", path when String.starts_with ~prefix:"/sync/" path ->
       let id = String.sub path 6 (String.length path - 6) in
       respond
@@ -1696,18 +1717,21 @@ let handler t request =
   | "POST", "/graph/orphans" ->
       with_json_body request (function
         | Error e -> error_response e
-        | Ok _ -> (
-            match guard_query t with
+        | Ok body -> (
+            match require_empty_object body with
             | Error e -> error_response e
-            | Ok () ->
-                Gate.with_read t.gate (fun () ->
-                    match Graph_query.orphans t.conn with
-                    | Error (Graph_query.Api e) -> error_response e
-                    | Error e ->
-                        error_response
-                          (Error.make ~code:Error.Internal_error
-                             ~message:(Graph_query.show_error e) ())
-                    | Ok rows -> json_response (Output.Json.List rows))))
+            | Ok () -> (
+                match guard_query t with
+                | Error e -> error_response e
+                | Ok () ->
+                    Gate.with_read t.gate (fun () ->
+                        match Graph_query.orphans t.conn with
+                        | Error (Graph_query.Api e) -> error_response e
+                        | Error e ->
+                            error_response
+                              (Error.make ~code:Error.Internal_error
+                                 ~message:(Graph_query.show_error e) ())
+                        | Ok rows -> json_response (Output.Json.List rows)))))
   | _ ->
       respond
         (error_response

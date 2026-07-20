@@ -3581,6 +3581,51 @@ let test_unknown_route_and_no_cancel () =
       Alcotest.(check int) "no rebuild cancel" 404 status;
       ignore body)
 
+let test_empty_object_endpoint_bodies () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nempty_object_contract\n") ]
+    (fun service _vault ->
+      List.iter
+        (fun (path, body) ->
+          let status, response =
+            call_handler service ~method_:"POST" ~path ~body ()
+          in
+          Alcotest.(check int) (path ^ " rejects body") 400 status;
+          match parse_json_body response with
+          | Output.Json.Object fields -> (
+              match List.assoc_opt "error" fields with
+              | Some (Output.Json.Object error) ->
+                  Alcotest.(check bool)
+                    (path ^ " invalid_request") true
+                    (List.assoc_opt "code" error
+                    = Some (Output.Json.String "invalid_request"))
+              | _ -> Alcotest.fail "missing error envelope")
+          | _ -> Alcotest.fail "expected error object")
+        [
+          ("/sync", "{");
+          ("/sync", {|{"unexpected":true}|});
+          ("/rebuild", {|{"unexpected":true}|});
+          ("/graph/orphans", "[]");
+          ("/graph/orphans", {|{"unexpected":true}|});
+        ];
+      (match Service_state.load () with
+      | Error message -> Alcotest.fail message
+      | Ok state ->
+          Alcotest.(check bool)
+            "invalid Sync was not accepted" true
+            (Option.is_none state.sync.active);
+          Alcotest.(check bool)
+            "invalid Rebuild was not accepted" true
+            (Option.is_none state.rebuild.active));
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/orphans" ~body:"{}"
+          ()
+      in
+      Alcotest.(check int) "empty object accepted" 200 status;
+      match parse_json_body body with
+      | Output.Json.List _ -> ()
+      | _ -> Alcotest.fail "expected orphan array")
+
 let test_filter_missing_target_is_empty_set () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nunique_missing_target_token\n") ]
@@ -6905,6 +6950,8 @@ let () =
             test_cross_kind_job_waits_while_other_runs;
           Alcotest.test_case "unknown route and no cancel" `Quick
             test_unknown_route_and_no_cancel;
+          Alcotest.test_case "empty object endpoint bodies" `Quick
+            test_empty_object_endpoint_bodies;
           Alcotest.test_case "bm25 http score not distance" `Quick
             test_bm25_http_exposes_score_not_distance;
           Alcotest.test_case "search chunk embedding matches cache" `Quick
