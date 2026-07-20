@@ -1803,6 +1803,34 @@ let test_search_payload_omits_empty_breadcrumb () =
     "with breadcrumb" "Note Title\nParent > Child\n\nbody" with_bc;
   Alcotest.(check string) "omit empty breadcrumb" "Note Title\n\nbody" without_bc
 
+let test_search_payload_clips_with_ellipsis () =
+  let title = String.make 2000 'x' in
+  let breadcrumb = String.make 2000 'y' in
+  (* Multibyte codepoint near the cut so clipping stays UTF-8 safe. *)
+  let title_utf8 = String.make 1020 'a' ^ "éééé" in
+  let clipped_title = Search_payload.clip_utf8 ~max_bytes:1024 title_utf8 in
+  Alcotest.(check bool)
+    "title clipped" true
+    (String.length clipped_title <= Search_payload.max_title_bytes);
+  Alcotest.(check bool)
+    "ellipsis suffix" true
+    (String.ends_with ~suffix:"…" clipped_title);
+  let search_text =
+    Search_payload.make_search_text ~title ~breadcrumb ~text:"body"
+  in
+  Alcotest.(check bool)
+    "payload bound" true
+    (String.length search_text <= Search_payload.max_payload_bytes);
+  Alcotest.(check bool)
+    "title line clipped" true
+    (let line =
+       match String.split_on_char '\n' search_text with
+       | h :: _ -> h
+       | [] -> ""
+     in
+     String.length line <= Search_payload.max_title_bytes
+     && String.ends_with ~suffix:"…" line)
+
 let test_graph_links_accept_basename_ref () =
   with_ready_service
     ~vault_contents:
@@ -6186,6 +6214,8 @@ let () =
             test_rebuild_required_blocks_queries;
           Alcotest.test_case "search payload omits empty breadcrumb" `Quick
             test_search_payload_omits_empty_breadcrumb;
+          Alcotest.test_case "search payload clips with ellipsis" `Quick
+            test_search_payload_clips_with_ellipsis;
           Alcotest.test_case "graph links accept basename ref" `Quick
             test_graph_links_accept_basename_ref;
           Alcotest.test_case "property array exists not eq" `Quick

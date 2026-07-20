@@ -607,7 +607,9 @@ let plan_paths t (paths : string list) =
         }
 
 let flush_watch_manifest t =
-  if t.rebuild_in_progress then ()
+  (* rcn-wsta / rcn-wbuf: hold path manifests until startup reconcile commits. *)
+  if t.buffering_startup_events then ()
+  else if t.rebuild_in_progress then ()
   else if t.pending_watch_overflow then (
     t.pending_watch_overflow <- false;
     Hashtbl.clear t.pending_watch_paths;
@@ -692,8 +694,10 @@ let flush_pending_paths_if_quiet t =
 
 let maybe_coalesce_watch t =
   (* Overflow loses event completeness and must rescan immediately, including
-     when the Service is already on the mtime-fallback path. *)
-  if t.pending_watch_overflow then flush_watch_manifest t
+     when the Service is already on the mtime-fallback path. During startup
+     buffering, keep draining into the pending manifest but do not publish. *)
+  if t.buffering_startup_events then ignore (drain_watcher t)
+  else if t.pending_watch_overflow then flush_watch_manifest t
   else (
     (match t.watcher with
     | None -> ()
