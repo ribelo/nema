@@ -167,13 +167,16 @@ let optional_positive_int obj name ~default =
            ())
 
 let health t =
+  let unindexed_errors =
+    Hashtbl.to_seq t.unindexed |> List.of_seq
+  in
   Health.collect t.conn ~pid:t.pid ~instance_id:t.instance_id ~ready:t.ready
     ~watcher_status:t.watcher_status
     ~watcher_last_event_at:t.watcher_last_event_at
     ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
     ~queue_size:t.worker.queue_size ~next_batch_at:t.worker.next_batch_at
     ~embedding_last_error:t.worker.last_error
-    ~unindexed_documents:(Hashtbl.length t.unindexed)
+    ~unindexed_errors
     ~corpus_last_error:t.corpus_last_error
     ~vault_unavailable:t.vault_unavailable
     ?rebuild_required:t.rebuild_required_reason ()

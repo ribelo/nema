@@ -1380,12 +1380,16 @@ let test_rebuild_omits_malformed_documents () =
       [
         ("good.md", "# Good\n\nrebuild_good_token\n");
         ("bad.md", "# Bad\n\n");
+        ("also-bad.md", "# Also bad\n\n");
       ]
     (fun service vault ->
       (* Corrupt bad.md with invalid UTF-8 after initial index. *)
       Out_channel.with_open_bin (Filename.concat vault "bad.md") (fun oc ->
           output_string oc "# Bad\n\n";
           output_string oc "\xff\xfe not utf8\n");
+      Out_channel.with_open_bin (Filename.concat vault "also-bad.md") (fun oc ->
+          output_string oc "# Also bad\n\n";
+          output_string oc "\xff\xfe also not utf8\n");
       match Service.accept_rebuild service with
       | Error e -> Alcotest.fail e.Error.message
       | Ok job ->
@@ -1423,10 +1427,39 @@ let test_rebuild_omits_malformed_documents () =
           | Error message -> Alcotest.fail message
           | Ok h ->
               Alcotest.(check bool) "ready" true h.Health.ready;
-              Alcotest.(check bool)
-                "degraded or unindexed" true
-                (h.Health.corpus_status = "degraded"
-                || h.Health.unindexed_documents >= 1))
+              Alcotest.(check string)
+                "degraded" "degraded" h.Health.corpus_status;
+              Alcotest.(check int)
+                "two unindexed" 2 h.Health.unindexed_documents;
+              let omitted_paths =
+                List.filter_map
+                  (function
+                    | Output.Json.Object fields -> (
+                        match
+                          ( List.assoc_opt "id" fields,
+                            List.assoc_opt "message" fields )
+                        with
+                        | ( Some (Output.Json.String id),
+                            Some (Output.Json.String message) )
+                          when String.starts_with ~prefix:"unindexed:" id ->
+                            Some (id, message)
+                        | _ -> None)
+                    | _ -> None)
+                  h.Health.checks
+              in
+              Alcotest.(check (list string))
+                "one explicit check per omitted path"
+                [ "unindexed:also-bad.md"; "unindexed:bad.md" ]
+                (List.map fst omitted_paths);
+              List.iter
+                (fun (id, message) ->
+                  let path =
+                    String.sub id 10 (String.length id - 10)
+                  in
+                  Alcotest.(check bool)
+                    (path ^ " appears in message") true
+                    (String.starts_with ~prefix:(path ^ ": ") message))
+                omitted_paths)
 
 let test_rebuild_fails_when_vault_unavailable_preserves_corpus () =
   with_ready_service

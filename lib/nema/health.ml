@@ -106,7 +106,7 @@ let to_json h =
 
 let collect conn ~pid ~instance_id ~ready ~watcher_status
     ~watcher_last_event_at ~watcher_last_error ~worker_state ~queue_size
-    ~next_batch_at ~embedding_last_error ~unindexed_documents ~corpus_last_error
+    ~next_batch_at ~embedding_last_error ~unindexed_errors ~corpus_last_error
     ?(vault_unavailable = false) ?rebuild_required () =
   let current_q =
     Db.Query.raw
@@ -137,6 +137,12 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
           match Indexer.embedding_coverage conn with
           | Error error -> Error (Indexer.show_error error)
           | Ok (covered, total) ->
+              let unindexed_errors =
+                List.sort
+                  (fun (path1, _) (path2, _) -> String.compare path1 path2)
+                  unindexed_errors
+              in
+              let unindexed_documents = List.length unindexed_errors in
               let current_documents = Int64.to_int current in
               let stale_documents = Int64.to_int stale in
               let corpus_status =
@@ -163,8 +169,20 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                         ~remediation:"run `nema rebuild` to recreate the derived index";
                     ]
               in
+              let unindexed_checks =
+                List.map
+                  (fun (path, message) ->
+                    check ~id:("unindexed:" ^ path) ~status:"unhealthy"
+                      ~severity:"warning"
+                      ~message:(path ^ ": " ^ message)
+                      ~remediation:
+                        ("fix `" ^ path
+                       ^ "` and run `nema sync`, or run `nema rebuild`"))
+                  unindexed_errors
+              in
               let checks =
                 rebuild_check
+                @ unindexed_checks
                 @ [
                     check ~id:"database"
                       ~status:(if ready then "healthy" else "unhealthy")
