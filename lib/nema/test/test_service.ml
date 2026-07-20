@@ -1542,6 +1542,107 @@ let test_sync_vault_unavailable_does_not_delete () =
           Alcotest.(check string)
             "corpus unavailable" "unavailable" h.Health.corpus_status)
 
+let test_neighborhood_shortest_hop_unique () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      (* seed -> mid -> leaf, plus direct seed -> leaf for a shorter hop. *)
+      upsert "seed.md" "# Seed\n\n[[mid]] and [[leaf]]\n";
+      upsert "mid.md" "# Mid\n\n[[leaf]]\n";
+      upsert "leaf.md" "# Leaf\n\nbody\n";
+      upsert "self.md" "# Self\n\n[[self]]\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      match Graph_query.neighborhood conn ~document_path:"seed.md" ~depth:2 with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          let pairs =
+            List.filter_map
+              (function
+                | Output.Json.Object fields -> (
+                    match
+                      ( List.assoc_opt "document_path" fields,
+                        List.assoc_opt "distance" fields )
+                    with
+                    | Some (Output.Json.String p), Some (Output.Json.Int d) ->
+                        Some (p, d)
+                    | _ -> None)
+                | _ -> None)
+              rows
+          in
+          let paths = List.map fst pairs in
+          Alcotest.(check bool)
+            "unique paths" true
+            (List.length paths = List.length (List.sort_uniq String.compare paths));
+          Alcotest.(check (option int))
+            "seed distance 0" (Some 0) (List.assoc_opt "seed.md" pairs);
+          Alcotest.(check (option int))
+            "leaf shortest hop 1" (Some 1) (List.assoc_opt "leaf.md" pairs);
+          Alcotest.(check (option int))
+            "mid distance 1" (Some 1) (List.assoc_opt "mid.md" pairs);
+          Alcotest.(check bool)
+            "self not included" true (not (List.mem_assoc "self.md" pairs)))
+
+let test_resume_preserves_sync_waiter_during_rebuild () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nwaiter_token\n") ]
+    (fun service _vault ->
+      let rebuild =
+        match Service.accept_rebuild service with
+        | Error e -> Alcotest.fail e.Error.message
+        | Ok job -> job
+      in
+      let sync =
+        match Service.accept_sync service with
+        | Error e -> Alcotest.fail e.Error.message
+        | Ok job -> job
+      in
+      Alcotest.(check bool)
+        "both accepted before resume" true
+        (rebuild.Service_state.state = Service_state.Accepted
+        && sync.Service_state.state = Service_state.Accepted);
+      (* Simulate restart: rebuild resumes first and finishes; sync waiter must
+         keep the same accepted id until later maintenance starts it. *)
+      Service.set_ready service false;
+      Service.resume_pending_jobs service;
+      (match
+         Service.job_status service ~kind:Service_state.Rebuild ~id:rebuild.id
+       with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok j ->
+          Alcotest.(check string) "same rebuild id" rebuild.id j.id;
+          Alcotest.(check bool)
+            "rebuild settled" true
+            (j.state = Service_state.Completed || j.state = Service_state.Failed));
+      (match Service.job_status service ~kind:Service_state.Sync ~id:sync.id with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok j ->
+          Alcotest.(check string) "same sync id" sync.id j.id;
+          Alcotest.(check bool)
+            "sync still accepted after rebuild resume" true
+            (j.state = Service_state.Accepted));
+      let rec start_sync n =
+        Service.run_maintenance_once service;
+        match Service.job_status service ~kind:Service_state.Sync ~id:sync.id with
+        | Error e -> Alcotest.fail e.Error.message
+        | Ok j when j.state = Service_state.Accepted && n > 0 -> start_sync (n - 1)
+        | Ok j -> j
+      in
+      let j = start_sync 10 in
+      Alcotest.(check string) "sync id preserved" sync.id j.id;
+      Alcotest.(check bool)
+        "sync started or finished" true (j.state <> Service_state.Accepted))
+
 let test_resume_pending_sync_job () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nresume_sync_token\n") ]
@@ -6504,6 +6605,10 @@ let () =
             test_resume_pending_rebuild_job;
           Alcotest.test_case "resume pending sync job" `Quick
             test_resume_pending_sync_job;
+          Alcotest.test_case "neighborhood shortest hop unique" `Quick
+            test_neighborhood_shortest_hop_unique;
+          Alcotest.test_case "resume preserves sync waiter during rebuild" `Quick
+            test_resume_preserves_sync_waiter_during_rebuild;
           Alcotest.test_case "path add resolves reference" `Quick
             test_path_add_resolves_existing_reference;
           Alcotest.test_case "watch path delete" `Quick
