@@ -964,6 +964,23 @@ let fail_running_sync t (job : Service_state.job) ~code ~message ~covered ~total
       t.worker.bypass_quiet <- false;
       save_state (finish_job (load_state ()) Service_state.Sync finished))
 
+let ensure_embedding_ready_if_complete t =
+  (* When there is no remaining embedding demand, mark ready under the gate even
+     if the provider is unavailable (empty corpus or full cache coverage). *)
+  ignore
+    (Gate.with_write t.gate (fun () ->
+         if not t.embedding_compatible then Ok ()
+         else
+           match
+             Indexer.verify_embedding_ready t.conn
+               ~expected_config_hash:t.embedding_config.hash
+           with
+           | Error _ ->
+               Indexer.set_embedding_ready t.conn ~ready:false ~generation:None
+           | Ok generation ->
+               Indexer.set_embedding_ready t.conn ~ready:true
+                 ~generation:(Some generation)))
+
 let continue_running_sync t (job : Service_state.job) =
   t.worker.bypass_quiet <- true;
   process_embeddings_once t ~bypass_quiet:true;
@@ -972,12 +989,8 @@ let continue_running_sync t (job : Service_state.job) =
     | Ok value -> value
     | Error _ -> (0, 0)
   in
-  let ready =
-    match Indexer.read_meta t.conn with
-    | Ok (_, _, _, ready) -> ready
-    | Error _ -> false
-  in
-  if ready && covered = total then
+  if covered = total then (
+    ensure_embedding_ready_if_complete t;
     with_jobs t (fun () ->
         let finished =
           {
@@ -991,8 +1004,8 @@ let continue_running_sync t (job : Service_state.job) =
           }
         in
         t.worker.bypass_quiet <- false;
-        save_state (finish_job (load_state ()) Service_state.Sync finished))
-  else if covered < total && t.worker.state = Health.Unavailable then
+        save_state (finish_job (load_state ()) Service_state.Sync finished)))
+  else if t.worker.state = Health.Unavailable then
     (* Provider cannot be called; do not leave Sync running forever. *)
     fail_running_sync t job ~code:Error.Embedding_provider_unavailable
       ~message:
@@ -1038,11 +1051,6 @@ let run_sync_job t (job : Service_state.job) =
         | Ok value -> value
         | Error _ -> (0, 0)
       in
-      let ready =
-        match Indexer.read_meta t.conn with
-        | Ok (_, _, _, ready) -> ready
-        | Error _ -> false
-      in
       let sync_summary =
         Service_state.Sync_summary
           {
@@ -1055,7 +1063,8 @@ let run_sync_job t (job : Service_state.job) =
             total_chunks = total;
           }
       in
-      if ready && covered = total then (
+      if covered = total then (
+        ensure_embedding_ready_if_complete t;
         t.worker.bypass_quiet <- false;
         let job =
           {
@@ -1067,7 +1076,7 @@ let run_sync_job t (job : Service_state.job) =
           }
         in
         save_state (finish_job (load_state ()) Service_state.Sync job))
-      else if covered < total && t.worker.state = Health.Unavailable then
+      else if t.worker.state = Health.Unavailable then
         fail_running_sync t
           {
             job with

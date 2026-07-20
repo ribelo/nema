@@ -1542,6 +1542,63 @@ let test_sync_vault_unavailable_does_not_delete () =
           Alcotest.(check string)
             "corpus unavailable" "unavailable" h.Health.corpus_status)
 
+let test_graph_links_sorted_by_raw_target () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "z.md" "# Z\n\nbody\n";
+      upsert "a.md" "# A\n\nbody\n";
+      upsert "hub.md" "# Hub\n\n[[z]] then [[a]] and [[missing]]\n";
+      (match Indexer.resolve_all_references conn with
+      | Error e -> Alcotest.fail (Indexer.show_error e)
+      | Ok () -> ());
+      match Graph_query.links conn ~document_path:"hub.md" with
+      | Error e -> Alcotest.fail (Graph_query.show_error e)
+      | Ok rows ->
+          let targets =
+            List.filter_map
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "raw_target" fields with
+                    | Some (Output.Json.String t) -> Some t
+                    | _ -> None)
+                | _ -> None)
+              rows
+          in
+          Alcotest.(check (list string))
+            "sorted raw_target"
+            (List.sort String.compare targets)
+            targets)
+
+let test_empty_vault_sync_completes_without_provider () =
+  with_ready_service ~vault_contents:[] (fun service _vault ->
+      match Service.accept_sync service with
+      | Error e -> Alcotest.fail e.Error.message
+      | Ok job ->
+          Service.run_maintenance_once service;
+          match
+            Service.job_status service ~kind:Service_state.Sync ~id:job.id
+          with
+          | Error e -> Alcotest.fail e.Error.message
+          | Ok finished ->
+              Alcotest.(check bool)
+                "completed" true
+                (finished.Service_state.state = Service_state.Completed);
+              match finished.summary with
+              | Some (Service_state.Sync_summary s) ->
+                  Alcotest.(check int) "no chunks" 0 s.total_chunks;
+                  Alcotest.(check int) "none embedded" 0 s.embedded_chunks
+              | _ -> Alcotest.fail "expected sync summary")
+
 let test_sync_fails_when_embedding_provider_unavailable () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nsync_unavail_token\n") ]
@@ -6642,6 +6699,10 @@ let () =
             test_neighborhood_shortest_hop_unique;
           Alcotest.test_case "sync fails when embedding provider unavailable"
             `Quick test_sync_fails_when_embedding_provider_unavailable;
+          Alcotest.test_case "graph links sorted by raw_target" `Quick
+            test_graph_links_sorted_by_raw_target;
+          Alcotest.test_case "empty vault sync completes without provider" `Quick
+            test_empty_vault_sync_completes_without_provider;
           Alcotest.test_case "resume preserves sync waiter during rebuild" `Quick
             test_resume_preserves_sync_waiter_during_rebuild;
           Alcotest.test_case "path add resolves reference" `Quick
