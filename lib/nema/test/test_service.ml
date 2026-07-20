@@ -2424,6 +2424,9 @@ let test_frontmatter_rejects_unsupported_yaml_features () =
       ( "yaml alias",
         "---\nvalue: *anchor\n---\n# A\n",
         "frontmatter aliases are not supported" );
+      ( "yaml tag",
+        "---\nvalue: !custom tagged\n---\n# A\n",
+        "frontmatter tags are not supported" );
       ( "block scalar",
         "---\nvalue: |\n  multi\n---\n# A\n",
         "frontmatter block scalars are not supported" );
@@ -2434,6 +2437,9 @@ let test_frontmatter_rejects_unsupported_yaml_features () =
       match Parser.parse source with
       | Ok _ -> Alcotest.fail (name ^ " should fail parse")
       | Error err ->
+          Alcotest.(check int)
+            (name ^ " source line") 4
+            (Position.start_offset (Parse_error.position err));
           let message = Format.asprintf "%a" Parse_error.pp err in
           Alcotest.(check bool)
             (name ^ " message") true
