@@ -84,8 +84,10 @@ val queued_embedding_demand :
   Db.Connection.t ->
   quiet_period_seconds:int ->
   now:float ->
-  (int * int, error) result
-(** [(eligible_count, waiting_quiet_count)] for chunks missing embeddings. *)
+  (int * int * float option, error) result
+(** [(eligible_count, waiting_quiet_count, next_eligible_at)] for chunks missing
+    embeddings. [next_eligible_at] is a Unix timestamp for the earliest queued
+    chunk still inside its quiet period. *)
 
 val publish_embeddings :
   Db.Connection.t ->

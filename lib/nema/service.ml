@@ -868,16 +868,21 @@ let mark_embedding_idle_or_waiting t ~now =
       ~quiet_period_seconds:t.config.embedding.quiet_period_seconds ~now
   with
   | Error error -> t.worker.last_error <- Some (Indexer.show_error error)
-  | Ok (eligible, waiting) when eligible = 0 && waiting > 0 ->
+  | Ok (eligible, waiting, next_eligible_at)
+    when eligible = 0 && waiting > 0 ->
       t.worker.queue_size <- waiting;
-      t.worker.state <- Health.Waiting
-  | Ok (eligible, waiting) when eligible > 0 ->
+      t.worker.state <- Health.Waiting;
+      t.worker.next_batch_at <-
+        Option.map Time_util.to_rfc3339 next_eligible_at
+  | Ok (eligible, waiting, _) when eligible > 0 ->
       (* More eligible demand remains for a later maintenance tick. *)
       t.worker.queue_size <- eligible + waiting;
-      t.worker.state <- Health.Idle
+      t.worker.state <- Health.Idle;
+      t.worker.next_batch_at <- None
   | Ok _ ->
       t.worker.queue_size <- 0;
       t.worker.state <- Health.Idle;
+      t.worker.next_batch_at <- None;
       t.worker.bypass_quiet <- false;
       ignore
         (Gate.with_write t.gate (fun () ->
@@ -913,12 +918,12 @@ let rec process_embeddings_once t ~bypass_quiet =
   | Some api_key, Some http, Some { run = runner } -> (
       let now = Time_util.now_unix () in
       let in_backoff =
-        match t.worker.next_batch_at with
-        | Some ts -> (
+        match (t.worker.state, t.worker.next_batch_at) with
+        | Health.Backoff, Some ts -> (
             match Time_util.of_rfc3339 ts with
             | Ok when_ -> when_ > now
             | Error _ -> false)
-        | None -> false
+        | _ -> false
       in
       (* Sync-driven work may force immediate retries; scheduled automatic
          retries still honor next_batch_at backoff. *)

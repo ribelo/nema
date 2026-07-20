@@ -662,12 +662,20 @@ let pending_embeddings_from_rows rows ~quiet_period_seconds ~bypass_quiet ~now =
 let queued_demand_from_rows rows ~quiet_period_seconds ~now =
   let quiet = float_of_int quiet_period_seconds in
   List.fold_left
-    (fun (e, w) (_row, changed_at) ->
+    (fun (eligible, waiting, next_eligible_at) (_row, changed_at) ->
       match changed_at_unix changed_at with
-      | None -> (e + 1, w)
-      | Some changed when now -. changed >= quiet -> (e + 1, w)
-      | Some _ -> (e, w + 1))
-    (0, 0) rows
+      | None -> (eligible + 1, waiting, next_eligible_at)
+      | Some changed when now -. changed >= quiet ->
+          (eligible + 1, waiting, next_eligible_at)
+      | Some changed ->
+          let eligible_at = changed +. quiet in
+          let next_eligible_at =
+            match next_eligible_at with
+            | None -> Some eligible_at
+            | Some current -> Some (min current eligible_at)
+          in
+          (eligible, waiting + 1, next_eligible_at))
+    (0, 0, None) rows
 
 let replace_search_chunk_vector conn ~id ~embedding_key ~vector_literal =
   (* detach-delete and recreate under same id with vector (rcn-vec1). *)

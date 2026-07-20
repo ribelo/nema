@@ -3014,6 +3014,7 @@ let test_worker_waiting_during_quiet_period () =
               | Ok () -> ());
               Service.set_ready service true;
               Service.process_embeddings_once service ~bypass_quiet:false;
+              Service.process_embeddings_once service ~bypass_quiet:false;
               match Service.health service with
               | Error message -> Alcotest.fail message
               | Ok h ->
@@ -3021,7 +3022,16 @@ let test_worker_waiting_during_quiet_period () =
                     "worker waiting" "waiting"
                     (Health.worker_state_to_string h.Health.worker_state);
                   Alcotest.(check bool)
-                    "queue has demand" true (h.Health.queue_size > 0)))
+                    "queue has demand" true (h.Health.queue_size > 0);
+                  match h.Health.next_batch_at with
+                  | None -> Alcotest.fail "missing quiet-period eligibility time"
+                  | Some value -> (
+                      match Time_util.of_rfc3339 value with
+                      | Error message -> Alcotest.fail message
+                      | Ok next ->
+                          Alcotest.(check bool)
+                            "next batch is scheduled" true
+                            (next > Time_util.now_unix ()))))
 
 let test_any_filter_union_search () =
   with_db (fun conn embedding ->
@@ -3241,17 +3251,26 @@ let test_queued_embedding_demand_waiting_vs_eligible () =
              Indexer.queued_embedding_demand conn ~quiet_period_seconds:300 ~now
            with
           | Error e -> Alcotest.fail (Indexer.show_error e)
-          | Ok (eligible, waiting) ->
+          | Ok (eligible, waiting, next_eligible_at) ->
               Alcotest.(check int) "none eligible yet" 0 eligible;
-              Alcotest.(check bool) "waiting demand" true (waiting > 0));
+              Alcotest.(check bool) "waiting demand" true (waiting > 0);
+              (match next_eligible_at with
+              | None -> Alcotest.fail "expected next eligibility time"
+              | Some next ->
+                  Alcotest.(check bool)
+                    "eligible after configured quiet period" true
+                    (next > now +. 298. && next <= now +. 301.)));
           match
             Indexer.queued_embedding_demand conn ~quiet_period_seconds:300
               ~now:(now +. 400.)
           with
           | Error e -> Alcotest.fail (Indexer.show_error e)
-          | Ok (eligible, waiting) ->
+          | Ok (eligible, waiting, next_eligible_at) ->
               Alcotest.(check bool) "eligible after quiet" true (eligible > 0);
-              Alcotest.(check int) "not waiting" 0 waiting);
+              Alcotest.(check int) "not waiting" 0 waiting;
+              Alcotest.(check bool)
+                "no future eligibility" true
+                (Option.is_none next_eligible_at));
   Alcotest.(check string)
     "waiting label" "waiting"
     (Health.worker_state_to_string Health.Waiting))
