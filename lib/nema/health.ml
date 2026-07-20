@@ -145,6 +145,7 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
               let unindexed_documents = List.length unindexed_errors in
               let current_documents = Int64.to_int current in
               let stale_documents = Int64.to_int stale in
+              let reported_ready = ready && not vault_unavailable in
               let corpus_status =
                 if vault_unavailable then "unavailable"
                 else if not ready then "unavailable"
@@ -223,7 +224,7 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                 {
                   pid;
                   instance_id;
-                  ready;
+                  ready = reported_ready;
                   corpus_status;
                   generation;
                   current_documents;

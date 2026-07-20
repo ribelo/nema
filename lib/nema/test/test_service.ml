@@ -1572,6 +1572,8 @@ let test_sync_vault_unavailable_does_not_delete () =
       match Service.health service with
       | Error message -> Alcotest.fail message
       | Ok h ->
+          Alcotest.(check bool)
+            "not ready while Vault unavailable" false h.Health.ready;
           Alcotest.(check string)
             "corpus unavailable" "unavailable" h.Health.corpus_status)
 
@@ -5325,6 +5327,8 @@ let test_vault_unavailable_health () =
               match Service.health service with
               | Error message -> Alcotest.fail message
               | Ok h ->
+                  Alcotest.(check bool)
+                    "not ready" false h.Health.ready;
                   Alcotest.(check string)
                     "corpus unavailable" "unavailable" h.Health.corpus_status))
 
