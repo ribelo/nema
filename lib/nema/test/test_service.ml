@@ -7188,9 +7188,9 @@ let test_malformed_file_marks_stale_not_delete () =
 
 let test_two_chunks_per_document_cap () =
   with_db (fun conn embedding ->
-      (* Two sections in one document, both contain the same unique token. *)
+      (* More than two sections in one document all match the same token. *)
       let source =
-        "# Cap Doc\n\nunique_cap_token in intro.\n\n## Later\n\nunique_cap_token again.\n"
+        "# Cap Doc\n\nunique_cap_token intro.\n\n## One\n\nunique_cap_token one.\n\n## Two\n\nunique_cap_token two.\n\n## Three\n\nunique_cap_token three.\n"
       in
       match
         Project.of_source ~path:"cap.md" ~source ~embedding_config:embedding
@@ -7198,8 +7198,8 @@ let test_two_chunks_per_document_cap () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc ->
           Alcotest.(check bool)
-            "multiple chunks" true
-            (List.length doc.Project.search_chunks >= 2);
+            "at least three chunks" true
+            (List.length doc.Project.search_chunks >= 3);
           (match
              Indexer.upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
@@ -7219,9 +7219,95 @@ let test_two_chunks_per_document_cap () =
                 List.filter (fun h -> h.Search.document_path = "cap.md") hits
               in
               Alcotest.(check bool) "has hits" true (from_cap <> []);
-              Alcotest.(check bool)
-                "at most two chunks per document" true
-                (List.length from_cap <= 2))
+              Alcotest.(check int)
+                "exactly two chunks per document" 2 (List.length from_cap))
+
+let test_hybrid_fuses_before_cap_and_top () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok document ->
+            (match
+               Indexer.upsert_document conn ~embedding_config:embedding
+                 ~now:(Time_util.now_unix ()) document
+             with
+            | Error error -> Alcotest.fail (Indexer.show_error error)
+            | Ok () -> ());
+            document
+      in
+      let dominant =
+        upsert "dominant.md"
+          "# Dominant\n\nunique_hybrid_cap_token intro.\n\n## One\n\nunique_hybrid_cap_token one.\n\n## Two\n\nunique_hybrid_cap_token two.\n"
+      in
+      let lexical =
+        upsert "lexical.md"
+          "# Lexical\n\nunique_hybrid_cap_token lexical remainder.\n"
+      in
+      let vector_only =
+        upsert "vector.md"
+          "# Vector\n\nvector-only remainder without the lexical query term.\n"
+      in
+      Alcotest.(check bool)
+        "dominant has three chunks" true
+        (List.length dominant.search_chunks >= 3);
+      let exact = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
+      let close = [ 0.99; 0.1; 0.; 0.; 0.; 0.; 0.; 0. ] in
+      let distant = [ 0.; 1.; 0.; 0.; 0.; 0.; 0.; 0. ] in
+      let items_for document vector =
+        List.map
+          (fun chunk -> (chunk.Project.id, chunk.embedding_key, vector))
+          document.Project.search_chunks
+      in
+      let items =
+        items_for dominant exact @ items_for vector_only close
+        @ items_for lexical distant
+      in
+      (match
+         Indexer.publish_embeddings conn ~embedding_config:embedding ~items
+       with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      let total = List.length items in
+      match
+        Search.search conn ~mode:Search.Hybrid
+          ~query:"unique_hybrid_cap_token" ~top:3 ~filter:None
+          ~query_vec:(Some [| 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. |])
+          ~embedding_ready:true ~embedding_compatible:true
+          ~provider_available:true ~covered:total ~total ~worker_state:"idle"
+          ~next_batch_at:None
+      with
+      | Error error -> Alcotest.fail (Search.show_error error)
+      | Ok hits ->
+          Alcotest.(check int) "top filled after cap" 3 (List.length hits);
+          let dominant_count =
+            List.fold_left
+              (fun count hit ->
+                if hit.Search.document_path = "dominant.md" then count + 1
+                else count)
+              0 hits
+          in
+          Alcotest.(check int) "dominant capped" 2 dominant_count;
+          let third = List.nth hits 2 in
+          Alcotest.(check string)
+            "RRF lexical evidence beats vector-only evidence" "lexical.md"
+            third.Search.document_path;
+          (match third.score with
+          | None -> Alcotest.fail "hybrid hit must have an RRF score"
+          | Some score ->
+              (* The lexical hit is rank 4 in raw BM25 and rank 7 in raw
+                 vector order. These uncapped ranks prove fusion happened
+                 before the per-Document cap. *)
+              Alcotest.(check (float 1e-12))
+                "RRF uses uncapped branch ranks"
+                ((1. /. 64.) +. (1. /. 67.))
+                score);
+          Alcotest.(check bool)
+            "vector-only evidence falls below top" false
+            (List.exists
+               (fun hit -> hit.Search.document_path = "vector.md")
+               hits))
 
 let test_sync_coalesce () =
   with_ready_service
@@ -7749,6 +7835,8 @@ let () =
             test_stale_included_in_default_search;
           Alcotest.test_case "two chunks per document" `Quick
             test_two_chunks_per_document_cap;
+          Alcotest.test_case "hybrid fusion before cap" `Quick
+            test_hybrid_fuses_before_cap_and_top;
           Alcotest.test_case "malformed retains stale" `Quick
             test_malformed_file_marks_stale_not_delete;
           Alcotest.test_case "property filter search" `Quick
