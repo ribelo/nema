@@ -342,20 +342,29 @@ let run_service () =
                           let runtime =
                             Eta_eio.Runtime.create ~sw ~clock ()
                           in
+                          let cypher_runtime =
+                            Eta_eio.Runtime.create ~sw ~clock ()
+                          in
+                          let run_effect effect =
+                            match Eta.Runtime.run runtime effect with
+                            | Eta.Exit.Ok value -> Ok value
+                            | Eta.Exit.Error cause -> (
+                                match Eta.Exit.to_result (Eta.Exit.Error cause) with
+                                | Some result -> result
+                                | None -> failwith "effect failed")
+                          in
+                          let run_cypher effect =
+                            match Eta.Runtime.run cypher_runtime effect with
+                            | Eta.Exit.Ok value -> Ok value
+                            | Eta.Exit.Error cause -> (
+                                match Eta.Exit.to_result (Eta.Exit.Error cause) with
+                                | Some result -> result
+                                | None -> failwith "Cypher effect failed")
+                          in
                           Service.set_effect_runner service
                             {
-                              Service.run =
-                                (fun effect ->
-                                  match Eta.Runtime.run runtime effect with
-                                  | Eta.Exit.Ok value -> Ok value
-                                  | Eta.Exit.Error cause -> (
-                                      match
-                                        Eta.Exit.to_result
-                                          (Eta.Exit.Error cause)
-                                      with
-                                      | Some (Error message) -> Error message
-                                      | Some (Ok _) -> Error "unexpected ok"
-                                      | None -> Error "effect failed"));
+                              Service.run = run_effect;
+                              run_cypher;
                             };
                           let startup =
                             match rebuild_required with

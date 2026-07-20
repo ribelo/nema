@@ -2,6 +2,7 @@ type t
 
 type effect_runner = {
   run : 'a. ('a, string) Eta.Effect.t -> ('a, string) result;
+  run_cypher : 'a. ('a, Cypher.error) Eta.Effect.t -> ('a, Cypher.error) result;
 }
 
 val create :

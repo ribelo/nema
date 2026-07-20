@@ -624,21 +624,34 @@ let with_ready_service ?(startup = true) ~vault_contents f =
               Service.close service;
               Db.close_connection conn)
             (fun () ->
+              let run_effect effect =
+                Eio_main.run @@ fun env ->
+                Eio.Switch.run @@ fun sw ->
+                let clock = Eio.Stdenv.clock env in
+                let runtime = Eta_eio.Runtime.create ~sw ~clock () in
+                match Eta.Runtime.run runtime effect with
+                | Eta.Exit.Ok value -> Ok value
+                | Eta.Exit.Error cause -> (
+                    match Eta.Exit.to_result (Eta.Exit.Error cause) with
+                    | Some result -> result
+                    | None -> failwith "effect failed")
+              in
+              let run_cypher effect =
+                Eio_main.run @@ fun env ->
+                Eio.Switch.run @@ fun sw ->
+                let clock = Eio.Stdenv.clock env in
+                let runtime = Eta_eio.Runtime.create ~sw ~clock () in
+                match Eta.Runtime.run runtime effect with
+                | Eta.Exit.Ok value -> Ok value
+                | Eta.Exit.Error cause -> (
+                    match Eta.Exit.to_result (Eta.Exit.Error cause) with
+                    | Some result -> result
+                    | None -> failwith "Cypher effect failed")
+              in
               Service.set_effect_runner service
                 {
-                  Service.run =
-                    (fun effect ->
-                      Eio_main.run @@ fun env ->
-                      Eio.Switch.run @@ fun sw ->
-                      let clock = Eio.Stdenv.clock env in
-                      let runtime = Eta_eio.Runtime.create ~sw ~clock () in
-                      match Eta.Runtime.run runtime effect with
-                      | Eta.Exit.Ok value -> Ok value
-                      | Eta.Exit.Error cause -> (
-                          match Eta.Exit.to_result (Eta.Exit.Error cause) with
-                          | Some (Error message) -> Error message
-                          | Some (Ok _) -> Error "unexpected ok"
-                          | None -> Error "effect failed"));
+                  Service.run = run_effect;
+                  run_cypher;
                 };
               if startup then (
                 match Service.startup_reconcile service with
@@ -2898,7 +2911,10 @@ let test_sync_fails_after_embedding_retry_cycle () =
               Unix.putenv "OPENROUTER_API_KEY" "")
             (fun () ->
               Service.set_effect_runner service
-                { Service.run = (fun _effect -> Error "provider down") };
+                {
+                  Service.run = (fun _effect -> Error "provider down");
+                  run_cypher = (fun _effect -> failwith "unused Cypher runner");
+                };
               Eio_main.run @@ fun env ->
               Eio.Switch.run @@ fun sw ->
               let client =
@@ -3392,6 +3408,7 @@ let test_worker_waiting_during_quiet_period () =
                 {
                   Service.run =
                     (fun _effect -> Error "provider must not be called");
+                  run_cypher = (fun _effect -> failwith "unused Cypher runner");
                 };
               Eio_main.run @@ fun env ->
               Eio.Switch.run @@ fun sw ->
@@ -4583,6 +4600,73 @@ let test_cypher_params_optional_and_bound () =
       | Output.Json.List rows ->
           Alcotest.(check bool) "has rows" true (rows <> [])
       | _ -> Alcotest.fail "array");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/cypher"
+          ~body:{|{"query":"MATCH (d:Document) RETURN d.path"}|} ()
+      in
+      Alcotest.(check int) "unaliased expression" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List [ Output.Json.Object fields ] ->
+          Alcotest.(check bool)
+            "engine column name" true
+            (List.assoc_opt "d.path" fields = Some (Output.Json.String "a.md"))
+      | _ -> Alcotest.fail "unaliased row");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/cypher"
+          ~body:{|{"query":"MATCH (d:Document) RETURN *"}|} ()
+      in
+      Alcotest.(check int) "return star" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List [ Output.Json.Object fields ] ->
+          Alcotest.(check bool) "star includes d" true (List.mem_assoc "d" fields)
+      | _ -> Alcotest.fail "return star row");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/cypher"
+          ~body:
+            {|{"query":"RETURN 'a' AS value UNION RETURN 'b' AS value ORDER BY value"}|}
+          ()
+      in
+      Alcotest.(check int) "union" 200 status;
+      (match parse_json_body body with
+      | Output.Json.List rows ->
+          let values =
+            List.filter_map
+              (function
+                | Output.Json.Object fields -> (
+                    match List.assoc_opt "value" fields with
+                    | Some (Output.Json.String value) -> Some value
+                    | _ -> None)
+                | _ -> None)
+              rows
+            |> List.sort String.compare
+          in
+          Alcotest.(check (list string)) "UNION values" [ "a"; "b" ] values
+      | value ->
+          Alcotest.fail ("unexpected UNION rows: " ^ Output.Json.to_string value));
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/cypher"
+          ~body:{|{"query":"RETURN 1 AS x, 2 AS x"}|} ()
+      in
+      Alcotest.(check int) "duplicate columns" 400 status;
+      (match parse_json_body body with
+      | Output.Json.Object [ ("error", Output.Json.Object fields) ] ->
+          Alcotest.(check bool)
+            "duplicate invalid request" true
+            (List.assoc_opt "code" fields
+            = Some (Output.Json.String "invalid_request"))
+      | _ -> Alcotest.fail "duplicate error envelope");
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/cypher"
+          ~body:{|{"query":"CALL SHOW_TABLES()"}|} ()
+      in
+      Alcotest.(check int) "invalid no-return query" 400 status;
+      (match parse_json_body body with
+      | Output.Json.Object [ ("error", Output.Json.Object fields) ] ->
+          Alcotest.(check bool)
+            "no-return invalid request" true
+            (List.assoc_opt "code" fields
+            = Some (Output.Json.String "invalid_request"))
+      | _ -> Alcotest.fail "no-return error envelope");
       let status, body =
         call_handler service ~method_:"POST" ~path:"/cypher"
           ~body:

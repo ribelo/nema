@@ -1,8 +1,5 @@
 type lexical_error =
   | Mutating_keyword of string
-  | Missing_return
-  | Empty_return_item
-  | Unsupported_return of string
 
 type error =
   | Api of Error.t
@@ -30,9 +27,6 @@ let db_error = function
 let lexical_message = function
   | Mutating_keyword keyword ->
       "mutating Cypher keyword is not allowed: " ^ keyword
-  | Missing_return -> "cypher query must contain a RETURN clause"
-  | Empty_return_item -> "cypher RETURN clause contains an empty item"
-  | Unsupported_return reason -> "unsupported cypher RETURN clause: " ^ reason
 
 let api_invalid message =
   Api (Error.make ~code:Error.Invalid_request ~message ())
@@ -55,15 +49,6 @@ let keyword_at text index keyword =
         && text.[index - 1] <> '.'
         && text.[index - 1] <> ':'))
   && (index + len = String.length text || not (is_word text.[index + len]))
-
-let find_keyword ?(start = 0) text keyword =
-  let rec loop index =
-    if index >= String.length text then None
-    else
-      if keyword_at text index keyword then Some index
-      else loop (index + 1)
-  in
-  loop start
 
 let find_substring text start needle =
   let len = String.length text and needle_len = String.length needle in
@@ -208,127 +193,6 @@ let validate_read_only cypher =
         | Some proc -> Error (Mutating_keyword ("CALL " ^ proc))
         | None -> Ok ())
 
-let split_top_level_commas text =
-  let len = String.length text in
-  let rec loop index depth quote start acc =
-    if index >= len then
-      String.sub text start (len - start) :: acc |> List.rev
-    else
-      match (quote, text.[index]) with
-      | Some q, ch when Char.equal q ch -> loop (index + 1) depth None start acc
-      | Some _, '\\' when index + 1 < len ->
-          loop (index + 2) depth quote start acc
-      | Some _, _ -> loop (index + 1) depth quote start acc
-      | None, (('\'' | '"' | '`') as q) -> loop (index + 1) depth (Some q) start acc
-      | None, ('(' | '[' | '{') -> loop (index + 1) (depth + 1) None start acc
-      | None, (')' | ']' | '}') ->
-          loop (index + 1) (max 0 (depth - 1)) None start acc
-      | None, ',' when depth = 0 ->
-          let item = String.sub text start (index - start) in
-          loop (index + 1) depth None (index + 1) (item :: acc)
-      | None, _ -> loop (index + 1) depth None start acc
-  in
-  loop 0 0 None 0 []
-
-let top_level_keyword_after text start keywords =
-  let len = String.length text in
-  let rec loop index depth quote =
-    if index >= len then None
-    else
-      match (quote, text.[index]) with
-      | Some q, ch when Char.equal q ch -> loop (index + 1) depth None
-      | Some _, '\\' when index + 1 < len -> loop (index + 2) depth quote
-      | Some _, _ -> loop (index + 1) depth quote
-      | None, (('\'' | '"' | '`') as q) -> loop (index + 1) depth (Some q)
-      | None, ('(' | '[' | '{') -> loop (index + 1) (depth + 1) None
-      | None, (')' | ']' | '}') -> loop (index + 1) (max 0 (depth - 1)) None
-      | None, _ when depth = 0 -> (
-          match List.find_opt (keyword_at text index) keywords with
-          | Some _ -> Some index
-          | None -> loop (index + 1) depth None)
-      | None, _ -> loop (index + 1) depth None
-  in
-  loop start 0 None
-
-let top_level_keyword text keyword = top_level_keyword_after text 0 [ keyword ]
-
-let simple_identifier text =
-  let len = String.length text in
-  len > 0
-  &&
-  match text.[0] with
-  | 'A' .. 'Z' | 'a' .. 'z' | '_' ->
-      let rec loop index =
-        if index = len then true
-        else if is_word text.[index] then loop (index + 1)
-        else false
-      in
-      loop 1
-  | _ -> false
-
-let strip_alias item =
-  let upper = String.uppercase_ascii item in
-  let item =
-    if String.starts_with ~prefix:"DISTINCT " upper then
-      String.sub item 9 (String.length item - 9) |> String.trim
-    else String.trim item
-  in
-  let item = strip_comments item |> String.trim in
-  if String.equal item "*" then Error (Unsupported_return "RETURN * is not supported")
-  else
-    match find_keyword_outside_literals item "AS" with
-    | Some index ->
-        let alias =
-          String.sub item (index + 2) (String.length item - index - 2)
-          |> String.trim
-        in
-        if String.equal alias "" then Error Empty_return_item
-        else if simple_identifier alias then Ok alias
-        else Error (Unsupported_return ("invalid return alias: " ^ alias))
-    | None ->
-        if simple_identifier item then Ok item
-        else Error (Unsupported_return ("return expression must use AS alias: " ^ item))
-
-let return_columns cypher =
-  let cypher = strip_comments cypher in
-  if top_level_keyword cypher "UNION" <> None then
-    Error (Unsupported_return "UNION queries are not supported")
-  else match top_level_keyword cypher "RETURN" with
-  | None -> Error Missing_return
-  | Some index ->
-      let start = index + String.length "RETURN" in
-      let stop =
-        match top_level_keyword_after cypher start [ "ORDER"; "LIMIT"; "SKIP" ] with
-        | None -> String.length cypher
-        | Some stop -> stop
-      in
-      let body = String.sub cypher start (stop - start) in
-      let columns =
-        split_top_level_commas body
-      in
-      let rec collect acc = function
-        | [] -> Ok (List.rev acc)
-        | item :: rest -> (
-            match strip_alias item with
-            | Ok column -> collect (column :: acc) rest
-            | Error _ as error -> error)
-      in
-      collect [] columns
-
-let rec row_decoder = function
-  | [] -> Error Empty_return_item
-  | [ field ] ->
-      Ok (Db.Decode.map (fun value -> [ (field, value) ]) (Db.Decode.value field))
-  | field :: rest ->
-      row_decoder rest
-      |> Result.map (fun rest_decoder ->
-             Db.Decode.map
-               (fun (value, rest) -> (field, value) :: rest)
-               (Db.Decode.tuple2 (Db.Decode.value field) rest_decoder))
-
-
-
-
 let begin_read_only conn =
   match Db.Connection.exec conn "BEGIN TRANSACTION READ ONLY" with
   | Ok () -> Ok ()
@@ -370,34 +234,32 @@ let map_timeout_error lexical = function
            ~message:"cypher query timed out after 30 seconds" ())
   | Db.Connection.Ladybug cause -> classify_db_error lexical cause
 
-let execute_decoded conn ~cypher ~params ~lexical ~decode =
-  Db.Connection.query_with_timeout ~timeout conn
-    (Db.Query.raw ~cypher ~params ~decode ())
+let execute_rows conn ~cypher ~params ~lexical =
+  Db.Connection.query_rows_with_timeout ~timeout ~params conn cypher
   |> Eta.Effect.map_error (map_timeout_error lexical)
   |> Eta.Effect.bind (fun rows ->
-         if not (Db.rows_need_endpoint_index rows) then
+         let duplicate_column row =
+           let seen = Hashtbl.create (List.length row) in
+           List.find_map
+             (fun (name, _) ->
+               if Hashtbl.mem seen name then Some name
+               else (
+                 Hashtbl.add seen name ();
+                 None))
+             row
+         in
+         match List.find_map duplicate_column rows with
+         | Some name ->
+             Eta.Effect.fail
+               (api_invalid ("duplicate Cypher result column: " ^ name))
+         | None when not (Db.rows_need_endpoint_index rows) ->
            Eta.Effect.pure (List.map (fun row -> row_to_json row) rows)
-         else
+         | None ->
            match Db.load_primary_key_index conn with
            | Error error -> Eta.Effect.fail (db_error error)
            | Ok pk_by_id ->
                Eta.Effect.pure
                  (List.map (fun row -> row_to_json ~pk_by_id row) rows))
-
-let execute_undecoded conn ~cypher ~params ~lexical ~err =
-  (* Still send to the engine so mutating statements are rejected there. *)
-  Db.Connection.query_string_with_timeout ~timeout ~params conn cypher
-  |> Eta.Effect.map_error (map_timeout_error lexical)
-  |> Eta.Effect.bind (fun _text ->
-         Eta.Effect.fail (api_invalid (lexical_message err)))
-
-let build_execute conn ~cypher ~params ~lexical =
-  match return_columns cypher with
-  | Ok columns -> (
-      match row_decoder columns with
-      | Ok decode -> execute_decoded conn ~cypher ~params ~lexical ~decode
-      | Error err -> Eta.Effect.fail (api_invalid (lexical_message err)))
-  | Error err -> execute_undecoded conn ~cypher ~params ~lexical ~err
 
 let with_lexical_preference lexical effect =
   match lexical with
@@ -415,18 +277,23 @@ let with_lexical_preference lexical effect =
 let execute_auto_transaction conn ~cypher ~params ~lexical =
   (* cyph-xikc: engine classified read-only — run in auto-transaction mode. *)
   with_lexical_preference lexical
-    (build_execute conn ~cypher ~params ~lexical)
+    (execute_rows conn ~cypher ~params ~lexical)
 
-let execute_read_only_transaction conn ~cypher ~params ~lexical =
+let execute_read_only_transaction conn ~cypher ~params ~lexical ~prepare_error =
   (* cyph-fbck: prepare failed for classification — engine RO transaction. *)
   match begin_read_only conn with
   | Error error -> Eta.Effect.fail error
   | Ok () ->
       with_lexical_preference lexical
-        (build_execute conn ~cypher ~params ~lexical)
+        (execute_rows conn ~cypher ~params ~lexical)
       |> Eta.Effect.catch (fun error ->
              rollback conn;
-             Eta.Effect.fail error)
+             match error with
+             | Db_error _ ->
+                 Eta.Effect.fail
+                   (api_invalid
+                      ("invalid Cypher: " ^ Eta_ladybug.show_error prepare_error))
+             | Api _ -> Eta.Effect.fail error)
       |> Eta.Effect.bind (fun rows ->
              match commit conn with
              | Ok () -> Eta.Effect.pure rows
@@ -449,5 +316,5 @@ let query conn ~cypher ~params =
       in
       Eta.Effect.fail (api_not_ro message)
   | Ok true -> execute_auto_transaction conn ~cypher ~params ~lexical
-  | Error _prepare_failed ->
-      execute_read_only_transaction conn ~cypher ~params ~lexical
+  | Error prepare_error ->
+      execute_read_only_transaction conn ~cypher ~params ~lexical ~prepare_error

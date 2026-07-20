@@ -7,6 +7,7 @@ type worker_snapshot = {
 
 type effect_runner = {
   run : 'a. ('a, string) Eta.Effect.t -> ('a, string) result;
+  run_cypher : 'a. ('a, Cypher.error) Eta.Effect.t -> ('a, Cypher.error) result;
 }
 
 type t = {
@@ -1936,25 +1937,14 @@ let run_cypher t ~cypher ~params =
       error_response
         (Error.make ~code:Error.Service_unavailable
            ~message:"effect runtime is not configured" ())
-  | Some { run } ->
+  | Some { run_cypher; _ } ->
       Gate.with_read t.gate (fun () ->
-          let effect =
-            Cypher.query t.conn ~cypher ~params
-            |> Eta.Effect.map_error Cypher.show_error
-          in
-          match run effect with
-          | Error message ->
-              let code =
-                if
-                  String_util.contains_substring ~needle:"not read-only" message
-                  || String_util.contains_substring ~needle:"mutating Cypher"
-                       message
-                then Error.Cypher_not_read_only
-                else if String_util.contains_substring ~needle:"timed out" message
-                then Error.Cypher_timeout
-                else Error.Internal_error
-              in
-              error_response (Error.make ~code ~message ())
+          match run_cypher (Cypher.query t.conn ~cypher ~params) with
+          | Error (Cypher.Api error) -> error_response error
+          | Error error ->
+              error_response
+                (Error.make ~code:Error.Internal_error
+                   ~message:(Cypher.show_error error) ())
           | Ok rows -> json_response (Output.Json.List rows))
 
 let handler t request =
