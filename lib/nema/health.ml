@@ -125,7 +125,7 @@ let to_json h =
     ]
 
 let collect conn ~pid ~instance_id ~ready ~watcher_status
-    ~watcher_last_event_at ~watcher_last_error ~worker_state ~queue_size
+    ~watcher_last_event_at ~watcher_last_error ~worker_state
     ~next_batch_at ~embedding_last_error ~embedding_compatible
     ~unindexed_documents ~reconciliation_errors ~corpus_last_error
     ?(vault_unavailable = false) ?rebuild_required () =
@@ -164,6 +164,7 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
               match Indexer.embedding_coverage conn with
               | Error error -> Error (Indexer.show_error error)
               | Ok (covered, total) ->
+              let queue_size = total - covered in
               let reconciliation_errors =
                 List.sort
                   (fun (path1, _) (path2, _) -> String.compare path1 path2)

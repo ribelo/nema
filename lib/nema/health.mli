@@ -53,7 +53,6 @@ val collect :
   watcher_last_event_at:string option ->
   watcher_last_error:string option ->
   worker_state:worker_state ->
-  queue_size:int ->
   next_batch_at:string option ->
   embedding_last_error:string option ->
   embedding_compatible:bool ->

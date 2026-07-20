@@ -117,7 +117,7 @@ let test_health_rejects_stale_embedding_generation () =
       match
         Health.collect conn ~pid:1 ~instance_id:"health-generation" ~ready:true
           ~watcher_status:"healthy" ~watcher_last_event_at:None
-          ~watcher_last_error:None ~worker_state:Health.Idle ~queue_size:0
+          ~watcher_last_error:None ~worker_state:Health.Idle
           ~next_batch_at:None ~embedding_last_error:None
           ~embedding_compatible:true ~unindexed_documents:0
           ~reconciliation_errors:[]
@@ -5951,7 +5951,11 @@ let test_embedding_worker_unavailable_without_key () =
           Alcotest.(check bool) "structurally ready" true h.Health.ready;
           Alcotest.(check string)
             "worker unavailable" "unavailable"
-            (Health.worker_state_to_string h.Health.worker_state))
+            (Health.worker_state_to_string h.Health.worker_state);
+          Alcotest.(check bool) "has queued demand" true (h.total_chunks > 0);
+          Alcotest.(check int)
+            "all uncovered chunks queued" h.total_chunks h.queue_size;
+          Alcotest.(check int) "none covered" 0 h.covered_chunks)
 
 let test_db_lock_single_owner () =
   let state = temp_dir "nema-lock-state" in

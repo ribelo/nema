@@ -1,6 +1,5 @@
 type worker_snapshot = {
   mutable state : Health.worker_state;
-  mutable queue_size : int;
   mutable next_batch_at : string option;
   mutable last_error : string option;
   mutable bypass_quiet : bool;
@@ -78,7 +77,6 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
     worker =
       {
         state = worker_state;
-        queue_size = 0;
         next_batch_at = None;
         last_error = worker_error;
         bypass_quiet = false;
@@ -239,7 +237,7 @@ let health t =
     ~watcher_status:t.watcher_status
     ~watcher_last_event_at:t.watcher_last_event_at
     ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
-    ~queue_size:t.worker.queue_size ~next_batch_at:t.worker.next_batch_at
+    ~next_batch_at:t.worker.next_batch_at
     ~embedding_last_error:t.worker.last_error
     ~embedding_compatible:t.embedding_compatible
     ~unindexed_documents:(Hashtbl.length t.unindexed) ~reconciliation_errors
@@ -1107,17 +1105,14 @@ let mark_embedding_idle_or_waiting t ~now =
       Output.Stderr.error message
   | Ok (eligible, waiting, next_eligible_at)
     when eligible = 0 && waiting > 0 ->
-      t.worker.queue_size <- waiting;
       t.worker.state <- Health.Waiting;
       t.worker.next_batch_at <-
         Option.map Time_util.to_rfc3339 next_eligible_at
-  | Ok (eligible, waiting, _) when eligible > 0 ->
+  | Ok (eligible, _waiting, _) when eligible > 0 ->
       (* More eligible demand remains for a later maintenance tick. *)
-      t.worker.queue_size <- eligible + waiting;
       t.worker.state <- Health.Idle;
       t.worker.next_batch_at <- None
   | Ok _ ->
-      t.worker.queue_size <- 0;
       t.worker.state <- Health.Idle;
       t.worker.next_batch_at <- None;
       t.worker.bypass_quiet <- false;
@@ -1215,7 +1210,6 @@ and process_embeddings_with_provider t ~bypass_quiet =
           mark_embedding_idle_or_waiting t ~now;
           Ok ()
       | Ok pending ->
-          t.worker.queue_size <- List.length pending;
           let rec take n = function
             | [] -> []
             | _ when n <= 0 -> []
@@ -1272,13 +1266,13 @@ and process_embeddings_with_provider t ~bypass_quiet =
                                   ~generation_at_prepare:
                                     (Some generation_at_prepare)
                                   ~generation_now:(Some generation_now))
-                           then Ok false (* superseded; drop the batch *)
+                           then Ok () (* superseded; drop the batch *)
                            else (
                              match
                                Indexer.publish_embeddings conn
                                  ~embedding_config:t.embedding_config ~items
                              with
-                             | Ok () -> Ok true
+                             | Ok () -> Ok ()
                              | Error error ->
                                  Error
                                    (Eta_ladybug.Invalid_value
@@ -1289,10 +1283,7 @@ and process_embeddings_with_provider t ~bypass_quiet =
                   t.worker.state <- Health.Backoff;
                   t.worker.last_error <- Some message;
                   Error message
-              | Ok published ->
-                  if published then
-                    t.worker.queue_size <-
-                      max 0 (t.worker.queue_size - List.length batch);
+              | Ok () ->
                   t.worker.last_error <- None;
                   t.worker.next_batch_at <- None;
                   t.embedding_attempts <- 0;
