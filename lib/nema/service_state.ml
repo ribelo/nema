@@ -223,6 +223,31 @@ let find_field key = function
       List.find_map (fun (name, value) -> if name = key then Some value else None) fields
   | _ -> None
 
+let validate_fields ~context ~required ~optional = function
+  | Output.Json.Object fields ->
+      let allowed = required @ optional in
+      let rec duplicate seen = function
+        | [] -> None
+        | (name, _) :: rest ->
+            if List.mem name seen then Some name else duplicate (name :: seen) rest
+      in
+      (match duplicate [] fields with
+      | Some name -> Error (Printf.sprintf "%s has duplicate field %s" context name)
+      | None -> (
+          match List.find_opt (fun (name, _) -> not (List.mem name allowed)) fields with
+          | Some (name, _) ->
+              Error (Printf.sprintf "%s has unknown field %s" context name)
+          | None -> (
+              match
+                List.find_opt
+                  (fun name -> not (List.exists (fun (key, _) -> key = name) fields))
+                  required
+              with
+              | Some name ->
+                  Error (Printf.sprintf "%s is missing field %s" context name)
+              | None -> Ok ())))
+  | _ -> Error (context ^ " must be an object")
+
 let require_string obj key =
   match find_field key obj with
   | Some (Output.Json.String value) -> Ok value
@@ -231,10 +256,6 @@ let require_string obj key =
 let require_int obj key =
   match find_field key obj with
   | Some (Output.Json.Int value) -> Ok value
-  | Some (Output.Json.String value) -> (
-      match int_of_string_opt value with
-      | Some value -> Ok value
-      | None -> Error ("invalid int field " ^ key))
   | _ -> Error ("missing int field " ^ key)
 
 let require_int64 obj key =
@@ -249,27 +270,45 @@ let require_int64 obj key =
 let optional_timestamp obj key =
   match find_field key obj with
   | None -> Ok None
-  | Some Output.Json.Null -> Ok None
   | Some (Output.Json.String text) ->
       Result.map Option.some (Time_util.of_rfc3339 text)
   | Some _ -> Error ("invalid timestamp field " ^ key)
 
 let parse_job_error = function
-  | None | Some Output.Json.Null -> Ok None
+  | None -> Ok None
   | Some (Output.Json.Object _ as obj) ->
       let ( let* ) = Result.bind in
+      let* () =
+        validate_fields ~context:"job error"
+          ~required:[ "code"; "message"; "details" ] ~optional:[] obj
+      in
+      let* _ = Error.of_json obj in
       let* code = require_string obj "code" in
       let* message = require_string obj "message" in
       let details =
         match find_field "details" obj with
-        | None -> Output.Json.Null
-        | Some value -> value
+        | Some details -> details
+        | None -> assert false
       in
       Ok (Some { code; message; details })
   | Some _ -> Error "job error must be an object"
 
 let parse_sync_summary obj =
   let ( let* ) = Result.bind in
+  let* () =
+    validate_fields ~context:"Sync summary"
+      ~required:
+        [
+          "generation";
+          "documents_added";
+          "documents_updated";
+          "documents_deleted";
+          "documents_failed";
+          "embedded_chunks";
+          "total_chunks";
+        ]
+      ~optional:[] obj
+  in
   let* generation = require_int64 obj "generation" in
   let* documents_added = require_int obj "documents_added" in
   let* documents_updated = require_int obj "documents_updated" in
@@ -291,6 +330,19 @@ let parse_sync_summary obj =
 
 let parse_rebuild_summary obj =
   let ( let* ) = Result.bind in
+  let* () =
+    validate_fields ~context:"Rebuild summary"
+      ~required:
+        [
+          "generation";
+          "documents_indexed";
+          "documents_failed";
+          "sections_indexed";
+          "search_chunks_indexed";
+          "embedding_queue_size";
+        ]
+      ~optional:[] obj
+  in
   let* generation = require_int64 obj "generation" in
   let* documents_indexed = require_int obj "documents_indexed" in
   let* documents_failed = require_int obj "documents_failed" in
@@ -309,7 +361,7 @@ let parse_rebuild_summary obj =
        })
 
 let parse_summary kind = function
-  | None | Some Output.Json.Null -> Ok None
+  | None -> Ok None
   | Some obj ->
       Result.map Option.some
         (match kind with
@@ -319,6 +371,19 @@ let parse_summary kind = function
 let parse_job = function
   | Output.Json.Object _ as obj ->
       let ( let* ) = Result.bind in
+      let* () =
+        validate_fields ~context:"job"
+          ~required:[ "kind"; "id"; "state"; "accepted_at" ]
+          ~optional:
+            [
+              "started_at";
+              "finished_at";
+              "generation";
+              "summary";
+              "error";
+            ]
+          obj
+      in
       let* kind_text = require_string obj "kind" in
       let* kind =
         match kind_of_string kind_text with
@@ -338,7 +403,7 @@ let parse_job = function
       let* finished_at = optional_timestamp obj "finished_at" in
       let* generation =
         match find_field "generation" obj with
-        | None | Some Output.Json.Null -> Ok None
+        | None -> Ok None
         | Some _ -> Result.map Option.some (require_int64 obj "generation")
       in
       let* summary = parse_summary kind (find_field "summary" obj) in
@@ -372,15 +437,20 @@ let parse_job_list = function
 let parse_slot = function
   | Output.Json.Object _ as obj ->
       let ( let* ) = Result.bind in
+      let* () =
+        validate_fields ~context:"operation slot"
+          ~required:[ "active"; "history" ] ~optional:[] obj
+      in
       let* active =
         match find_field "active" obj with
-        | None | Some Output.Json.Null -> Ok None
+        | Some Output.Json.Null -> Ok None
         | Some value -> Result.map Option.some (parse_job value)
+        | None -> assert false
       in
       let* history =
         match find_field "history" obj with
-        | None -> Ok []
         | Some value -> parse_job_list value
+        | None -> assert false
       in
       Ok { active; history }
   | _ -> Error "operation slot must be an object"
@@ -389,6 +459,10 @@ let parse_instance = function
   | None | Some Output.Json.Null -> Ok None
   | Some (Output.Json.Object _ as obj) ->
       let ( let* ) = Result.bind in
+      let* () =
+        validate_fields ~context:"service instance"
+          ~required:[ "id"; "pid"; "base_url"; "started_at" ] ~optional:[] obj
+      in
       let* id = require_string obj "id" in
       let* pid = require_int obj "pid" in
       let* base_url = require_string obj "base_url" in
@@ -396,6 +470,157 @@ let parse_instance = function
       let* started_at = Time_util.of_rfc3339 started_at_text in
       Ok (Some { id; pid; base_url; started_at })
   | Some _ -> Error "instance must be an object"
+
+let require_nonnegative name value =
+  if value < 0 then Error (name ^ " must be non-negative") else Ok ()
+
+let require_nonnegative_int64 name value =
+  if value < 0L then Error (name ^ " must be non-negative") else Ok ()
+
+let validate_summary = function
+  | Sync_summary summary ->
+      let ( let* ) = Result.bind in
+      let* () = require_nonnegative_int64 "Sync generation" summary.generation in
+      let* () = require_nonnegative "documents_added" summary.documents_added in
+      let* () = require_nonnegative "documents_updated" summary.documents_updated in
+      let* () = require_nonnegative "documents_deleted" summary.documents_deleted in
+      let* () = require_nonnegative "documents_failed" summary.documents_failed in
+      let* () = require_nonnegative "embedded_chunks" summary.embedded_chunks in
+      let* () = require_nonnegative "total_chunks" summary.total_chunks in
+      if summary.embedded_chunks > summary.total_chunks then
+        Error "embedded_chunks must not exceed total_chunks"
+      else Ok ()
+  | Rebuild_summary summary ->
+      let ( let* ) = Result.bind in
+      let* () = require_nonnegative_int64 "Rebuild generation" summary.generation in
+      let* () = require_nonnegative "documents_indexed" summary.documents_indexed in
+      let* () = require_nonnegative "documents_failed" summary.documents_failed in
+      let* () = require_nonnegative "sections_indexed" summary.sections_indexed in
+      let* () =
+        require_nonnegative "search_chunks_indexed" summary.search_chunks_indexed
+      in
+      require_nonnegative "embedding_queue_size" summary.embedding_queue_size
+
+let validate_job (job : job) =
+  let ( let* ) = Result.bind in
+  let* () = if job.id = "" then Error "job id must not be empty" else Ok () in
+  let* () =
+    match job.generation with
+    | Some generation -> require_nonnegative_int64 "job generation" generation
+    | None -> Ok ()
+  in
+  let* () =
+    match job.summary with Some summary -> validate_summary summary | None -> Ok ()
+  in
+  let* () =
+    match (job.generation, job.summary) with
+    | Some generation, Some (Sync_summary summary)
+      when generation <> summary.generation ->
+        Error "Sync job generation does not match summary generation"
+    | Some generation, Some (Rebuild_summary summary)
+      when generation <> summary.generation ->
+        Error "Rebuild job generation does not match summary generation"
+    | _ -> Ok ()
+  in
+  match job.state with
+  | Accepted ->
+      if
+        Option.is_some job.started_at
+        || Option.is_some job.finished_at
+        || Option.is_some job.generation
+        || Option.is_some job.summary
+        || Option.is_some job.error
+      then Error "accepted job contains fields that apply only after work starts"
+      else Ok ()
+  | Running ->
+      if Option.is_none job.started_at then Error "running job requires started_at"
+      else if Option.is_some job.finished_at then
+        Error "running job must not contain finished_at"
+      else if Option.is_some job.error then Error "running job must not contain error"
+      else Ok ()
+  | Completed ->
+      if Option.is_none job.started_at || Option.is_none job.finished_at then
+        Error "completed job requires started_at and finished_at"
+      else if Option.is_none job.generation || Option.is_none job.summary then
+        Error "completed job requires generation and summary"
+      else if Option.is_some job.error then Error "completed job must not contain error"
+      else Ok ()
+  | Failed ->
+      if Option.is_none job.started_at || Option.is_none job.finished_at then
+        Error "failed job requires started_at and finished_at"
+      else if Option.is_none job.error then Error "failed job requires error"
+      else Ok ()
+
+let validate_slot kind (slot : operation_slot) =
+  let ( let* ) = Result.bind in
+  let validate_kind job =
+    if job.kind <> kind then
+      Error
+        (Printf.sprintf "%s slot contains %s job"
+           (kind_to_string kind) (kind_to_string job.kind))
+    else
+      match (kind, job.summary) with
+      | Sync, Some (Rebuild_summary _) -> Error "Sync job has Rebuild summary"
+      | Rebuild, Some (Sync_summary _) -> Error "Rebuild job has Sync summary"
+      | _ -> validate_job job
+  in
+  let* () =
+    match slot.active with
+    | None -> Ok ()
+    | Some job ->
+        let* () = validate_kind job in
+        (match job.state with
+        | Accepted | Running -> Ok ()
+        | Completed | Failed -> Error "active job must be accepted or running")
+  in
+  if List.length slot.history > history_limit then
+    Error (Printf.sprintf "job history exceeds limit %d" history_limit)
+  else
+    let rec validate_history = function
+      | [] -> Ok ()
+      | job :: rest ->
+          let* () = validate_kind job in
+          (match job.state with
+          | Completed | Failed -> validate_history rest
+          | Accepted | Running -> Error "job history contains non-terminal job")
+    in
+    validate_history slot.history
+
+let validate_state state =
+  let ( let* ) = Result.bind in
+  let* () =
+    if state.schema_version = schema_version then Ok ()
+    else
+      Error
+        (Printf.sprintf "service-state schema_version must be %d" schema_version)
+  in
+  let* () =
+    match state.instance with
+    | None -> Ok ()
+    | Some instance ->
+        if instance.id = "" then Error "instance id must not be empty"
+        else if instance.pid <= 0 then Error "instance pid must be positive"
+        else if instance.base_url = "" then Error "instance base_url must not be empty"
+        else Ok ()
+  in
+  let* () = validate_slot Sync state.sync in
+  let* () = validate_slot Rebuild state.rebuild in
+  let* () =
+    match (state.sync.active, state.rebuild.active) with
+    | Some sync, Some rebuild when sync.state = Running && rebuild.state = Running ->
+        Error "service-state contains more than one running maintenance job"
+    | _ -> Ok ()
+  in
+  let jobs (slot : operation_slot) =
+    match slot.active with None -> slot.history | Some job -> job :: slot.history
+  in
+  let rec duplicate_id seen = function
+    | [] -> Ok ()
+    | (job : job) :: rest ->
+        if List.mem job.id seen then Error ("duplicate job id: " ^ job.id)
+        else duplicate_id (job.id :: seen) rest
+  in
+  duplicate_id [] (jobs state.sync @ jobs state.rebuild)
 
 let of_json = function
   | Output.Json.Object _ as obj ->
@@ -407,18 +632,25 @@ let of_json = function
              "incompatible service-state schema_version %d (expected %d); delete %s"
              version schema_version (Paths.service_state_path ()))
       else
+        let* () =
+          validate_fields ~context:"service-state"
+            ~required:[ "schema_version"; "instance"; "sync"; "rebuild" ]
+            ~optional:[] obj
+        in
         let* instance = parse_instance (find_field "instance" obj) in
         let* sync =
           match find_field "sync" obj with
-          | None -> Ok empty_slot
           | Some value -> parse_slot value
+          | None -> assert false
         in
         let* rebuild =
           match find_field "rebuild" obj with
-          | None -> Ok empty_slot
           | Some value -> parse_slot value
+          | None -> assert false
         in
-        Ok { schema_version = version; instance; sync; rebuild }
+        let state = { schema_version = version; instance; sync; rebuild } in
+        let* () = validate_state state in
+        Ok state
   | _ -> Error "service-state must be a JSON object"
 
 let load () =
@@ -433,9 +665,12 @@ let load () =
         | Ok json -> of_json json)
 
 let save state =
-  match Paths.ensure_state_dir () with
-  | Error message -> Error message
-  | Ok () ->
+  match validate_state state with
+  | Error _ as error -> error
+  | Ok () -> (
+      match Paths.ensure_state_dir () with
+      | Error message -> Error message
+      | Ok () ->
       let path = Paths.service_state_path () in
       let temp = path ^ ".tmp." ^ string_of_int (Unix.getpid ()) in
       (try
@@ -446,7 +681,7 @@ let save state =
        with
       | Sys_error message | Unix.Unix_error (_, _, message) ->
           (try Unix.unlink temp with _ -> ());
-          Error message)
+          Error message))
 
 let trim_history history = history |> fun xs ->
   let rec take n = function

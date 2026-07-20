@@ -1915,6 +1915,60 @@ let test_resume_running_sync_before_accepted_rebuild () =
       Alcotest.(check bool)
         "running sync resumed" true (sync_after.state <> Service_state.Running))
 
+let test_running_sync_reconciles_watch_before_completion () =
+  with_ready_service ~vault_contents:[] (fun service vault ->
+      let now = Time_util.now_unix () in
+      let sync =
+        pending_job ~kind:Service_state.Sync ~state:Service_state.Running
+          ~id:"watch-during-sync" ~accepted_at:now
+      in
+      let persisted = load_test_state () in
+      save_test_state
+        {
+          persisted with
+          sync = { persisted.sync with active = Some sync };
+        };
+      write_file (Filename.concat vault "during.md")
+        "# During\n\nwatch_during_running_sync_token\n";
+      Alcotest.(check bool)
+        "watched file exists" true
+        (Sys.file_exists (Filename.concat vault "during.md"));
+      Service.observe_watch_event service
+        { Watcher.vault_path = Some "during.md"; kind = Watcher.Created };
+      Service.run_maintenance_once service;
+      (match Service.job_status service ~kind:Service_state.Sync ~id:sync.id with
+      | Ok job ->
+          Alcotest.(check bool)
+            "pending manifest blocks completion" true
+            (job.state = Service_state.Running)
+      | Error error -> Alcotest.fail error.Error.message);
+      Unix.sleepf 0.6;
+      Alcotest.(check bool)
+        "watched file still exists" true
+        (Sys.file_exists (Filename.concat vault "during.md"));
+      Service.run_maintenance_once service;
+      Unix.sleepf 0.6;
+      Service.run_maintenance_once service;
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/note/show"
+          ~body:"{\"ref\":\"during.md\"}" ()
+      in
+      Alcotest.(check int) "watched document queryable" 200 status;
+      (match parse_json_body body with
+      | Output.Json.Object fields ->
+          Alcotest.(check bool)
+            "watched document indexed" true
+            (match List.assoc_opt "path" fields with
+            | Some (Output.Json.String "during.md") -> true
+            | _ -> false)
+      | _ -> Alcotest.fail "expected note object");
+      match Service.job_status service ~kind:Service_state.Sync ~id:sync.id with
+      | Error error -> Alcotest.fail error.Error.message
+      | Ok job ->
+          Alcotest.(check bool)
+            "did not complete pre-watch generation" true
+            (job.state <> Service_state.Completed))
+
 let test_resume_pending_sync_job () =
   with_ready_service
     ~vault_contents:[ ("a.md", "# A\n\nresume_sync_token\n") ]
@@ -7437,6 +7491,8 @@ let () =
             test_resume_preserves_sync_waiter_during_rebuild;
           Alcotest.test_case "resume running sync before accepted rebuild" `Quick
             test_resume_running_sync_before_accepted_rebuild;
+          Alcotest.test_case "running sync reconciles watch first" `Quick
+            test_running_sync_reconciles_watch_before_completion;
           Alcotest.test_case "path add resolves reference" `Quick
             test_path_add_resolves_existing_reference;
           Alcotest.test_case "watch path delete" `Quick

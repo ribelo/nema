@@ -276,6 +276,170 @@ let test_service_state_save_load_roundtrip () =
         names
   | _ -> Alcotest.fail "state json"
 
+let expect_service_state_error label = function
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail (label ^ ": expected service-state error")
+
+let test_service_state_rejects_invalid_json_shape () =
+  let state_home = Filename.temp_file "nema-ss-invalid" "" in
+  Sys.remove state_home;
+  Unix.mkdir state_home 0o755;
+  Unix.putenv "XDG_STATE_HOME" state_home;
+  (match Paths.ensure_state_dir () with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message);
+  let path = Paths.service_state_path () in
+  let reject label json =
+    Out_channel.with_open_bin path (fun channel -> output_string channel json);
+    expect_service_state_error label (Service_state.load ())
+  in
+  reject "missing slot history"
+    {|{"schema_version":1,"instance":null,"sync":{"active":null},"rebuild":{"active":null,"history":[]}}|};
+  reject "unknown root field"
+    {|{"schema_version":1,"instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]},"legacy":true}|};
+  reject "duplicate root field"
+    {|{"schema_version":1,"schema_version":1,"instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|};
+  reject "wrong integer type"
+    {|{"schema_version":"1","instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|};
+  Sys.remove path
+
+let test_service_state_rejects_impossible_jobs () =
+  let running kind id =
+    {
+      Service_state.kind;
+      id;
+      state = Service_state.Running;
+      accepted_at = 1.;
+      started_at = Some 2.;
+      finished_at = None;
+      generation = None;
+      summary = None;
+      error = None;
+    }
+  in
+  let sync = running Service_state.Sync "sync-running" in
+  let rebuild = running Service_state.Rebuild "rebuild-running" in
+  expect_service_state_error "two running jobs"
+    (Service_state.save
+       {
+         Service_state.empty with
+         sync = { Service_state.empty.sync with active = Some sync };
+         rebuild = { Service_state.empty.rebuild with active = Some rebuild };
+       });
+  expect_service_state_error "wrong slot kind"
+    (Service_state.save
+       {
+         Service_state.empty with
+         sync = { Service_state.empty.sync with active = Some rebuild };
+       });
+  let incomplete =
+    {
+      sync with
+      state = Service_state.Completed;
+      finished_at = Some 3.;
+    }
+  in
+  expect_service_state_error "completed job without summary"
+    (Service_state.save
+       {
+         Service_state.empty with
+         sync = { Service_state.empty.sync with history = [ incomplete ] };
+       });
+  let negative_summary =
+    Service_state.Sync_summary
+      {
+        generation = 1L;
+        documents_added = -1;
+        documents_updated = 0;
+        documents_deleted = 0;
+        documents_failed = 0;
+        embedded_chunks = 0;
+        total_chunks = 0;
+      }
+  in
+  let invalid_count =
+    {
+      incomplete with
+      generation = Some 1L;
+      summary = Some negative_summary;
+    }
+  in
+  expect_service_state_error "negative summary count"
+    (Service_state.save
+       {
+         Service_state.empty with
+         sync = { Service_state.empty.sync with history = [ invalid_count ] };
+       });
+  let valid_summary =
+    Service_state.Sync_summary
+      {
+        generation = 1L;
+        documents_added = 0;
+        documents_updated = 0;
+        documents_deleted = 0;
+        documents_failed = 0;
+        embedded_chunks = 0;
+        total_chunks = 0;
+      }
+  in
+  let valid_completed = { invalid_count with summary = Some valid_summary } in
+  expect_service_state_error "duplicate job id"
+    (Service_state.save
+       {
+         Service_state.empty with
+         sync =
+           {
+             Service_state.empty.sync with
+             history = [ valid_completed; valid_completed ];
+           };
+       });
+  let mismatched_generation = { valid_completed with generation = Some 2L } in
+  expect_service_state_error "mismatched generation"
+    (Service_state.save
+       {
+         Service_state.empty with
+         sync =
+           { Service_state.empty.sync with history = [ mismatched_generation ] };
+       })
+
+let test_time_util_strict_rfc3339 () =
+  let parse text =
+    match Time_util.of_rfc3339 text with
+    | Ok value -> value
+    | Error message -> Alcotest.fail message
+  in
+  Alcotest.(check (float 0.000_001))
+    "epoch" 0. (parse "1970-01-01T00:00:00Z");
+  Alcotest.(check (float 0.000_001))
+    "milliseconds" 0.123 (parse "1970-01-01T00:00:00.123Z");
+  Alcotest.(check (float 0.000_001))
+    "before epoch" (-1.) (parse "1969-12-31T23:59:59.000Z");
+  Alcotest.(check (float 0.000_001))
+    "arbitrary fraction" 0.12 (parse "1970-01-01T00:00:00.12Z");
+  Alcotest.(check (float 0.000_001))
+    "zero offset" 0. (parse "1970-01-01T00:00:00+00:00");
+  Alcotest.(check (float 0.000_001))
+    "lowercase UTC" 0. (parse "1970-01-01t00:00:00z");
+  Alcotest.(check (float 0.000_001))
+    "leap second" 1_483_228_800.
+    (parse "2016-12-31T23:59:60Z");
+  List.iter
+    (fun text ->
+      match Time_util.of_rfc3339 text with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail ("accepted invalid timestamp: " ^ text))
+    [
+      "2025-01-01T00:00:00.000Ztrailing";
+      "2025-01-01T00:00:00-00:00";
+      "2025-01-01T00:00:00+01:00";
+      "2025-01-01T24:00:00.000Z";
+      "2025-01-01T00:60:00.000Z";
+      "2025-01-01T00:00:60.000Z";
+      "2025-01-01T23:59:60.000Z";
+      "2025-02-29T00:00:00.000Z";
+      "2024-02-29T00:00:00.Z";
+    ]
+
 let test_service_state_history_trim () =
   Alcotest.(check int) "history limit" 100 Service_state.history_limit;
   let make i =
@@ -899,6 +1063,10 @@ let () =
             test_service_state_instance_shape;
           Alcotest.test_case "save load roundtrip" `Quick
             test_service_state_save_load_roundtrip;
+          Alcotest.test_case "rejects invalid JSON shape" `Quick
+            test_service_state_rejects_invalid_json_shape;
+          Alcotest.test_case "rejects impossible jobs" `Quick
+            test_service_state_rejects_impossible_jobs;
           Alcotest.test_case "identity matches" `Quick
             test_service_state_identity_matches;
           Alcotest.test_case "next job order" `Quick
@@ -909,6 +1077,8 @@ let () =
           Alcotest.test_case "clip and chunk" `Quick
             test_search_payload_clip_and_chunk;
         ] );
+      ( "time",
+        [ Alcotest.test_case "strict RFC 3339" `Quick test_time_util_strict_rfc3339 ] );
       ( "config",
         [
           Alcotest.test_case "default toml" `Quick

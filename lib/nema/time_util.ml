@@ -9,54 +9,116 @@ let to_rfc3339 t =
     tm.Unix.tm_sec millis
 
 let of_rfc3339 text =
-  try
-    Scanf.sscanf text "%4d-%2d-%2dT%2d:%2d:%2d%1s"
-      (fun year month day hour minute second rest ->
-        let millis =
-          match rest with
-          | "." ->
-              (* full form with millis handled below - fallback *)
-              0
-          | _ when String.starts_with ~prefix:"." rest ->
-              (try
-                 Scanf.sscanf rest ".%3dZ" (fun m -> m)
-               with _ -> 0)
-          | "Z" | "z" -> 0
-          | _ -> 0
-        in
-        (* Parse again for millis if present *)
-        let millis =
-          try Scanf.sscanf text "%4d-%2d-%2dT%2d:%2d:%2d.%3dZ"
-                (fun _ _ _ _ _ _ m -> m)
-          with _ -> millis
-        in
-        (* Convert UTC civil time to epoch without local mktime. *)
-        let is_leap y = (y mod 4 = 0 && y mod 100 <> 0) || y mod 400 = 0 in
-        let days_in_month y m =
-          match m with
-          | 1 | 3 | 5 | 7 | 8 | 10 | 12 -> 31
-          | 4 | 6 | 9 | 11 -> 30
-          | 2 -> if is_leap y then 29 else 28
-          | _ -> 0
-        in
-        if month < 1 || month > 12 || day < 1 || day > days_in_month year month
-        then Error ("invalid RFC 3339 timestamp: " ^ text)
+  let invalid () = Error ("invalid RFC 3339 timestamp: " ^ text) in
+  let length = String.length text in
+  if length < 20 then invalid ()
+  else
+    let digit i =
+      let char = text.[i] in
+      if char >= '0' && char <= '9' then Some (Char.code char - Char.code '0')
+      else None
+    in
+    let number start count =
+      let rec loop index value =
+        if index = start + count then Some value
         else
-          let rec days_before y acc =
-            if y <= 1970 then acc
+          match digit index with
+          | None -> None
+          | Some value_at_index -> loop (index + 1) ((value * 10) + value_at_index)
+      in
+      loop start 0
+    in
+    let zone_start =
+      if text.[length - 1] = 'Z' || text.[length - 1] = 'z' then Some (length - 1)
+      else if
+        length >= 25 && String.sub text (length - 6) 6 = "+00:00"
+      then Some (length - 6)
+      else None
+    in
+    let punctuation_valid zone_start =
+      text.[4] = '-'
+      && text.[7] = '-'
+      && (text.[10] = 'T' || text.[10] = 't')
+      && text.[13] = ':'
+      && text.[16] = ':'
+      && (zone_start = 19 || (zone_start > 20 && text.[19] = '.'))
+    in
+    match zone_start with
+    | None -> invalid ()
+    | Some zone_start when not (punctuation_valid zone_start) -> invalid ()
+    | Some zone_start ->
+      let fraction =
+        if zone_start = 19 then Some 0.
+        else
+          let rec loop index scale value =
+            if index = zone_start then Some value
             else
-              days_before (y - 1) (acc + if is_leap (y - 1) then 366 else 365)
+              match digit index with
+              | None -> None
+              | Some digit ->
+                  loop (index + 1) (scale /. 10.)
+                    (value +. (float_of_int digit *. scale))
           in
-          let day_of_year =
-            let rec loop m acc =
-              if m >= month then acc else loop (m + 1) (acc + days_in_month year m)
+          loop 20 0.1 0.
+      in
+      match
+        ( number 0 4,
+          number 5 2,
+          number 8 2,
+          number 11 2,
+          number 14 2,
+          number 17 2,
+          fraction )
+      with
+      | Some year, Some month, Some day, Some hour, Some minute, Some second,
+        Some fraction ->
+          let is_leap y =
+            (y mod 4 = 0 && y mod 100 <> 0) || y mod 400 = 0
+          in
+          let days_in_month y m =
+            match m with
+            | 1 | 3 | 5 | 7 | 8 | 10 | 12 -> 31
+            | 4 | 6 | 9 | 11 -> 30
+            | 2 -> if is_leap y then 29 else 28
+            | _ -> 0
+          in
+          if
+            month < 1
+            || month > 12
+            || day < 1
+            || day > days_in_month year month
+            || hour > 23
+            || minute > 59
+            || second > 60
+            ||
+            (second = 60
+            &&
+            (hour <> 23 || minute <> 59 || day <> days_in_month year month))
+          then invalid ()
+          else
+            let rec years_forward current acc =
+              if current >= year then acc
+              else
+                years_forward (current + 1)
+                  (acc + if is_leap current then 366 else 365)
             in
-            loop 1 0 + day
-          in
-          let days = days_before year 0 + day_of_year - 1 in
-          let secs =
-            (days * 86_400) + (hour * 3600) + (minute * 60) + second
-          in
-          Ok (float_of_int secs +. (float_of_int millis /. 1000.)))
-  with Scanf.Scan_failure _ | End_of_file | Failure _ ->
-    Error ("invalid RFC 3339 timestamp: " ^ text)
+            let rec years_backward current acc =
+              if current < year then acc
+              else
+                years_backward (current - 1)
+                  (acc - if is_leap current then 366 else 365)
+            in
+            let days_before_year =
+              if year >= 1970 then years_forward 1970 0
+              else years_backward 1969 0
+            in
+            let rec months_before current acc =
+              if current >= month then acc
+              else months_before (current + 1) (acc + days_in_month year current)
+            in
+            let days = days_before_year + months_before 1 0 + day - 1 in
+            let seconds =
+              (days * 86_400) + (hour * 3600) + (minute * 60) + second
+            in
+            Ok (float_of_int seconds +. fraction)
+      | _ -> invalid ()

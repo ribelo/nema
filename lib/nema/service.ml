@@ -536,12 +536,15 @@ let is_obsidian_path path =
   path |> String.split_on_char '/'
   |> List.exists (String.equal ".obsidian")
 
-let note_watch_event t (ev : Watcher.event) =
+let mark_watch_activity t =
   t.watcher_last_event_at <-
     Some (Time_util.to_rfc3339 (Time_util.now_unix ()));
-  t.watch_last_event_mono <- Some (Unix.gettimeofday ());
+  t.watch_last_event_mono <- Some (Unix.gettimeofday ())
+
+let note_watch_event t (ev : Watcher.event) =
   match ev.kind with
   | Watcher.Overflow ->
+      mark_watch_activity t;
       t.pending_watch_overflow <- true;
       t.watcher_status <- "degraded";
       t.watcher_last_error <- Some "inotify queue overflow; running authoritative rescan"
@@ -554,8 +557,9 @@ let note_watch_event t (ev : Watcher.event) =
             && (path = "" || String.ends_with ~suffix:".md" path
                || not (String.contains path '.'))
           then
-            Hashtbl.replace t.pending_watch_paths path
-              (ev.kind = Watcher.Deleted))
+            let force_delete = ev.kind = Watcher.Deleted in
+            Hashtbl.replace t.pending_watch_paths path force_delete;
+            mark_watch_activity t)
 
 let drain_watcher t =
   match t.watcher with
@@ -602,22 +606,26 @@ let plan_paths t (paths : (string * bool) list) =
           else (
             Hashtbl.add seen vault_path ();
             if not (Filename.check_suffix vault_path ".md") then ()
-            else if force_delete then
+            else if force_delete then (
               if Hashtbl.mem existing_tbl vault_path then
-                changes := Delete vault_path :: !changes
+                changes := Delete vault_path :: !changes)
             else
               let absolute = Filename.concat t.config.vault vault_path in
-              match Unix.lstat absolute with
-              | exception Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
+              let stat =
+                try Ok (Unix.lstat absolute)
+                with Unix.Unix_error (error, _, message) -> Error (error, message)
+              in
+              match stat with
+              | Error ((Unix.ENOENT | Unix.ENOTDIR), _) ->
                   if Hashtbl.mem existing_tbl vault_path then
                     changes := Delete vault_path :: !changes
-              | exception Unix.Unix_error (_, _, message) ->
+              | Error (_, message) ->
                   incr failed;
                   failures := (vault_path, message) :: !failures
-              | { Unix.st_kind = (S_DIR | S_CHR | S_BLK | S_LNK | S_FIFO | S_SOCK); _ } ->
+              | Ok st when st.Unix.st_kind <> S_REG ->
                   if Hashtbl.mem existing_tbl vault_path then
                     changes := Delete vault_path :: !changes
-              | st -> (
+              | Ok st -> (
                   mtimes :=
                     (vault_path, Int64.of_float (st.Unix.st_mtime *. 1000.))
                     :: !mtimes;
@@ -684,16 +692,61 @@ let plan_paths t (paths : (string * bool) list) =
           mtimes = !mtimes;
         }
 
+let merge_running_sync_reconcile t (summary : Indexer.structural_summary) =
+  with_jobs t (fun () ->
+      let state = load_state () in
+      match state.sync.active with
+      | Some job when job.state = Service_state.Running ->
+          let prior =
+            match job.summary with
+            | Some (Service_state.Sync_summary prior) -> prior
+            | _ ->
+                {
+                  Service_state.generation = summary.generation;
+                  documents_added = 0;
+                  documents_updated = 0;
+                  documents_deleted = 0;
+                  documents_failed = 0;
+                  embedded_chunks = 0;
+                  total_chunks = 0;
+                }
+          in
+          let job =
+            {
+              job with
+              generation = Some summary.generation;
+              summary =
+                Some
+                  (Service_state.Sync_summary
+                     {
+                       prior with
+                       generation = summary.generation;
+                       documents_added =
+                         prior.documents_added + summary.documents_added;
+                       documents_updated =
+                         prior.documents_updated + summary.documents_updated;
+                       documents_deleted =
+                         prior.documents_deleted + summary.documents_deleted;
+                       documents_failed =
+                         prior.documents_failed + summary.documents_failed;
+                     });
+            }
+          in
+          save_state { state with sync = { state.sync with active = Some job } }
+      | _ -> ())
+
 let flush_watch_manifest t =
   (* rcn-wsta / rcn-wbuf: hold path manifests until startup reconcile commits. *)
-  if t.buffering_startup_events then ()
-  else if t.rebuild_in_progress then ()
+  if t.buffering_startup_events then false
+  else if t.rebuild_in_progress then false
   else if t.pending_watch_overflow then (
     Hashtbl.clear t.pending_watch_paths;
     t.watcher_status <- "degraded";
     stop_watcher t;
     match start_watcher t with
-    | Error message -> t.watcher_last_error <- Some message
+    | Error message ->
+        t.watcher_last_error <- Some message;
+        false
     | Ok () ->
         t.pending_watch_overflow <- false;
         t.buffering_startup_events <- true;
@@ -705,21 +758,25 @@ let flush_watch_manifest t =
             t.pending_watch_overflow <- true;
             Hashtbl.clear t.pending_watch_paths;
             t.watcher_status <- "degraded";
-            t.watcher_last_error <- Some message
-        | Ok _ ->
+            t.watcher_last_error <- Some message;
+            false
+        | Ok summary ->
+            merge_running_sync_reconcile t summary;
             ignore (drain_watcher t);
             t.buffering_startup_events <- false;
             if t.pending_watch_overflow then (
               Hashtbl.clear t.pending_watch_paths;
               t.watcher_status <- "degraded";
               t.watcher_last_error <-
-                Some "inotify queue overflowed again during recovery")
+                Some "inotify queue overflowed again during recovery";
+              false)
             else (
               t.watcher_status <- "healthy";
               t.watcher_last_error <- None;
               if Hashtbl.length t.pending_watch_paths = 0 then
-                t.watch_last_event_mono <- None)))
-  else if Hashtbl.length t.pending_watch_paths = 0 then ()
+                t.watch_last_event_mono <- None;
+              Hashtbl.length t.pending_watch_paths = 0)))
+  else if Hashtbl.length t.pending_watch_paths = 0 then true
   else
     let paths =
       Hashtbl.fold
@@ -730,49 +787,76 @@ let flush_watch_manifest t =
     t.watch_last_event_mono <- None;
     match plan_paths t paths with
     | Error message ->
+        t.pending_watch_overflow <- true;
         t.watcher_status <- "degraded";
-        t.watcher_last_error <- Some message
+        t.watcher_last_error <- Some message;
+        false
     | Ok plan when plan.changes = [] && plan.failures = [] ->
         t.watcher_status <- "healthy";
-        t.watcher_last_error <- None
+        t.watcher_last_error <- None;
+        true
     | Ok plan ->
         let now = Time_util.now_unix () in
         (match
            Gate.with_write t.gate (fun () -> publish_structural_plan t plan ~now)
          with
         | Error message ->
+            t.pending_watch_overflow <- true;
             t.watcher_status <- "degraded";
-            t.watcher_last_error <- Some message
-        | Ok _ ->
+            t.watcher_last_error <- Some message;
+            false
+        | Ok summary ->
+            merge_running_sync_reconcile t summary;
             t.watcher_status <- "healthy";
-            t.watcher_last_error <- None)
+            t.watcher_last_error <- None;
+            true)
 
 let flush_pending_paths_if_quiet t =
   match t.watch_last_event_mono with
-  | None when Hashtbl.length t.pending_watch_paths = 0 -> ()
+  | None when Hashtbl.length t.pending_watch_paths = 0 -> true
   | None -> flush_watch_manifest t
   | Some last ->
       let quiet = Unix.gettimeofday () -. last in
-      if quiet >= 0.5 then flush_watch_manifest t
+      if quiet >= 0.5 then flush_watch_manifest t else false
 
 let maybe_coalesce_watch t =
   (* Overflow loses event completeness and must rescan immediately. During
      startup buffering, keep draining into the pending manifest but do not
      publish. *)
-  if t.buffering_startup_events then ignore (drain_watcher t)
+  if t.buffering_startup_events then (
+    ignore (drain_watcher t);
+    false)
   else if t.pending_watch_overflow then flush_watch_manifest t
   else (
     (match t.watcher with
     | None -> ()
     | Some _ -> ignore (drain_watcher t));
-    if Hashtbl.length t.pending_watch_paths > 0 then
-      flush_pending_paths_if_quiet t
-    else ())
+    let reconciled =
+      if Hashtbl.length t.pending_watch_paths > 0 then
+        flush_pending_paths_if_quiet t
+      else true
+    in
+    if reconciled then ignore (drain_watcher t);
+    reconciled
+    && not t.pending_watch_overflow
+    && Hashtbl.length t.pending_watch_paths = 0)
 
 let observe_watch_event t event = note_watch_event t event
 
 let close t = stop_watcher t
 
+let rec flush_startup_watch_manifest t attempts =
+  if attempts <= 0 then Error "watch events did not quiesce during startup"
+  else if not (flush_watch_manifest t) then
+    match t.watcher_last_error with
+    | Some message when t.watcher_status = "degraded" -> Error message
+    | _ -> flush_startup_watch_manifest t (attempts - 1)
+  else (
+    ignore (drain_watcher t);
+    if
+      t.pending_watch_overflow || Hashtbl.length t.pending_watch_paths > 0
+    then flush_startup_watch_manifest t (attempts - 1)
+    else Ok ())
 
 let startup_reconcile t =
   match start_watcher t with
@@ -785,13 +869,18 @@ let startup_reconcile t =
       | Error _ as error ->
           t.buffering_startup_events <- false;
           error
-      | Ok _ ->
+      | Ok summary ->
+          (* If a Sync crashed after entering Running but before recording its
+             structural result, startup reconciliation is that resumed work. *)
+          merge_running_sync_reconcile t summary;
           ignore (drain_watcher t);
           t.buffering_startup_events <- false;
-          flush_watch_manifest t;
-          (* Readiness is set only after resume_pending_jobs. *)
-          t.ready <- false;
-          Ok ()
+          (match flush_startup_watch_manifest t 16 with
+          | Error _ as error -> error
+          | Ok () ->
+              (* Readiness is set only after resume_pending_jobs. *)
+              t.ready <- false;
+              Ok ())
 
 
 let finish_job state kind job =
@@ -869,9 +958,7 @@ let fail_active_sync_embedding t ~message =
   with_jobs t (fun () ->
       let state = load_state () in
       match state.sync.active with
-      | Some job
-        when job.state = Service_state.Accepted || job.state = Service_state.Running
-        ->
+      | Some job when job.state = Service_state.Running ->
           fail_running_sync_unlocked t job
             ~code:Error.Embedding_provider_unavailable ~message ~covered ~total
       | _ -> ())
@@ -917,28 +1004,34 @@ let materialize_cached_embeddings t =
   Gate.with_write t.gate (fun () ->
       Indexer.materialize_cached_embeddings t.conn)
 
-let rec process_embeddings_once t ~bypass_quiet =
+let rec process_embeddings_step t ~bypass_quiet =
   if not t.embedding_compatible then (
     let state, error = worker_availability ~embedding_compatible:false in
     t.worker.state <- state;
-    t.worker.last_error <- error)
+    t.worker.last_error <- error;
+    Ok ())
   else
     match materialize_cached_embeddings t with
     | Error error ->
-        t.worker.last_error <- Some (Indexer.show_error error)
+        let message = Indexer.show_error error in
+        t.worker.last_error <- Some message;
+        Error message
     | Ok _ -> process_embeddings_with_provider t ~bypass_quiet
 
 and process_embeddings_with_provider t ~bypass_quiet =
   match api_key (), t.http_client, t.effect_runner with
   | None, _, _ ->
       t.worker.state <- Health.Unavailable;
-      t.worker.last_error <- Some "OPENROUTER_API_KEY is not set"
+      t.worker.last_error <- Some "OPENROUTER_API_KEY is not set";
+      Ok ()
   | _, None, _ ->
       t.worker.state <- Health.Unavailable;
-      t.worker.last_error <- Some "HTTP client is not configured"
+      t.worker.last_error <- Some "HTTP client is not configured";
+      Ok ()
   | _, _, None ->
       t.worker.state <- Health.Unavailable;
-      t.worker.last_error <- Some "effect runtime is not configured"
+      t.worker.last_error <- Some "effect runtime is not configured";
+      Ok ()
   | Some api_key, Some http, Some { run = runner } -> (
       let now = Time_util.now_unix () in
       let in_backoff =
@@ -952,7 +1045,8 @@ and process_embeddings_with_provider t ~bypass_quiet =
       (* Sync-driven work may force immediate retries; scheduled automatic
          retries still honor next_batch_at backoff. *)
       if in_backoff && not (bypass_quiet || t.worker.bypass_quiet) then
-        t.worker.state <- Health.Backoff
+        (t.worker.state <- Health.Backoff;
+         Ok ())
       else
       match
         Indexer.pending_embeddings t.conn
@@ -960,8 +1054,13 @@ and process_embeddings_with_provider t ~bypass_quiet =
           ~bypass_quiet:(bypass_quiet || t.worker.bypass_quiet)
           ~now
       with
-      | Error error -> t.worker.last_error <- Some (Indexer.show_error error)
-      | Ok [] -> mark_embedding_idle_or_waiting t ~now
+      | Error error ->
+          let message = Indexer.show_error error in
+          t.worker.last_error <- Some message;
+          Error message
+      | Ok [] ->
+          mark_embedding_idle_or_waiting t ~now;
+          Ok ()
       | Ok pending ->
           t.worker.queue_size <- List.length pending;
           let rec take n = function
@@ -973,11 +1072,7 @@ and process_embeddings_with_provider t ~bypass_quiet =
           let texts = List.map (fun (_, _, text) -> text) batch in
           (* embd-l7v4: capture Corpus generation before the provider call so a
              superseded generation cannot publish this prepared embedding set. *)
-          let generation_at_prepare =
-            match Indexer.read_generation t.conn with
-            | Ok generation -> Some generation
-            | Error _ -> None
-          in
+          let generation_at_prepare = Indexer.read_generation t.conn in
           t.worker.state <- Health.Running;
           let effect =
             Query_embed.embed_many ~http ~api_key t.embedding_config texts
@@ -998,7 +1093,8 @@ and process_embeddings_with_provider t ~bypass_quiet =
                 Some (Time_util.to_rfc3339 (now +. delay));
               (* sync-sjvr: after a bounded non-Retry-After cycle, fail active Sync
                  while leaving queued demand for the next automatic cycle. *)
-              if attempts' = 0 then fail_active_sync_embedding t ~message
+              if attempts' = 0 then fail_active_sync_embedding t ~message;
+              Ok ()
           | Ok vectors ->
               let items =
                 List.map2
@@ -1008,17 +1104,22 @@ and process_embeddings_with_provider t ~bypass_quiet =
               (match
                  Gate.with_write t.gate (fun () ->
                      Indexer.publish_with_transaction t.conn (fun conn ->
-                         let generation_now =
-                           match Indexer.read_generation conn with
-                           | Ok generation -> Some generation
-                           | Error _ -> None
-                         in
-                         if
-                           not
-                             (Indexer.generation_still_current
-                                ~generation_at_prepare ~generation_now)
-                         then Ok () (* superseded; drop the batch *)
-                         else (
+                         match
+                           (generation_at_prepare, Indexer.read_generation conn)
+                         with
+                         | Error error, _ | _, Error error ->
+                             Error
+                               (Eta_ladybug.Invalid_value
+                                  (Indexer.show_error error))
+                         | Ok generation_at_prepare, Ok generation_now ->
+                           if
+                             not
+                               (Indexer.generation_still_current
+                                  ~generation_at_prepare:
+                                    (Some generation_at_prepare)
+                                  ~generation_now:(Some generation_now))
+                           then Ok () (* superseded; drop the batch *)
+                           else (
                              match
                                Indexer.publish_embeddings conn
                                  ~embedding_config:t.embedding_config ~items
@@ -1030,65 +1131,143 @@ and process_embeddings_with_provider t ~bypass_quiet =
                                       (Indexer.show_error error)))))
                with
               | Error error ->
+                  let message = Indexer.show_error error in
                   t.worker.state <- Health.Backoff;
-                  t.worker.last_error <- Some (Indexer.show_error error)
+                  t.worker.last_error <- Some message;
+                  Error message
               | Ok () ->
                   t.worker.last_error <- None;
                   t.worker.next_batch_at <- None;
                   t.embedding_attempts <- 0;
                   if bypass_quiet || t.worker.bypass_quiet then
-                    process_embeddings_once t ~bypass_quiet
-                  else mark_embedding_idle_or_waiting t ~now))
+                    process_embeddings_step t ~bypass_quiet
+                  else (
+                    mark_embedding_idle_or_waiting t ~now;
+                    Ok ())))
+
+let process_embeddings_once t ~bypass_quiet =
+  ignore (process_embeddings_step t ~bypass_quiet)
 
 
-let ensure_embedding_ready_if_complete t =
-  (* When there is no remaining embedding demand, mark ready under the gate even
-     if the provider is unavailable (empty corpus or full cache coverage). *)
-  ignore
-    (Gate.with_write t.gate (fun () ->
-         if not t.embedding_compatible then Ok ()
-         else
-           match
-             Indexer.verify_embedding_ready t.conn
-               ~expected_config_hash:t.embedding_config.hash
-           with
-           | Error _ ->
-               Indexer.set_embedding_ready t.conn ~ready:false ~generation:None
-           | Ok generation ->
-               Indexer.set_embedding_ready t.conn ~ready:true
-                 ~generation:(Some generation)))
+type sync_completion =
+  | Sync_completed
+  | Sync_embedding_incomplete of int * int
+  | Sync_embedding_incompatible of string
+  | Sync_publication_failed of string * (int * int) option
+
+let complete_sync_if_embedding_ready t (job : Service_state.job) =
+  (* The embedding proof and durable terminal transition share one exclusive
+     gate, so no structural generation can publish between them. *)
+  Gate.with_write t.gate (fun () ->
+      if not t.embedding_compatible then
+        Sync_embedding_incompatible
+          "embedding configuration is incompatible; run `nema rebuild`"
+      else
+        match Indexer.read_meta t.conn with
+        | Error error -> Sync_publication_failed (Indexer.show_error error, None)
+        | Ok (_generation, stored_hash, _embedding_generation, _ready)
+          when not (String.equal stored_hash t.embedding_config.hash) ->
+            Sync_embedding_incompatible
+              "embedding configuration is incompatible; run `nema rebuild`"
+        | Ok _ -> (
+            match Indexer.embedding_coverage t.conn with
+            | Error error ->
+                Sync_publication_failed (Indexer.show_error error, None)
+            | Ok (covered, total) when covered <> total ->
+                Sync_embedding_incomplete (covered, total)
+            | Ok (covered, total) -> (
+                match
+                  Indexer.verify_embedding_ready t.conn
+                    ~expected_config_hash:t.embedding_config.hash
+                with
+                | Error error ->
+                    Sync_publication_failed
+                      (Indexer.show_error error, Some (covered, total))
+                | Ok generation -> (
+                    match
+                      Indexer.set_embedding_ready t.conn ~ready:true
+                        ~generation:(Some generation)
+                    with
+                    | Error error ->
+                        Sync_publication_failed
+                          (Indexer.show_error error, Some (covered, total))
+                    | Ok () ->
+                        with_jobs t (fun () ->
+                            let state = load_state () in
+                            match state.sync.active with
+                            | Some active
+                              when active.id = job.id
+                                   && active.state = Service_state.Running ->
+                                let finished =
+                                  {
+                                    active with
+                                    state = Service_state.Completed;
+                                    finished_at = Some (Time_util.now_unix ());
+                                    generation = Some generation;
+                                    summary =
+                                      Some
+                                        (sync_summary_of_job active ~covered ~total
+                                           ~generation:(Some generation));
+                                  }
+                                in
+                                save_state
+                                  (finish_job state Service_state.Sync finished)
+                            | _ ->
+                                failwith
+                                  "running Sync changed during embedding publication");
+                        t.worker.bypass_quiet <- false;
+                        Sync_completed))))
+
+let job_embedding_coverage (job : Service_state.job) =
+  match job.summary with
+  | Some (Service_state.Sync_summary summary) ->
+      (summary.embedded_chunks, summary.total_chunks)
+  | _ -> (0, 0)
+
+let active_running_sync id =
+  let state = load_state () in
+  match state.sync.active with
+  | Some job when job.id = id && job.state = Service_state.Running -> Some job
+  | _ -> None
 
 let continue_running_sync t (job : Service_state.job) =
   t.worker.bypass_quiet <- true;
-  process_embeddings_once t ~bypass_quiet:true;
-  let covered, total =
-    match Indexer.embedding_coverage t.conn with
-    | Ok value -> value
-    | Error _ -> (0, 0)
-  in
-  if covered = total then (
-    ensure_embedding_ready_if_complete t;
-    with_jobs t (fun () ->
-        let finished =
-          {
-            job with
-            state = Service_state.Completed;
-            finished_at = Some (Time_util.now_unix ());
-            summary =
-              Some
-                (sync_summary_of_job job ~covered ~total
-                   ~generation:job.generation);
-          }
-        in
-        t.worker.bypass_quiet <- false;
-        save_state (finish_job (load_state ()) Service_state.Sync finished)))
-  else if t.worker.state = Health.Unavailable then
-    (* Provider cannot be called; do not leave Sync running forever. *)
-    fail_running_sync t job ~code:Error.Embedding_provider_unavailable
-      ~message:
-        (Option.value t.worker.last_error
-           ~default:"embedding provider is unavailable")
-      ~covered ~total
+  match process_embeddings_step t ~bypass_quiet:true with
+  | Error message -> (
+      match active_running_sync job.id with
+      | None -> ()
+      | Some active ->
+          let covered, total = job_embedding_coverage active in
+          fail_running_sync t active ~code:Error.Internal_error ~message ~covered
+            ~total)
+  | Ok () ->
+      (* Embedding calls may take long enough for new filesystem events to
+         arrive. Recheck and publish watcher work before proving completion. *)
+      if maybe_coalesce_watch t then
+        match active_running_sync job.id with
+        | None -> ()
+        | Some active -> (
+            match complete_sync_if_embedding_ready t active with
+            | Sync_completed -> ()
+            | Sync_embedding_incompatible message ->
+                let covered, total = job_embedding_coverage active in
+                fail_running_sync t active ~code:Error.Rebuild_required ~message
+                  ~covered ~total
+            | Sync_publication_failed (message, coverage) ->
+                let covered, total =
+                  Option.value coverage
+                    ~default:(job_embedding_coverage active)
+                in
+                fail_running_sync t active ~code:Error.Internal_error ~message
+                  ~covered ~total
+            | Sync_embedding_incomplete (covered, total) ->
+                if t.worker.state = Health.Unavailable then
+                  fail_running_sync t active
+                    ~code:Error.Embedding_provider_unavailable
+                    ~message:
+                      (Option.value t.worker.last_error
+                         ~default:"embedding provider is unavailable")
+                    ~covered ~total)
 
 let run_sync_job t (job : Service_state.job) =
   let state = load_state () in
@@ -1122,12 +1301,6 @@ let run_sync_job t (job : Service_state.job) =
       in
       save_state (finish_job (load_state ()) Service_state.Sync job)
   | Ok summary ->
-      process_embeddings_once t ~bypass_quiet:true;
-      let covered, total =
-        match Indexer.embedding_coverage t.conn with
-        | Ok value -> value
-        | Error _ -> (0, 0)
-      in
       let sync_summary =
         Service_state.Sync_summary
           {
@@ -1136,50 +1309,71 @@ let run_sync_job t (job : Service_state.job) =
             documents_updated = summary.documents_updated;
             documents_deleted = summary.documents_deleted;
             documents_failed = summary.documents_failed;
-            embedded_chunks = covered;
-            total_chunks = total;
+            embedded_chunks = 0;
+            total_chunks = 0;
           }
       in
-      if covered = total then (
-        ensure_embedding_ready_if_complete t;
-        t.worker.bypass_quiet <- false;
-        let job =
-          {
-            job with
-            state = Service_state.Completed;
-            finished_at = Some (Time_util.now_unix ());
-            generation = Some summary.generation;
-            summary = Some sync_summary;
-          }
-        in
-        save_state (finish_job (load_state ()) Service_state.Sync job))
-      else if t.worker.state = Health.Unavailable then
-        fail_running_sync t
-          {
-            job with
-            generation = Some summary.generation;
-            summary = Some sync_summary;
-          }
-          ~code:Error.Embedding_provider_unavailable
-          ~message:
-            (Option.value t.worker.last_error
-               ~default:"embedding provider is unavailable")
-          ~covered ~total
-      else
-        (* Keep Sync running until embeddings become complete. *)
-        let job =
-          {
-            job with
-            state = Service_state.Running;
-            generation = Some summary.generation;
-            summary = Some sync_summary;
-          }
-        in
-        let state =
-          update_slot (load_state ()) Service_state.Sync (fun slot ->
-              { slot with active = Some job })
-        in
-        save_state state
+      let job =
+        {
+          job with
+          generation = Some summary.generation;
+          summary = Some sync_summary;
+        }
+      in
+      let state =
+        update_slot (load_state ()) Service_state.Sync (fun slot ->
+            { slot with active = Some job })
+      in
+      save_state state;
+      match process_embeddings_step t ~bypass_quiet:true with
+      | Error message -> (
+          match active_running_sync job.id with
+          | None -> ()
+          | Some active ->
+              let covered, total = job_embedding_coverage active in
+              fail_running_sync t active ~code:Error.Internal_error ~message
+                ~covered ~total)
+      | Ok () ->
+          if maybe_coalesce_watch t then
+            match active_running_sync job.id with
+            | None -> ()
+            | Some active -> (
+                match complete_sync_if_embedding_ready t active with
+                | Sync_completed -> ()
+                | Sync_embedding_incompatible message ->
+                    let covered, total = job_embedding_coverage active in
+                    fail_running_sync t active ~code:Error.Rebuild_required
+                      ~message ~covered ~total
+                | Sync_publication_failed (message, coverage) ->
+                    let covered, total =
+                      Option.value coverage
+                        ~default:(job_embedding_coverage active)
+                    in
+                    fail_running_sync t active ~code:Error.Internal_error
+                      ~message ~covered ~total
+                | Sync_embedding_incomplete (covered, total) ->
+                    let active =
+                      {
+                        active with
+                        summary =
+                          Some
+                            (sync_summary_of_job active ~covered ~total
+                               ~generation:active.generation);
+                      }
+                    in
+                    if t.worker.state = Health.Unavailable then
+                      fail_running_sync t active
+                        ~code:Error.Embedding_provider_unavailable
+                        ~message:
+                          (Option.value t.worker.last_error
+                             ~default:"embedding provider is unavailable")
+                        ~covered ~total
+                    else
+                      let state =
+                        update_slot (load_state ()) Service_state.Sync (fun slot ->
+                            { slot with active = Some active })
+                      in
+                      save_state state)
 
 let wipe_corpus_in_place t =
   let wipe =
@@ -1338,16 +1532,19 @@ let run_maintenance_once t =
     with_jobs t (fun () -> Service_state.next_job (load_state ()))
   in
   match selected with
-  | None -> maybe_coalesce_watch t
+  | None -> ignore (maybe_coalesce_watch t)
   | Some (Service_state.Sync, job) -> (
       match job.state with
       | Service_state.Accepted -> run_sync_job t job
-      | Running -> continue_running_sync t job
-      | Completed | Failed -> maybe_coalesce_watch t)
+      | Running ->
+          (* A long-running Sync must not starve watcher reconciliation. Any
+             newly published generation becomes part of its embedding demand. *)
+          if maybe_coalesce_watch t then continue_running_sync t job
+      | Completed | Failed -> ignore (maybe_coalesce_watch t))
   | Some (Rebuild, job) -> (
       match job.state with
       | Accepted | Running -> run_rebuild_job t job
-      | Completed | Failed -> maybe_coalesce_watch t)
+      | Completed | Failed -> ignore (maybe_coalesce_watch t))
 
 
 let rebuild_blocks_queries t =
