@@ -2456,6 +2456,10 @@ let test_rebuild_required_blocks_queries () =
                       ?rebuild_required ~instance_id:"rbld-req"
                       ~base_url:"http://127.0.0.1:0" ()
                   in
+                  Service.resume_pending_jobs service;
+                  Alcotest.(check bool)
+                    "resume cannot override rebuild requirement" false
+                    (Service.ready service);
                   (* service_unavailable precedes rebuild_required when both
                      preconditions fail (srch-bxaz). *)
                   let status, body =

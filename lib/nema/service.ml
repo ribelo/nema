@@ -1787,7 +1787,11 @@ let resume_pending_jobs t =
       | Some job when job.state = Service_state.Running ->
           continue_running_sync t job
       | _ -> ()));
-  if not t.rebuild_in_progress then t.ready <- true
+  if
+    (not t.rebuild_in_progress)
+    && Option.is_none t.rebuild_required_reason
+    && not t.vault_unavailable
+  then t.ready <- true
 
 
 let set_ready t value = t.ready <- value
