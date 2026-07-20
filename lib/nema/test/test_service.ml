@@ -1790,6 +1790,60 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_frontmatter_rejects_unsupported_yaml_features () =
+  let cases =
+    [
+      ( "anchor",
+        "---\nvalue: &anchor 1\n---\n# A\n",
+        "frontmatter anchors are not supported" );
+      ( "yaml alias",
+        "---\nvalue: *anchor\n---\n# A\n",
+        "frontmatter aliases are not supported" );
+      ( "block scalar",
+        "---\nvalue: |\n  multi\n---\n# A\n",
+        "frontmatter block scalars are not supported" );
+    ]
+  in
+  List.iter
+    (fun (name, source, needle) ->
+      match Parser.parse source with
+      | Ok _ -> Alcotest.fail (name ^ " should fail parse")
+      | Error err ->
+          let message = Format.asprintf "%a" Parse_error.pp err in
+          Alcotest.(check bool)
+            (name ^ " message") true
+            (let n = String.length needle in
+             let rec loop i =
+               i + n <= String.length message
+               && (String.sub message i n = needle || loop (i + 1))
+             in
+             loop 0))
+    cases
+
+let test_ambiguous_frontmatter_alias_ref () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
+        | Ok doc -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) doc
+            with
+            | Error e -> Alcotest.fail (Indexer.show_error e)
+            | Ok () -> ())
+      in
+      upsert "a.md" "---\naliases: [Shared]\n---\n# A\n\nbody\n";
+      upsert "b.md" "---\naliases: [Shared]\n---\n# B\n\nbody\n";
+      match Note.show conn ~ref:"Shared" with
+      | Error (Note.Api err) ->
+          Alcotest.(check string)
+            "ambiguous" "ambiguous_reference"
+            (Error.code_to_string err.code)
+      | Error e -> Alcotest.fail (Note.show_error e)
+      | Ok record ->
+          Alcotest.fail ("expected ambiguous, got " ^ record.path))
+
 let test_embedding_generation_still_current () =
   Alcotest.(check bool)
     "same generation" true
@@ -6302,6 +6356,10 @@ let () =
             test_frontmatter_alias_resolves_wikilink;
           Alcotest.test_case "embedding generation still current" `Quick
             test_embedding_generation_still_current;
+          Alcotest.test_case "frontmatter rejects unsupported yaml" `Quick
+            test_frontmatter_rejects_unsupported_yaml_features;
+          Alcotest.test_case "ambiguous frontmatter alias ref" `Quick
+            test_ambiguous_frontmatter_alias_ref;
           Alcotest.test_case "search payload clips with ellipsis" `Quick
             test_search_payload_clips_with_ellipsis;
           Alcotest.test_case "graph links accept basename ref" `Quick
