@@ -1790,6 +1790,59 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Search.show_error e)
               | Ok _ -> Alcotest.fail "expected embedding_incomplete"))
 
+let test_search_payload_omits_empty_breadcrumb () =
+  let title = "Note Title" in
+  let with_bc =
+    Search_payload.make_search_text ~title ~breadcrumb:"Parent > Child"
+      ~text:"body"
+  in
+  let without_bc =
+    Search_payload.make_search_text ~title ~breadcrumb:"" ~text:"body"
+  in
+  Alcotest.(check string)
+    "with breadcrumb" "Note Title\nParent > Child\n\nbody" with_bc;
+  Alcotest.(check string) "omit empty breadcrumb" "Note Title\n\nbody" without_bc
+
+let test_graph_links_accept_basename_ref () =
+  with_ready_service
+    ~vault_contents:
+      [
+        ("folder/target.md", "# Target\n\nbody\n");
+        ("notes/src.md", "# Src\n\n[[target]]\n");
+      ]
+    (fun service _vault ->
+      (* Basename ref resolves like note show (grph-ref1). *)
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/graph/links"
+          ~body:"{\"ref\":\"src\"}" ()
+      in
+      Alcotest.(check int) "status" 200 status;
+      match Output.Json.parse body with
+      | Error message -> Alcotest.fail message
+      | Ok (Output.Json.List rows) ->
+          Alcotest.(check bool) "has rows" true (rows <> []);
+          let has_link =
+            List.exists
+              (function
+                | Output.Json.Object fields -> (
+                    match
+                      ( List.assoc_opt "kind" fields,
+                        List.assoc_opt "resolved" fields,
+                        List.assoc_opt "target" fields )
+                    with
+                    | ( Some (Output.Json.String "link"),
+                        Some (Output.Json.Bool true),
+                        Some (Output.Json.Object target) ) -> (
+                        match List.assoc_opt "document_path" target with
+                        | Some (Output.Json.String "folder/target.md") -> true
+                        | _ -> false)
+                    | _ -> false)
+                | _ -> false)
+              rows
+          in
+          Alcotest.(check bool) "resolved link via basename" true has_link
+      | Ok _ -> Alcotest.fail "expected array")
+
 let test_rebuild_required_blocks_queries () =
   let vault = temp_dir "nema-vault-rbld-req" in
   let state = temp_dir "nema-state-rbld-req" in
@@ -6131,6 +6184,10 @@ let () =
             test_local_markdown_link_resolves;
           Alcotest.test_case "rebuild_required blocks queries" `Quick
             test_rebuild_required_blocks_queries;
+          Alcotest.test_case "search payload omits empty breadcrumb" `Quick
+            test_search_payload_omits_empty_breadcrumb;
+          Alcotest.test_case "graph links accept basename ref" `Quick
+            test_graph_links_accept_basename_ref;
           Alcotest.test_case "property array exists not eq" `Quick
             test_property_array_exists_not_eq;
           Alcotest.test_case "property date not coerced from string" `Quick
