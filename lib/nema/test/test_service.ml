@@ -2632,6 +2632,36 @@ let test_resume_running_rebuild_preserves_started_at () =
           Alcotest.(check (option (float 0.001)))
             "original started_at" (Some started_at) resumed.started_at)
 
+let test_failed_resumed_rebuild_stays_unready_before_mutation () =
+  with_ready_service ~vault_contents:[ ("a.md", "# A\n\nresume_failure\n") ]
+    (fun service vault ->
+      let job =
+        pending_job ~kind:Service_state.Rebuild ~state:Service_state.Running
+          ~id:"running-rebuild-pre-mutation-failure"
+          ~accepted_at:(Time_util.now_unix ())
+      in
+      let persisted = load_test_state () in
+      save_test_state
+        {
+          persisted with
+          rebuild = { persisted.rebuild with active = Some job };
+        };
+      Service.close service;
+      Unix.unlink (Filename.concat vault "a.md");
+      Unix.rmdir vault;
+      Service.set_ready service false;
+      Service.resume_pending_rebuild service;
+      (match
+         Service.job_status service ~kind:Service_state.Rebuild ~id:job.id
+       with
+      | Error error -> Alcotest.fail error.Error.message
+      | Ok failed ->
+          Alcotest.(check bool)
+            "resumed rebuild failed" true
+            (failed.state = Service_state.Failed));
+      Alcotest.(check bool)
+        "failed resumed rebuild remains unready" false (Service.ready service))
+
 let test_health_nested_shape_and_ready_when_degraded () =
   with_ready_service
     ~vault_contents:[ ("ok.md", "# Ok\n\nhealth_nested_token\n") ]
@@ -3415,13 +3445,117 @@ let test_sync_honors_embedding_retry_delay () =
                         "retry deadline unchanged" next_batch_at
                         (Option.value h.Health.next_batch_at ~default:"")))
 
+let test_repeated_retry_after_attempts_are_bounded () =
+  let vault = temp_dir "nema-vault-repeated-retry-after" in
+  let state = temp_dir "nema-state-repeated-retry-after" in
+  Unix.putenv "XDG_STATE_HOME" state;
+  Unix.putenv "OPENROUTER_API_KEY" "repeated-retry-after-key";
+  write_file (Filename.concat vault "a.md") "# A\n\nrepeated_retry_after\n";
+  let cfg =
+    {
+      Config.vault;
+      bind = { host = "127.0.0.1"; port = 0 };
+      embedding =
+        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
+    }
+  in
+  let embedding = Embedding_config.of_config cfg in
+  match Paths.ensure_state_dir () with
+  | Error message -> Alcotest.fail message
+  | Ok () -> (
+      match
+        Db.open_fresh ~path:(Paths.database_path ()) ~embedding_config:embedding
+      with
+      | Error error -> Alcotest.fail (Db.show_error error)
+      | Ok conn ->
+          let service =
+            Service.create ~config:cfg ~conn ~embedding_compatible:true
+              ~instance_id:"repeated-retry-after"
+              ~base_url:"http://127.0.0.1:0" ()
+          in
+          Fun.protect
+            ~finally:(fun () ->
+              Service.close service;
+              Db.close_connection conn;
+              Unix.putenv "OPENROUTER_API_KEY" "")
+            (fun () ->
+              let calls = ref 0 in
+              Service.set_effect_runner service
+                {
+                  Service.run =
+                    (fun _effect ->
+                      incr calls;
+                      Error
+                        (Printf.sprintf "Retry-After: 0.001 provider failure %d"
+                           !calls));
+                  run_cypher = (fun _effect -> failwith "unused Cypher runner");
+                };
+              Eio_main.run @@ fun env ->
+              Eio.Switch.run @@ fun sw ->
+              let client =
+                Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+              in
+              Service.set_http_client service client;
+              (match Service.startup_reconcile service with
+              | Error message -> Alcotest.fail message
+              | Ok () -> ());
+              Service.set_ready service true;
+              let job =
+                match Service.accept_sync service with
+                | Error error -> Alcotest.fail error.Error.message
+                | Ok job -> job
+              in
+              Service.run_maintenance_once service;
+              for _ = 2 to 4 do
+                Unix.sleepf 0.01;
+                Service.process_embeddings_once service ~bypass_quiet:true
+              done;
+              Alcotest.(check int) "four provider responses" 4 !calls;
+              match
+                Service.job_status service ~kind:Service_state.Sync ~id:job.id
+              with
+              | Error error -> Alcotest.fail error.Error.message
+              | Ok running ->
+                  Alcotest.(check bool)
+                    "Retry-After keeps Sync running" true
+                    (running.state = Service_state.Running);
+                  (match running.error with
+                  | Some error -> (
+                      Alcotest.(check string)
+                        "newest error persisted"
+                        "Retry-After: 0.001 provider failure 4" error.message;
+                      match error.details with
+                      | Output.Json.Object details ->
+                          Alcotest.(check bool)
+                            "attempt counter saturates at three" true
+                            (List.assoc_opt "attempts_in_cycle" details
+                            = Some (Output.Json.Int 3))
+                      | _ -> Alcotest.fail "retry details must be an object")
+                  | None -> Alcotest.fail "missing running retry error")))
+
 let test_restart_restores_failed_sync_cooldown () =
-  with_db (fun conn _embedding ->
+  with_db (fun conn embedding ->
       let state_home = temp_dir "nema-failed-sync-cooldown" in
       let vault = temp_dir "nema-failed-sync-vault" in
       Unix.putenv "XDG_STATE_HOME" state_home;
       Unix.putenv "OPENROUTER_API_KEY" "failed-sync-cooldown-key";
-      let not_before = Time_util.now_unix () +. 300. in
+      let doc =
+        match
+          Project.of_source ~path:"retry.md"
+            ~source:"# Retry\n\nautomatic_retry_after_restart\n"
+            ~embedding_config:embedding
+        with
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok doc -> doc
+      in
+      (match
+         Indexer.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) doc
+       with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      let not_before = Time_util.now_unix () -. 1. in
       let not_before_text = Time_util.to_rfc3339 not_before in
       let failed =
         {
@@ -3473,15 +3607,53 @@ let test_restart_restores_failed_sync_cooldown () =
           Service.close service;
           Unix.putenv "OPENROUTER_API_KEY" "")
         (fun () ->
-          match Service.health service with
-          | Error message -> Alcotest.fail message
-          | Ok health ->
-              Alcotest.(check string)
-                "failed cooldown restored" not_before_text
-                (Option.value health.Health.next_batch_at ~default:"");
-              Alcotest.(check string)
-                "worker remains in cooldown" "backoff"
-                (Health.worker_state_to_string health.worker_state)))
+          Service.set_effect_runner service
+            {
+              Service.run =
+                (fun _effect -> Error "Retry-After: 120 newest automatic failure");
+              run_cypher = (fun _effect -> failwith "unused Cypher runner");
+            };
+          Eio_main.run @@ fun env ->
+          Eio.Switch.run @@ fun sw ->
+          let client =
+            Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+          in
+          Service.set_http_client service client;
+          Service.process_embeddings_once service ~bypass_quiet:false;
+          let persisted = load_test_state () in
+          let refreshed_deadline, refreshed_message =
+            match persisted.sync.history with
+            | { error = Some error; _ } :: _ -> (
+                match error.details with
+                | Output.Json.Object details ->
+                    ( (match List.assoc_opt "not_before" details with
+                      | Some (Output.Json.String value) -> value
+                      | _ -> Alcotest.fail "missing refreshed not_before"),
+                      error.message )
+                | _ -> Alcotest.fail "failed retry details must be an object")
+            | _ -> Alcotest.fail "missing failed Sync history"
+          in
+          Alcotest.(check string)
+            "new automatic error persisted"
+            "Retry-After: 120 newest automatic failure" refreshed_message;
+          Alcotest.(check bool)
+            "automatic cooldown refreshed" true
+            (refreshed_deadline <> not_before_text);
+          let restarted =
+            Service.create ~config:cfg ~conn ~embedding_compatible:true
+              ~instance_id:"failed-sync-restarted"
+              ~base_url:"http://127.0.0.1:0" ()
+          in
+          Fun.protect ~finally:(fun () -> Service.close restarted) (fun () ->
+              match Service.health restarted with
+              | Error message -> Alcotest.fail message
+              | Ok health ->
+                  Alcotest.(check string)
+                    "refreshed cooldown survives restart" refreshed_deadline
+                    (Option.value health.Health.next_batch_at ~default:"");
+                  Alcotest.(check string)
+                    "worker remains in cooldown" "backoff"
+                    (Health.worker_state_to_string health.worker_state))))
 
 let test_property_wikilink_reference_resolves () =
   with_db (fun conn embedding ->
@@ -8432,6 +8604,119 @@ let test_schema_mismatch_health_check () =
                   in
                   Alcotest.(check bool) "schema check present" true has_schema))
 
+let test_partial_schema_health_is_always_available () =
+  let cases =
+    [
+      ("Meta", [ "DROP TABLE Meta" ]);
+      ( "Document",
+        [
+          "DROP TABLE HasSection";
+          "DROP TABLE HasBlock";
+          "DROP TABLE HasProperty";
+          "DROP TABLE HasReference";
+          "DROP TABLE HasOpaqueContent";
+          "DROP TABLE Tagged";
+          "DROP TABLE ResolvesToDocument";
+          "DROP TABLE Document";
+        ] );
+      ( "SearchChunk",
+        [
+          "CALL DROP_FTS_INDEX('SearchChunk', 'fts_search_chunk_text')";
+          "CALL DROP_VECTOR_INDEX('SearchChunk', 'hnsw_search_chunk_embedding')";
+          "DROP TABLE HasSearchChunk";
+          "DROP TABLE SearchChunk";
+        ] );
+    ]
+  in
+  List.iter
+    (fun (label, statements) ->
+      let vault = temp_dir ("nema-health-partial-" ^ label) in
+      let state = temp_dir ("nema-health-partial-state-" ^ label) in
+      Unix.putenv "XDG_STATE_HOME" state;
+      let cfg =
+        {
+          Config.vault;
+          bind = { host = "127.0.0.1"; port = 0 };
+          embedding =
+            { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
+        }
+      in
+      let embedding = Embedding_config.of_config cfg in
+      match Paths.ensure_state_dir () with
+      | Error message -> Alcotest.fail message
+      | Ok () -> (
+          match
+            Db.open_fresh ~path:(Paths.database_path ())
+              ~embedding_config:embedding
+          with
+          | Error error -> Alcotest.fail (Db.show_error error)
+          | Ok conn ->
+              let service =
+                Service.create ~config:cfg ~conn ~embedding_compatible:true
+                  ~instance_id:("partial-" ^ label)
+                  ~base_url:"http://127.0.0.1:0" ()
+              in
+              Fun.protect
+                ~finally:(fun () ->
+                  Service.close service;
+                  Db.close_connection conn)
+                (fun () ->
+                  Service.set_ready service true;
+                  let baseline =
+                    match Service.health service with
+                    | Error message -> Alcotest.fail message
+                    | Ok health -> health
+                  in
+                  List.iter
+                    (fun statement ->
+                      match Db.Connection.exec conn statement with
+                      | Ok () -> ()
+                      | Error error ->
+                          Alcotest.fail
+                            (label ^ ": " ^ Eta_ladybug.show_error error))
+                    statements;
+                  let status, body =
+                    call_handler service ~method_:"GET" ~path:"/health" ()
+                  in
+                  Alcotest.(check int) (label ^ " health status") 200 status;
+                  let json = parse_json_body body in
+                  (match Response_contract.validate ~path:"/health" ~status json with
+                  | Ok () -> ()
+                  | Error message -> Alcotest.fail (label ^ ": " ^ message));
+                  match json with
+                  | Output.Json.Object fields ->
+                      Alcotest.(check bool)
+                        (label ^ " not ready") true
+                        (List.assoc_opt "ready" fields
+                        = Some (Output.Json.Bool false));
+                      (match List.assoc_opt "corpus" fields with
+                      | Some (Output.Json.Object corpus) ->
+                          Alcotest.(check bool)
+                            (label ^ " corpus unavailable") true
+                            (List.assoc_opt "status" corpus
+                            = Some (Output.Json.String "unavailable"));
+                          Alcotest.(check bool)
+                            (label ^ " preserves generation") true
+                            (List.assoc_opt "generation" corpus
+                            = Some
+                                (Output.Json.Int
+                                   (Int64.to_int baseline.Health.generation)))
+                      | _ -> Alcotest.fail (label ^ ": missing corpus"));
+                      (match List.assoc_opt "checks" fields with
+                      | Some (Output.Json.List checks) ->
+                          Alcotest.(check bool)
+                            (label ^ " schema check") true
+                            (List.exists
+                               (function
+                                 | Output.Json.Object check ->
+                                     List.assoc_opt "id" check
+                                     = Some (Output.Json.String "schema")
+                                 | _ -> false)
+                               checks)
+                      | _ -> Alcotest.fail (label ^ ": missing checks"))
+                  | _ -> Alcotest.fail (label ^ ": health must be an object"))))
+    cases
+
 let test_embedding_config_mismatch_health_check () =
   let vault = temp_dir "nema-vault-embedding-hc" in
   let state = temp_dir "nema-state-embedding-hc" in
@@ -9019,6 +9304,8 @@ let () =
             `Quick test_repeated_property_references_have_distinct_ids;
           Alcotest.test_case "sync honors embedding retry delay" `Quick
             test_sync_honors_embedding_retry_delay;
+          Alcotest.test_case "repeated Retry-After attempts are bounded" `Quick
+            test_repeated_retry_after_attempts_are_bounded;
           Alcotest.test_case "restart restores failed Sync cooldown" `Quick
             test_restart_restores_failed_sync_cooldown;
           Alcotest.test_case "local markdown link resolves" `Quick
@@ -9100,6 +9387,8 @@ let () =
             test_resume_pending_rebuild_job;
           Alcotest.test_case "resume rebuild preserves started_at" `Quick
             test_resume_running_rebuild_preserves_started_at;
+          Alcotest.test_case "failed resumed rebuild stays unready" `Quick
+            test_failed_resumed_rebuild_stays_unready_before_mutation;
           Alcotest.test_case "resume pending sync job" `Quick
             test_resume_pending_sync_job;
           Alcotest.test_case "neighborhood shortest hop unique" `Quick
@@ -9170,6 +9459,8 @@ let () =
             test_property_date_eq_filter;
           Alcotest.test_case "health check fields" `Quick
             test_health_check_fields;
+          Alcotest.test_case "partial schema health stays available" `Quick
+            test_partial_schema_health_is_always_available;
           Alcotest.test_case "disjoint symlink indexed" `Quick
             test_vault_disjoint_symlink_indexed;
           Alcotest.test_case "file symlink excluded" `Quick

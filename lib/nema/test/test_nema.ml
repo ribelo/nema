@@ -1313,7 +1313,11 @@ let test_embedding_retry_policy () =
     Embedding_retry.next_delay ~attempts:3 "Retry-After: 45" ~jitter:0.0
   in
   Alcotest.(check (float 1e-6)) "honor retry-after" 45. d_ra;
-  Alcotest.(check int) "keep attempts with retry-after" 3 a_ra
+  Alcotest.(check int) "keep attempts with retry-after" 3 a_ra;
+  let _, a_ra4 =
+    Embedding_retry.next_delay ~attempts:4 "Retry-After: 45" ~jitter:0.0
+  in
+  Alcotest.(check int) "saturate retry-after attempts" 3 a_ra4
 
 let test_embedding_batch_validation () =
   let ok =

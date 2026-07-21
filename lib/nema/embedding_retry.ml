@@ -19,13 +19,14 @@ let parse_retry_after message =
 
 (** [next_delay ~attempts message ~jitter] where [attempts] is the count
     after recording this failure (1-based for the first failure).
-    Returns [(delay_seconds, attempts')]. After three failures without a
-    provider Retry-After, delay is five minutes and the attempt counter
-    resets for the next automatic cycle. *)
+    Returns [(delay_seconds, attempts')]. Provider Retry-After failures keep
+    the Sync running and saturate the durable counter at three. After three
+    failures without Retry-After, delay is five minutes and the counter resets
+    for the next automatic cycle. *)
 let next_delay ~attempts message ~jitter =
   let jitter = Float.max 0. (Float.min 1. jitter) in
   match parse_retry_after message with
-  | Some seconds when seconds > 0. -> (seconds, attempts)
+  | Some seconds when seconds > 0. -> (seconds, Int.min 3 attempts)
   | _ when attempts >= 3 -> (300., 0)
   | _ ->
       let exp = Float.pow 2. (float_of_int attempts) in

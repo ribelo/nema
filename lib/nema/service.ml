@@ -24,6 +24,7 @@ type t = {
   mutable ready : bool;
   mutable rebuild_in_progress : bool;
   mutable rebuild_health : Health.t option;
+  mutable health_snapshot : Health.t option;
   unindexed : (string, string) Hashtbl.t;
   reconciliation_errors : (string, string) Hashtbl.t;
   mutable corpus_last_error : string option;
@@ -127,6 +128,7 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
     ready = false;
     rebuild_in_progress = false;
     rebuild_health = None;
+    health_snapshot = None;
     unindexed = Hashtbl.create 16;
     reconciliation_errors = Hashtbl.create 16;
     corpus_last_error = None;
@@ -299,21 +301,47 @@ let require_empty_object = function
         (Error.make ~code:Error.Invalid_request
            ~message:"request body must be an object" ())
 
-let health t =
-  let reconciliation_errors =
-    Hashtbl.to_seq t.reconciliation_errors |> List.of_seq
-  in
-  Health.collect t.conn ~pid:t.pid ~instance_id:t.instance_id ~ready:t.ready
+let unavailable_health t ?previous ~check_id reason =
+  Health.unavailable ?previous ~pid:t.pid ~instance_id:t.instance_id
     ~watcher_status:t.watcher_status
     ~watcher_last_event_at:t.watcher_last_event_at
     ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
     ~next_batch_at:t.worker.next_batch_at
-    ~embedding_last_error:t.worker.last_error
-    ~embedding_compatible:t.embedding_compatible
-    ~unindexed_documents:(Hashtbl.length t.unindexed) ~reconciliation_errors
-    ~corpus_last_error:t.corpus_last_error
-    ~vault_unavailable:t.vault_unavailable
-    ?rebuild_required:t.rebuild_required_reason ()
+    ~embedding_last_error:t.worker.last_error ~check_id ~reason ()
+
+let health t =
+  if t.rebuild_in_progress then
+    Ok
+      (match t.rebuild_health with
+      | Some snapshot -> snapshot
+      | None ->
+          unavailable_health t ?previous:t.health_snapshot ~check_id:"rebuild"
+            "rebuild is in progress")
+  else
+    let reconciliation_errors =
+      Hashtbl.to_seq t.reconciliation_errors |> List.of_seq
+    in
+    match
+      Health.collect t.conn ~pid:t.pid ~instance_id:t.instance_id ~ready:t.ready
+        ~watcher_status:t.watcher_status
+        ~watcher_last_event_at:t.watcher_last_event_at
+        ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
+        ~next_batch_at:t.worker.next_batch_at
+        ~embedding_last_error:t.worker.last_error
+        ~embedding_compatible:t.embedding_compatible
+        ~unindexed_documents:(Hashtbl.length t.unindexed) ~reconciliation_errors
+        ~corpus_last_error:t.corpus_last_error
+        ~vault_unavailable:t.vault_unavailable
+        ?rebuild_required:t.rebuild_required_reason ()
+    with
+    | Ok snapshot ->
+        t.health_snapshot <- Some snapshot;
+        Ok snapshot
+    | Error message ->
+        let reason = Option.value t.rebuild_required_reason ~default:message in
+        Ok
+          (unavailable_health t ?previous:t.health_snapshot ~check_id:"schema"
+             reason)
 
 let persistence_error operation message =
   Error.make ~code:Error.Internal_error
@@ -331,41 +359,75 @@ let save_retry_error t ~message ?retry_after_until () =
   with_jobs t (fun () ->
       let ( let* ) = Result.bind in
       let* state = load_state () in
+      let* not_before =
+        match t.worker.next_batch_at with
+        | Some timestamp -> Ok timestamp
+        | None ->
+            Error
+              (persistence_error "save"
+                 "embedding retry requires a not-before deadline")
+      in
+      let retry_after_until =
+        match retry_after_until with
+        | None -> Output.Json.Null
+        | Some _ -> Output.Json.String not_before
+      in
+      let retry_fields =
+        [
+          ("attempts_in_cycle", Output.Json.Int t.embedding_attempts);
+          ("not_before", Output.Json.String not_before);
+          ("retry_after_until", retry_after_until);
+          ("bypass_quiet", Output.Json.Bool t.worker.bypass_quiet);
+        ]
+      in
+      let running_error =
+        {
+          Service_state.code = "embedding_provider_unavailable";
+          message;
+          details = Output.Json.Object retry_fields;
+        }
+      in
       match state.sync.active with
       | Some job when job.state = Service_state.Running ->
-          let* not_before =
-            match t.worker.next_batch_at with
-            | Some timestamp -> Ok timestamp
-            | None ->
-                Error
-                  (persistence_error "save"
-                     "running Sync retry requires a not-before deadline")
-          in
-          let retry_after_until =
-            match retry_after_until with
-            | None -> Output.Json.Null
-            | Some _ -> Output.Json.String not_before
-          in
-          let error =
-            {
-              Service_state.code = "embedding_provider_unavailable";
-              message;
-              details =
-                Output.Json.Object
-                  [
-                    ("attempts_in_cycle", Output.Json.Int t.embedding_attempts);
-                    ("not_before", Output.Json.String not_before);
-                    ("retry_after_until", retry_after_until);
-                    ("bypass_quiet", Output.Json.Bool t.worker.bypass_quiet);
-                  ];
-            }
-          in
           save_state
             {
               state with
-              sync = { state.sync with active = Some { job with error = Some error } };
+              sync =
+                { state.sync with active = Some { job with error = Some running_error } };
             }
-      | _ -> Ok ())
+      | _ -> (
+          match state.sync.history with
+          | ({ state = Service_state.Failed; error = Some prior; _ } as job)
+            :: rest
+            when prior.code = "embedding_provider_unavailable" -> (
+              match prior.details with
+              | Output.Json.Object fields -> (
+                  match
+                    ( List.assoc_opt "covered_chunks" fields,
+                      List.assoc_opt "total_chunks" fields )
+                  with
+                  | Some covered, Some total ->
+                      let error =
+                        {
+                          running_error with
+                          details =
+                            Output.Json.Object
+                              (("covered_chunks", covered)
+                              :: ("total_chunks", total) :: retry_fields);
+                        }
+                      in
+                      save_state
+                        {
+                          state with
+                          sync =
+                            {
+                              state.sync with
+                              history = { job with error = Some error } :: rest;
+                            };
+                        }
+                  | _ -> Ok ())
+              | _ -> Ok ())
+          | _ -> Ok ()))
 
 let clear_retry_error t =
   with_jobs t (fun () ->
@@ -1767,9 +1829,13 @@ let rebuild_schema_in_place t =
       t.worker.last_error <- error;
       Ok ()
 
+type rebuild_outcome = Rebuild_completed | Rebuild_not_completed
+
 let run_rebuild_job t (job : Service_state.job) =
   match load_state () with
-  | Error error -> log_persistence_error error
+  | Error error ->
+      log_persistence_error error;
+      Rebuild_not_completed
   | Ok state ->
   let job =
     {
@@ -1786,7 +1852,9 @@ let run_rebuild_job t (job : Service_state.job) =
         { slot with active = Some job })
   in
   (match save_state state with
-  | Error error -> log_persistence_error error
+  | Error error ->
+      log_persistence_error error;
+      Rebuild_not_completed
   | Ok () ->
   let mutation_began = ref false in
   let plan_and_publish () =
@@ -1815,12 +1883,12 @@ let run_rebuild_job t (job : Service_state.job) =
           (match health t with
           | Ok snapshot ->
               Some
-                {
-                  snapshot with
-                  Health.ready = false;
-                  corpus_status = "unavailable";
-                }
-          | Error _ -> None);
+                (unavailable_health t ~previous:snapshot ~check_id:"rebuild"
+                   "rebuild is in progress")
+          | Error _ ->
+              Some
+                (unavailable_health t ?previous:t.health_snapshot
+                   ~check_id:"rebuild" "rebuild is in progress"));
         t.rebuild_in_progress <- true;
         t.ready <- false;
         (try
@@ -1875,7 +1943,8 @@ let run_rebuild_job t (job : Service_state.job) =
       | Ok state -> (
           match save_state (finish_job state Service_state.Rebuild job) with
           | Ok () -> ()
-          | Error error -> log_persistence_error error))
+          | Error error -> log_persistence_error error));
+      Rebuild_not_completed
   | Ok summary ->
       t.rebuild_required_reason <- None;
       t.ready <- true;
@@ -1908,7 +1977,8 @@ let run_rebuild_job t (job : Service_state.job) =
           | Ok state -> (
               match save_state (finish_job state Service_state.Rebuild job) with
               | Ok () -> ()
-              | Error error -> log_persistence_error error))
+              | Error error -> log_persistence_error error));
+          Rebuild_not_completed
       | Ok items ->
           let job =
             {
@@ -1930,13 +2000,16 @@ let run_rebuild_job t (job : Service_state.job) =
             }
           in
           (match load_state () with
-          | Error error -> log_persistence_error error
+          | Error error ->
+              log_persistence_error error;
+              Rebuild_not_completed
           | Ok state -> (
               match save_state (finish_job state Service_state.Rebuild job) with
-              | Ok () -> ()
+              | Ok () -> Rebuild_completed
               | Error error ->
                   t.ready <- false;
-                  log_persistence_error error))))
+                  log_persistence_error error;
+                  Rebuild_not_completed))))
 
 
 let run_maintenance_once t =
@@ -1956,7 +2029,7 @@ let run_maintenance_once t =
       | Completed | Failed -> ignore (maybe_coalesce_watch t))
   | Ok (Some (Rebuild, job)) -> (
       match job.state with
-      | Accepted | Running -> run_rebuild_job t job
+      | Accepted | Running -> ignore (run_rebuild_job t job)
       | Completed | Failed -> ignore (maybe_coalesce_watch t))
 
 
@@ -2202,17 +2275,16 @@ let handler t request =
   match (method_, path) with
   | "GET", "/health" ->
       respond
-        (match (t.rebuild_in_progress, t.rebuild_health) with
-        | true, Some health -> json_response (Health.to_json health)
-        | true, None ->
-            error_response
-              (Error.make ~code:Error.Internal_error
-                 ~message:"rebuild health snapshot is unavailable" ())
-        | false, _ -> (
-            match Gate.with_read t.gate (fun () -> health t) with
-            | Error message ->
-                error_response (Error.make ~code:Error.Internal_error ~message ())
-            | Ok h -> json_response (Health.to_json h)))
+        (match
+           if t.rebuild_in_progress then health t
+           else Gate.with_read t.gate (fun () -> health t)
+         with
+        | Error message ->
+            json_response
+              (Health.to_json
+                 (unavailable_health t ?previous:t.health_snapshot
+                    ~check_id:"schema" message))
+        | Ok h -> json_response (Health.to_json h))
   | "POST", "/search" ->
       with_json_body request (fun body -> search_handler t Search.Bm25 body)
   | "POST", "/vsearch" ->
@@ -2388,21 +2460,26 @@ let resume_pending_jobs t =
   match load_state () with
   | Error error -> log_persistence_error error
   | Ok state ->
-  (match Service_state.next_job state with
-  | None -> ()
-  | Some (Service_state.Sync, job) -> (
-      match job.state with
-      | Service_state.Accepted ->
-          (* jobs-rsm1 / sync-rsm1: accepted Sync resumes under the same id with
-             full structural+embed work after startup reconciliation. *)
-          run_sync_job t job
-      | Running -> continue_running_sync t job
-      | Completed | Failed -> ())
-  | Some (Rebuild, job) -> (
-      match job.state with
-      | Accepted | Running -> run_rebuild_job t job
-      | Completed | Failed -> ()));
-  set_ready_after_startup_resume t
+      match Service_state.next_job state with
+      | None -> set_ready_after_startup_resume t
+      | Some (Service_state.Sync, job) -> (
+          match job.state with
+          | Service_state.Accepted ->
+              (* jobs-rsm1 / sync-rsm1: accepted Sync resumes under the same id with
+                 full structural+embed work after startup reconciliation. *)
+              run_sync_job t job;
+              set_ready_after_startup_resume t
+          | Running ->
+              continue_running_sync t job;
+              set_ready_after_startup_resume t
+          | Completed | Failed -> set_ready_after_startup_resume t)
+      | Some (Rebuild, job) -> (
+          match job.state with
+          | Accepted | Running -> (
+              match run_rebuild_job t job with
+              | Rebuild_completed -> set_ready_after_startup_resume t
+              | Rebuild_not_completed -> ())
+          | Completed | Failed -> ())
 
 let resume_pending_rebuild t =
   match load_state () with

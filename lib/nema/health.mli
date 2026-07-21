@@ -31,6 +31,24 @@ type t = {
 val worker_state_to_string : worker_state -> string
 val to_json : t -> Output.Json.t
 
+val unavailable :
+  ?previous:t ->
+  pid:int ->
+  instance_id:string ->
+  watcher_status:string ->
+  watcher_last_event_at:string option ->
+  watcher_last_error:string option ->
+  worker_state:worker_state ->
+  next_batch_at:string option ->
+  embedding_last_error:string option ->
+  check_id:string ->
+  reason:string ->
+  unit ->
+  t
+(** Construct an exact health response without reading the database. A previous
+    snapshot contributes only last-known generation and count fields; readiness
+    and availability are always reported from the current failure. *)
+
 val compact_json : Output.Json.t -> Output.Json.t
 (** Drop the full [checks] array for compact CLI status output. *)
 

@@ -45,6 +45,60 @@ let check ~id ~status ~severity ~message ~remediation =
       ("remediation", Output.Json.String remediation);
     ]
 
+let unavailable ?previous ~pid ~instance_id ~watcher_status
+    ~watcher_last_event_at ~watcher_last_error ~worker_state ~next_batch_at
+    ~embedding_last_error ~check_id ~reason () =
+  let generation, current_documents, stale_documents, unindexed_documents,
+      covered_chunks, total_chunks, queue_size =
+    match previous with
+    | Some snapshot ->
+        ( snapshot.generation,
+          snapshot.current_documents,
+          snapshot.stale_documents,
+          snapshot.unindexed_documents,
+          snapshot.covered_chunks,
+          snapshot.total_chunks,
+          snapshot.queue_size )
+    | None -> (0L, 0, 0, 0, 0, 0, 0)
+  in
+  {
+    pid;
+    instance_id;
+    ready = false;
+    corpus_status = "unavailable";
+    generation;
+    current_documents;
+    stale_documents;
+    unindexed_documents;
+    corpus_last_error = Some reason;
+    watcher_status;
+    watcher_last_event_at;
+    watcher_last_error;
+    embedding_status = "unavailable";
+    covered_chunks;
+    total_chunks;
+    queue_size;
+    worker_state;
+    next_batch_at;
+    embedding_last_error;
+    checks =
+      [
+        check ~id:check_id ~status:"unhealthy" ~severity:"error"
+          ~message:reason
+          ~remediation:"run `nema rebuild` to recreate the derived index";
+        check ~id:"corpus" ~status:"unhealthy" ~severity:"error"
+          ~message:"corpus is unavailable"
+          ~remediation:"resolve the reported error and run `nema rebuild`";
+        check ~id:"watcher"
+          ~status:(if watcher_status = "healthy" then "healthy" else "unhealthy")
+          ~severity:"warning" ~message:("watcher is " ^ watcher_status)
+          ~remediation:"restart the service if watcher events are lost";
+        check ~id:"embeddings" ~status:"skipped" ~severity:"info"
+          ~message:"embeddings are unavailable while the corpus is unavailable"
+          ~remediation:"restore structural readiness before retrying embeddings";
+      ];
+  }
+
 let compact_json = function
   | Output.Json.Object fields ->
       Output.Json.Object (List.filter (fun (name, _) -> name <> "checks") fields)
