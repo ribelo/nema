@@ -28,6 +28,9 @@ type error =
     }
   | Rebuild_required of string
 
+val checkpoint : Connection.t -> (unit, error) result
+(** Persist the committed publication before it is exposed as complete. *)
+
 val rebuild_schema_in_place :
   Connection.t -> embedding_config:Embedding_config.t -> (unit, error) result
 

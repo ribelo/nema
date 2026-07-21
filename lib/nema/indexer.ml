@@ -817,7 +817,16 @@ let current_chunk_ids_by_key conn ~embedding_key =
 
 let publish_with_transaction conn f =
   match Db.Connection.transaction conn f with
-  | Ok value -> Ok value
+  | Ok value -> (
+      match Db.checkpoint conn with
+      | Ok () -> Ok value
+      | Error error ->
+          Error
+            (Db_error
+               {
+                 operation = "checkpoint published transaction";
+                 cause = Eta_ladybug.Invalid_value (Db.show_error error);
+               }))
   | Error cause -> Error (Db_error { operation = "publish transaction"; cause })
 
 let apply_cached_embeddings conn =

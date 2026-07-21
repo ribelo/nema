@@ -111,6 +111,12 @@ let close_connection conn =
   in
   databases_by_conn := take [] !databases_by_conn
 
+let checkpoint conn =
+  match Connection.exec conn "CHECKPOINT" with
+  | Ok () -> Ok ()
+  | Error cause ->
+      Error (Ladybug { operation = "checkpoint database publication"; cause })
+
 let ensure_schema_extensions conn =
   ensure_extensions conn [ Extension.json; Extension.fts; Extension.vector ]
 
@@ -143,7 +149,9 @@ let bootstrap conn ~embedding_config =
         | Ok () -> run rest
         | Error _ as error -> error)
   in
-  run (Schema.ddl ~embedding_dimensions:embedding_config.dimensions)
+  match run (Schema.ddl ~embedding_dimensions:embedding_config.dimensions) with
+  | Error _ as error -> error
+  | Ok () -> checkpoint conn
 
 let catalog_tables conn =
   let statement = "CALL SHOW_TABLES() RETURN *" in
