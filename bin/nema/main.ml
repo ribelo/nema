@@ -145,24 +145,30 @@ let wait_for_ready_instance ~base_url ~expected_pid =
             http_get_allow_error ~max_time:0.25
               (base_url ^ "/health")
           with
-          | Ok (200, body) -> (
+          | Ok (status, body) -> (
               match Output.Json.parse body with
-              | Error message ->
+              | Error message when status = 200 ->
                   Error
                     (Invalid_readiness_state
                        ("invalid service health response: " ^ message))
-              | Ok health -> (
-                  match Health.decode_instance_status health with
-                  | Error message ->
+              | Error _ -> retry ()
+              | Ok body -> (
+                  match Response_contract.decode_health_response ~status body with
+                  | Error (Response_contract.Invalid_response message)
+                    when status = 200 ->
                       Error
                         (Invalid_readiness_state
                            ("invalid service health response: " ^ message))
-                  | Ok (pid, instance_id, ready) ->
+                  | Error _ -> retry ()
+                  | Ok health ->
                       if
-                        ready && pid = expected_pid
-                        && instance_id = instance.id
+                        health.ready && health.pid = expected_pid
+                        && health.instance_id = instance.id
                       then Ok ()
-                      else if pid <> expected_pid || instance_id <> instance.id then
+                      else if
+                        health.pid <> expected_pid
+                        || health.instance_id <> instance.id
+                      then
                         retry ()
                       else
                         let active_rebuild =
@@ -172,11 +178,11 @@ let wait_for_ready_instance ~base_url ~expected_pid =
                               || job.state = Service_state.Running
                           | None -> false
                         in
-                        (match health_rebuild_required health with
+                        (match health_rebuild_required health.body with
                         | Some message when not active_rebuild ->
                             Error (Readiness_rebuild_required message)
                         | None | Some _ -> retry ())))
-          | Ok _ | Error _ -> retry ())
+          | Error _ -> retry ())
       | Ok _ -> retry ())
     | _ -> retry ()
     | exception Unix.Unix_error (Unix.ECHILD, _, _) ->
@@ -610,51 +616,40 @@ let status_cmd =
             Output.Stderr.error
               (message ^ "; start the service with `nema serve` or `nema daemon`");
             69
-        | Ok (code, body) when code < 200 || code >= 300 ->
-            report ~http_healthy:false ~identity_matches:false Output.Json.Null;
-            Output.Stderr.error ("service health HTTP " ^ string_of_int code);
-            69
         | Ok (code, body) -> (
             match Output.Json.parse body with
             | Error message ->
                 report ~http_healthy:false ~identity_matches:false Output.Json.Null;
                 Output.Stderr.error message;
                 70
-            | Ok (Output.Json.Object _ as value) -> (
-                match Response_contract.validate ~path:"/health" ~status:code value with
-                | Error message ->
+            | Ok body -> (
+                match Response_contract.decode_health_response ~status:code body with
+                | Error (Response_contract.Http_error error) ->
+                    report ~http_healthy:false ~identity_matches:false
+                      Output.Json.Null;
+                    Output.Stderr.error error.message;
+                    Error.cli_exit error.code
+                | Error (Response_contract.Invalid_response message) ->
                     report ~http_healthy:false ~identity_matches:false
                       Output.Json.Null;
                     Output.Stderr.error
                       ("invalid service health response: " ^ message);
                     70
-                | Ok () -> (
-                    match Health.decode_instance_status value with
-                    | Error message ->
-                        report ~http_healthy:false ~identity_matches:false
-                          Output.Json.Null;
-                        Output.Stderr.error
-                          ("invalid service health response: " ^ message);
-                        70
-                    | Ok (pid, id, _ready) ->
-                        let identity_matches =
-                          Service_state.identity_matches instance ~instance_id:id
-                            ~pid
-                        in
-                        report ~http_healthy:true ~identity_matches
-                          (Health.compact_json value);
-                        if process_alive && identity_matches then 0
-                        else (
-                          Output.Stderr.error
-                            (if not process_alive then
-                               "registered service process is not live"
-                             else
-                               "running service identity does not match the registry");
-                          69)))
-            | Ok _ ->
-                report ~http_healthy:false ~identity_matches:false Output.Json.Null;
-                Output.Stderr.error "invalid service health response";
-                70))
+                | Ok health ->
+                    let identity_matches =
+                      Service_state.identity_matches instance
+                        ~instance_id:health.instance_id ~pid:health.pid
+                    in
+                    report ~http_healthy:true ~identity_matches
+                      (Health.compact_json health.body);
+                    if process_alive && identity_matches then 0
+                    else (
+                      Output.Stderr.error
+                        (if not process_alive then
+                           "registered service process is not live"
+                         else
+                           "running service identity does not match the registry");
+                      69))))
   in
   Cmd.v
     (Cmd.info "status" ~doc:"Show process, HTTP, and identity status."
@@ -684,17 +679,21 @@ let stop_cmd =
                 Output.Stderr.error
                   ("invalid health response during stop: " ^ message);
                 70
-            | Ok health -> (
-                match Health.decode_instance_status health with
-                | Error message ->
+            | Ok body -> (
+                match Response_contract.decode_health_response ~status:200 body with
+                | Error (Response_contract.Invalid_response message) ->
                     Output.Stderr.error
                       ("invalid health response during stop: " ^ message);
                     70
-                | Ok (pid, id, _ready)
-                  when Service_state.identity_matches instance ~instance_id:id
-                         ~pid -> (
+                | Error (Response_contract.Http_error error) ->
+                    Output.Stderr.error
+                      ("invalid health response during stop: " ^ error.message);
+                    70
+                | Ok health
+                  when Service_state.identity_matches instance
+                         ~instance_id:health.instance_id ~pid:health.pid -> (
                     try
-                      Unix.kill pid Sys.sigterm;
+                      Unix.kill health.pid Sys.sigterm;
                       0
                     with Unix.Unix_error (_, _, message) ->
                       Output.Stderr.error message;
@@ -728,22 +727,27 @@ let restart_cmd =
             Error
               (Invalid_readiness_state
                  ("invalid health response during restart: " ^ message))
-        | Ok health -> (
-            match Health.decode_instance_status health with
-            | Error message ->
+        | Ok body -> (
+            match Response_contract.decode_health_response ~status:200 body with
+            | Error (Response_contract.Invalid_response message) ->
                 Error
                   (Invalid_readiness_state
                      ("invalid health response during restart: " ^ message))
-            | Ok (pid, id, _ready)
-              when Service_state.identity_matches instance ~instance_id:id ~pid ->
+            | Error (Response_contract.Http_error error) ->
+                Error
+                  (Invalid_readiness_state
+                     ("invalid health response during restart: " ^ error.message))
+            | Ok health
+              when Service_state.identity_matches instance
+                     ~instance_id:health.instance_id ~pid:health.pid ->
               (
                 match
-                  try Ok (Unix.kill pid Sys.sigterm) with
+                  try Ok (Unix.kill health.pid Sys.sigterm) with
                   | Unix.Unix_error (_, _, message) -> Error message
                 with
                 | Error message -> Error (Readiness_unavailable message)
                 | Ok () -> (
-                    match wait_for_process_exit pid 50 with
+                    match wait_for_process_exit health.pid 50 with
                     | Ok () -> Ok ()
                     | Error message -> Error (Readiness_unavailable message)))
             | Ok _ ->

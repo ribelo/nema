@@ -305,3 +305,27 @@ let validate ~path ~status value =
     | path when status = 200 && String.starts_with ~prefix:"/rebuild/" path ->
         job "rebuild" value
     | _ -> Error (Printf.sprintf "unrecognized successful endpoint response: HTTP %d %s" status path)
+
+type health_response = {
+  body : Output.Json.t;
+  pid : int;
+  instance_id : string;
+  ready : bool;
+}
+
+type health_response_error =
+  | Http_error of Error.t
+  | Invalid_response of string
+
+let decode_health_response ~status body =
+  match Error.decode_http_response ~status body with
+  | Error message -> Error (Invalid_response message)
+  | Ok (Error.Http_error error) -> Error (Http_error error)
+  | Ok (Error.Http_success body) -> (
+      match validate ~path:"/health" ~status body with
+      | Error message -> Error (Invalid_response message)
+      | Ok () -> (
+          match Health.decode_instance_status body with
+          | Error message -> Error (Invalid_response message)
+          | Ok (pid, instance_id, ready) ->
+              Ok { body; pid; instance_id; ready }))

@@ -930,6 +930,29 @@ let test_cli_response_contracts () =
   invalid "/health" 200 {|{"pid":1,"instance_id":"i","ready":true}|};
   invalid "/unknown" 200 {|{}|}
 
+let test_lifecycle_health_response_contract () =
+  let malformed_identity =
+    json {|{"pid":42,"instance_id":"service-1","ready":true}|}
+  in
+  (match
+     Response_contract.decode_health_response ~status:200 malformed_identity
+   with
+  | Error (Response_contract.Invalid_response _) -> ()
+  | Error (Response_contract.Http_error _) ->
+      Alcotest.fail "malformed HTTP 200 decoded as a service error"
+  | Ok _ ->
+      Alcotest.fail
+        "malformed three-field health response exposed lifecycle identity");
+  let internal_error =
+    json
+      {|{"error":{"code":"internal_error","message":"health failed","details":null}}|}
+  in
+  match Response_contract.decode_health_response ~status:500 internal_error with
+  | Error (Response_contract.Http_error error) ->
+      Alcotest.(check int) "internal error exit" 70 (Error.cli_exit error.code)
+  | Error (Response_contract.Invalid_response message) -> Alcotest.fail message
+  | Ok _ -> Alcotest.fail "HTTP 500 decoded as successful health"
+
 let test_config_rejects_invalid_embedding () =
   let dir = Filename.temp_file "nema-cfgemb" "" in
   Sys.remove dir;
@@ -1522,6 +1545,8 @@ let () =
           Alcotest.test_case "mode resolve" `Quick test_output_mode_resolve;
           Alcotest.test_case "CLI response contracts" `Quick
             test_cli_response_contracts;
+          Alcotest.test_case "lifecycle health response contract" `Quick
+            test_lifecycle_health_response_contract;
         ] );
       ( "embedding",
         [
