@@ -68,6 +68,24 @@ let parse_value_type = function
   | "date" -> Ok Date
   | other -> Error ("unknown property value_type: " ^ other)
 
+let validate_json_pointer path =
+  if String.equal path "" then Ok ()
+  else if not (String.starts_with ~prefix:"/" path) then
+    Error "property path must be empty or start with /"
+  else
+    let rec loop index =
+      if index >= String.length path then Ok ()
+      else if Char.equal path.[index] '~' then
+        if index + 1 >= String.length path then
+          Error "property path contains invalid JSON Pointer escape"
+        else
+          match path.[index + 1] with
+          | '0' | '1' -> loop (index + 2)
+          | _ -> Error "property path contains invalid JSON Pointer escape"
+      else loop (index + 1)
+    in
+    loop 1
+
 let validate_eq_value value_type value =
   match (value_type, value) with
   | Null, Output.Json.Null -> Ok ()
@@ -212,6 +230,7 @@ let rec parse_filter json =
               Some (Output.Json.String op) ) ->
               let ( let* ) = Result.bind in
               let* origin = parse_origin origin in
+              let* () = validate_json_pointer path in
               let* op =
                 match op with
                 | "exists" ->

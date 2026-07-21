@@ -77,8 +77,9 @@ val verify_embedding_ready :
   expected_config_hash:string ->
   (int64, error) result
 (** Under caller-held publication gate: if every SearchChunk has a non-null
-    embedding and Meta config hash matches, returns the corpus generation to
-    publish as embedding_generation. Otherwise [Error]. *)
+    embedding exactly matching an EmbeddingCache row for its key and the live
+    config hash, returns the corpus generation to publish as
+    embedding_generation. Otherwise [Error]. *)
 
 val materialize_cached_embeddings : Db.Connection.t -> (int, error) result
 (** Transactionally attach cached vectors to current SearchChunks that still

@@ -183,9 +183,10 @@ let load_chunk_keys conn ~path =
   let q =
     Db.Query.raw
       ~cypher:
-        "MATCH (d:Document {path: $path})-[:HasSection]->(:Section)-[:HasSearchChunk]->(c:SearchChunk) RETURN c.embedding_key AS embedding_key, c.embedding_input_changed_at AS changed_at"
+        "MATCH (d:Document {path: $path})-[:HasSection]->(:Section)-[:HasSearchChunk]->(c:SearchChunk) RETURN c.id AS id, c.embedding_key AS embedding_key, c.embedding_input_changed_at AS changed_at"
       ~params:[ Db.Param.string "path" path ]
-      ~decode:Db.Decode.(tuple2 (string "embedding_key") (value "changed_at"))
+      ~decode:
+        Db.Decode.(tuple3 (string "id") (string "embedding_key") (value "changed_at"))
       ()
   in
   match query conn ~operation:"load previous chunk keys" q with
@@ -193,13 +194,13 @@ let load_chunk_keys conn ~path =
   | Ok rows ->
       let by_key = Hashtbl.create (List.length rows) in
       List.fold_left
-        (fun result (key, changed) ->
+        (fun result (id, key, changed) ->
           let ( let* ) = Result.bind in
           let* () = result in
           let* timestamp =
             timestamp_micros ~field:"SearchChunk.embedding_input_changed_at" changed
           in
-          Hashtbl.replace by_key key timestamp;
+          Hashtbl.replace by_key id (key, timestamp);
           Ok ())
         (Ok ()) rows
       |> Result.map (fun () -> by_key)
@@ -365,8 +366,8 @@ let upsert_document conn ~embedding_config ~now (doc : Project.t) =
       | Error _ as error -> error
       | Ok () ->
           let previous_key, previous_changed_at =
-            match Hashtbl.find_opt previous_keys chunk.embedding_key with
-            | Some ts -> (Some chunk.embedding_key, Some ts)
+            match Hashtbl.find_opt previous_keys chunk.id with
+            | Some (key, ts) -> (Some key, Some ts)
             | None -> (None, None)
           in
           create_search_chunk conn ~now ~previous_key ~previous_changed_at ~chunk)
@@ -649,21 +650,25 @@ let verify_embedding_ready conn ~expected_config_hash =
         (File_error
            (Printf.sprintf "embedding coverage incomplete: %d/%d" covered total))
     else
-      (* Ensure no SearchChunk lacks a vector and every row has a key. *)
-      let bad_q =
+      (* Prove every current SearchChunk is backed by its exact compatible cache row. *)
+      let compatible_q =
         Db.Query.raw
           ~cypher:
-            "MATCH (c:SearchChunk) WHERE c.embedding IS NULL OR c.embedding_key IS NULL OR c.embedding_key = '' RETURN count(c) AS bad"
-          ~decode:Db.Decode.(int "bad")
+            "MATCH (c:SearchChunk), (e:EmbeddingCache {key: c.embedding_key}) WHERE c.embedding IS NOT NULL AND c.embedding_key IS NOT NULL AND c.embedding_key <> '' AND e.embedding_config_hash = $expected_config_hash AND c.embedding = e.vector RETURN count(c) AS compatible"
+          ~params:
+            [ Db.Param.string "expected_config_hash" expected_config_hash ]
+          ~decode:Db.Decode.(int "compatible")
           ()
       in
-      match query conn ~operation:"verify embedding completeness" bad_q with
+      match query conn ~operation:"verify embedding completeness" compatible_q with
       | Error _ as error -> error
-      | Ok [ bad ] when bad = 0L -> Ok generation
-      | Ok [ bad ] ->
+      | Ok [ compatible ] when compatible = Int64.of_int total -> Ok generation
+      | Ok [ compatible ] ->
           Error
             (File_error
-               (Printf.sprintf "%Ld search chunks missing embeddings" bad))
+               (Printf.sprintf
+                  "%Ld search chunks lack exact compatible embedding cache rows"
+                  (Int64.sub (Int64.of_int total) compatible)))
       | Ok _ -> Error (File_error "invalid embedding verification row")
 
 let missing_embedding_rows conn =

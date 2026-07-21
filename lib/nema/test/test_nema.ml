@@ -619,6 +619,36 @@ let test_filter_property_and_reference () =
   | Ok _ -> Alcotest.fail "unexpected reference filter"
   | Error e -> Alcotest.fail e
 
+let test_filter_property_json_pointer_validation () =
+  let property pointer =
+    Filter.parse
+      (Some
+         (Output.Json.Object
+            [
+              ( "property",
+                Output.Json.Object
+                  [
+                    ("origin", Output.Json.String "any");
+                    ("path", Output.Json.String pointer);
+                    ("op", Output.Json.String "exists");
+                  ] );
+            ]))
+  in
+  List.iter
+    (fun pointer ->
+      match property pointer with
+      | Ok (Some (Filter.Property { path; _ })) ->
+          Alcotest.(check string) "accepted pointer" pointer path
+      | Ok _ -> Alcotest.fail (pointer ^ " produced unexpected filter")
+      | Error error -> Alcotest.fail (pointer ^ ": " ^ error))
+    [ ""; "/status"; "/a~0b~1c"; "/" ];
+  List.iter
+    (fun pointer ->
+      match property pointer with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail (pointer ^ " should be rejected"))
+    [ "status"; "~0"; "/bad~"; "/bad~2"; "/bad~~0" ]
+
 let test_filter_rejects_empty_all () =
   let json = Output.Json.Object [ ("all", Output.Json.List []) ] in
   match Filter.parse (Some json) with
@@ -1349,6 +1379,35 @@ let test_project_title_precedence () =
   check "fm.md" "---\ntitle: From Frontmatter\n---\n# From H1\n\nbody\n"
     "From Frontmatter"
 
+let test_opaque_raw_source_matches_source_range () =
+  let source =
+    String.concat ""
+      [
+        "# Opaque\n\n";
+        "```mermaid\nflowchart LR\n  A-->B\n```\n\n";
+        "~~~math\nx + y\n~~~\n\n";
+        "$$\nz = 1\n$$\n\n";
+        "```excalidraw\nopaque drawing payload\n```\n\n";
+        "<div>\nopaque html\n</div>\n";
+      ]
+  in
+  let embedding_config =
+    Embedding_config.openrouter ~model:"test" ~dimensions:8
+  in
+  match Project.of_source ~path:"opaque.md" ~source ~embedding_config with
+  | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+  | Ok doc ->
+      Alcotest.(check bool) "has opaque records" true (doc.opaque <> []);
+      List.iter
+        (fun (opaque : Project.opaque) ->
+          let expected =
+            String.sub source opaque.byte_start
+              (opaque.byte_end - opaque.byte_start)
+          in
+          Alcotest.(check string)
+            (opaque.syntax_hint ^ " exact source slice") expected opaque.raw_source)
+        doc.opaque
+
 let () =
   Alcotest.run "nema"
     [
@@ -1359,6 +1418,8 @@ let () =
             test_filter_rejects_empty_all;
           Alcotest.test_case "property and reference" `Quick
             test_filter_property_and_reference;
+          Alcotest.test_case "property JSON pointer validation" `Quick
+            test_filter_property_json_pointer_validation;
           Alcotest.test_case "path under" `Quick test_filter_path_under;
           Alcotest.test_case "not and any" `Quick test_filter_not_and_any;
           Alcotest.test_case "singleton all and any" `Quick
@@ -1465,6 +1526,8 @@ let () =
             test_project_title_and_chunks;
           Alcotest.test_case "title precedence" `Quick
             test_project_title_precedence;
+          Alcotest.test_case "opaque raw source is exact source slice" `Quick
+            test_opaque_raw_source_matches_source_range;
         ] );
       ( "parser",
         [

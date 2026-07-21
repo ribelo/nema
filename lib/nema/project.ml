@@ -666,7 +666,7 @@ let property_references ~path ~source ~frontmatter_end properties =
 
 let collect_opaque ~path ~source blocks =
   let opaque = ref [] in
-  let add ~hint (node : Ast.block) contents =
+  let add ~hint (node : Ast.block) =
     let byte_start = Position.start_offset node.position in
     let byte_end = Position.end_offset node.position in
     opaque :=
@@ -675,22 +675,16 @@ let collect_opaque ~path ~source blocks =
         byte_start;
         byte_end;
         syntax_hint = hint;
-        raw_source =
-          (match contents with
-          | Some text -> text
-          | None -> substring source byte_start byte_end);
+        raw_source = substring source byte_start byte_end;
       }
       :: !opaque
   in
   let rec block (node : Ast.block) =
     match node.value with
-    | Code_block { kind = Mermaid; contents; _ } ->
-        add ~hint:"mermaid" node (Some contents)
-    | Code_block { kind = Math; contents; _ } | Math_block contents ->
-        add ~hint:"math" node (Some contents)
-    | Code_block { kind = Excalidraw; contents; _ } ->
-        add ~hint:"excalidraw" node (Some contents)
-    | Html_block contents -> add ~hint:"html" node (Some contents)
+    | Code_block { kind = Mermaid; _ } -> add ~hint:"mermaid" node
+    | Code_block { kind = Math; _ } | Math_block _ -> add ~hint:"math" node
+    | Code_block { kind = Excalidraw; _ } -> add ~hint:"excalidraw" node
+    | Html_block _ -> add ~hint:"html" node
     | Block_quote contents | Callout { contents; _ } -> List.iter block contents
     | List items ->
         List.iter

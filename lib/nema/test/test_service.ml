@@ -106,6 +106,66 @@ let test_embedding_verify_incomplete () =
                       Alcotest.(check int) "covered" 0 covered;
                       Alcotest.(check bool) "has chunks" true (total > 0))))
 
+let test_embedding_verify_requires_matching_cache_rows () =
+  with_db (fun conn embedding ->
+      let doc =
+        match
+          Project.of_source ~path:"verify-cache.md"
+            ~source:"body\n" ~embedding_config:embedding
+        with
+        | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok doc -> doc
+      in
+      (match
+         Indexer.upsert_document conn ~embedding_config:embedding
+           ~now:1_700_000_000. doc
+       with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      let chunk =
+        match doc.search_chunks with
+        | chunk :: _ -> chunk
+        | [] -> Alcotest.fail "missing SearchChunk"
+      in
+      let vector = [ 0.1; 0.2; 0.3; 0.4; 0.5; 0.6; 0.7; 0.8 ] in
+      (match
+         Indexer.publish_embeddings conn ~embedding_config:embedding
+           ~items:[ (chunk.id, chunk.embedding_key, vector) ]
+       with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      let verify label should_succeed =
+        match
+          Indexer.verify_embedding_ready conn
+            ~expected_config_hash:embedding.hash
+        with
+        | Ok _ when should_succeed -> ()
+        | Error _ when not should_succeed -> ()
+        | Ok _ -> Alcotest.fail (label ^ " was accepted")
+        | Error error -> Alcotest.fail (label ^ ": " ^ Indexer.show_error error)
+      in
+      let exec label cypher params =
+        match Db.Connection.exec conn ~params cypher with
+        | Ok () -> ()
+        | Error error -> Alcotest.fail (label ^ ": " ^ Eta_ladybug.show_error error)
+      in
+      verify "matching cache" true;
+      exec "change cache config hash"
+        "MATCH (e:EmbeddingCache {key: $key}) SET e.embedding_config_hash = 'wrong'"
+        [ Db.Param.string "key" chunk.embedding_key ];
+      verify "cache config mismatch" false;
+      exec "restore hash and change vector"
+        "MATCH (e:EmbeddingCache {key: $key}) SET e.embedding_config_hash = $hash, e.vector = [0.0, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]"
+        [
+          Db.Param.string "key" chunk.embedding_key;
+          Db.Param.string "hash" embedding.hash;
+        ];
+      verify "cache vector mismatch" false;
+      exec "delete cache row"
+        "MATCH (e:EmbeddingCache {key: $key}) DETACH DELETE e"
+        [ Db.Param.string "key" chunk.embedding_key ];
+      verify "missing cache row" false)
+
 let test_health_rejects_stale_embedding_generation () =
   with_db (fun conn _embedding ->
       (match
@@ -4206,6 +4266,56 @@ let test_embedding_input_changed_at_updates_on_key_change () =
           Alcotest.(check bool) "timestamp changed" true (ts1 <> ts2)
       | Ok _ -> Alcotest.fail "ts2")
 
+let test_embedding_input_changed_at_requires_same_chunk_identity () =
+  with_db (fun conn embedding ->
+      let path = "stable-identity.md" in
+      let upsert source now =
+        let doc =
+          match Project.of_source ~path ~source ~embedding_config:embedding with
+          | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+          | Ok doc -> doc
+        in
+        (match Indexer.upsert_document conn ~embedding_config:embedding ~now doc with
+        | Error error -> Alcotest.fail (Indexer.show_error error)
+        | Ok () -> ());
+        match
+          List.find_opt
+            (fun (chunk : Project.search_chunk) ->
+              String.starts_with ~prefix:"# Stable identity" chunk.text)
+            doc.search_chunks
+        with
+        | Some chunk -> chunk
+        | None -> Alcotest.fail "missing heading SearchChunk"
+      in
+      let timestamp id =
+        let query =
+          Db.Query.raw
+            ~cypher:
+              "MATCH (c:SearchChunk {id: $id}) RETURN c.embedding_input_changed_at AS changed_at"
+            ~params:[ Db.Param.string "id" id ]
+            ~decode:Db.Decode.(value "changed_at") ()
+        in
+        match Db.Connection.query conn query with
+        | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+        | Ok [ changed_at ] -> changed_at
+        | Ok _ -> Alcotest.fail "missing SearchChunk timestamp"
+      in
+      let first =
+        upsert "# Stable identity\n\nsame provider input\n" 1_700_000_000.
+      in
+      let first_timestamp = timestamp first.id in
+      let second =
+        upsert
+          "---\nalias: shifted-offset\n---\n# Stable identity\n\nsame provider input\n"
+          1_700_000_100.
+      in
+      Alcotest.(check bool) "chunk identity changed" true
+        (not (String.equal first.id second.id));
+      Alcotest.(check string) "embedding key reused" first.embedding_key
+        second.embedding_key;
+      Alcotest.(check bool) "new chunk gets fresh timestamp" true
+        (first_timestamp <> timestamp second.id))
+
 let test_invalid_embedding_changed_at_rejected () =
   with_db (fun conn embedding ->
       let path = "invalid-changed-at.md" in
@@ -4312,6 +4422,33 @@ let test_search_null_and_empty_filter_rejected () =
                 | _ -> false)
           | _ -> Alcotest.fail "error")
       | _ -> Alcotest.fail "envelope")
+
+let test_search_rejects_invalid_property_json_pointers () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\npointer_filter_token\n") ]
+    (fun service _vault ->
+      List.iter
+        (fun pointer ->
+          let body =
+            Printf.sprintf
+              {|{"query":"pointer_filter_token","filter":{"property":{"origin":"any","path":%s,"op":"exists"}}}|}
+              (Output.Json.to_string (Output.Json.String pointer))
+          in
+          let status, response =
+            call_handler service ~method_:"POST" ~path:"/search" ~body ()
+          in
+          Alcotest.(check int) (pointer ^ " status") 400 status;
+          match parse_json_body response with
+          | Output.Json.Object fields -> (
+              match List.assoc_opt "error" fields with
+              | Some (Output.Json.Object error) ->
+                  Alcotest.(check bool)
+                    (pointer ^ " invalid_request") true
+                    (List.assoc_opt "code" error
+                    = Some (Output.Json.String "invalid_request"))
+              | _ -> Alcotest.fail "missing error envelope")
+          | _ -> Alcotest.fail "expected error object")
+        [ "status"; "~0"; "/bad~"; "/bad~2"; "/bad~~0" ])
 
 let test_job_history_newest_first () =
   with_ready_service
@@ -8403,6 +8540,8 @@ let () =
           Alcotest.test_case "index and bm25" `Quick test_index_and_bm25;
           Alcotest.test_case "embedding verify incomplete" `Quick
             test_embedding_verify_incomplete;
+          Alcotest.test_case "embedding verify requires matching cache rows"
+            `Quick test_embedding_verify_requires_matching_cache_rows;
           Alcotest.test_case "health stale embedding generation" `Quick
             test_health_rejects_stale_embedding_generation;
           Alcotest.test_case "vector preconditions" `Quick
@@ -8638,10 +8777,14 @@ let () =
           Alcotest.test_case "rrf k is sixty" `Quick test_rrf_k_is_sixty;
           Alcotest.test_case "embedding input changed at updates" `Quick
             test_embedding_input_changed_at_updates_on_key_change;
+          Alcotest.test_case "embedding input changed at uses chunk identity"
+            `Quick test_embedding_input_changed_at_requires_same_chunk_identity;
           Alcotest.test_case "invalid embedding changed at rejected" `Quick
             test_invalid_embedding_changed_at_rejected;
           Alcotest.test_case "search null and empty filter rejected" `Quick
             test_search_null_and_empty_filter_rejected;
+          Alcotest.test_case "invalid property JSON pointers rejected" `Quick
+            test_search_rejects_invalid_property_json_pointers;
           Alcotest.test_case "job history newest first" `Quick
             test_job_history_newest_first;
           Alcotest.test_case "filter missing target empty set" `Quick
