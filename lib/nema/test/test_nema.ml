@@ -943,15 +943,29 @@ let test_lifecycle_health_response_contract () =
   | Ok _ ->
       Alcotest.fail
         "malformed three-field health response exposed lifecycle identity");
-  let internal_error =
-    json
-      {|{"error":{"code":"internal_error","message":"health failed","details":null}}|}
+  let check_http_error ~status ~code ~exit =
+    let body =
+      json
+        (Printf.sprintf
+           {|{"error":{"code":%S,"message":"health failed","details":null}}|}
+           code)
+    in
+    match Response_contract.decode_health_response ~status body with
+    | Error (Response_contract.Http_error error) ->
+        Alcotest.(check int) (code ^ " exit") exit (Error.cli_exit error.code)
+    | Error (Response_contract.Invalid_response message) -> Alcotest.fail message
+    | Ok _ -> Alcotest.fail (Printf.sprintf "HTTP %d decoded as successful health" status)
   in
-  match Response_contract.decode_health_response ~status:500 internal_error with
-  | Error (Response_contract.Http_error error) ->
-      Alcotest.(check int) "internal error exit" 70 (Error.cli_exit error.code)
-  | Error (Response_contract.Invalid_response message) -> Alcotest.fail message
-  | Ok _ -> Alcotest.fail "HTTP 500 decoded as successful health"
+  check_http_error ~status:500 ~code:"internal_error" ~exit:70;
+  check_http_error ~status:503 ~code:"service_unavailable" ~exit:69;
+  match
+    Response_contract.decode_health_response ~status:503
+      (json {|{"message":"not an error envelope"}|})
+  with
+  | Error (Response_contract.Invalid_response _) -> ()
+  | Error (Response_contract.Http_error _) ->
+      Alcotest.fail "malformed HTTP 503 decoded as a service error"
+  | Ok _ -> Alcotest.fail "malformed HTTP 503 decoded as successful health"
 
 let test_config_rejects_invalid_embedding () =
   let dir = Filename.temp_file "nema-cfgemb" "" in

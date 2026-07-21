@@ -93,6 +93,7 @@ type readiness_wait_error =
   | Readiness_rebuild_required of string
   | Invalid_readiness_state of string
   | Identity_verification_failed of string
+  | Readiness_http_error of Error.t
 
 let readiness_error_message = function
   | Readiness_unavailable message
@@ -100,6 +101,14 @@ let readiness_error_message = function
   | Invalid_readiness_state message
   | Identity_verification_failed message ->
       message
+  | Readiness_http_error error -> error.message
+
+let readiness_error_exit = function
+  | Readiness_unavailable _ -> 69
+  | Readiness_rebuild_required _ -> 65
+  | Invalid_readiness_state _ -> 70
+  | Identity_verification_failed _ -> 64
+  | Readiness_http_error error -> Error.cli_exit error.code
 
 let health_rebuild_required = function
   | Output.Json.Object fields -> (
@@ -578,11 +587,7 @@ let daemon_cmd =
                 Output.Stderr.error
                   (readiness_error_message error
                  ^ "; inspect `nema doctor` and run `nema rebuild` if required");
-                (match error with
-                | Readiness_unavailable _ -> 69
-                | Readiness_rebuild_required _ -> 65
-                | Invalid_readiness_state _ -> 70
-                | Identity_verification_failed _ -> 64)))
+                readiness_error_exit error))
   in
   Cmd.v
     (Cmd.info "daemon" ~doc:"Start the Nema service in the background."
@@ -673,22 +678,21 @@ let stop_cmd =
         64
     | Ok { instance = Some instance; _ } -> (
         match http_get_allow_error (instance.base_url ^ "/health") with
-        | Ok (200, body) -> (
+        | Ok (status, body) -> (
             match Output.Json.parse body with
             | Error message ->
                 Output.Stderr.error
                   ("invalid health response during stop: " ^ message);
                 70
             | Ok body -> (
-                match Response_contract.decode_health_response ~status:200 body with
+                match Response_contract.decode_health_response ~status body with
                 | Error (Response_contract.Invalid_response message) ->
                     Output.Stderr.error
                       ("invalid health response during stop: " ^ message);
                     70
                 | Error (Response_contract.Http_error error) ->
-                    Output.Stderr.error
-                      ("invalid health response during stop: " ^ error.message);
-                    70
+                    Output.Stderr.error error.message;
+                    Error.cli_exit error.code
                 | Ok health
                   when Service_state.identity_matches instance
                          ~instance_id:health.instance_id ~pid:health.pid -> (
@@ -702,7 +706,7 @@ let stop_cmd =
                     Output.Stderr.error
                       "refusing to stop process that failed identity verification";
                     64))
-        | _ ->
+        | Error _ ->
             Output.Stderr.error
               "service health check failed; refusing to signal stale pid";
             69)
@@ -717,26 +721,20 @@ let restart_cmd =
         Error
           (Readiness_unavailable
              "service health check failed; refusing to signal stale pid")
-    | Ok (code, _) when code <> 200 ->
-        Error
-          (Readiness_unavailable
-             "service health check failed; refusing to signal stale pid")
-    | Ok (_, body) -> (
+    | Ok (status, body) -> (
         match Output.Json.parse body with
         | Error message ->
             Error
               (Invalid_readiness_state
                  ("invalid health response during restart: " ^ message))
         | Ok body -> (
-            match Response_contract.decode_health_response ~status:200 body with
+            match Response_contract.decode_health_response ~status body with
             | Error (Response_contract.Invalid_response message) ->
                 Error
                   (Invalid_readiness_state
                      ("invalid health response during restart: " ^ message))
             | Error (Response_contract.Http_error error) ->
-                Error
-                  (Invalid_readiness_state
-                     ("invalid health response during restart: " ^ error.message))
+                Error (Readiness_http_error error)
             | Ok health
               when Service_state.identity_matches instance
                      ~instance_id:health.instance_id ~pid:health.pid ->
@@ -788,20 +786,12 @@ let restart_cmd =
         match verified_stop instance with
         | Error error ->
             Output.Stderr.error (readiness_error_message error);
-            (match error with
-            | Identity_verification_failed _ -> 64
-            | Readiness_unavailable _ -> 69
-            | Readiness_rebuild_required _ -> 65
-            | Invalid_readiness_state _ -> 70)
+            readiness_error_exit error
         | Ok () -> (
             match start_and_wait () with
             | Error error ->
                 Output.Stderr.error (readiness_error_message error);
-                (match error with
-                | Readiness_unavailable _ -> 69
-                | Readiness_rebuild_required _ -> 65
-                | Invalid_readiness_state _ -> 70
-                | Identity_verification_failed _ -> 64)
+                readiness_error_exit error
             | Ok pid_text ->
                 print_endline pid_text;
                 0))

@@ -28,6 +28,13 @@ type t = {
   checks : Output.Json.t list;
 }
 
+type observation = {
+  generation : int64 option;
+  current_documents : int option;
+  stale_documents : int option;
+  embedding_coverage : (int * int) option;
+}
+
 let worker_state_to_string = function
   | Idle -> "idle"
   | Waiting -> "waiting"
@@ -45,21 +52,70 @@ let check ~id ~status ~severity ~message ~remediation =
       ("remediation", Output.Json.String remediation);
     ]
 
-let unavailable ?previous ~pid ~instance_id ~watcher_status
+let observed_document_count conn state =
+  let query =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (d:Document) WHERE d.state = $state RETURN count(d) AS document_count"
+      ~params:[ Db.Param.string "state" state ]
+      ~decode:Db.Decode.(int "document_count") ()
+  in
+  match Db.Connection.query conn query with
+  | Ok [ count ] -> Some (Int64.to_int count)
+  | Error _ | Ok _ -> None
+
+let observe conn =
+  let generation =
+    match Indexer.read_generation conn with Ok value -> Some value | Error _ -> None
+  in
+  let current_documents = observed_document_count conn "current" in
+  let stale_documents = observed_document_count conn "stale" in
+  let embedding_coverage =
+    match Indexer.embedding_coverage conn with
+    | Ok value -> Some value
+    | Error _ -> None
+  in
+  { generation; current_documents; stale_documents; embedding_coverage }
+
+let unavailable ?previous ?observation ~pid ~instance_id ~watcher_status
     ~watcher_last_event_at ~watcher_last_error ~worker_state ~next_batch_at
     ~embedding_last_error ~check_id ~reason () =
-  let generation, current_documents, stale_documents, unindexed_documents,
-      covered_chunks, total_chunks, queue_size =
-    match previous with
-    | Some snapshot ->
-        ( snapshot.generation,
-          snapshot.current_documents,
-          snapshot.stale_documents,
-          snapshot.unindexed_documents,
-          snapshot.covered_chunks,
-          snapshot.total_chunks,
-          snapshot.queue_size )
-    | None -> (0L, 0, 0, 0, 0, 0, 0)
+  let generation =
+    match observation with
+    | Some { generation = Some value; _ } -> value
+    | _ ->
+        Option.fold ~none:0L
+          ~some:(fun (snapshot : t) -> snapshot.generation)
+          previous
+  in
+  let current_documents =
+    match observation with
+    | Some { current_documents = Some value; _ } -> value
+    | _ ->
+        Option.fold ~none:0
+          ~some:(fun (snapshot : t) -> snapshot.current_documents)
+          previous
+  in
+  let stale_documents =
+    match observation with
+    | Some { stale_documents = Some value; _ } -> value
+    | _ ->
+        Option.fold ~none:0
+          ~some:(fun (snapshot : t) -> snapshot.stale_documents)
+          previous
+  in
+  let unindexed_documents =
+    Option.fold ~none:0 ~some:(fun snapshot -> snapshot.unindexed_documents) previous
+  in
+  let covered_chunks, total_chunks, queue_size =
+    match observation with
+    | Some { embedding_coverage = Some (covered, total); _ } ->
+        (covered, total, total - covered)
+    | _ ->
+        Option.fold ~none:(0, 0, 0)
+          ~some:(fun snapshot ->
+            (snapshot.covered_chunks, snapshot.total_chunks, snapshot.queue_size))
+          previous
   in
   {
     pid;

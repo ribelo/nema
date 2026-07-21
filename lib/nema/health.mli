@@ -28,11 +28,18 @@ type t = {
   checks : Output.Json.t list;
 }
 
+type observation
+
+val observe : Db.Connection.t -> observation
+(** Best-effort independent reads of health facts that may remain available in
+    a partial schema. Never mutates the database and never fails as a whole. *)
+
 val worker_state_to_string : worker_state -> string
 val to_json : t -> Output.Json.t
 
 val unavailable :
   ?previous:t ->
+  ?observation:observation ->
   pid:int ->
   instance_id:string ->
   watcher_status:string ->
@@ -46,8 +53,8 @@ val unavailable :
   unit ->
   t
 (** Construct an exact health response without reading the database. A previous
-    snapshot contributes only last-known generation and count fields; readiness
-    and availability are always reported from the current failure. *)
+    snapshot and best-effort observation contribute only generation and count
+    fields; readiness and availability always report the current failure. *)
 
 val compact_json : Output.Json.t -> Output.Json.t
 (** Drop the full [checks] array for compact CLI status output. *)

@@ -103,18 +103,19 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
   in
   let now = Time_util.now_unix () in
   let worker_state, next_batch_at, worker_error, bypass_quiet, attempts =
-    match persisted_retry with
-    | Some (attempts, deadline, not_before, bypass_quiet, message)
+    match (worker_state, persisted_retry) with
+    | Health.Unavailable, _ ->
+        (worker_state, None, worker_error, false, 0)
+    | _, Some (attempts, deadline, not_before, bypass_quiet, message)
       when deadline > now ->
         ( Health.Backoff,
           Some not_before,
           Some message,
           bypass_quiet,
           attempts )
-    | Some (attempts, _, _, bypass_quiet, message) when attempts > 0 ->
+    | _, Some (attempts, _, _, bypass_quiet, message) when attempts > 0 ->
         (worker_state, None, Some message, bypass_quiet, attempts)
-    | Some _ -> (worker_state, None, worker_error, false, 0)
-    | None -> (worker_state, None, worker_error, false, 0)
+    | _, Some _ | _, None -> (worker_state, None, worker_error, false, 0)
   in
   {
     config;
@@ -301,8 +302,8 @@ let require_empty_object = function
         (Error.make ~code:Error.Invalid_request
            ~message:"request body must be an object" ())
 
-let unavailable_health t ?previous ~check_id reason =
-  Health.unavailable ?previous ~pid:t.pid ~instance_id:t.instance_id
+let unavailable_health t ?previous ?observation ~check_id reason =
+  Health.unavailable ?previous ?observation ~pid:t.pid ~instance_id:t.instance_id
     ~watcher_status:t.watcher_status
     ~watcher_last_event_at:t.watcher_last_event_at
     ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
@@ -338,10 +339,11 @@ let health t =
         t.health_snapshot <- Some snapshot;
         Ok snapshot
     | Error message ->
-        let reason = Option.value t.rebuild_required_reason ~default:message in
-        Ok
-          (unavailable_health t ?previous:t.health_snapshot ~check_id:"schema"
-             reason)
+      let reason = Option.value t.rebuild_required_reason ~default:message in
+      let observation = Health.observe t.conn in
+      Ok
+          (unavailable_health t ?previous:t.health_snapshot ~observation
+             ~check_id:"schema" reason)
 
 let persistence_error operation message =
   Error.make ~code:Error.Internal_error
@@ -440,7 +442,41 @@ let clear_retry_error t =
               state with
               sync = { state.sync with active = Some { job with error = None } };
             }
-      | _ -> Ok ())
+      | _ -> (
+          match state.sync.history with
+          | ({ state = Service_state.Failed; error = Some prior; _ } as job)
+            :: rest
+            when prior.code = "embedding_provider_unavailable" -> (
+              match prior.details with
+              | Output.Json.Object fields -> (
+                  match
+                    ( List.assoc_opt "covered_chunks" fields,
+                      List.assoc_opt "total_chunks" fields )
+                  with
+                  | Some covered, Some total ->
+                      let error =
+                        {
+                          prior with
+                          details =
+                            Output.Json.Object
+                              [
+                                ("covered_chunks", covered);
+                                ("total_chunks", total);
+                              ];
+                        }
+                      in
+                      save_state
+                        {
+                          state with
+                          sync =
+                            {
+                              state.sync with
+                              history = { job with error = Some error } :: rest;
+                            };
+                        }
+                  | _ -> Ok ())
+              | _ -> Ok ())
+          | _ -> Ok ()))
 
 let update_slot (state : Service_state.t) kind f =
   match kind with
@@ -1384,7 +1420,10 @@ let mark_embedding_idle_or_waiting t ~now =
                   | Error error -> Error (Indexer.show_error error)))
       in
       (match readiness with
-      | Ok () -> ()
+      | Ok () -> (
+          match clear_retry_error t with
+          | Ok () -> ()
+          | Error error -> log_persistence_error error)
       | Error message ->
           t.worker.last_error <- Some message;
           Output.Stderr.error message)
@@ -1832,6 +1871,7 @@ let rebuild_schema_in_place t =
 type rebuild_outcome = Rebuild_completed | Rebuild_not_completed
 
 let run_rebuild_job t (job : Service_state.job) =
+  let resumed_running = job.state = Service_state.Running in
   match load_state () with
   | Error error ->
       log_persistence_error error;
@@ -1920,9 +1960,10 @@ let run_rebuild_job t (job : Service_state.job) =
   match result with
   | Error message ->
       t.ready <- false;
-      if !mutation_began then
-        (* rbld-fail / rbld-nold: after mutation begins, keep the partial corpus
-           inaccessible and require another Rebuild even across restarts. *)
+      if !mutation_began || resumed_running then
+        (* A resumed Running job may have mutated the database before the crash,
+           even when this process fails during planning. Conservatively require
+           recovery just as for a mutation observed in this process. *)
         invalidate_after_mutation message;
       let job =
         {
