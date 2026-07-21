@@ -15,7 +15,7 @@ malformed file is isolated: it never aborts valid changes or causes its last
 successfully indexed representation to be deleted.
 
 ## Requirements
-- On startup, before serving requests, the service shall perform a complete reconciliation of the Vault. ^rcn-48pn
+- On startup, before making query endpoints available, the service shall perform a complete reconciliation of the Vault; when an interrupted in-place Rebuild must resume, the service shall first bind HTTP and keep health and job-status endpoints available while that Rebuild performs the required reconciliation and mutation. ^rcn-48pn
 - Before beginning startup Vault enumeration, the service shall establish watches for the Vault and every supported symlink target and shall buffer events received during reconciliation. ^rcn-wsta
 - After committing the startup-discovered Corpus generation, the service shall reconcile the buffered startup change manifest before declaring startup reconciliation complete. ^rcn-wbuf
 - While the Service is running, when a `.md` file beneath the Vault is added, modified, moved, or deleted outside `.obsidian/`, the system shall automatically reconcile the change without requiring a client request. ^rcn-zcoj
@@ -36,6 +36,7 @@ successfully indexed representation to be deleted.
 - The service shall persist the active Sync record and the latest 100 terminal Sync records across Service restarts. ^sync-7ib5
 - When a newer Corpus generation supersedes embedding work while a Sync request is running, the system shall keep that request running until complete embeddings are published for the latest generation reached after the request was accepted. ^sync-amhj
 - If embedding work for a Sync request fails, then the system shall honor the provider's `Retry-After` instruction or otherwise make at most three attempts with exponential backoff and jitter before marking the request failed with the last error, while preserving queued demand for later automatic retry. ^sync-sjvr
+- While a Sync embedding retry is scheduled, its running job's common `error` shall use code `embedding_provider_unavailable`, and its `details` shall contain exactly non-negative integer `attempts_in_cycle`, RFC 3339 UTC `not_before`, nullable RFC 3339 UTC `retry_after_until`, and Boolean `bypass_quiet`; the service shall durably persist and restore those values across restart and shall clear the transient error after a successful retry. When a bounded cycle fails, the failed Sync shall retain those retry details together with `covered_chunks` and `total_chunks` until the queued-demand cooldown expires. ^sync-rdur
 - After a bounded embedding retry cycle fails, the system shall start another bounded cycle for the durable queued demand after five minutes or after a longer provider `Retry-After` delay. ^sync-rty5
 - The five-minute automatic embedding retry cooldown shall not be configurable in V1. ^sync-ncfg
 - A reconciliation shall apply one coalesced change manifest as an atomic Corpus generation, and a query shall observe either the previous or the next committed generation, never a partial mixture. ^rcn-79q2
@@ -78,6 +79,7 @@ successfully indexed representation to be deleted.
 - The service shall not preempt a running Sync or Rebuild to start an accepted job of the other kind. ^jobs-m9n1
 - When the maintenance slot becomes free, the service shall start the waiting job with the earliest `accepted_at`, using Rebuild before Sync only when accepted timestamps are equal. ^jobs-a6v1
 - After a Service crash or restart, the service shall resume the previously running Sync or Rebuild under its existing id before starting an accepted waiter, and shall preserve that waiter's id and accepted state. ^jobs-rsm1
+- When resuming a running Sync or Rebuild, the service shall preserve its original `started_at`. ^jobs-rsta
 - If no persisted job was running after a Service crash or restart, then the service shall select persisted accepted jobs by the normal earliest-acceptance and Rebuild-tie ordering. ^jobs-snev
 - When resuming an active Sync, startup reconciliation shall satisfy its pending structural work and the service shall then continue its durable embedding demand. ^sync-rsm1
 - When resuming an interrupted in-place Rebuild, the service shall continue that Rebuild before reporting structural readiness. ^rbld-rsm1

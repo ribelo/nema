@@ -59,8 +59,62 @@ let worker_availability ~embedding_compatible =
         (Health.Unavailable, Some "OPENROUTER_API_KEY is not set")
     | Some _ -> (Health.Idle, None)
 
+let retry_of_error (error : Service_state.job_error) =
+  if error.code <> "embedding_provider_unavailable" then None
+  else
+    match error.details with
+      | Output.Json.Object fields -> (
+          match
+            ( List.assoc_opt "attempts_in_cycle" fields,
+              List.assoc_opt "not_before" fields,
+              List.assoc_opt "bypass_quiet" fields )
+          with
+          | ( Some (Output.Json.Int attempts),
+              Some (Output.Json.String not_before),
+              Some (Output.Json.Bool bypass_quiet) ) -> (
+              match Time_util.of_rfc3339 not_before with
+              | Ok deadline ->
+                  Some
+                    ( attempts,
+                      deadline,
+                      not_before,
+                      bypass_quiet,
+                      error.message )
+              | Error _ -> None)
+          | _ -> None)
+      | _ -> None
+
+let retry_of_state (state : Service_state.t) =
+  match state.sync.active with
+  | Some { state = Service_state.Running; error = Some error; _ } ->
+      retry_of_error error
+  | _ -> (
+      match state.sync.history with
+      | { state = Failed; error = Some error; _ } :: _ -> retry_of_error error
+      | [] | _ :: _ -> None)
+
 let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~base_url () =
   let worker_state, worker_error = worker_availability ~embedding_compatible in
+  let persisted_retry =
+    match Service_state.load () with
+    | Ok state -> retry_of_state state
+    | Error _ -> None
+  in
+  let now = Time_util.now_unix () in
+  let worker_state, next_batch_at, worker_error, bypass_quiet, attempts =
+    match persisted_retry with
+    | Some (attempts, deadline, not_before, bypass_quiet, message)
+      when deadline > now ->
+        ( Health.Backoff,
+          Some not_before,
+          Some message,
+          bypass_quiet,
+          attempts )
+    | Some (attempts, _, _, bypass_quiet, message) when attempts > 0 ->
+        (worker_state, None, Some message, bypass_quiet, attempts)
+    | Some _ -> (worker_state, None, worker_error, false, 0)
+    | None -> (worker_state, None, worker_error, false, 0)
+  in
   {
     config;
     conn;
@@ -83,16 +137,16 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
     worker =
       {
         state = worker_state;
-        next_batch_at = None;
+        next_batch_at;
         last_error = worker_error;
-        bypass_quiet = false;
+        bypass_quiet;
       };
     http_client = None;
     effect_runner = None;
     planner_runner = { run = (fun f -> f ()) };
     gate = Gate.create ();
     jobs_mutex = Eio.Mutex.create ();
-    embedding_attempts = 0;
+    embedding_attempts = attempts;
     file_mtimes = Hashtbl.create 256;
     rebuild_required_reason = rebuild_required;
     watcher = None;
@@ -261,15 +315,70 @@ let health t =
     ~vault_unavailable:t.vault_unavailable
     ?rebuild_required:t.rebuild_required_reason ()
 
+let persistence_error operation message =
+  Error.make ~code:Error.Internal_error
+    ~message:(Printf.sprintf "service-state %s failed: %s" operation message) ()
+
 let load_state () =
-  match Service_state.load () with
-  | Ok state -> state
-  | Error message -> failwith ("service-state load failed: " ^ message)
+  Result.map_error (persistence_error "load") (Service_state.load ())
 
 let save_state state =
-  match Service_state.save state with
-  | Ok () -> ()
-  | Error message -> failwith ("service-state save failed: " ^ message)
+  Result.map_error (persistence_error "save") (Service_state.save state)
+
+let log_persistence_error error = Output.Stderr.error error.Error.message
+
+let save_retry_error t ~message ?retry_after_until () =
+  with_jobs t (fun () ->
+      let ( let* ) = Result.bind in
+      let* state = load_state () in
+      match state.sync.active with
+      | Some job when job.state = Service_state.Running ->
+          let* not_before =
+            match t.worker.next_batch_at with
+            | Some timestamp -> Ok timestamp
+            | None ->
+                Error
+                  (persistence_error "save"
+                     "running Sync retry requires a not-before deadline")
+          in
+          let retry_after_until =
+            match retry_after_until with
+            | None -> Output.Json.Null
+            | Some _ -> Output.Json.String not_before
+          in
+          let error =
+            {
+              Service_state.code = "embedding_provider_unavailable";
+              message;
+              details =
+                Output.Json.Object
+                  [
+                    ("attempts_in_cycle", Output.Json.Int t.embedding_attempts);
+                    ("not_before", Output.Json.String not_before);
+                    ("retry_after_until", retry_after_until);
+                    ("bypass_quiet", Output.Json.Bool t.worker.bypass_quiet);
+                  ];
+            }
+          in
+          save_state
+            {
+              state with
+              sync = { state.sync with active = Some { job with error = Some error } };
+            }
+      | _ -> Ok ())
+
+let clear_retry_error t =
+  with_jobs t (fun () ->
+      let ( let* ) = Result.bind in
+      let* state = load_state () in
+      match state.sync.active with
+      | Some job when job.state = Service_state.Running && Option.is_some job.error ->
+          save_state
+            {
+              state with
+              sync = { state.sync with active = Some { job with error = None } };
+            }
+      | _ -> Ok ())
 
 let update_slot (state : Service_state.t) kind f =
   match kind with
@@ -279,7 +388,8 @@ let update_slot (state : Service_state.t) kind f =
 
 let accept_job t kind =
   with_jobs t (fun () ->
-      let state = load_state () in
+      let ( let* ) = Result.bind in
+      let* state = load_state () in
       let slot =
         match kind with
         | Service_state.Sync -> state.sync
@@ -311,18 +421,21 @@ let accept_job t kind =
           let state =
             update_slot state kind (fun slot -> { slot with active = Some job })
           in
-          save_state state;
+          let* () = save_state state in
           Ok job)
 
 let accept_sync t = accept_job t Service_state.Sync
 let accept_rebuild t = accept_job t Service_state.Rebuild
 
 let job_status t ~kind ~id =
-  let state = load_state () in
-  match Service_state.find_job state ~kind ~id with
-  | Some job -> Ok job
-  | None ->
-      Error (Error.make ~code:Error.Not_found ~message:("unknown job id: " ^ id) ())
+  match load_state () with
+  | Error _ as error -> error
+  | Ok state -> (
+      match Service_state.find_job state ~kind ~id with
+      | Some job -> Ok job
+      | None ->
+          Error
+            (Error.make ~code:Error.Not_found ~message:("unknown job id: " ^ id) ()))
 
 
 type pending_change =
@@ -820,8 +933,9 @@ let plan_paths t (paths : (string * bool) list) =
 
 let merge_running_sync_reconcile t (summary : Indexer.structural_summary) =
   with_jobs t (fun () ->
-      let state = load_state () in
-      match state.sync.active with
+      match load_state () with
+      | Error error -> log_persistence_error error
+      | Ok state -> (match state.sync.active with
       | Some job when job.state = Service_state.Running ->
           let prior =
             match job.summary with
@@ -858,8 +972,10 @@ let merge_running_sync_reconcile t (summary : Indexer.structural_summary) =
                      });
             }
           in
-          save_state { state with sync = { state.sync with active = Some job } }
-      | _ -> ())
+          (match save_state { state with sync = { state.sync with active = Some job } } with
+          | Ok () -> ()
+          | Error error -> log_persistence_error error)
+      | _ -> ()))
 
 let flush_watch_manifest t =
   (* rcn-wsta / rcn-wbuf: hold path manifests until startup reconcile commits. *)
@@ -1082,6 +1198,26 @@ let job_embedding_coverage (job : Service_state.job) =
 
 let fail_running_sync_unlocked t (job : Service_state.job) ~code ~message ~covered
     ~total =
+  t.worker.bypass_quiet <- false;
+  let details =
+    match (code, t.worker.state, t.worker.next_batch_at) with
+    | Error.Embedding_provider_unavailable, Health.Backoff, Some not_before ->
+        Output.Json.Object
+          [
+            ("covered_chunks", Output.Json.Int covered);
+            ("total_chunks", Output.Json.Int total);
+            ("attempts_in_cycle", Output.Json.Int t.embedding_attempts);
+            ("not_before", Output.Json.String not_before);
+            ("retry_after_until", Output.Json.Null);
+            ("bypass_quiet", Output.Json.Bool false);
+          ]
+    | _ ->
+        Output.Json.Object
+          [
+            ("covered_chunks", Output.Json.Int covered);
+            ("total_chunks", Output.Json.Int total);
+          ]
+  in
   let finished =
     {
       job with
@@ -1094,17 +1230,18 @@ let fail_running_sync_unlocked t (job : Service_state.job) ~code ~message ~cover
           {
             code = Error.code_to_string code;
             message;
-            details =
-              Output.Json.Object
-                [
-                  ("covered_chunks", Output.Json.Int covered);
-                  ("total_chunks", Output.Json.Int total);
-                ];
+            details;
           };
     }
   in
   t.worker.bypass_quiet <- false;
-  save_state (finish_job (load_state ()) Service_state.Sync finished)
+  match load_state () with
+  | Error error -> log_persistence_error error
+  | Ok state ->
+      let state = finish_job state Service_state.Sync finished in
+      (match save_state state with
+      | Ok () -> ()
+      | Error error -> log_persistence_error error)
 
 let fail_running_sync t (job : Service_state.job) ~code ~message ~covered ~total =
   with_jobs t (fun () ->
@@ -1112,8 +1249,9 @@ let fail_running_sync t (job : Service_state.job) ~code ~message ~covered ~total
 
 let fail_active_sync_embedding t ~message =
   with_jobs t (fun () ->
-      let state = load_state () in
-      match state.sync.active with
+      match load_state () with
+      | Error error -> log_persistence_error error
+      | Ok state -> (match state.sync.active with
       | Some job when job.state = Service_state.Running ->
           let coverage =
             match Indexer.embedding_coverage t.conn with
@@ -1131,7 +1269,7 @@ let fail_active_sync_embedding t ~message =
               let covered, total = job_embedding_coverage job in
               fail_running_sync_unlocked t job ~code:Error.Internal_error
                 ~message:coverage_error ~covered ~total)
-      | _ -> ())
+      | _ -> ()))
 
 let mark_embedding_idle_or_waiting t ~now =
   match
@@ -1157,7 +1295,6 @@ let mark_embedding_idle_or_waiting t ~now =
   | Ok _ ->
       t.worker.state <- Health.Idle;
       t.worker.next_batch_at <- None;
-      t.worker.bypass_quiet <- false;
       let readiness =
         Gate.with_write t.gate (fun () ->
             if not t.embedding_compatible then Ok ()
@@ -1281,10 +1418,24 @@ and process_embeddings_with_provider t ~bypass_quiet =
               t.embedding_attempts <- attempts';
               t.worker.next_batch_at <-
                 Some (Time_util.to_rfc3339 (now +. delay));
-              (* sync-sjvr: after a bounded non-Retry-After cycle, fail active Sync
-                 while leaving queued demand for the next automatic cycle. *)
-              if attempts' = 0 then fail_active_sync_embedding t ~message;
-              Ok ()
+              let retry_after_until =
+                match Embedding_retry.parse_retry_after message with
+                | Some seconds when seconds > 0. ->
+                    Option.bind t.worker.next_batch_at (fun timestamp ->
+                        match Time_util.of_rfc3339 timestamp with
+                        | Ok deadline -> Some deadline
+                        | Error _ -> None)
+                | _ -> None
+              in
+              (match
+                 save_retry_error t ~message ?retry_after_until ()
+               with
+              | Error error -> Error error.Error.message
+              | Ok () ->
+                  (* sync-sjvr: after a bounded non-Retry-After cycle, fail active Sync
+                     while leaving queued demand for the next automatic cycle. *)
+                  if attempts' = 0 then fail_active_sync_embedding t ~message;
+                  Ok ())
           | Ok vectors ->
               let items =
                 List.map2
@@ -1329,11 +1480,14 @@ and process_embeddings_with_provider t ~bypass_quiet =
                   t.worker.last_error <- None;
                   t.worker.next_batch_at <- None;
                   t.embedding_attempts <- 0;
-                  if bypass_quiet || t.worker.bypass_quiet then
-                    process_embeddings_step t ~bypass_quiet
-                  else (
-                    mark_embedding_idle_or_waiting t ~now;
-                    Ok ())))
+                  (match clear_retry_error t with
+                  | Error error -> Error error.Error.message
+                  | Ok () ->
+                      if bypass_quiet || t.worker.bypass_quiet then
+                        process_embeddings_step t ~bypass_quiet
+                      else (
+                        mark_embedding_idle_or_waiting t ~now;
+                        Ok ()))))
 
 let process_embeddings_once t ~bypass_quiet =
   match process_embeddings_step t ~bypass_quiet with
@@ -1384,37 +1538,53 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                         Sync_publication_failed
                           (Indexer.show_error error, Some (covered, total))
                     | Ok () ->
-                        with_jobs t (fun () ->
-                            let state = load_state () in
-                            match state.sync.active with
-                            | Some active
-                              when active.id = job.id
-                                   && active.state = Service_state.Running ->
-                                let finished =
-                                  {
-                                    active with
-                                    state = Service_state.Completed;
-                                    finished_at = Some (Time_util.now_unix ());
-                                    generation = Some generation;
-                                    summary =
-                                      Some
-                                        (sync_summary_of_job active ~covered ~total
-                                           ~generation:(Some generation));
-                                  }
-                                in
-                                save_state
-                                  (finish_job state Service_state.Sync finished)
-                            | _ ->
-                                failwith
-                                  "running Sync changed during embedding publication");
-                        t.worker.bypass_quiet <- false;
-                        Sync_completed))))
+                        let persisted =
+                          with_jobs t (fun () ->
+                              match load_state () with
+                              | Error error -> Error error.Error.message
+                              | Ok state -> (
+                                  match state.sync.active with
+                                  | Some active
+                                    when active.id = job.id
+                                         && active.state = Service_state.Running ->
+                                      let finished =
+                                        {
+                                          active with
+                                          state = Service_state.Completed;
+                                          finished_at = Some (Time_util.now_unix ());
+                                          generation = Some generation;
+                                          summary =
+                                            Some
+                                              (sync_summary_of_job active ~covered
+                                                 ~total
+                                                 ~generation:(Some generation));
+                                          error = None;
+                                        }
+                                      in
+                                      t.worker.bypass_quiet <- false;
+                                      let state =
+                                        finish_job state Service_state.Sync finished
+                                      in
+                                      (match save_state state with
+                                      | Ok () -> Ok ()
+                                      | Error error -> Error error.Error.message)
+                                  | _ ->
+                                      Error
+                                        "running Sync changed during embedding publication"))
+                        in
+                        (match persisted with
+                        | Ok () -> Sync_completed
+                        | Error message -> Sync_publication_failed (message, Some (covered, total)))))))
 
 let active_running_sync id =
-  let state = load_state () in
-  match state.sync.active with
-  | Some job when job.id = id && job.state = Service_state.Running -> Some job
-  | _ -> None
+  match load_state () with
+  | Error error ->
+      log_persistence_error error;
+      None
+  | Ok state -> (
+      match state.sync.active with
+      | Some job when job.id = id && job.state = Service_state.Running -> Some job
+      | _ -> None)
 
 let continue_running_sync t (job : Service_state.job) =
   t.worker.bypass_quiet <- true;
@@ -1456,19 +1626,28 @@ let continue_running_sync t (job : Service_state.job) =
                     ~covered ~total)
 
 let run_sync_job t (job : Service_state.job) =
-  let state = load_state () in
+  match load_state () with
+  | Error error -> log_persistence_error error
+  | Ok state ->
   let job =
     {
       job with
       state = Service_state.Running;
-      started_at = Some (Time_util.now_unix ());
+      started_at =
+        (match job.started_at with
+        | Some _ as started_at -> started_at
+        | None -> Some (Time_util.now_unix ()));
     }
   in
   let state =
     update_slot state Service_state.Sync (fun slot -> { slot with active = Some job })
   in
-  save_state state;
   t.worker.bypass_quiet <- true;
+  (match save_state state with
+  | Error error ->
+      t.worker.bypass_quiet <- false;
+      log_persistence_error error
+  | Ok () ->
   match structural_reconcile t ~force_reparse:false () with
   | Error message ->
       let job =
@@ -1485,7 +1664,12 @@ let run_sync_job t (job : Service_state.job) =
               };
         }
       in
-      save_state (finish_job (load_state ()) Service_state.Sync job)
+      (match load_state () with
+      | Error error -> log_persistence_error error
+      | Ok state -> (
+          match save_state (finish_job state Service_state.Sync job) with
+          | Ok () -> ()
+          | Error error -> log_persistence_error error))
   | Ok summary ->
       let sync_summary =
         Service_state.Sync_summary
@@ -1506,11 +1690,16 @@ let run_sync_job t (job : Service_state.job) =
           summary = Some sync_summary;
         }
       in
-      let state =
-        update_slot (load_state ()) Service_state.Sync (fun slot ->
-            { slot with active = Some job })
-      in
-      save_state state;
+      (match load_state () with
+      | Error error -> log_persistence_error error
+      | Ok state ->
+          let state =
+            update_slot state Service_state.Sync (fun slot ->
+                { slot with active = Some job })
+          in
+          (match save_state state with
+          | Error error -> log_persistence_error error
+          | Ok () ->
       match process_embeddings_step t ~bypass_quiet:true with
       | Error message -> (
           match active_running_sync job.id with
@@ -1555,11 +1744,16 @@ let run_sync_job t (job : Service_state.job) =
                              ~default:"embedding provider is unavailable")
                         ~covered ~total
                     else
-                      let state =
-                        update_slot (load_state ()) Service_state.Sync (fun slot ->
-                            { slot with active = Some active })
-                      in
-                      save_state state)
+                      (match load_state () with
+                      | Error error -> log_persistence_error error
+                      | Ok state ->
+                          let state =
+                            update_slot state Service_state.Sync (fun slot ->
+                                { slot with active = Some active })
+                          in
+                          match save_state state with
+                          | Ok () -> ()
+                          | Error error -> log_persistence_error error)))))
 
 let rebuild_schema_in_place t =
   match
@@ -1574,19 +1768,26 @@ let rebuild_schema_in_place t =
       Ok ()
 
 let run_rebuild_job t (job : Service_state.job) =
-  let state = load_state () in
+  match load_state () with
+  | Error error -> log_persistence_error error
+  | Ok state ->
   let job =
     {
       job with
       state = Service_state.Running;
-      started_at = Some (Time_util.now_unix ());
+      started_at =
+        (match job.started_at with
+        | Some _ as started_at -> started_at
+        | None -> Some (Time_util.now_unix ()));
     }
   in
   let state =
     update_slot state Service_state.Rebuild (fun slot ->
         { slot with active = Some job })
   in
-  save_state state;
+  (match save_state state with
+  | Error error -> log_persistence_error error
+  | Ok () ->
   let mutation_began = ref false in
   let plan_and_publish () =
     (* Plan while still serving the previous generation. *)
@@ -1669,7 +1870,12 @@ let run_rebuild_job t (job : Service_state.job) =
               };
         }
       in
-      save_state (finish_job (load_state ()) Service_state.Rebuild job)
+      (match load_state () with
+      | Error error -> log_persistence_error error
+      | Ok state -> (
+          match save_state (finish_job state Service_state.Rebuild job) with
+          | Ok () -> ()
+          | Error error -> log_persistence_error error))
   | Ok summary ->
       t.rebuild_required_reason <- None;
       t.ready <- true;
@@ -1697,7 +1903,12 @@ let run_rebuild_job t (job : Service_state.job) =
                   };
             }
           in
-          save_state (finish_job (load_state ()) Service_state.Rebuild job)
+          (match load_state () with
+          | Error error -> log_persistence_error error
+          | Ok state -> (
+              match save_state (finish_job state Service_state.Rebuild job) with
+              | Ok () -> ()
+              | Error error -> log_persistence_error error))
       | Ok items ->
           let job =
             {
@@ -1718,16 +1929,24 @@ let run_rebuild_job t (job : Service_state.job) =
                      });
             }
           in
-          save_state (finish_job (load_state ()) Service_state.Rebuild job))
+          (match load_state () with
+          | Error error -> log_persistence_error error
+          | Ok state -> (
+              match save_state (finish_job state Service_state.Rebuild job) with
+              | Ok () -> ()
+              | Error error ->
+                  t.ready <- false;
+                  log_persistence_error error))))
 
 
 let run_maintenance_once t =
   let selected =
-    with_jobs t (fun () -> Service_state.next_job (load_state ()))
+    with_jobs t (fun () -> Result.map Service_state.next_job (load_state ()))
   in
   match selected with
-  | None -> ignore (maybe_coalesce_watch t)
-  | Some (Service_state.Sync, job) -> (
+  | Error error -> log_persistence_error error
+  | Ok None -> ignore (maybe_coalesce_watch t)
+  | Ok (Some (Service_state.Sync, job)) -> (
       match job.state with
       | Service_state.Accepted -> run_sync_job t job
       | Running ->
@@ -1735,7 +1954,7 @@ let run_maintenance_once t =
              newly published generation becomes part of its embedding demand. *)
           if maybe_coalesce_watch t then continue_running_sync t job
       | Completed | Failed -> ignore (maybe_coalesce_watch t))
-  | Some (Rebuild, job) -> (
+  | Ok (Some (Rebuild, job)) -> (
       match job.state with
       | Accepted | Running -> run_rebuild_job t job
       | Completed | Failed -> ignore (maybe_coalesce_watch t))
@@ -1748,7 +1967,7 @@ let guard_query t =
     Error
       (Error.make ~code:Error.Rebuild_in_progress
          ~message:"rebuild is in progress" ())
-  else if not t.ready then
+  else if (not t.ready) || t.vault_unavailable then
     Error
       (Error.make ~code:Error.Service_unavailable
          ~message:"service is not ready" ())
@@ -2166,7 +2385,9 @@ let set_ready_after_startup_resume t =
   then t.ready <- true
 
 let resume_pending_jobs t =
-  let state = load_state () in
+  match load_state () with
+  | Error error -> log_persistence_error error
+  | Ok state ->
   (match Service_state.next_job state with
   | None -> ()
   | Some (Service_state.Sync, job) -> (
@@ -2184,9 +2405,12 @@ let resume_pending_jobs t =
   set_ready_after_startup_resume t
 
 let resume_pending_rebuild t =
-  match Service_state.next_job (load_state ()) with
-  | Some (Service_state.Rebuild, _) -> resume_pending_jobs t
-  | None | Some (Sync, _) -> set_ready_after_startup_resume t
+  match load_state () with
+  | Error error -> log_persistence_error error
+  | Ok state -> (
+      match Service_state.next_job state with
+      | Some (Service_state.Rebuild, _) -> resume_pending_jobs t
+      | None | Some (Sync, _) -> set_ready_after_startup_resume t)
 
 
 let set_ready t value = t.ready <- value

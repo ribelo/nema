@@ -934,6 +934,77 @@ let test_service_state_schema_mismatch () =
          contains "incompatible" || contains "schema_version")
   | Ok _ -> Alcotest.fail "expected service-state schema mismatch"
 
+let test_job_persistence_failure_is_internal_error () =
+  with_ready_service ~vault_contents:[] (fun service _vault ->
+      write_file (Paths.service_state_path ()) "{not-json";
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/sync" ~body:"{}" ()
+      in
+      Alcotest.(check int) "accept persistence failure" 500 status;
+      (match parse_json_body body with
+      | Output.Json.Object [ ("error", Output.Json.Object fields) ] ->
+          Alcotest.(check bool)
+            "internal_error" true
+            (List.assoc_opt "code" fields
+            = Some (Output.Json.String "internal_error"))
+      | _ -> Alcotest.fail "expected common error envelope");
+      let status, _ =
+        call_handler service ~method_:"GET" ~path:"/sync/not-accepted" ()
+      in
+      Alcotest.(check int) "status persistence failure" 500 status)
+
+let with_unwritable_state_dir f =
+  let dir = Filename.dirname (Paths.service_state_path ()) in
+  Unix.chmod dir 0o500;
+  Fun.protect ~finally:(fun () -> Unix.chmod dir 0o700) f
+
+let test_job_does_not_start_when_running_state_cannot_persist () =
+  with_ready_service ~vault_contents:[] (fun service _vault ->
+      let accepted =
+        match Service.accept_sync service with
+        | Ok job -> job
+        | Error error -> Alcotest.fail error.Error.message
+      in
+      with_unwritable_state_dir (fun () -> Service.run_maintenance_once service);
+      match
+        Service.job_status service ~kind:Service_state.Sync ~id:accepted.id
+      with
+      | Error error -> Alcotest.fail error.Error.message
+      | Ok job ->
+          Alcotest.(check bool)
+            "still accepted" true (job.state = Service_state.Accepted))
+
+let test_job_does_not_complete_when_terminal_state_cannot_persist () =
+  with_ready_service ~vault_contents:[] (fun service _vault ->
+      let accepted =
+        match Service.accept_rebuild service with
+        | Ok job -> job
+        | Error error -> Alcotest.fail error.Error.message
+      in
+      let made_unwritable = ref false in
+      Service.set_planner_runner service
+        {
+          Service.run =
+            (fun f ->
+              if not !made_unwritable then (
+                made_unwritable := true;
+                Unix.chmod (Filename.dirname (Paths.service_state_path ())) 0o500);
+              f ());
+        };
+      Fun.protect
+        ~finally:(fun () ->
+          Unix.chmod (Filename.dirname (Paths.service_state_path ())) 0o700)
+        (fun () -> Service.run_maintenance_once service);
+      match
+        Service.job_status service ~kind:Service_state.Rebuild ~id:accepted.id
+      with
+      | Error error -> Alcotest.fail error.Error.message
+      | Ok job ->
+          Alcotest.(check bool)
+            "persisted state remains running" true
+            (job.state = Service_state.Running);
+          Alcotest.(check bool) "not falsely ready" false (Service.ready service))
+
 let test_document_delete_on_missing_file () =
   with_ready_service
     ~vault_contents:
@@ -1963,20 +2034,21 @@ let test_rebuild_fails_when_vault_unavailable_preserves_corpus () =
                         | _ -> false)
                   | _ -> Alcotest.fail "error object")
               | _ -> Alcotest.fail "status object");
-          (* Previous corpus must remain queryable after failed rebuild plan. *)
-          (* ready may be false if rebuild_in_progress path set it; ensure doc remains. *)
+          (* Vault unavailability keeps the previous corpus stored, but the
+             readiness gate must not expose it until enumeration recovers. *)
           Service.set_ready service true;
           let status, body =
             call_handler service ~method_:"POST" ~path:"/note/show"
               ~body:{|{"ref":"keep.md"}|} ()
           in
-          Alcotest.(check int) "keep remains" 200 status;
+          Alcotest.(check int) "query gated" 503 status;
           match parse_json_body body with
-          | Output.Json.Object fields -> (
-              match List.assoc_opt "path" fields with
-              | Some (Output.Json.String "keep.md") -> ()
-              | _ -> Alcotest.fail "path")
-          | _ -> Alcotest.fail "note")
+          | Output.Json.Object [ ("error", Output.Json.Object fields) ] ->
+              Alcotest.(check bool)
+                "service unavailable" true
+                (List.assoc_opt "code" fields
+                = Some (Output.Json.String "service_unavailable"))
+          | _ -> Alcotest.fail "error envelope")
 
 let test_sync_vault_unavailable_does_not_delete () =
   with_ready_service
@@ -1997,13 +2069,21 @@ let test_sync_vault_unavailable_does_not_delete () =
       | Ok _ ->
           Service.run_maintenance_once service;
           Service.run_maintenance_once service);
-      (* Enumeration failure must not wipe existing Documents. *)
+      (* Enumeration failure must not report readiness or expose the retained
+         generation through query endpoints. *)
       Service.set_ready service true;
-      let status, _body =
+      let status, body =
         call_handler service ~method_:"POST" ~path:"/note/show"
           ~body:{|{"ref":"keep.md"}|} ()
       in
-      Alcotest.(check int) "keep remains" 200 status;
+      Alcotest.(check int) "query gated" 503 status;
+      (match parse_json_body body with
+      | Output.Json.Object [ ("error", Output.Json.Object fields) ] ->
+          Alcotest.(check bool)
+            "service unavailable" true
+            (List.assoc_opt "code" fields
+            = Some (Output.Json.String "service_unavailable"))
+      | _ -> Alcotest.fail "error envelope");
       match Service.health service with
       | Error message -> Alcotest.fail message
       | Ok h ->
@@ -2506,6 +2586,51 @@ let test_resume_pending_rebuild_job () =
           let finished = pump 40 in
           Alcotest.(check string) "same id" job.id finished.id;
           Alcotest.(check bool) "ready" true (Service.ready service))
+
+let test_resume_running_rebuild_preserves_started_at () =
+  with_ready_service ~vault_contents:[ ("a.md", "# A\n\nresume_started_at\n") ]
+    (fun service _vault ->
+      let started_at = 1_700_000_000. in
+      let job =
+        pending_job ~kind:Service_state.Rebuild ~state:Service_state.Running
+          ~id:"running-rebuild-started-at" ~accepted_at:started_at
+      in
+      let persisted = load_test_state () in
+      save_test_state
+        {
+          persisted with
+          rebuild = { persisted.rebuild with active = Some job };
+        };
+      let probed_http = ref false in
+      Service.set_planner_runner service
+        {
+          Service.run =
+            (fun f ->
+              if not !probed_http then (
+                probed_http := true;
+                let health_status, _ =
+                  call_handler service ~method_:"GET" ~path:"/health" ()
+                in
+                Alcotest.(check int)
+                  "health available before resumed planning" 200 health_status;
+                let job_status, _ =
+                  call_handler service ~method_:"GET"
+                    ~path:("/rebuild/" ^ job.id) ()
+                in
+                Alcotest.(check int)
+                  "job status available before resumed planning" 200 job_status);
+              f ());
+        };
+      Service.set_ready service false;
+      Service.resume_pending_rebuild service;
+      match
+        Service.job_status service ~kind:Service_state.Rebuild ~id:job.id
+      with
+      | Error error -> Alcotest.fail error.Error.message
+      | Ok resumed ->
+          Alcotest.(check bool) "HTTP probed" true !probed_http;
+          Alcotest.(check (option (float 0.001)))
+            "original started_at" (Some started_at) resumed.started_at)
 
 let test_health_nested_shape_and_ready_when_degraded () =
   with_ready_service
@@ -3210,6 +3335,50 @@ let test_sync_honors_embedding_retry_delay () =
                     | Some value -> value
                     | None -> Alcotest.fail "expected scheduled retry")
               in
+              let persisted = load_test_state () in
+              (match persisted.sync.active with
+              | Some { error = Some error; _ } -> (
+                  Alcotest.(check string)
+                    "transient error code" "embedding_provider_unavailable"
+                    error.code;
+                  match error.details with
+                  | Output.Json.Object details ->
+                      Alcotest.(check (list string))
+                        "strict retry fields"
+                        [
+                          "attempts_in_cycle";
+                          "bypass_quiet";
+                          "not_before";
+                          "retry_after_until";
+                        ]
+                        (List.map fst details |> List.sort String.compare);
+                      Alcotest.(check bool)
+                        "retry values persisted" true
+                        (List.assoc_opt "attempts_in_cycle" details
+                           = Some (Output.Json.Int 1)
+                        && List.assoc_opt "not_before" details
+                           = Some (Output.Json.String next_batch_at)
+                        && List.assoc_opt "retry_after_until" details
+                           = Some (Output.Json.String next_batch_at)
+                        && List.assoc_opt "bypass_quiet" details
+                           = Some (Output.Json.Bool true))
+                  | _ -> Alcotest.fail "retry details must be an object")
+              | _ -> Alcotest.fail "running Sync retry was not persisted");
+              let restarted =
+                Service.create ~config:cfg ~conn ~embedding_compatible:true
+                  ~instance_id:"sync-fail-restarted"
+                  ~base_url:"http://127.0.0.1:0" ()
+              in
+              Fun.protect ~finally:(fun () -> Service.close restarted) (fun () ->
+                  match Service.health restarted with
+                  | Error message -> Alcotest.fail message
+                  | Ok h ->
+                      Alcotest.(check string)
+                        "restart restores deadline" next_batch_at
+                        (Option.value h.Health.next_batch_at ~default:"");
+                      Alcotest.(check string)
+                        "restart restores backoff" "backoff"
+                        (Health.worker_state_to_string h.worker_state));
               let status, body =
                 call_handler service ~method_:"POST" ~path:"/vsearch"
                   ~body:{|{"query":"needs_embed_sync_fail"}|} ()
@@ -3245,6 +3414,74 @@ let test_sync_honors_embedding_retry_delay () =
                       Alcotest.(check string)
                         "retry deadline unchanged" next_batch_at
                         (Option.value h.Health.next_batch_at ~default:"")))
+
+let test_restart_restores_failed_sync_cooldown () =
+  with_db (fun conn _embedding ->
+      let state_home = temp_dir "nema-failed-sync-cooldown" in
+      let vault = temp_dir "nema-failed-sync-vault" in
+      Unix.putenv "XDG_STATE_HOME" state_home;
+      Unix.putenv "OPENROUTER_API_KEY" "failed-sync-cooldown-key";
+      let not_before = Time_util.now_unix () +. 300. in
+      let not_before_text = Time_util.to_rfc3339 not_before in
+      let failed =
+        {
+          Service_state.kind = Service_state.Sync;
+          id = "failed-sync-cooldown";
+          state = Service_state.Failed;
+          accepted_at = not_before -. 10.;
+          started_at = Some (not_before -. 9.);
+          finished_at = Some (not_before -. 8.);
+          generation = None;
+          summary = None;
+          error =
+            Some
+              {
+                code = "embedding_provider_unavailable";
+                message = "provider down";
+                details =
+                  Output.Json.Object
+                    [
+                      ("covered_chunks", Output.Json.Int 0);
+                      ("total_chunks", Output.Json.Int 1);
+                      ("attempts_in_cycle", Output.Json.Int 0);
+                      ("not_before", Output.Json.String not_before_text);
+                      ("retry_after_until", Output.Json.Null);
+                      ("bypass_quiet", Output.Json.Bool false);
+                    ];
+              };
+        }
+      in
+      save_test_state
+        {
+          Service_state.empty with
+          sync = { Service_state.empty.sync with history = [ failed ] };
+        };
+      let cfg =
+        {
+          Config.vault;
+          bind = { host = "127.0.0.1"; port = 0 };
+          embedding =
+            { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
+        }
+      in
+      let service =
+        Service.create ~config:cfg ~conn ~embedding_compatible:true
+          ~instance_id:"failed-sync-restart" ~base_url:"http://127.0.0.1:0" ()
+      in
+      Fun.protect
+        ~finally:(fun () ->
+          Service.close service;
+          Unix.putenv "OPENROUTER_API_KEY" "")
+        (fun () ->
+          match Service.health service with
+          | Error message -> Alcotest.fail message
+          | Ok health ->
+              Alcotest.(check string)
+                "failed cooldown restored" not_before_text
+                (Option.value health.Health.next_batch_at ~default:"");
+              Alcotest.(check string)
+                "worker remains in cooldown" "backoff"
+                (Health.worker_state_to_string health.worker_state)))
 
 let test_property_wikilink_reference_resolves () =
   with_db (fun conn embedding ->
@@ -6684,6 +6921,40 @@ let test_vault_unavailable_health () =
                   Alcotest.(check string)
                     "corpus unavailable" "unavailable" h.Health.corpus_status))
 
+let test_vault_unavailable_blocks_queries () =
+  with_ready_service
+    ~vault_contents:[ ("a.md", "# A\n\nvault_unavailable_gate\n") ]
+    (fun service vault ->
+      Unix.unlink (Filename.concat vault "a.md");
+      Unix.rmdir vault;
+      let job =
+        match Service.accept_sync service with
+        | Ok job -> job
+        | Error error -> Alcotest.fail error.Error.message
+      in
+      Service.run_maintenance_once service;
+      (match Service.job_status service ~kind:Service_state.Sync ~id:job.id with
+      | Ok _ -> ()
+      | Error error -> Alcotest.fail error.Error.message);
+      let health =
+        match Service.health service with
+        | Ok health -> health
+        | Error message -> Alcotest.fail message
+      in
+      Alcotest.(check bool) "health not ready" false health.Health.ready;
+      let status, body =
+        call_handler service ~method_:"POST" ~path:"/search"
+          ~body:{|{"query":"vault_unavailable_gate"}|} ()
+      in
+      Alcotest.(check int) "query unavailable" 503 status;
+      match parse_json_body body with
+      | Output.Json.Object [ ("error", Output.Json.Object fields) ] ->
+          Alcotest.(check bool)
+            "service_unavailable" true
+            (List.assoc_opt "code" fields
+            = Some (Output.Json.String "service_unavailable"))
+      | _ -> Alcotest.fail "expected common error envelope")
+
 let test_dataview_field_remains_uninterpreted_text () =
   with_db (fun conn embedding ->
       let source =
@@ -8593,6 +8864,8 @@ let () =
           Alcotest.test_case "empty bm25 query" `Quick test_empty_bm25_query;
           Alcotest.test_case "vault unavailable health" `Quick
             test_vault_unavailable_health;
+          Alcotest.test_case "vault unavailable blocks queries" `Quick
+            test_vault_unavailable_blocks_queries;
           Alcotest.test_case "search hit backlinks and fields" `Quick
             test_search_hit_backlinks_and_fields;
           Alcotest.test_case "vault skips .obsidian" `Quick
@@ -8674,6 +8947,12 @@ let () =
             test_http_vsearch_incomplete_details;
           Alcotest.test_case "service-state schema mismatch" `Quick
             test_service_state_schema_mismatch;
+          Alcotest.test_case "job persistence failure is internal" `Quick
+            test_job_persistence_failure_is_internal_error;
+          Alcotest.test_case "job start requires durable running state" `Quick
+            test_job_does_not_start_when_running_state_cannot_persist;
+          Alcotest.test_case "job completion requires durable terminal state"
+            `Quick test_job_does_not_complete_when_terminal_state_cannot_persist;
           Alcotest.test_case "delete missing vault file" `Quick
             test_document_delete_on_missing_file;
           Alcotest.test_case "invalid json body" `Quick
@@ -8740,6 +9019,8 @@ let () =
             `Quick test_repeated_property_references_have_distinct_ids;
           Alcotest.test_case "sync honors embedding retry delay" `Quick
             test_sync_honors_embedding_retry_delay;
+          Alcotest.test_case "restart restores failed Sync cooldown" `Quick
+            test_restart_restores_failed_sync_cooldown;
           Alcotest.test_case "local markdown link resolves" `Quick
             test_local_markdown_link_resolves;
           Alcotest.test_case "rebuild_required blocks queries" `Quick
@@ -8817,6 +9098,8 @@ let () =
             test_sync_vault_unavailable_does_not_delete;
           Alcotest.test_case "resume pending rebuild job" `Quick
             test_resume_pending_rebuild_job;
+          Alcotest.test_case "resume rebuild preserves started_at" `Quick
+            test_resume_running_rebuild_preserves_started_at;
           Alcotest.test_case "resume pending sync job" `Quick
             test_resume_pending_sync_job;
           Alcotest.test_case "neighborhood shortest hop unique" `Quick

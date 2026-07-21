@@ -1,6 +1,8 @@
 open Cmdliner
 open Nema
 
+[@@@alert "-unsafe_multidomain"]
+
 let exit_infos =
   let open Cmd.Exit in
   [
@@ -97,20 +99,26 @@ let readiness_error_message = function
   | Identity_verification_failed message ->
       message
 
-let wait_for_ready_instance ~base_url ~expected_pid ~timeout_seconds =
-  let deadline = Unix.gettimeofday () +. timeout_seconds in
+let process_status_message = function
+  | Unix.WEXITED code -> Printf.sprintf "exited with status %d" code
+  | WSIGNALED signal -> Printf.sprintf "was terminated by signal %d" signal
+  | WSTOPPED signal -> Printf.sprintf "was stopped by signal %d" signal
+
+let wait_for_ready_instance ~base_url ~expected_pid =
   let rec wait () =
-    let remaining = deadline -. Unix.gettimeofday () in
-    if remaining <= 0. then
-      Error (Readiness_unavailable "service failed to become structurally ready")
-    else
+    match Unix.waitpid [ Unix.WNOHANG ] expected_pid with
+    | pid, status when pid = expected_pid ->
+        Error
+          (Readiness_unavailable
+             ("service process " ^ process_status_message status))
+    | 0, _ -> (
       match Service_state.load () with
       | Error message ->
           Error (Invalid_readiness_state ("invalid service state: " ^ message))
       | Ok { instance = Some instance; _ }
         when instance.pid = expected_pid && instance.base_url = base_url -> (
           match
-            http_get_allow_error ~max_time:(min 0.25 remaining)
+            http_get_allow_error ~max_time:0.25
               (base_url ^ "/health")
           with
           | Ok (200, body) -> (
@@ -132,14 +140,15 @@ let wait_for_ready_instance ~base_url ~expected_pid ~timeout_seconds =
                       then Ok ()
                       else retry ()))
           | Ok _ | Error _ -> retry ())
-      | Ok _ -> retry ()
+      | Ok _ -> retry ())
+    | _ -> retry ()
+    | exception Unix.Unix_error (Unix.ECHILD, _, _) ->
+        Error
+          (Readiness_unavailable
+             "directly spawned service process is no longer a child")
   and retry () =
-    let remaining = deadline -. Unix.gettimeofday () in
-    if remaining <= 0. then
-      Error (Readiness_unavailable "service failed to become structurally ready")
-    else (
-      Unix.sleepf (min 0.1 remaining);
-      wait ())
+    Unix.sleepf 0.1;
+    wait ()
   in
   wait ()
 
@@ -187,6 +196,22 @@ let spawn_daemon ~log_path =
         Unix.close log;
         Ok pid
   with Unix.Unix_error (error, _, _) -> Error (Unix.error_message error)
+
+let terminate_spawned_child pid =
+  let rec wait attempts =
+    match Unix.waitpid [ Unix.WNOHANG ] pid with
+    | waited, _ when waited = pid -> ()
+    | 0, _ when attempts > 0 ->
+        Unix.sleepf 0.1;
+        wait (attempts - 1)
+    | 0, _ ->
+        Unix.kill pid Sys.sigkill;
+        ignore (Unix.waitpid [] pid)
+    | _ -> ()
+    | exception Unix.Unix_error (Unix.ECHILD, _, _) -> ()
+  in
+  (try Unix.kill pid Sys.sigterm with Unix.Unix_error (Unix.ESRCH, _, _) -> ());
+  wait 300
 
 let handle_response ~json ~pretty ~path ~status body =
   match Output.Json.parse body with
@@ -283,12 +308,9 @@ let parse_cmd =
 let acquire_lock () = Paths.try_acquire_db_lock ()
 
 let persist_instance ~instance_id ~base_url =
-  let state =
-    match Service_state.load () with
-    | Ok state -> state
-    | Error message -> failwith message
-  in
-  let state =
+  let ( let* ) = Result.bind in
+  let* state = Service_state.load () in
+  Service_state.save
     {
       state with
       instance =
@@ -300,10 +322,11 @@ let persist_instance ~instance_id ~base_url =
             started_at = Time_util.now_unix ();
           };
     }
-  in
-  match Service_state.save state with
-  | Ok () -> ()
-  | Error message -> failwith message
+
+let resolve_once resolver =
+  let resolved = Atomic.make false in
+  fun () ->
+    if Atomic.compare_and_set resolved false true then Eio.Promise.resolve resolver ()
 
 let run_service () =
   match Config.load () with
@@ -326,7 +349,13 @@ let run_service () =
           | Ok { conn; embedding_compatible; rebuild_required } ->
               let instance_id = Nema.Private.Ids.instance () in
               let base_url = Config.base_url config in
-              persist_instance ~instance_id ~base_url;
+              (match persist_instance ~instance_id ~base_url with
+              | Error message ->
+                  Db.close_connection conn;
+                  Unix.close lock_fd;
+                  Output.Stderr.error ("service-state persistence failed: " ^ message);
+                  Output.Exit.code Internal_error
+              | Ok () ->
               let service =
                 Service.create ~config ~conn ~embedding_compatible
                   ?rebuild_required ~instance_id ~base_url ()
@@ -374,23 +403,6 @@ let run_service () =
                               Service.run = run_effect;
                               run_cypher;
                             };
-                          let startup =
-                            match rebuild_required with
-                            | Some reason ->
-                                Output.Stderr.error reason;
-                                Service.set_ready service false;
-                                Ok ()
-                            | None -> Service.startup_reconcile service
-                          in
-                          match startup with
-                          | Error message ->
-                              Output.Stderr.error message;
-                              70
-                          | Ok () ->
-                              (* A Rebuild must finish before queries become
-                                 available. Sync embedding work resumes in the
-                                 maintenance fiber after HTTP is listening. *)
-                              Service.resume_pending_rebuild service;
                               let addr =
                                 match String.lowercase_ascii config.bind.host with
                                 | "localhost" ->
@@ -407,16 +419,75 @@ let run_service () =
                                 Eta_http.Server.Handler.with_default_error_response
                                   (Service.handler service)
                               in
+                              let socket =
+                                Eio.Net.listen ~sw ~reuse_addr:true ~backlog:128 net
+                                  addr
+                              in
+                              let stop, stop_resolver = Eio.Promise.create () in
+                              let resolve_stop = resolve_once stop_resolver in
+                              let previous_sigterm =
+                                Sys.signal Sys.sigterm
+                                  (Sys.Signal_handle (fun _ -> resolve_stop ()))
+                                [@alert.unsafe_multidomain ""]
+                              in
+                              Fun.protect
+                                ~finally:(fun () ->
+                                  ignore
+                                    (Sys.signal Sys.sigterm previous_sigterm
+                                    [@alert.unsafe_multidomain ""]))
+                                (fun () ->
                               Eio.Fiber.fork ~sw (fun () ->
-                                  while true do
-                                    Eio.Time.sleep clock 0.5;
-                                    Service.run_maintenance_once service;
-                                    Service.process_embeddings_once service
-                                      ~bypass_quiet:false
-                                  done);
-                              Eta_http_eio.Server.run_h1 ~sw ~net ~clock ~addr
-                                handler;
-                              0))
+                                  Eta_http_eio.Server.run_h1_on_socket ~sw ~clock
+                                    ~stop ~socket handler);
+                              let rebuild_resumes_first =
+                                match Service_state.load () with
+                                | Ok state -> (
+                                    match Service_state.next_job state with
+                                    | Some (Service_state.Rebuild, _) -> true
+                                    | None | Some (Sync, _) -> false)
+                                | Error _ -> false
+                              in
+                              let startup =
+                                if rebuild_resumes_first then Ok ()
+                                else
+                                  match rebuild_required with
+                                  | Some reason ->
+                                      Output.Stderr.error reason;
+                                      Service.set_ready service false;
+                                      Ok ()
+                                  | None -> Service.startup_reconcile service
+                              in
+                              match startup with
+                              | Error message ->
+                                  resolve_stop ();
+                                  Output.Stderr.error message;
+                                  70
+                              | Ok () ->
+                              (* The listening socket exists before every startup
+                                 reconciliation and before a resumed in-place
+                                 Rebuild performs its own pre-mutation plan. *)
+                              Service.resume_pending_rebuild service;
+                              Eio.Fiber.fork ~sw (fun () ->
+                                  let rec loop () =
+                                    match
+                                      Eio.Fiber.first
+                                        (fun () ->
+                                          Eio.Promise.await stop;
+                                          `Stop)
+                                        (fun () ->
+                                          Eio.Time.sleep clock 0.5;
+                                          `Tick)
+                                    with
+                                    | `Stop -> ()
+                                    | `Tick ->
+                                        Service.run_maintenance_once service;
+                                        Service.process_embeddings_once service
+                                          ~bypass_quiet:false;
+                                        loop ()
+                                  in
+                                  loop ());
+                              Eio.Promise.await stop;
+                              0)))
                 with exn ->
                   Output.Stderr.error ("service failed: " ^ Printexc.to_string exn);
                   70
@@ -424,7 +495,7 @@ let run_service () =
               Service.close service;
               Db.close_connection conn;
               Unix.close lock_fd;
-              exit_code))
+              exit_code)))
 
 let serve_cmd =
   let run () = run_service () in
@@ -442,21 +513,21 @@ let daemon_cmd =
     | Ok config ->
         let log_path = Paths.daemon_log_path () in
         ignore (Paths.ensure_state_dir ());
-        (* Wait briefly for readiness. *)
+        (* Cold Vault reconciliation may legitimately take longer than a few
+           seconds. The PID returned by [spawn_daemon] is the only process this
+           parent may terminate on startup failure. *)
         let base_url = Config.base_url config in
         (match spawn_daemon ~log_path with
         | Error message ->
             Output.Stderr.error ("failed to start daemon: " ^ message);
             70
         | Ok expected_pid -> (
-            match
-              wait_for_ready_instance ~base_url ~expected_pid
-                ~timeout_seconds:5.
-            with
+            match wait_for_ready_instance ~base_url ~expected_pid with
             | Ok () ->
                 print_endline (string_of_int expected_pid);
                 0
             | Error error ->
+                terminate_spawned_child expected_pid;
                 Output.Stderr.error
                   (readiness_error_message error
                  ^ "; inspect `nema doctor` and run `nema rebuild` if required");
@@ -652,12 +723,11 @@ let restart_cmd =
               (Invalid_readiness_state
                  ("failed to restart service: " ^ message))
         | Ok expected_pid -> (
-            match
-              wait_for_ready_instance ~base_url ~expected_pid
-                ~timeout_seconds:5.
-            with
+            match wait_for_ready_instance ~base_url ~expected_pid with
             | Ok () -> Ok (string_of_int expected_pid)
-            | Error error -> Error error))
+            | Error error ->
+                terminate_spawned_child expected_pid;
+                Error error))
   in
   let run () =
     match Service_state.load () with

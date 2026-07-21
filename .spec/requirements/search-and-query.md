@@ -97,5 +97,6 @@ query partial, incompatible, or superseded embedding sets.
 - Search shall include stale evidence in its default candidate universe with no score or distance penalty, no default exclusion, and no freshness tie-break. ^srch-35me
 - The Service shall not expose `POST /note/context` in V1; callers requiring context beyond a search hit shall use `POST /note/show`. ^note-2izs
 - When a valid query request has multiple failed state preconditions, the system shall select the first applicable error in this order: `rebuild_in_progress`, `service_unavailable`, then for vector or hybrid search `rebuild_required`, `embedding_provider_unavailable`, and `embedding_incomplete`. ^srch-bxaz
+- Whenever health reports `ready=false` because the Vault is unavailable, every query endpoint shall return `service_unavailable`. ^srch-vunv
 - Vector and hybrid precondition error selection shall not depend on the implementation's check order. ^srch-1lyr
 - When `embedding_provider_unavailable` takes precedence while embedding coverage is also incomplete, its error details shall contain covered and total SearchChunk counts. ^srch-jndl

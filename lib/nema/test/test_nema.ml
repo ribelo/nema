@@ -356,6 +356,24 @@ let test_service_state_rejects_impossible_jobs () =
   in
   let sync = running Service_state.Sync "sync-running" in
   let rebuild = running Service_state.Rebuild "rebuild-running" in
+  let malformed_retry =
+    {
+      sync with
+      error =
+        Some
+          {
+            code = "embedding_provider_unavailable";
+            message = "retry later";
+            details = Output.Json.Object [];
+          };
+    }
+  in
+  expect_service_state_error "malformed running Sync retry details"
+    (Service_state.save
+       {
+         Service_state.empty with
+         sync = { Service_state.empty.sync with active = Some malformed_retry };
+       });
   expect_service_state_error "two running jobs"
     (Service_state.save
        {

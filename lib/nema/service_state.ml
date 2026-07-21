@@ -64,7 +64,13 @@ type t = {
 let schema_version = 1
 let history_limit = 100
 let empty_slot = { active = None; history = [] }
-let empty = { schema_version; instance = None; sync = empty_slot; rebuild = empty_slot }
+let empty =
+  {
+    schema_version;
+    instance = None;
+    sync = empty_slot;
+    rebuild = empty_slot;
+  }
 
 let next_job state =
   let candidates =
@@ -501,6 +507,83 @@ let validate_summary = function
       in
       require_nonnegative "embedding_queue_size" summary.embedding_queue_size
 
+let validate_running_sync_retry_error (error : job_error) =
+  let ( let* ) = Result.bind in
+  if error.code <> "embedding_provider_unavailable" then
+    Error "running Sync error code must be embedding_provider_unavailable"
+  else
+    let* () =
+      validate_fields ~context:"running Sync retry details"
+        ~required:
+          [
+            "attempts_in_cycle";
+            "not_before";
+            "retry_after_until";
+            "bypass_quiet";
+          ]
+        ~optional:[] error.details
+    in
+    let* attempts = require_int error.details "attempts_in_cycle" in
+    let* not_before = require_string error.details "not_before" in
+    let* () =
+      if attempts < 0 || attempts > 3 then
+        Error "attempts_in_cycle must be between zero and three"
+      else Ok ()
+    in
+    let* _ = Time_util.of_rfc3339 not_before in
+    let* () =
+      match find_field "retry_after_until" error.details with
+      | Some Output.Json.Null -> Ok ()
+      | Some (Output.Json.String deadline) when deadline = not_before ->
+          Result.map (fun _ -> ()) (Time_util.of_rfc3339 deadline)
+      | Some (Output.Json.String _) ->
+          Error "retry_after_until must equal not_before"
+      | _ -> Error "retry_after_until must be null or an RFC 3339 UTC string"
+    in
+    match find_field "bypass_quiet" error.details with
+    | Some (Output.Json.Bool _) -> Ok ()
+    | _ -> Error "bypass_quiet must be a boolean"
+
+let validate_failed_sync_provider_error (error : job_error) =
+  let ( let* ) = Result.bind in
+  let field_names =
+    match error.details with
+    | Output.Json.Object fields -> List.map fst fields |> List.sort String.compare
+    | _ -> []
+  in
+  let coverage_only = [ "covered_chunks"; "total_chunks" ] in
+  let retry_fields =
+    [
+      "attempts_in_cycle";
+      "bypass_quiet";
+      "covered_chunks";
+      "not_before";
+      "retry_after_until";
+      "total_chunks";
+    ]
+  in
+  if field_names <> coverage_only && field_names <> retry_fields then
+    Error "failed Sync provider error has invalid details fields"
+  else
+    let* covered = require_int error.details "covered_chunks" in
+    let* total = require_int error.details "total_chunks" in
+    let* () = require_nonnegative "covered_chunks" covered in
+    let* () = require_nonnegative "total_chunks" total in
+    if covered > total then Error "covered_chunks must not exceed total_chunks"
+    else if field_names = coverage_only then Ok ()
+    else
+      let retry_details =
+        match error.details with
+        | Output.Json.Object fields ->
+            Output.Json.Object
+              (List.filter
+                 (fun (name, _) ->
+                   name <> "covered_chunks" && name <> "total_chunks")
+                 fields)
+        | _ -> assert false
+      in
+      validate_running_sync_retry_error { error with details = retry_details }
+
 let validate_job (job : job) =
   let ( let* ) = Result.bind in
   let* () = if job.id = "" then Error "job id must not be empty" else Ok () in
@@ -536,8 +619,11 @@ let validate_job (job : job) =
       if Option.is_none job.started_at then Error "running job requires started_at"
       else if Option.is_some job.finished_at then
         Error "running job must not contain finished_at"
-      else if Option.is_some job.error then Error "running job must not contain error"
-      else Ok ()
+      else
+        (match (job.kind, job.error) with
+        | Sync, Some error -> validate_running_sync_retry_error error
+        | Rebuild, Some _ -> Error "running Rebuild must not contain error"
+        | Sync, None | Rebuild, None -> Ok ())
   | Completed ->
       if Option.is_none job.started_at || Option.is_none job.finished_at then
         Error "completed job requires started_at and finished_at"
@@ -549,7 +635,11 @@ let validate_job (job : job) =
       if Option.is_none job.started_at || Option.is_none job.finished_at then
         Error "failed job requires started_at and finished_at"
       else if Option.is_none job.error then Error "failed job requires error"
-      else Ok ()
+      else
+        (match (job.kind, job.error) with
+        | Sync, Some error when error.code = "embedding_provider_unavailable" ->
+            validate_failed_sync_provider_error error
+        | _ -> Ok ())
 
 let job_of_json json =
   let ( let* ) = Result.bind in

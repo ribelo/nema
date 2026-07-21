@@ -30,6 +30,7 @@ The service binds loopback as a transport choice, not a security control.
 - When `nema serve` runs, the service shall run in the foreground and log to stderr. ^svc-7h0k
 - When `nema daemon` runs, the service shall start as a self-managed background process and persist its PID, unique instance id, base URL, and state location for later management. ^svc-ddft
 - When `nema daemon` succeeds, the service shall be identity-verified and structurally ready without requiring complete embedding coverage. ^svc-5fot
+- While starting a daemon, the parent shall wait until the directly spawned child becomes identity-verified and structurally ready or that exact child exits; it shall not report a timeout or signal a process identified only by stale registry state. ^svc-dwait
 - When `nema status` runs, the CLI shall report process liveness, HTTP health, and whether the running Service's instance id matches the persisted registry. ^svc-fj31
 - When `nema restart` runs, the system shall stop the identity-verified Service and start a new self-managed background Service. ^svc-wii5
 - The CLI shall provide `nema stop` and shall direct it only at the identity-verified Service recorded in the persisted instance registry. ^svc-stop
@@ -47,6 +48,7 @@ The service binds loopback as a transport choice, not a security control.
 - Service-state `instance` shall contain exactly `id`, `pid`, `base_url`, and an RFC 3339 UTC `started_at`; each operation slot shall contain exactly nullable `active` and newest-first `history`. ^svc-ssin
 - A service-state job shall use the settled job-status fields and common error object. ^svc-ssjb
 - If the service-state schema version is incompatible, then the service shall fail loudly rather than migrate, ignore, or guess at its contents. ^svc-ssvr
+- If service-state cannot be loaded or atomically replaced for an HTTP operation, then the service shall return the common `internal_error` response and shall not accept, start, or expose a job transition that was not durably persisted. ^svc-sserr
 - The system shall not introduce a second database for durable process or operation state. ^svc-nodb
 - The system shall not create a `.nema/` directory or other Nema-owned control state inside the Vault. ^cfg-2se3
 - The system shall read the Vault path, HTTP binding, and embedding settings from `$XDG_CONFIG_HOME/nema/config.toml`, falling back to `~/.config/nema/config.toml` when `XDG_CONFIG_HOME` is unset. ^cfg-tnld
@@ -72,4 +74,5 @@ The service binds loopback as a transport choice, not a security control.
 - The service shall return HTTP `409` when a valid query is incompatible with current Corpus state, including `embedding_incomplete` and `rebuild_required`. ^http-409x
 - The service shall return HTTP `503` for structural unavailability, embedding-provider unavailability, or a Rebuild that currently prevents queries. ^http-503x
 - The service shall return HTTP `504` when a user-supplied Cypher query reaches its timeout and HTTP `500` for an unexpected internal failure. ^http-5xx1
+- When the process receives SIGTERM while serving HTTP, it shall stop accepting HTTP traffic and close Service, database, and lock resources before exiting normally. ^svc-term
 - The system shall not ship a systemd user unit in V1. ^svc-r2zv
