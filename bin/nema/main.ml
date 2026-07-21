@@ -41,6 +41,29 @@ let load_base_url () =
   | Ok { instance = None; _ } -> Error "service is not registered"
   | Error message -> Error ("invalid service state: " ^ message)
 
+let friendly_http_error (error : Eta_http.Error.t) =
+  match error.kind with
+  | Connect_error _ -> "service is not running"
+  | Dns_error _ -> "service address could not be resolved"
+  | Connect_timeout _ | Pool_acquire_timeout _ | Response_header_timeout _
+  | Response_body_idle_timeout _ | Total_request_timeout _ ->
+      "service request timed out"
+  | Connection_closed _ | Pool_shutdown ->
+      "service connection closed unexpectedly"
+  | Tls_handshake_error _ | Tls_certificate_error _ ->
+      "secure service connection failed"
+  | Decode_error _ -> "service returned an unreadable response"
+  | Body_too_large _ -> "service response is too large"
+  | Request_body_too_large _ -> "service request is too large"
+  | HTTP_status _ | Unsupported_adapter_feature _ | Host_api_unavailable _
+  | Host_api_error _ | Host_policy_error _ | Connection_protocol_violation _
+  | Hpack_decode_overflow _ | Continuation_flood _
+  | Stream_admission_rejected _ | Rst_count_exceeded _
+  | Ping_count_exceeded _ | Empty_data_frame_count_exceeded _
+  | Window_update_count_exceeded _ | Settings_count_exceeded _
+  | Response_header_count_exceeded _ | Header_invalid _ ->
+      "service request failed"
+
 let http_request ?body ?(max_time = 30.) ~method_ url =
   try
     Eio_main.run @@ fun env ->
@@ -74,7 +97,7 @@ let http_request ?body ?(max_time = 30.) ~method_ url =
     | Eta.Exit.Ok response -> Ok response
     | Eta.Exit.Error cause -> (
         match Eta.Exit.to_result (Eta.Exit.Error cause) with
-        | Some (Error error) -> Error (Eta_http.Error.to_string error)
+        | Some (Error error) -> Error (friendly_http_error error)
         | Some (Ok _) -> Error "unexpected HTTP runtime result"
         | None -> Error "HTTP request failed")
   with
