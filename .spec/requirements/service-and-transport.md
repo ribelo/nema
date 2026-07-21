@@ -30,7 +30,7 @@ The service binds loopback as a transport choice, not a security control.
 - When `nema serve` runs, the service shall run in the foreground and log to stderr. ^svc-7h0k
 - When `nema daemon` runs, the service shall start as a self-managed background process and persist its PID, unique instance id, base URL, and state location for later management. ^svc-ddft
 - When `nema daemon` succeeds, the service shall be identity-verified and structurally ready without requiring complete embedding coverage. ^svc-5fot
-- While starting a daemon, the parent shall wait until the directly spawned child becomes identity-verified and structurally ready or that exact child exits; it shall not report a timeout or signal a process identified only by stale registry state. ^svc-dwait
+- While starting a daemon, the parent shall wait until the directly spawned child becomes identity-verified and structurally ready, that exact child exits, or the identity-verified child reports that a Rebuild is required; it shall not report an arbitrary timeout or signal a process identified only by stale registry state, and in the Rebuild-required case it shall leave the Service running so `nema rebuild` can be submitted. ^svc-dwait
 - When `nema status` runs, the CLI shall report process liveness, HTTP health, and whether the running Service's instance id matches the persisted registry. ^svc-fj31
 - When `nema restart` runs, the system shall stop the identity-verified Service and start a new self-managed background Service. ^svc-wii5
 - The CLI shall provide `nema stop` and shall direct it only at the identity-verified Service recorded in the persisted instance registry. ^svc-stop

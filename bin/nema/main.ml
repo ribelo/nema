@@ -90,14 +90,38 @@ let http_get_allow_error ?(max_time = 30.) url =
 
 type readiness_wait_error =
   | Readiness_unavailable of string
+  | Readiness_rebuild_required of string
   | Invalid_readiness_state of string
   | Identity_verification_failed of string
 
 let readiness_error_message = function
   | Readiness_unavailable message
+  | Readiness_rebuild_required message
   | Invalid_readiness_state message
   | Identity_verification_failed message ->
       message
+
+let health_rebuild_required = function
+  | Output.Json.Object fields -> (
+      match List.assoc_opt "checks" fields with
+      | Some (Output.Json.List checks) ->
+          List.find_map
+            (function
+              | Output.Json.Object check -> (
+                  match
+                    ( List.assoc_opt "id" check,
+                      List.assoc_opt "status" check,
+                      List.assoc_opt "message" check )
+                  with
+                  | ( Some (Output.Json.String "schema"),
+                      Some (Output.Json.String "unhealthy"),
+                      Some (Output.Json.String message) ) ->
+                      Some message
+                  | _ -> None)
+              | _ -> None)
+            checks
+      | _ -> None)
+  | _ -> None
 
 let process_status_message = function
   | Unix.WEXITED code -> Printf.sprintf "exited with status %d" code
@@ -115,7 +139,7 @@ let wait_for_ready_instance ~base_url ~expected_pid =
       match Service_state.load () with
       | Error message ->
           Error (Invalid_readiness_state ("invalid service state: " ^ message))
-      | Ok { instance = Some instance; _ }
+      | Ok ({ instance = Some instance; _ } as state)
         when instance.pid = expected_pid && instance.base_url = base_url -> (
           match
             http_get_allow_error ~max_time:0.25
@@ -138,7 +162,20 @@ let wait_for_ready_instance ~base_url ~expected_pid =
                         ready && pid = expected_pid
                         && instance_id = instance.id
                       then Ok ()
-                      else retry ()))
+                      else if pid <> expected_pid || instance_id <> instance.id then
+                        retry ()
+                      else
+                        let active_rebuild =
+                          match state.rebuild.active with
+                          | Some job ->
+                              job.state = Service_state.Accepted
+                              || job.state = Service_state.Running
+                          | None -> false
+                        in
+                        (match health_rebuild_required health with
+                        | Some message when not active_rebuild ->
+                            Error (Readiness_rebuild_required message)
+                        | None | Some _ -> retry ())))
           | Ok _ | Error _ -> retry ())
       | Ok _ -> retry ())
     | _ -> retry ()
@@ -526,6 +563,10 @@ let daemon_cmd =
             | Ok () ->
                 print_endline (string_of_int expected_pid);
                 0
+            | Error (Readiness_rebuild_required message) ->
+                Output.Stderr.error
+                  (message ^ "; the Service remains running for `nema rebuild`");
+                65
             | Error error ->
                 terminate_spawned_child expected_pid;
                 Output.Stderr.error
@@ -533,6 +574,7 @@ let daemon_cmd =
                  ^ "; inspect `nema doctor` and run `nema rebuild` if required");
                 (match error with
                 | Readiness_unavailable _ -> 69
+                | Readiness_rebuild_required _ -> 65
                 | Invalid_readiness_state _ -> 70
                 | Identity_verification_failed _ -> 64)))
   in
@@ -725,6 +767,7 @@ let restart_cmd =
         | Ok expected_pid -> (
             match wait_for_ready_instance ~base_url ~expected_pid with
             | Ok () -> Ok (string_of_int expected_pid)
+            | Error (Readiness_rebuild_required _ as error) -> Error error
             | Error error ->
                 terminate_spawned_child expected_pid;
                 Error error))
@@ -744,6 +787,7 @@ let restart_cmd =
             (match error with
             | Identity_verification_failed _ -> 64
             | Readiness_unavailable _ -> 69
+            | Readiness_rebuild_required _ -> 65
             | Invalid_readiness_state _ -> 70)
         | Ok () -> (
             match start_and_wait () with
@@ -751,6 +795,7 @@ let restart_cmd =
                 Output.Stderr.error (readiness_error_message error);
                 (match error with
                 | Readiness_unavailable _ -> 69
+                | Readiness_rebuild_required _ -> 65
                 | Invalid_readiness_state _ -> 70
                 | Identity_verification_failed _ -> 64)
             | Ok pid_text ->
