@@ -329,3 +329,8 @@ let decode_health_response ~status body =
           | Error message -> Error (Invalid_response message)
           | Ok (pid, instance_id, ready) ->
               Ok { body; pid; instance_id; ready }))
+
+let decode_health_response_body ~status body =
+  match Output.Json.parse body with
+  | Error message -> Error (Invalid_response message)
+  | Ok body -> decode_health_response ~status body

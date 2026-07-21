@@ -77,9 +77,9 @@ let observe conn =
   in
   { generation; current_documents; stale_documents; embedding_coverage }
 
-let unavailable ?previous ?observation ~pid ~instance_id ~watcher_status
-    ~watcher_last_event_at ~watcher_last_error ~worker_state ~next_batch_at
-    ~embedding_last_error ~check_id ~reason () =
+let unavailable ?previous ?observation ~pid ~instance_id ~unindexed_documents
+    ~watcher_status ~watcher_last_event_at ~watcher_last_error ~worker_state
+    ~next_batch_at ~embedding_last_error ~check_id ~reason () =
   let generation =
     match observation with
     | Some { generation = Some value; _ } -> value
@@ -103,9 +103,6 @@ let unavailable ?previous ?observation ~pid ~instance_id ~watcher_status
         Option.fold ~none:0
           ~some:(fun (snapshot : t) -> snapshot.stale_documents)
           previous
-  in
-  let unindexed_documents =
-    Option.fold ~none:0 ~some:(fun snapshot -> snapshot.unindexed_documents) previous
   in
   let covered_chunks, total_chunks, queue_size =
     match observation with

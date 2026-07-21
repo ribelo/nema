@@ -544,6 +544,37 @@ let validate_running_sync_retry_error (error : job_error) =
     | Some (Output.Json.Bool _) -> Ok ()
     | _ -> Error "bypass_quiet must be a boolean"
 
+let rebuild_mutation_marker =
+  {
+    code = "rebuild_in_progress";
+    message = "rebuild database mutation has started";
+    details = Output.Json.Object [ ("phase", Output.Json.String "mutation") ];
+  }
+
+let validate_running_rebuild_marker (error : job_error) =
+  let ( let* ) = Result.bind in
+  if error.code <> rebuild_mutation_marker.code then
+    Error "running Rebuild marker code must be rebuild_in_progress"
+  else if error.message <> rebuild_mutation_marker.message then
+    Error "running Rebuild marker message is invalid"
+  else
+    let* () =
+      validate_fields ~context:"running Rebuild marker details"
+        ~required:[ "phase" ] ~optional:[] error.details
+    in
+    match find_field "phase" error.details with
+    | Some (Output.Json.String "mutation") -> Ok ()
+    | _ -> Error "running Rebuild marker phase must be mutation"
+
+let with_rebuild_mutation_started job =
+  { job with error = Some rebuild_mutation_marker }
+
+let rebuild_mutation_started (job : job) =
+  match (job.kind, job.state, job.error) with
+  | Rebuild, Running, Some error ->
+      Result.is_ok (validate_running_rebuild_marker error)
+  | _ -> false
+
 let validate_failed_sync_provider_error (error : job_error) =
   let ( let* ) = Result.bind in
   let field_names =
@@ -622,7 +653,7 @@ let validate_job (job : job) =
       else
         (match (job.kind, job.error) with
         | Sync, Some error -> validate_running_sync_retry_error error
-        | Rebuild, Some _ -> Error "running Rebuild must not contain error"
+        | Rebuild, Some error -> validate_running_rebuild_marker error
         | Sync, None | Rebuild, None -> Ok ())
   | Completed ->
       if Option.is_none job.started_at || Option.is_none job.finished_at then

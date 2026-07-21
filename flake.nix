@@ -68,8 +68,11 @@
                   || base == "node_modules"
                 );
             };
-          ladybugdb = pkgs.ladybugdb.overrideAttrs (finalAttrs: _previousAttrs: {
+          ladybugdb = pkgs.ladybugdb.overrideAttrs (finalAttrs: previousAttrs: {
             version = "0.17.1";
+            patches = (previousAttrs.patches or [ ]) ++ [
+              ./nix/ladybug-empty-shadow-recovery.patch
+            ];
             src = pkgs.fetchFromGitHub {
               owner = "LadybugDB";
               repo = "ladybug";
@@ -146,8 +149,11 @@
               pkgs.zlib
             ]
           );
-          ladybugdb = pkgs.ladybugdb.overrideAttrs (finalAttrs: _previousAttrs: {
+          ladybugdb = pkgs.ladybugdb.overrideAttrs (finalAttrs: previousAttrs: {
             version = "0.17.1";
+            patches = (previousAttrs.patches or [ ]) ++ [
+              ./nix/ladybug-empty-shadow-recovery.patch
+            ];
             src = pkgs.fetchFromGitHub {
               owner = "LadybugDB";
               repo = "ladybug";

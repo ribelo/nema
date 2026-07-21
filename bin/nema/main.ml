@@ -155,21 +155,16 @@ let wait_for_ready_instance ~base_url ~expected_pid =
               (base_url ^ "/health")
           with
           | Ok (status, body) -> (
-              match Output.Json.parse body with
-              | Error message when status = 200 ->
+              match
+                Response_contract.decode_health_response_body ~status body
+              with
+              | Error (Response_contract.Invalid_response message) ->
                   Error
                     (Invalid_readiness_state
                        ("invalid service health response: " ^ message))
-              | Error _ -> retry ()
-              | Ok body -> (
-                  match Response_contract.decode_health_response ~status body with
-                  | Error (Response_contract.Invalid_response message)
-                    when status = 200 ->
-                      Error
-                        (Invalid_readiness_state
-                           ("invalid service health response: " ^ message))
-                  | Error _ -> retry ()
-                  | Ok health ->
+              | Error (Response_contract.Http_error error) ->
+                  Error (Readiness_http_error error)
+              | Ok health ->
                       if
                         health.ready && health.pid = expected_pid
                         && health.instance_id = instance.id
@@ -190,7 +185,7 @@ let wait_for_ready_instance ~base_url ~expected_pid =
                         (match health_rebuild_required health.body with
                         | Some message when not active_rebuild ->
                             Error (Readiness_rebuild_required message)
-                        | None | Some _ -> retry ())))
+                        | None | Some _ -> retry ()))
           | Error _ -> retry ())
       | Ok _ -> retry ())
     | _ -> retry ()

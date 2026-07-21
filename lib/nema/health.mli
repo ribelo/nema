@@ -42,6 +42,7 @@ val unavailable :
   ?observation:observation ->
   pid:int ->
   instance_id:string ->
+  unindexed_documents:int ->
   watcher_status:string ->
   watcher_last_event_at:string option ->
   watcher_last_error:string option ->
@@ -53,8 +54,9 @@ val unavailable :
   unit ->
   t
 (** Construct an exact health response without reading the database. A previous
-    snapshot and best-effort observation contribute only generation and count
-    fields; readiness and availability always report the current failure. *)
+    snapshot and best-effort observation contribute database-backed count fields;
+    [unindexed_documents], readiness, and availability always report current
+    Service state. *)
 
 val compact_json : Output.Json.t -> Output.Json.t
 (** Drop the full [checks] array for compact CLI status output. *)

@@ -192,6 +192,18 @@ let test_health_rejects_stale_embedding_generation () =
             "stale generation is incomplete" "incomplete"
             health.embedding_status)
 
+let test_unavailable_health_uses_authoritative_unindexed_count () =
+  let health =
+    Health.unavailable ~pid:42 ~instance_id:"rebuilding"
+      ~unindexed_documents:3 ~watcher_status:"healthy"
+      ~watcher_last_event_at:None ~watcher_last_error:None
+      ~worker_state:Health.Idle ~next_batch_at:None ~embedding_last_error:None
+      ~check_id:"rebuild" ~reason:"rebuild is in progress" ()
+  in
+  Alcotest.(check bool) "not ready" false health.ready;
+  Alcotest.(check string) "corpus unavailable" "unavailable" health.corpus_status;
+  Alcotest.(check int) "current unindexed count" 3 health.unindexed_documents
+
 let test_filter_vector_precondition_errors () =
   with_db (fun conn _embedding ->
       let incomplete =
@@ -2623,6 +2635,7 @@ let test_resume_running_rebuild_preserves_started_at () =
       let job =
         pending_job ~kind:Service_state.Rebuild ~state:Service_state.Running
           ~id:"running-rebuild-started-at" ~accepted_at:started_at
+        |> Service_state.with_rebuild_mutation_started
       in
       let persisted = load_test_state () in
       save_test_state
@@ -2659,15 +2672,30 @@ let test_resume_running_rebuild_preserves_started_at () =
       | Ok resumed ->
           Alcotest.(check bool) "HTTP probed" true !probed_http;
           Alcotest.(check (option (float 0.001)))
-            "original started_at" (Some started_at) resumed.started_at)
+            "original started_at" (Some started_at) resumed.started_at;
+          Alcotest.(check bool)
+            "marked resume completed" true
+            (resumed.state = Service_state.Completed);
+          Alcotest.(check (option string))
+            "terminal output clears marker" None
+            (Option.map (fun error -> error.Service_state.code) resumed.error))
 
-let test_failed_resumed_rebuild_stays_unready_before_mutation () =
+let check_failed_resumed_rebuild_recovery ~marked ~expect_rebuild_required =
   with_ready_service ~vault_contents:[ ("a.md", "# A\n\nresume_failure\n") ]
     (fun service vault ->
-      let job =
+      let baseline =
+        match Service.health service with
+        | Ok health -> health
+        | Error message -> Alcotest.fail message
+      in
+      let unmarked_job =
         pending_job ~kind:Service_state.Rebuild ~state:Service_state.Running
           ~id:"running-rebuild-pre-mutation-failure"
           ~accepted_at:(Time_util.now_unix ())
+      in
+      let job =
+        if marked then Service_state.with_rebuild_mutation_started unmarked_job
+        else unmarked_job
       in
       let persisted = load_test_state () in
       save_test_state
@@ -2687,7 +2715,13 @@ let test_failed_resumed_rebuild_stays_unready_before_mutation () =
       | Ok failed ->
           Alcotest.(check bool)
             "resumed rebuild failed" true
-            (failed.state = Service_state.Failed));
+            (failed.state = Service_state.Failed);
+          (match failed.error with
+          | Some error ->
+              Alcotest.(check string)
+                "terminal error replaces mutation marker" "internal_error"
+                error.code
+          | None -> Alcotest.fail "failed Rebuild must expose its error"));
       Alcotest.(check bool)
         "failed resumed rebuild remains unready" false (Service.ready service);
       let status, body =
@@ -2699,7 +2733,8 @@ let test_failed_resumed_rebuild_stays_unready_before_mutation () =
           match List.assoc_opt "checks" fields with
           | Some (Output.Json.List checks) ->
               Alcotest.(check bool)
-                "parent detects rebuild-required recovery" true
+                "rebuild-required recovery matches durable phase"
+                expect_rebuild_required
                 (List.exists
                    (function
                      | Output.Json.Object check ->
@@ -2708,9 +2743,30 @@ let test_failed_resumed_rebuild_stays_unready_before_mutation () =
                          && List.assoc_opt "status" check
                             = Some (Output.Json.String "unhealthy")
                      | _ -> false)
-                   checks)
+                   checks);
+              (match List.assoc_opt "corpus" fields with
+              | Some (Output.Json.Object corpus) ->
+                  Alcotest.(check bool)
+                    "prior generation is preserved" true
+                    (List.assoc_opt "generation" corpus
+                    = Some
+                        (Output.Json.Int
+                           (Int64.to_int baseline.Health.generation)));
+                  Alcotest.(check bool)
+                    "prior document count is preserved" true
+                    (List.assoc_opt "current_documents" corpus
+                    = Some (Output.Json.Int baseline.current_documents))
+              | _ -> Alcotest.fail "missing corpus health")
           | _ -> Alcotest.fail "missing health checks")
       | _ -> Alcotest.fail "health response must be an object")
+
+let test_unmarked_resumed_rebuild_failure_preserves_corpus () =
+  check_failed_resumed_rebuild_recovery ~marked:false
+    ~expect_rebuild_required:false
+
+let test_marked_resumed_rebuild_failure_requires_recovery () =
+  check_failed_resumed_rebuild_recovery ~marked:true
+    ~expect_rebuild_required:true
 
 let test_health_nested_shape_and_ready_when_degraded () =
   with_ready_service
@@ -3859,6 +3915,128 @@ let test_persisted_retry_does_not_override_missing_api_key () =
                 "intrinsic error is preserved"
                 (Some "OPENROUTER_API_KEY is not set")
                 health.embedding_last_error))
+
+let test_no_pending_embeddings_clear_retry_without_provider () =
+  with_db (fun conn embedding ->
+      let state_home = temp_dir "nema-no-pending-retry" in
+      let vault = temp_dir "nema-no-pending-vault" in
+      Unix.putenv "XDG_STATE_HOME" state_home;
+      Unix.putenv "OPENROUTER_API_KEY" "";
+      let doc =
+        match
+          Project.of_source ~path:"cached.md" ~source:"cached body\n"
+            ~embedding_config:embedding
+        with
+        | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok doc -> doc
+      in
+      (match
+         Indexer.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) doc
+       with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      let chunk =
+        match doc.search_chunks with
+        | chunk :: _ -> chunk
+        | [] -> Alcotest.fail "expected cached SearchChunk"
+      in
+      (match
+         Indexer.publish_embeddings conn ~embedding_config:embedding
+           ~items:
+             [
+               ( chunk.id,
+                 chunk.embedding_key,
+                 [ 0.1; 0.2; 0.3; 0.4; 0.5; 0.6; 0.7; 0.8 ] );
+             ]
+       with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      (match
+         Db.Connection.exec conn
+           ~params:[ Db.Param.string "id" chunk.id ]
+           "MATCH (c:SearchChunk {id: $id}) DETACH DELETE c"
+       with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok () -> ());
+      (match
+         Db.Connection.exec conn
+           ~params:
+             [
+               Db.Param.string "id" chunk.id;
+               Db.Param.string "section_id" chunk.section_id;
+               Db.Param.int "byte_start" (Int64.of_int chunk.byte_start);
+               Db.Param.int "byte_end" (Int64.of_int chunk.byte_end);
+               Db.Param.string "text" chunk.text;
+               Db.Param.string "search_text" chunk.search_text;
+               Db.Param.string "embedding_key" chunk.embedding_key;
+             ]
+           "MATCH (s:Section {id: $section_id}) CREATE (c:SearchChunk {id: $id, section_id: $section_id, byte_start: $byte_start, byte_end: $byte_end, text: $text, search_text: $search_text, embedding_key: $embedding_key, embedding_input_changed_at: timestamp('2020-01-01T00:00:00Z'), embedding: NULL}) CREATE (s)-[:HasSearchChunk]->(c)"
+       with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok () -> ());
+      let not_before = Time_util.now_unix () +. 300. in
+      let not_before_text = Time_util.to_rfc3339 not_before in
+      let running =
+        {
+          Service_state.kind = Service_state.Sync;
+          id = "no-pending-retry";
+          state = Service_state.Running;
+          accepted_at = not_before -. 10.;
+          started_at = Some (not_before -. 9.);
+          finished_at = None;
+          generation = None;
+          summary = None;
+          error =
+            Some
+              {
+                code = "embedding_provider_unavailable";
+                message = "provider cooldown";
+                details =
+                  Output.Json.Object
+                    [
+                      ("attempts_in_cycle", Output.Json.Int 1);
+                      ("not_before", Output.Json.String not_before_text);
+                      ("retry_after_until", Output.Json.Null);
+                      ("bypass_quiet", Output.Json.Bool true);
+                    ];
+              };
+        }
+      in
+      save_test_state
+        {
+          Service_state.empty with
+          sync = { Service_state.empty.sync with active = Some running };
+        };
+      let cfg =
+        {
+          Config.vault;
+          bind = { host = "127.0.0.1"; port = 0 };
+          embedding =
+            { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
+        }
+      in
+      let service =
+        Service.create ~config:cfg ~conn ~embedding_compatible:true
+          ~instance_id:"no-pending" ~base_url:"http://127.0.0.1:0" ()
+      in
+      Fun.protect ~finally:(fun () -> Service.close service) (fun () ->
+          Service.process_embeddings_once service ~bypass_quiet:true;
+          (match Service.health service with
+          | Error message -> Alcotest.fail message
+          | Ok health ->
+              Alcotest.(check string) "worker unavailable" "unavailable"
+                (Health.worker_state_to_string health.worker_state);
+              Alcotest.(check (option string)) "retry deadline cleared" None
+                health.next_batch_at;
+              Alcotest.(check (option string)) "intrinsic provider error"
+                (Some "OPENROUTER_API_KEY is not set")
+                health.embedding_last_error;
+              Alcotest.(check string) "provider remains unavailable" "unavailable"
+                health.embedding_status);
+          match (load_test_state ()).sync.active with
+          | Some { error = None; _ } -> ()
+          | _ -> Alcotest.fail "persisted retry details were not cleared"))
 
 let test_property_wikilink_reference_resolves () =
   with_db (fun conn embedding ->
@@ -9443,6 +9621,8 @@ let () =
           Alcotest.test_case "empty bm25 query" `Quick test_empty_bm25_query;
           Alcotest.test_case "vault unavailable health" `Quick
             test_vault_unavailable_health;
+          Alcotest.test_case "unavailable health unindexed count" `Quick
+            test_unavailable_health_uses_authoritative_unindexed_count;
           Alcotest.test_case "vault unavailable blocks queries" `Quick
             test_vault_unavailable_blocks_queries;
           Alcotest.test_case "search hit backlinks and fields" `Quick
@@ -9602,6 +9782,8 @@ let () =
             test_repeated_retry_after_attempts_are_bounded;
           Alcotest.test_case "restart restores failed Sync cooldown" `Quick
             test_restart_restores_failed_sync_cooldown;
+          Alcotest.test_case "no pending clears retry without provider" `Quick
+            test_no_pending_embeddings_clear_retry_without_provider;
           Alcotest.test_case "automatic retry success clears failed cooldown"
             `Quick test_automatic_retry_success_clears_failed_sync_cooldown;
           Alcotest.test_case "persisted retry does not override missing key"
@@ -9685,8 +9867,10 @@ let () =
             test_resume_pending_rebuild_job;
           Alcotest.test_case "resume rebuild preserves started_at" `Quick
             test_resume_running_rebuild_preserves_started_at;
-          Alcotest.test_case "failed resumed rebuild stays unready" `Quick
-            test_failed_resumed_rebuild_stays_unready_before_mutation;
+          Alcotest.test_case "unmarked resumed rebuild preserves corpus" `Quick
+            test_unmarked_resumed_rebuild_failure_preserves_corpus;
+          Alcotest.test_case "marked resumed rebuild requires recovery" `Quick
+            test_marked_resumed_rebuild_failure_requires_recovery;
           Alcotest.test_case "resume pending sync job" `Quick
             test_resume_pending_sync_job;
           Alcotest.test_case "neighborhood shortest hop unique" `Quick

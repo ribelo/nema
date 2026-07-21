@@ -304,6 +304,7 @@ let require_empty_object = function
 
 let unavailable_health t ?previous ?observation ~check_id reason =
   Health.unavailable ?previous ?observation ~pid:t.pid ~instance_id:t.instance_id
+    ~unindexed_documents:(Hashtbl.length t.unindexed)
     ~watcher_status:t.watcher_status
     ~watcher_last_event_at:t.watcher_last_event_at
     ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
@@ -759,6 +760,15 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
                                    (Indexer.show_error error))
                           | Ok generation -> Ok generation))))
   with
+  | Error
+      (Indexer.Db_error
+        ({ operation = "commit/checkpoint published transaction"; cause } as
+         publication_error)) ->
+      let message = Indexer.show_error (Indexer.Db_error publication_error) in
+      t.ready <- false;
+      t.corpus_last_error <- Some message;
+      Output.Stderr.error message;
+      Error (Eta_ladybug.show_error cause)
   | Error (Indexer.Db_error { cause; _ }) -> Error (Eta_ladybug.show_error cause)
   | Error error -> Error (Indexer.show_error error)
   | Ok generation ->
@@ -1432,6 +1442,19 @@ let materialize_cached_embeddings t =
   Gate.with_write t.gate (fun () ->
       Indexer.materialize_cached_embeddings t.conn)
 
+let restore_intrinsic_worker_availability t =
+  match api_key (), t.http_client, t.effect_runner with
+  | None, _, _ ->
+      t.worker.state <- Health.Unavailable;
+      t.worker.last_error <- Some "OPENROUTER_API_KEY is not set"
+  | _, None, _ ->
+      t.worker.state <- Health.Unavailable;
+      t.worker.last_error <- Some "HTTP client is not configured"
+  | _, _, None ->
+      t.worker.state <- Health.Unavailable;
+      t.worker.last_error <- Some "effect runtime is not configured"
+  | Some _, Some _, Some _ -> ()
+
 let rec process_embeddings_step t ~bypass_quiet =
   if not t.embedding_compatible then (
     let state, error = worker_availability ~embedding_compatible:false in
@@ -1444,9 +1467,46 @@ let rec process_embeddings_step t ~bypass_quiet =
         let message = Indexer.show_error error in
         t.worker.last_error <- Some message;
         Error message
-    | Ok _ -> process_embeddings_with_provider t ~bypass_quiet
+    | Ok _ ->
+        let now = Time_util.now_unix () in
+        (match
+           Indexer.pending_embeddings t.conn
+             ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
+             ~bypass_quiet:(bypass_quiet || t.worker.bypass_quiet)
+             ~now
+         with
+        | Error error ->
+            let message = Indexer.show_error error in
+            t.worker.last_error <- Some message;
+            Error message
+        | Ok [] -> (
+            match
+              Indexer.queued_embedding_demand t.conn
+                ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
+                ~now
+            with
+            | Error error ->
+                let message = Indexer.show_error error in
+                t.worker.last_error <- Some message;
+                Error message
+            | Ok (0, 0, _) ->
+                t.worker.last_error <- None;
+                t.worker.next_batch_at <- None;
+                t.worker.bypass_quiet <- false;
+                t.embedding_attempts <- 0;
+                (match clear_retry_error t with
+                | Error error -> Error error.Error.message
+                | Ok () ->
+                    mark_embedding_idle_or_waiting t ~now;
+                    restore_intrinsic_worker_availability t;
+                    Ok ())
+            | Ok _ ->
+                process_embeddings_with_provider t ~bypass_quiet ~now
+                  ~pending:[])
+        | Ok pending ->
+            process_embeddings_with_provider t ~bypass_quiet ~now ~pending)
 
-and process_embeddings_with_provider t ~bypass_quiet =
+and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
   match api_key (), t.http_client, t.effect_runner with
   | None, _, _ ->
       t.worker.state <- Health.Unavailable;
@@ -1461,7 +1521,6 @@ and process_embeddings_with_provider t ~bypass_quiet =
       t.worker.last_error <- Some "effect runtime is not configured";
       Ok ()
   | Some api_key, Some http, Some { run = runner } -> (
-      let now = Time_util.now_unix () in
       let in_backoff =
         match (t.worker.state, t.worker.next_batch_at) with
         | Health.Backoff, Some ts -> (
@@ -1475,38 +1534,27 @@ and process_embeddings_with_provider t ~bypass_quiet =
       if in_backoff then
         (t.worker.state <- Health.Backoff;
          Ok ())
+      else if pending = [] then (
+        mark_embedding_idle_or_waiting t ~now;
+        Ok ())
       else
-      match
-        Indexer.pending_embeddings t.conn
-          ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
-          ~bypass_quiet:(bypass_quiet || t.worker.bypass_quiet)
-          ~now
-      with
-      | Error error ->
-          let message = Indexer.show_error error in
-          t.worker.last_error <- Some message;
-          Error message
-      | Ok [] ->
-          mark_embedding_idle_or_waiting t ~now;
-          Ok ()
-      | Ok pending ->
-          let rec take n = function
-            | [] -> []
-            | _ when n <= 0 -> []
-            | x :: xs -> x :: take (n - 1) xs
-          in
-          let batch = take 32 pending in
-          let texts = List.map (fun (_, _, text) -> text) batch in
-          (* embd-l7v4: capture Corpus generation before the provider call so a
-             superseded generation cannot publish this prepared embedding set. *)
-          let generation_at_prepare = Indexer.read_generation t.conn in
-          t.worker.state <- Health.Running;
-          let effect =
-            Query_embed.embed_many ~http ~api_key t.embedding_config texts
-            |> Eta.Effect.map_error (function
-                 | Query_embed.Embedding_error message -> message)
-          in
-          match runner effect with
+        let rec take n = function
+          | [] -> []
+          | _ when n <= 0 -> []
+          | x :: xs -> x :: take (n - 1) xs
+        in
+        let batch = take 32 pending in
+        let texts = List.map (fun (_, _, text) -> text) batch in
+        (* embd-l7v4: capture Corpus generation before the provider call so a
+           superseded generation cannot publish this prepared embedding set. *)
+        let generation_at_prepare = Indexer.read_generation t.conn in
+        t.worker.state <- Health.Running;
+        let effect =
+          Query_embed.embed_many ~http ~api_key t.embedding_config texts
+          |> Eta.Effect.map_error (function
+               | Query_embed.Embedding_error message -> message)
+        in
+        match runner effect with
           | Error message ->
               t.embedding_attempts <- t.embedding_attempts + 1;
               t.worker.last_error <- Some message;
@@ -1870,8 +1918,42 @@ let rebuild_schema_in_place t =
 
 type rebuild_outcome = Rebuild_completed | Rebuild_not_completed
 
+let persist_rebuild_mutation_started t id =
+  with_jobs t (fun () ->
+      let ( let* ) = Result.bind in
+      let* state = load_state () in
+      match state.rebuild.active with
+      | Some job when job.id = id && job.state = Service_state.Running ->
+          let marked = Service_state.with_rebuild_mutation_started job in
+          save_state
+            {
+              state with
+              rebuild = { state.rebuild with active = Some marked };
+            }
+      | _ ->
+          Error
+            (persistence_error "save"
+               "running Rebuild changed before database mutation"))
+
+let persist_rebuild_required_marker t =
+  match
+    Db.Connection.exec t.conn
+      "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = 0, m.embedding_ready = false, m.embedding_generation = NULL"
+  with
+  | Error error ->
+      Error
+        ("failed to persist rebuild-required marker: "
+       ^ Eta_ladybug.show_error error)
+  | Ok () -> (
+      match Db.checkpoint t.conn with
+      | Ok () -> Ok ()
+      | Error error ->
+          Error
+            ("failed to checkpoint rebuild-required marker: "
+           ^ Db.show_error error))
+
 let run_rebuild_job t (job : Service_state.job) =
-  let resumed_running = job.state = Service_state.Running in
+  let resumed_may_have_mutated = Service_state.rebuild_mutation_started job in
   match load_state () with
   | Error error ->
       log_persistence_error error;
@@ -1933,10 +2015,18 @@ let run_rebuild_job t (job : Service_state.job) =
         t.ready <- false;
         (try
            Gate.with_write t.gate (fun () ->
-               mutation_began := true;
-               match rebuild_schema_in_place t with
-               | Error _ as error -> error
-               | Ok () -> publish_structural_plan t plan ~tags ~now)
+               (* Mutate Meta first, so the durable job phase cannot claim
+                  mutation before a database mutation has actually begun. *)
+               match persist_rebuild_required_marker t with
+               | Error message -> Error message
+               | Ok () ->
+                   mutation_began := true;
+                   (match persist_rebuild_mutation_started t job.id with
+                   | Error error -> Error error.Error.message
+                   | Ok () ->
+                       match rebuild_schema_in_place t with
+                       | Error _ as error -> error
+                       | Ok () -> publish_structural_plan t plan ~tags ~now))
          with exn ->
            Error ("rebuild failed: " ^ Printexc.to_string exn))
   in
@@ -1953,18 +2043,24 @@ let run_rebuild_job t (job : Service_state.job) =
       Some
         (message
        ^ "; partial rebuild left the database inaccessible — run `nema rebuild`");
-    ignore
-      (Db.Connection.exec t.conn
-         "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = 0, m.embedding_ready = false, m.embedding_generation = NULL")
+    match persist_rebuild_required_marker t with
+    | Ok () -> true
+    | Error marker_error ->
+        Output.Stderr.error marker_error;
+        false
   in
   match result with
   | Error message ->
       t.ready <- false;
-      if !mutation_began || resumed_running then
-        (* A resumed Running job may have mutated the database before the crash,
-           even when this process fails during planning. Conservatively require
-           recovery just as for a mutation observed in this process. *)
-        invalidate_after_mutation message;
+      let recovery_marker_persisted =
+        if !mutation_began || resumed_may_have_mutated then
+          (* Only a durable mutation marker proves that an earlier process reached
+             the point where the database may have become partial. *)
+          invalidate_after_mutation message
+        else true
+      in
+      if not recovery_marker_persisted then Rebuild_not_completed
+      else (
       let job =
         {
           job with
@@ -1985,7 +2081,7 @@ let run_rebuild_job t (job : Service_state.job) =
           match save_state (finish_job state Service_state.Rebuild job) with
           | Ok () -> ()
           | Error error -> log_persistence_error error));
-      Rebuild_not_completed
+      Rebuild_not_completed)
   | Ok summary ->
       t.rebuild_required_reason <- None;
       t.ready <- true;
@@ -1996,8 +2092,10 @@ let run_rebuild_job t (job : Service_state.job) =
        with
       | Error error ->
           let message = Indexer.show_error error in
-          invalidate_after_mutation message;
+          let recovery_marker_persisted = invalidate_after_mutation message in
           t.corpus_last_error <- Some message;
+          if not recovery_marker_persisted then Rebuild_not_completed
+          else (
           let job =
             {
               job with
@@ -2019,7 +2117,7 @@ let run_rebuild_job t (job : Service_state.job) =
               match save_state (finish_job state Service_state.Rebuild job) with
               | Ok () -> ()
               | Error error -> log_persistence_error error));
-          Rebuild_not_completed
+          Rebuild_not_completed)
       | Ok items ->
           let job =
             {
@@ -2038,6 +2136,7 @@ let run_rebuild_job t (job : Service_state.job) =
                        search_chunks_indexed = summary.search_chunks_indexed;
                        embedding_queue_size = List.length items;
                      });
+              error = None;
             }
           in
           (match load_state () with

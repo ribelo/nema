@@ -573,19 +573,27 @@ let bump_generation conn ~from_generation =
   | Ok () -> Ok next
 
 let set_embedding_ready conn ~ready ~generation =
-  match generation with
-  | None ->
-      exec conn ~operation:"clear embedding ready"
-        ~params:[ Db.Param.bool "ready" ready ]
-        "MATCH (m:Meta {id: 'meta'}) SET m.embedding_ready = $ready, m.embedding_generation = NULL"
-  | Some generation ->
-      exec conn ~operation:"set embedding ready"
-        ~params:
-          [
-            Db.Param.bool "ready" ready;
-            Db.Param.int "generation" generation;
-          ]
-        "MATCH (m:Meta {id: 'meta'}) SET m.embedding_ready = $ready, m.embedding_generation = $generation"
+  let result =
+    match generation with
+    | None ->
+        exec conn ~operation:"clear embedding ready"
+          ~params:[ Db.Param.bool "ready" ready ]
+          "MATCH (m:Meta {id: 'meta'}) SET m.embedding_ready = $ready, m.embedding_generation = NULL"
+    | Some generation ->
+        exec conn ~operation:"set embedding ready"
+          ~params:
+            [
+              Db.Param.bool "ready" ready;
+              Db.Param.int "generation" generation;
+            ]
+          "MATCH (m:Meta {id: 'meta'}) SET m.embedding_ready = $ready, m.embedding_generation = $generation"
+  in
+  match result with
+  | Error _ as error -> error
+  | Ok () -> (
+      match Db.checkpoint conn with
+      | Ok () -> Ok ()
+      | Error error -> Error (File_error (Db.show_error error)))
 
 let read_meta conn =
   let q =
@@ -816,18 +824,23 @@ let current_chunk_ids_by_key conn ~embedding_key =
   query conn ~operation:"read chunks for embedding key" q
 
 let publish_with_transaction conn f =
-  match Db.Connection.transaction conn f with
-  | Ok value -> (
-      match Db.checkpoint conn with
-      | Ok () -> Ok value
-      | Error error ->
-          Error
-            (Db_error
-               {
-                 operation = "checkpoint published transaction";
-                 cause = Eta_ladybug.Invalid_value (Db.show_error error);
-               }))
-  | Error cause -> Error (Db_error { operation = "publish transaction"; cause })
+  let body_completed = ref false in
+  match
+    Db.with_checkpoint_on_commit conn ~operation:"index publication" (fun () ->
+        Db.Connection.transaction conn (fun conn ->
+            match f conn with
+            | Error _ as error -> error
+            | Ok value ->
+                body_completed := true;
+                Ok value))
+  with
+  | Ok value -> Ok value
+  | Error cause ->
+      let operation =
+        if !body_completed then "commit/checkpoint published transaction"
+        else "publish transaction"
+      in
+      Error (Db_error { operation; cause })
 
 let apply_cached_embeddings conn =
   (* Satisfy embd-tf34: never request a provider embedding already in cache.

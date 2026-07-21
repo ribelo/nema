@@ -1,0 +1,21 @@
+diff --git a/src/storage/wal/wal_replayer.cpp b/src/storage/wal/wal_replayer.cpp
+index 6db09a3..7b63e99 100644
+--- a/src/storage/wal/wal_replayer.cpp
++++ b/src/storage/wal/wal_replayer.cpp
+@@ -105,7 +105,15 @@ void WALReplayer::replayFrozenWAL(Checkpointer& checkpointer, bool throwOnWalRep
+         auto [offsetDeserialized, isLastRecordCheckpoint] =
+             dryReplay(*fileInfo, throwOnWalReplayFailure, enableChecksums);
+         if (isLastRecordCheckpoint) {
+-            ShadowFile::replayShadowPageRecords(clientContext);
++            // Checkpointing applies and syncs shadow pages before clearing the
++            // shadow file. A crash after that clear but before frozen-WAL
++            // cleanup leaves a valid checkpoint record with an empty shadow;
++            // the main database already contains the checkpoint in this state.
++            auto shadowFileInfo = vfs->openFile(shadowFilePath,
++                FileOpenFlags(FileFlags::READ_ONLY));
++            if (shadowFileInfo->getFileSize() > 0) {
++                ShadowFile::replayShadowPageRecords(clientContext);
++            }
+             removeFileIfExists(checkpointWalPath);
+             removeFileIfExists(shadowFilePath);
+             checkpointer.readCheckpoint();

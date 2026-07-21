@@ -374,6 +374,33 @@ let test_service_state_rejects_impossible_jobs () =
          Service_state.empty with
          sync = { Service_state.empty.sync with active = Some malformed_retry };
        });
+  let marked_rebuild = Service_state.with_rebuild_mutation_started rebuild in
+  (match Service_state.job_of_json (Service_state.job_to_json marked_rebuild) with
+  | Ok restored ->
+      Alcotest.(check bool)
+        "running Rebuild marker roundtrips" true
+        (Service_state.rebuild_mutation_started restored)
+  | Error message -> Alcotest.fail message);
+  let malformed_marker =
+    {
+      marked_rebuild with
+      error =
+        Some
+          {
+            code = "rebuild_in_progress";
+            message = "rebuild database mutation has started";
+            details =
+              Output.Json.Object [ ("phase", Output.Json.String "planning") ];
+          };
+    }
+  in
+  expect_service_state_error "malformed running Rebuild mutation marker"
+    (Service_state.save
+       {
+         Service_state.empty with
+         rebuild =
+           { Service_state.empty.rebuild with active = Some malformed_marker };
+       });
   expect_service_state_error "two running jobs"
     (Service_state.save
        {
@@ -958,14 +985,19 @@ let test_lifecycle_health_response_contract () =
   in
   check_http_error ~status:500 ~code:"internal_error" ~exit:70;
   check_http_error ~status:503 ~code:"service_unavailable" ~exit:69;
-  match
+  (match
     Response_contract.decode_health_response ~status:503
       (json {|{"message":"not an error envelope"}|})
   with
   | Error (Response_contract.Invalid_response _) -> ()
   | Error (Response_contract.Http_error _) ->
       Alcotest.fail "malformed HTTP 503 decoded as a service error"
-  | Ok _ -> Alcotest.fail "malformed HTTP 503 decoded as successful health"
+  | Ok _ -> Alcotest.fail "malformed HTTP 503 decoded as successful health");
+  match Response_contract.decode_health_response_body ~status:503 "not-json" with
+  | Error (Response_contract.Invalid_response _) -> ()
+  | Error (Response_contract.Http_error _) ->
+      Alcotest.fail "invalid JSON decoded as a service error"
+  | Ok _ -> Alcotest.fail "invalid JSON decoded as successful health"
 
 let test_config_rejects_invalid_embedding () =
   let dir = Filename.temp_file "nema-cfgemb" "" in

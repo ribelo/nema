@@ -117,11 +117,42 @@ let checkpoint conn =
   | Error cause ->
       Error (Ladybug { operation = "checkpoint database publication"; cause })
 
+let with_checkpoint_on_commit conn ~operation f =
+  match Connection.exec conn "CALL checkpoint_threshold=1" with
+  | Error cause -> Error cause
+  | Ok () ->
+      Fun.protect
+        ~finally:(fun () ->
+          match Connection.exec conn "CALL checkpoint_threshold=16777216" with
+          | Ok () -> ()
+          | Error cause ->
+              Output.Stderr.error
+                (Format.asprintf
+                   "%s: restoring the checkpoint threshold failed: %a"
+                   operation Eta_ladybug.pp_error cause))
+        f
+
 let ensure_schema_extensions conn =
   ensure_extensions conn [ Extension.json; Extension.fts; Extension.vector ]
 
 let exec_bootstrap conn statement =
-  match Connection.exec conn statement with
+  let changes_extension_index =
+    List.exists
+      (fun prefix -> String.starts_with ~prefix statement)
+      [
+        "CALL CREATE_FTS_INDEX";
+        "CALL CREATE_VECTOR_INDEX";
+        "CALL DROP_FTS_INDEX";
+        "CALL DROP_VECTOR_INDEX";
+      ]
+  in
+  let result =
+    if changes_extension_index then
+      with_checkpoint_on_commit conn ~operation:"extension-index schema change"
+        (fun () -> Connection.exec conn statement)
+    else Connection.exec conn statement
+  in
+  match result with
   | Ok () -> Ok ()
   | Error cause -> Error (Bootstrap_failed { statement; cause })
 

@@ -31,6 +31,14 @@ type error =
 val checkpoint : Connection.t -> (unit, error) result
 (** Persist the committed publication before it is exposed as complete. *)
 
+val with_checkpoint_on_commit :
+  Connection.t ->
+  operation:string ->
+  (unit -> ('a, Eta_ladybug.error) result) ->
+  ('a, Eta_ladybug.error) result
+(** Run one transaction with Ladybug's commit threshold lowered so the commit
+    includes its checkpoint. The normal threshold is restored afterward. *)
+
 val rebuild_schema_in_place :
   Connection.t -> embedding_config:Embedding_config.t -> (unit, error) result
 

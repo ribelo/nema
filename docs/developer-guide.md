@@ -72,6 +72,11 @@ the operator to rebuild.
 Always tear down Ladybug connections with `Db.close_connection` in tests so the
 underlying `Database` handle is closed and the path can be reopened in-process.
 
+The Nix build applies `nix/ladybug-empty-shadow-recovery.patch` to LadybugDB
+0.17.1. It handles a crash after checkpoint pages reach the main database but
+before the frozen WAL and emptied shadow file are removed. Keep the patch until
+the pinned LadybugDB release contains equivalent recovery behavior.
+
 ## eta_ladybug
 
 Nema depends on `eta_ladybug` for LadybugDB access, including:
