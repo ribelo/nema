@@ -551,6 +551,12 @@ let validate_job (job : job) =
       else if Option.is_none job.error then Error "failed job requires error"
       else Ok ()
 
+let job_of_json json =
+  let ( let* ) = Result.bind in
+  let* job = parse_job json in
+  let* () = validate_job job in
+  Ok job
+
 let validate_slot kind (slot : operation_slot) =
   let ( let* ) = Result.bind in
   let validate_kind job =

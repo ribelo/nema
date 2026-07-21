@@ -796,6 +796,92 @@ let test_config_rejects_unknown_key () =
   | Error e -> Alcotest.fail (Config.show_error e)
   | Ok _ -> Alcotest.fail "expected unknown key rejected"
 
+let test_config_rejects_duplicate_definitions () =
+  let dir = Filename.temp_file "nema-cfg-duplicate" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let vault = Filename.concat dir "vault" in
+  Unix.mkdir vault 0o755;
+  let path = Filename.concat dir "config.toml" in
+  let check body expected_key =
+    Out_channel.with_open_bin path (fun oc ->
+        output_string oc (Printf.sprintf body vault));
+    match Config.load_file path with
+    | Error error ->
+        let message = Config.show_error error in
+        Alcotest.(check bool) "names duplicate" true
+          (String.starts_with ~prefix:("config key " ^ expected_key ^ ":")
+             message);
+        Alcotest.(check bool) "actionable" true
+          (String.ends_with
+             ~suffix:"expected one key assignment or table header, not both"
+             message)
+    | Ok _ -> Alcotest.fail ("duplicate accepted: " ^ expected_key)
+  in
+  check "vault = %S\nvault = \"duplicate\"\n" "vault";
+  check "vault = %S\n[embedding]\nmodel = \"a\"\n[embedding]\n" "embedding";
+  check
+    "vault = %S\n[embedding]\ndimensions = 8\ndimensions = 16\n"
+    "embedding.dimensions"
+
+let json text =
+  match Output.Json.parse text with
+  | Ok value -> value
+  | Error message -> Alcotest.fail message
+
+let test_cli_response_contracts () =
+  let valid path status body =
+    match Response_contract.validate ~path ~status (json body) with
+    | Ok () -> ()
+    | Error message -> Alcotest.fail (path ^ ": " ^ message)
+  in
+  let invalid path status body =
+    match Response_contract.validate ~path ~status (json body) with
+    | Error _ -> ()
+    | Ok () -> Alcotest.fail (path ^ " accepted malformed response")
+  in
+  let hit rank =
+    Printf.sprintf
+      {|[{"search_chunk_id":"c","section_id":"s","document_path":"a.md","document_title":"A","stale":false,"heading":"A","heading_breadcrumb":"A","byte_start":0,"byte_end":1,"text":"x","backlinks":[{"document_path":"b.md","document_title":"B"}],%s:1.0}]|}
+      rank
+  in
+  valid "/search" 200 (hit "score");
+  invalid "/search" 201 (hit "score");
+  valid "/vsearch" 200 (hit "distance");
+  valid "/query" 200 (hit "score");
+  invalid "/search" 200 {|{"arbitrary":true}|};
+  invalid "/search" 200 (hit "distance");
+  valid "/cypher" 200 {|[{"anything":null}]|};
+  invalid "/cypher" 200 {|[1]|};
+  valid "/graph/orphans" 200 {|[{"document_path":"a.md"}]|};
+  invalid "/graph/orphans" 200 {|[{"document_path":1}]|};
+  valid "/graph/links" 200
+    {|[{"reference_id":"r","kind":"link","raw_target":"A","resolved":true,"target":{"document_path":"a.md","section_id":"s"}}]|};
+  valid "/graph/backlinks" 200
+    {|[{"reference_id":"r","kind":"link","source_document_path":"a.md"}]|};
+  valid "/graph/tagged" 200 {|[{"document_path":"a.md","tag":"x"}]|};
+  valid "/graph/neighborhood" 200
+    {|[{"document_path":"a.md","distance":0}]|};
+  valid "/note/show" 200
+    {|{"path":"a.md","frontmatter":null,"body":"# A"}|};
+  invalid "/note/show" 200 {|{"path":"a.md","body":"# A"}|};
+  valid "/sync" 202 {|{"kind":"sync","id":"s1","state":"accepted"}|};
+  invalid "/sync" 202 {|{"kind":"rebuild","id":"s1","state":"accepted"}|};
+  valid "/rebuild" 202
+    {|{"kind":"rebuild","id":"r1","state":"running"}|};
+  valid "/sync/s1" 200
+    {|{"kind":"sync","id":"s1","state":"accepted","accepted_at":"2025-01-01T00:00:00Z"}|};
+  invalid "/sync/s1" 200
+    {|{"kind":"sync","id":"s1","state":"unknown","accepted_at":"2025-01-01T00:00:00Z"}|};
+  valid "/rebuild/r1" 200
+    {|{"kind":"rebuild","id":"r1","state":"accepted","accepted_at":"2025-01-01T00:00:00Z"}|};
+  let health =
+    {|{"pid":1,"instance_id":"i","ready":true,"corpus":{"status":"healthy","generation":1,"current_documents":1,"stale_documents":0,"unindexed_documents":0},"watcher":{"status":"healthy"},"embedding":{"status":"ready","covered_chunks":1,"total_chunks":1,"queue_size":0,"worker_state":"idle"},"checks":[{"id":"db","status":"healthy","severity":"error","message":"ok","remediation":"none"}]}|}
+  in
+  valid "/health" 200 health;
+  invalid "/health" 200 {|{"pid":1,"instance_id":"i","ready":true}|};
+  invalid "/unknown" 200 {|{}|}
+
 let test_config_rejects_invalid_embedding () =
   let dir = Filename.temp_file "nema-cfgemb" "" in
   Sys.remove dir;
@@ -1331,6 +1417,8 @@ let () =
             test_config_default_toml_roundtrip;
           Alcotest.test_case "rejects unknown key" `Quick
             test_config_rejects_unknown_key;
+          Alcotest.test_case "rejects duplicate definitions" `Quick
+            test_config_rejects_duplicate_definitions;
           Alcotest.test_case "rejects non-loopback bind" `Quick
             test_config_rejects_non_loopback_bind;
           Alcotest.test_case "rejects malformed loopback bind" `Quick
@@ -1353,6 +1441,8 @@ let () =
       ( "output",
         [
           Alcotest.test_case "mode resolve" `Quick test_output_mode_resolve;
+          Alcotest.test_case "CLI response contracts" `Quick
+            test_cli_response_contracts;
         ] );
       ( "embedding",
         [

@@ -188,7 +188,7 @@ let spawn_daemon ~log_path =
         Ok pid
   with Unix.Unix_error (error, _, _) -> Error (Unix.error_message error)
 
-let handle_response ~json ~pretty ~status body =
+let handle_response ~json ~pretty ~path ~status body =
   match Output.Json.parse body with
   | Error message ->
       Output.Stderr.error ("invalid service response: " ^ message);
@@ -202,8 +202,13 @@ let handle_response ~json ~pretty ~status body =
           Output.Stderr.error error.message;
           Error.cli_exit error.code
       | Ok (Error.Http_success value) ->
-          render ~json ~pretty value;
-          0)
+          (match Response_contract.validate ~path ~status value with
+          | Error message ->
+              Output.Stderr.error ("invalid service response: " ^ message);
+              Output.Exit.code Internal_error
+          | Ok () ->
+              render ~json ~pretty value;
+              0))
 
 let with_service f =
   match load_base_url () with
@@ -221,7 +226,7 @@ let client_post ~json ~pretty path body =
             (message ^ "; start the service with `nema serve` or `nema daemon`");
           69
       | Ok (status, response_body) ->
-          handle_response ~json ~pretty ~status response_body)
+          handle_response ~json ~pretty ~path ~status response_body)
 
 let client_get ~json ~pretty path =
   with_service (fun base_url ->
@@ -231,7 +236,7 @@ let client_get ~json ~pretty path =
             (message ^ "; start the service with `nema serve` or `nema daemon`");
           69
       | Ok (status, response_body) ->
-          handle_response ~json ~pretty ~status response_body)
+          handle_response ~json ~pretty ~path ~status response_body)
 
 let init_path =
   let doc = "Absolute path to the Obsidian Vault." in
@@ -496,35 +501,43 @@ let status_cmd =
             report ~http_healthy:false ~identity_matches:false Output.Json.Null;
             Output.Stderr.error ("service health HTTP " ^ string_of_int code);
             69
-        | Ok (_, body) -> (
+        | Ok (code, body) -> (
             match Output.Json.parse body with
             | Error message ->
                 report ~http_healthy:false ~identity_matches:false Output.Json.Null;
                 Output.Stderr.error message;
                 70
             | Ok (Output.Json.Object _ as value) -> (
-                match Health.decode_instance_status value with
+                match Response_contract.validate ~path:"/health" ~status:code value with
                 | Error message ->
                     report ~http_healthy:false ~identity_matches:false
                       Output.Json.Null;
                     Output.Stderr.error
                       ("invalid service health response: " ^ message);
                     70
-                | Ok (pid, id, _ready) ->
-                    let identity_matches =
-                      Service_state.identity_matches instance ~instance_id:id
-                        ~pid
-                    in
-                    report ~http_healthy:true ~identity_matches
-                      (Health.compact_json value);
-                    if process_alive && identity_matches then 0
-                    else (
-                      Output.Stderr.error
-                        (if not process_alive then
-                           "registered service process is not live"
-                         else
-                           "running service identity does not match the registry");
-                      69))
+                | Ok () -> (
+                    match Health.decode_instance_status value with
+                    | Error message ->
+                        report ~http_healthy:false ~identity_matches:false
+                          Output.Json.Null;
+                        Output.Stderr.error
+                          ("invalid service health response: " ^ message);
+                        70
+                    | Ok (pid, id, _ready) ->
+                        let identity_matches =
+                          Service_state.identity_matches instance ~instance_id:id
+                            ~pid
+                        in
+                        report ~http_healthy:true ~identity_matches
+                          (Health.compact_json value);
+                        if process_alive && identity_matches then 0
+                        else (
+                          Output.Stderr.error
+                            (if not process_alive then
+                               "registered service process is not live"
+                             else
+                               "running service identity does not match the registry");
+                          69)))
             | Ok _ ->
                 report ~http_healthy:false ~identity_matches:false Output.Json.Null;
                 Output.Stderr.error "invalid service health response";

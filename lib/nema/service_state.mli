@@ -68,6 +68,7 @@ val load : unit -> (t, string) result
 val save : t -> (unit, string) result
 val to_json : t -> Output.Json.t
 val job_to_json : job -> Output.Json.t
+val job_of_json : Output.Json.t -> (job, string) result
 val find_job : t -> kind:job_kind -> id:string -> job option
 val active_job : t -> kind:job_kind -> job option
 val next_job : t -> (job_kind * job) option

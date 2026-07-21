@@ -19,6 +19,7 @@ type error =
   | Parse_error of { source : string; line : int; column : int; message : string }
   | Type_error of { key : string; expected : string; actual : string }
   | Unknown_key of string
+  | Duplicate_key of { key : string; expected : string }
   | Invalid_value of { key : string; message : string }
   | Io_error of string
   | Already_initialized of string
@@ -30,6 +31,9 @@ let pp_error ppf = function
   | Type_error { key; expected; actual } ->
       Format.fprintf ppf "config key %s: expected %s, got %s" key expected actual
   | Unknown_key key -> Format.fprintf ppf "unknown configuration key: %s" key
+  | Duplicate_key { key; expected } ->
+      Format.fprintf ppf "config key %s: duplicate definition; expected %s" key
+        expected
   | Invalid_value { key; message } ->
       Format.fprintf ppf "config key %s: %s" key message
   | Io_error message | Already_initialized message | Missing_config message ->
@@ -219,11 +223,74 @@ let of_table table =
   in
   Ok { vault; bind; embedding }
 
+let trim_comment line =
+  let rec loop i quote escaped =
+    if i = String.length line then line
+    else
+      match (quote, line.[i]) with
+      | None, '#' -> String.sub line 0 i
+      | None, ('"' | '\'' as q) -> loop (i + 1) (Some q) false
+      | Some '"', '\\' when not escaped -> loop (i + 1) quote true
+      | Some q, c when c = q && not escaped -> loop (i + 1) None false
+      | _ -> loop (i + 1) quote false
+  in
+  loop 0 None false
+
+let assignment_key line =
+  let rec loop i quote escaped =
+    if i = String.length line then None
+    else
+      match (quote, line.[i]) with
+      | None, '=' -> Some (String.sub line 0 i |> String.trim)
+      | None, ('"' | '\'' as q) -> loop (i + 1) (Some q) false
+      | Some '"', '\\' when not escaped -> loop (i + 1) quote true
+      | Some q, c when c = q && not escaped -> loop (i + 1) None false
+      | _ -> loop (i + 1) quote false
+  in
+  loop 0 None false
+
+let reject_duplicate_definitions text =
+  let duplicate key =
+    Error
+      (Duplicate_key
+         {
+           key;
+           expected = "one key assignment or table header, not both";
+         })
+  in
+  let rec lines section defined = function
+    | [] -> Ok ()
+    | raw :: rest ->
+        let line = trim_comment raw |> String.trim in
+        if line = "" then lines section defined rest
+        else if
+          String.length line >= 2 && line.[0] = '['
+          && line.[String.length line - 1] = ']'
+          && (String.length line < 4 || line.[1] <> '[')
+        then
+          let key =
+            String.sub line 1 (String.length line - 2) |> String.trim
+          in
+          if List.mem key defined then duplicate key
+          else lines key (key :: defined) rest
+        else
+          match assignment_key line with
+          | None -> lines section defined rest
+          | Some key ->
+              let full = if section = "" then key else section ^ "." ^ key in
+              if List.mem full defined then duplicate full
+              else lines section (full :: defined) rest
+  in
+  lines "" [] (String.split_on_char '\n' text)
+
 let parse_toml ~source text =
-  match Toml.Parser.from_string text with
-  | `Error (message, { Toml.Parser.source = _; line; column; position = _ }) ->
-      Error (Parse_error { source; line; column; message })
-  | `Ok table -> of_table table
+  match reject_duplicate_definitions text with
+  | Error _ as error -> error
+  | Ok () -> (
+      match Toml.Parser.from_string text with
+      | `Error (message, { Toml.Parser.source = _; line; column; position = _ }) ->
+          Error (Parse_error { source; line; column; message })
+      | `Ok table -> of_table table)
 
 let load_file path =
   match In_channel.with_open_bin path In_channel.input_all with

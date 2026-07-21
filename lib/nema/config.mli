@@ -19,6 +19,7 @@ type error =
   | Parse_error of { source : string; line : int; column : int; message : string }
   | Type_error of { key : string; expected : string; actual : string }
   | Unknown_key of string
+  | Duplicate_key of { key : string; expected : string }
   | Invalid_value of { key : string; message : string }
   | Io_error of string
   | Already_initialized of string
