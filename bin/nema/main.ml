@@ -970,6 +970,13 @@ let graph_cmd =
 
 let () =
   Random.self_init ();
+  (* Nema offloads reconciliation planning to OCaml domains. Eio's io_uring
+     backend creates a ring for each domain and can exhaust the user's locked
+     memory allowance even for a small Vault. POSIX remains fully supported on
+     Linux and avoids making successful startup depend on that host limit. *)
+  (match Sys.getenv_opt "EIO_BACKEND" with
+  | None | Some "" -> Unix.putenv "EIO_BACKEND" "posix"
+  | Some _ -> ());
   let cmds =
     [
       init_cmd;

@@ -250,6 +250,18 @@ let parse_quoted_scalar ~start_offset raw text =
           loop 1
     | _ -> Ok text
 
+let quote_starts_scalar text index =
+  let rec previous_non_space index =
+    if index < 0 then None
+    else
+      match text.[index] with
+      | ' ' | '\t' -> previous_non_space (index - 1)
+      | ch -> Some ch
+  in
+  match previous_non_space (index - 1) with
+  | None | Some ('[' | '{' | ',' | ':') -> true
+  | Some _ -> false
+
 let split_top_level_commas text =
   let len = String.length text in
   let buffer = Buffer.create len in
@@ -275,7 +287,7 @@ let split_top_level_commas text =
           else loop acc depth (Some quote) (index + 1)
       | None -> (
           match ch with
-          | '\'' | '"' ->
+          | ('\'' | '"') when quote_starts_scalar text index ->
               Buffer.add_char buffer ch;
               loop acc depth (Some ch) (index + 1)
           | '[' | '{' ->
@@ -304,7 +316,8 @@ let find_top_level_colon text =
           else loop depth (Some quote) (index + 1)
       | None -> (
           match ch with
-          | '\'' | '"' -> loop depth (Some ch) (index + 1)
+          | ('\'' | '"') when quote_starts_scalar text index ->
+              loop depth (Some ch) (index + 1)
           | '[' | '{' -> loop (depth + 1) None (index + 1)
           | ']' | '}' -> loop (max 0 (depth - 1)) None (index + 1)
           | ':' when depth = 0 -> Some index
@@ -325,7 +338,8 @@ let find_flow_object_colon text =
           else loop depth (Some quote) (index + 1)
       | None -> (
           match ch with
-          | '\'' | '"' -> loop depth (Some ch) (index + 1)
+          | ('\'' | '"') when quote_starts_scalar text index ->
+              loop depth (Some ch) (index + 1)
           | '[' | '{' -> loop (depth + 1) None (index + 1)
           | ']' | '}' -> loop (max 0 (depth - 1)) None (index + 1)
           | ':'
@@ -349,7 +363,8 @@ let balanced_flow text =
           else loop depth (Some quote) (index + 1)
       | None -> (
           match ch with
-          | '\'' | '"' -> loop depth (Some ch) (index + 1)
+          | ('\'' | '"') when quote_starts_scalar text index ->
+              loop depth (Some ch) (index + 1)
           | '[' | '{' -> loop (depth + 1) None (index + 1)
           | ']' | '}' when depth = 0 -> false
           | ']' | '}' -> loop (depth - 1) None (index + 1)
@@ -392,7 +407,9 @@ let strip_inline_comment text =
       | Some _ when text.[index] = '\\' && index + 1 < len ->
           loop quote (index + 2)
       | Some _ -> loop quote (index + 1)
-      | None when text.[index] = '\'' || text.[index] = '"' ->
+      | None
+        when (text.[index] = '\'' || text.[index] = '"')
+             && quote_starts_scalar text index ->
           loop (Some text.[index]) (index + 1)
       | None when starts_comment index -> String.sub text 0 index |> trim
       | None -> loop None (index + 1)

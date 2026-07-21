@@ -1444,6 +1444,17 @@ let test_parse_emit_parse_roundtrip () =
                 emitted emitted2))
     sources
 
+let test_frontmatter_flow_plain_scalars_allow_apostrophes () =
+  let source =
+    "---\ntags: [zettel, moore's-law]\nalias: [AI vs Moore's Law, Seven Times Faster]\n---\n\nBody.\n"
+  in
+  match Parser.parse source with
+  | Ok _ -> ()
+  | Error error ->
+      Alcotest.fail
+        ("valid flow plain scalar rejected: "
+       ^ Format.asprintf "%a" Parse_error.pp error)
+
 let test_project_title_and_chunks () =
   let source = "---\ntitle: Hello\n---\n\n# Heading\n\nBody text.\n" in
   let embedding_config =
@@ -1624,6 +1635,8 @@ let () =
         ] );
       ( "parser",
         [
+          Alcotest.test_case "flow plain scalar apostrophes" `Quick
+            test_frontmatter_flow_plain_scalars_allow_apostrophes;
           Alcotest.test_case "emit roundtrip" `Quick
             test_parse_emit_parse_roundtrip;
         ] );
