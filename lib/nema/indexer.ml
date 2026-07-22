@@ -842,36 +842,34 @@ let publish_with_transaction conn f =
       in
       Error (Db_error { operation; cause })
 
-let apply_cached_embeddings conn =
-  (* Satisfy embd-tf34: never request a provider embedding already in cache.
-     Ladybug rejects in-place FLOAT[] assignment, so reattach via replace. *)
-  let ( let* ) = Result.bind in
-  let* rows = missing_embedding_rows conn in
-  List.fold_left
-    (fun acc ((id, key, _text), _changed_at) ->
-      match acc with
-      | Error _ as error -> error
-      | Ok applied -> (
-          match lookup_cached_vector conn ~embedding_key:key with
-          | Error _ as error -> error
-          | Ok None -> Ok applied
-          | Ok (Some vector) -> (
-              match Db.vector_literal vector with
-              | Error message -> Error (File_error message)
-              | Ok literal -> (
-                  match
-                    replace_search_chunk_vector conn ~id ~embedding_key:key
-                      ~vector_literal:literal
-                  with
-                  | Error _ as error -> error
-                  | Ok () -> Ok (applied + 1)))))
-    (Ok 0) rows
-
 let materialize_cached_embeddings conn =
-  publish_with_transaction conn (fun conn ->
-      match apply_cached_embeddings conn with
-      | Ok applied -> Ok applied
-      | Error error -> Error (Eta_ladybug.Invalid_value (show_error error)))
+  (* embd-tf34 / rcn-vec1: copy every compatible cache hit inside Ladybug so
+     vectors never cross the Arrow boundary. [OPTIONAL MATCH] keeps corrupt
+     parent ids visible; the count check rejects and rolls back the whole set. *)
+  let q =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (m:Meta {id: 'meta'}), (c:SearchChunk), (e:EmbeddingCache {key: c.embedding_key}) WHERE c.embedding IS NULL AND e.embedding_config_hash = m.embedding_config_hash OPTIONAL MATCH (s:Section {id: c.section_id}) WITH s, c, e.vector AS vector, c.id AS id, c.section_id AS section_id, c.byte_start AS byte_start, c.byte_end AS byte_end, c.text AS text, c.search_text AS search_text, c.embedding_key AS embedding_key, c.embedding_input_changed_at AS changed_at DETACH DELETE c CREATE (replacement:SearchChunk {id: id, section_id: section_id, byte_start: byte_start, byte_end: byte_end, text: text, search_text: search_text, embedding_key: embedding_key, embedding_input_changed_at: changed_at, embedding: vector}) CREATE (s)-[:HasSearchChunk]->(replacement) RETURN count(replacement) AS applied, count(s) AS parented"
+      ~decode:Db.Decode.(tuple2 (int "applied") (int "parented")) ()
+  in
+  match
+    publish_with_transaction conn (fun conn ->
+        match Db.Connection.query conn q with
+        | Error _ as error -> error
+        | Ok [ (applied, parented) ] when applied = parented -> Ok applied
+        | Ok [ (applied, parented) ] ->
+            Error
+              (Eta_ladybug.Invalid_value
+                 (Printf.sprintf
+                    "cached SearchChunk replacement integrity failure: applied=%Ld parented=%Ld"
+                    applied parented))
+        | Ok _ ->
+            Error
+              (Eta_ladybug.Invalid_value
+                 "cached SearchChunk replacement returned invalid counts"))
+  with
+  | Ok applied -> Ok (Int64.to_int applied)
+  | Error _ as error -> error
 
 let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
   let ( let* ) = Result.bind in

@@ -436,6 +436,8 @@ let run_service () =
                       Eio.Switch.run (fun sw ->
                           let net = Eio.Stdenv.net env in
                           let clock = Eio.Stdenv.clock env in
+                          let mono_clock = Eio.Stdenv.mono_clock env in
+                          Service.set_monotonic_clock service mono_clock;
                           let client =
                             Eta_http_eio.Client.make_h1 ~sw ~net ()
                           in
@@ -450,6 +452,9 @@ let run_service () =
                             Eta_eio.Runtime.create ~sw ~clock ()
                           in
                           let cypher_runtime =
+                            Eta_eio.Runtime.create ~sw ~clock ()
+                          in
+                          let maintenance_runtime =
                             Eta_eio.Runtime.create ~sw ~clock ()
                           in
                           let run_effect effect =
@@ -472,6 +477,25 @@ let run_service () =
                             {
                               Service.run = run_effect;
                               run_cypher;
+                            };
+                          Service.set_work_observer service
+                            {
+                              Service.run =
+                                (fun ~name ~attrs f ->
+                                  let effect =
+                                    Eta.Effect.sync f
+                                    |> Eta.Effect.annotate_all attrs
+                                    |> Eta.Effect.named name
+                                  in
+                                  match Eta.Runtime.run maintenance_runtime effect with
+                                  | Eta.Exit.Ok value -> value
+                                  | Eta.Exit.Error cause ->
+                                      raise
+                                        (Eta.Cause.squash
+                                           (fun _ ->
+                                             Failure
+                                               ("maintenance span failed: " ^ name))
+                                           cause));
                             };
                               let addr =
                                 match String.lowercase_ascii config.bind.host with
@@ -538,25 +562,13 @@ let run_service () =
                                  Rebuild performs its own pre-mutation plan. *)
                               Service.resume_pending_rebuild service;
                               Eio.Fiber.fork ~sw (fun () ->
-                                  let rec loop () =
-                                    match
-                                      Eio.Fiber.first
-                                        (fun () ->
-                                          Eio.Promise.await stop;
-                                          `Stop)
-                                        (fun () ->
-                                          Eio.Time.sleep clock 0.5;
-                                          `Tick)
-                                    with
-                                    | `Stop -> ()
-                                    | `Tick ->
-                                        Service.run_maintenance_once service;
-                                        Service.process_embeddings_once service
-                                          ~bypass_quiet:false;
-                                        loop ()
-                                  in
-                                  loop ());
+                                  Eio.Fiber.first
+                                    (fun () ->
+                                      Service.run_background service ~mono_clock
+                                        ~stop)
+                                    (fun () -> Eio.Promise.await stop));
                               Eio.Promise.await stop;
+                              Service.interrupt service;
                               0)))
                 with exn ->
                   Output.Stderr.error ("service failed: " ^ Printexc.to_string exn);

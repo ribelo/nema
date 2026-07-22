@@ -8,6 +8,7 @@
   unix
   threads
   eio
+  eio.unix
   cmarkit
   eta
   eta_ai

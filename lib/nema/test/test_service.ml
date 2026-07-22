@@ -732,6 +732,30 @@ let with_ready_service ?(startup = true) ~vault_contents f =
               Service.set_ready service true;
               f service vault))
 
+let with_background service f =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let mono_clock = Eio.Stdenv.mono_clock env in
+  let stop, stop_resolver = Eio.Promise.create () in
+  let worker =
+    Eio.Fiber.fork_promise ~sw (fun () ->
+        Service.run_background service ~mono_clock ~stop)
+  in
+  Fun.protect
+    ~finally:(fun () ->
+      if not (Eio.Promise.is_resolved stop) then
+        Eio.Promise.resolve stop_resolver ();
+      Service.interrupt service;
+      Eio.Promise.await_exn worker)
+    (fun () -> f mono_clock)
+
+let rec await_until mono_clock attempts predicate =
+  if predicate () then true
+  else if attempts <= 0 then false
+  else (
+    Eio.Time.Mono.sleep mono_clock 0.05;
+    await_until mono_clock (attempts - 1) predicate)
+
 let test_vector_search_empty_complete_corpus () =
   with_db (fun conn _embedding ->
       match
@@ -4387,6 +4411,19 @@ let test_pending_applies_embedding_cache_before_dispatch () =
               | Ok applied ->
                   Alcotest.(check int)
                     "cached chunks materialized" (List.length chunks) applied);
+              let rel_q =
+                Db.Query.raw
+                  ~cypher:
+                    "MATCH (:Section)-[:HasSearchChunk]->(c:SearchChunk) RETURN count(c) AS count"
+                  ~decode:Db.Decode.(int "count") ()
+              in
+              (match Db.Connection.query conn rel_q with
+              | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
+              | Ok [ count ] ->
+                  Alcotest.(check int64)
+                    "one parent relationship per cached chunk"
+                    (Int64.of_int (List.length chunks)) count
+              | Ok _ -> Alcotest.fail "unexpected relationship count");
               match
                 Indexer.pending_embeddings conn ~quiet_period_seconds:0
                   ~bypass_quiet:true ~now:(Time_util.now_unix ())
@@ -4484,7 +4521,53 @@ let test_cached_embedding_materialization_is_transactional () =
               | Ok [ covered ] ->
                   Alcotest.(check int64)
                     "first replacement rolled back" 0L covered
-              | Ok _ -> Alcotest.fail "unexpected coverage rows")
+              | Ok _ -> Alcotest.fail "unexpected coverage rows");
+              let rows_q =
+                Db.Query.raw
+                  ~cypher:
+                    "MATCH (c:SearchChunk) WHERE c.id = $first OR c.id = $second RETURN c.id AS id, c.section_id AS section_id, c.embedding AS embedding ORDER BY c.id"
+                  ~params:
+                    [
+                      Db.Param.string "first" first.id;
+                      Db.Param.string "second" second.id;
+                    ]
+                  ~decode:
+                    Db.Decode.(tuple3 (string "id") (string "section_id") (value "embedding"))
+                  ()
+              in
+              (match Db.Connection.query conn rows_q with
+              | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
+              | Ok rows ->
+                  Alcotest.(check int) "both chunks restored" 2 (List.length rows);
+                  List.iter
+                    (fun (id, section_id, embedding) ->
+                      let expected_section =
+                        if String.equal id first.id then first.section_id
+                        else if String.equal id second.id then "missing-section"
+                        else Alcotest.fail ("unexpected restored chunk " ^ id)
+                      in
+                      Alcotest.(check string)
+                        "section restored" expected_section section_id;
+                      Alcotest.(check bool)
+                        "vector remains null" true (embedding = Db.Value.Null))
+                    rows);
+              let rel_q =
+                Db.Query.raw
+                  ~cypher:
+                    "MATCH (:Section)-[:HasSearchChunk]->(c:SearchChunk) WHERE c.id = $first OR c.id = $second RETURN count(c) AS count"
+                  ~params:
+                    [
+                      Db.Param.string "first" first.id;
+                      Db.Param.string "second" second.id;
+                    ]
+                  ~decode:Db.Decode.(int "count") ()
+              in
+              (match Db.Connection.query conn rel_q with
+              | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
+              | Ok [ count ] ->
+                  Alcotest.(check int64)
+                    "parent relationships restored" 2L count
+              | Ok _ -> Alcotest.fail "unexpected relationship rows")
           | _ -> Alcotest.fail "expected at least two chunks"))
 
 let test_worker_waiting_during_quiet_period () =
@@ -6297,6 +6380,163 @@ let test_watch_coalesce_waits_quiet_period () =
           | _ -> Alcotest.fail "missing body")
       | _ -> Alcotest.fail "note object")
 
+let test_background_sync_wakes_without_polling () =
+  Unix.putenv "OPENROUTER_API_KEY" "";
+  with_ready_service ~vault_contents:[] (fun service _vault ->
+      with_background service (fun mono_clock ->
+          let job =
+            match Service.accept_sync service with
+            | Ok job -> job
+            | Error error -> Alcotest.fail error.Error.message
+          in
+          let completed () =
+            match
+              Service.job_status service ~kind:Service_state.Sync ~id:job.id
+            with
+            | Ok { state = Service_state.Completed; _ } -> true
+            | Ok _ -> false
+            | Error error -> Alcotest.fail error.Error.message
+          in
+          Alcotest.(check bool)
+            "accepted Sync wakes maintenance" true
+            (await_until mono_clock 40 completed)))
+
+let test_background_quiescence_has_no_periodic_work () =
+  Unix.putenv "OPENROUTER_API_KEY" "";
+  with_ready_service ~vault_contents:[] (fun service _vault ->
+      let work = ref 0 in
+      Service.set_work_observer service
+        {
+          Service.run =
+            (fun ~name:_ ~attrs:_ f ->
+              incr work;
+              f ());
+        };
+      with_background service (fun mono_clock ->
+          Alcotest.(check bool)
+            "initial classification completed" true
+            (await_until mono_clock 20 (fun () -> !work >= 2));
+          let settled = !work in
+          Eio.Time.Mono.sleep mono_clock 1.1;
+          Alcotest.(check int)
+            "no periodic maintenance while quiescent" settled !work))
+
+let test_background_watcher_wakes_without_polling () =
+  Unix.putenv "OPENROUTER_API_KEY" "";
+  with_ready_service
+    ~vault_contents:[ ("before.md", "# Before\n\nbefore_background_watch\n") ]
+    (fun service vault ->
+      with_background service (fun mono_clock ->
+          write_file (Filename.concat vault "after.md")
+            "# After\n\nafter_background_watch\n";
+          let indexed () =
+            match Service.health service with
+            | Ok health -> health.Health.current_documents = 2
+            | Error message -> Alcotest.fail message
+          in
+          Alcotest.(check bool)
+            "inotify wakes maintenance after debounce" true
+            (await_until mono_clock 60 indexed)))
+
+let test_background_exits_on_job_persistence_failure () =
+  Unix.putenv "OPENROUTER_API_KEY" "";
+  with_ready_service ~vault_contents:[] (fun service _vault ->
+      (match Service.accept_sync service with
+      | Ok _ -> ()
+      | Error error -> Alcotest.fail error.Error.message);
+      with_unwritable_state_dir (fun () ->
+          Eio_main.run @@ fun env ->
+          Eio.Switch.run @@ fun sw ->
+          let mono_clock = Eio.Stdenv.mono_clock env in
+          let stop, stop_resolver = Eio.Promise.create () in
+          let worker =
+            Eio.Fiber.fork_promise ~sw (fun () ->
+                Service.run_background service ~mono_clock ~stop)
+          in
+          let outcome =
+            Eio.Fiber.first
+              (fun () ->
+                try
+                  Eio.Promise.await_exn worker;
+                  `Returned
+                with exn -> `Failed exn)
+              (fun () ->
+                Eio.Time.Mono.sleep mono_clock 0.5;
+                `Timed_out)
+          in
+          if not (Eio.Promise.is_resolved stop) then
+            Eio.Promise.resolve stop_resolver ();
+          Service.interrupt service;
+          match outcome with
+          | `Failed _ -> ()
+          | `Returned -> Alcotest.fail "background scheduler returned silently"
+          | `Timed_out ->
+              Alcotest.fail "background scheduler retried a stuck accepted job"))
+
+let set_running_sync_for_background id =
+  let now = Time_util.now_unix () in
+  let sync =
+    pending_job ~kind:Service_state.Sync ~state:Service_state.Running ~id
+      ~accepted_at:now
+  in
+  let persisted = load_test_state () in
+  save_test_state
+    { persisted with sync = { persisted.sync with active = Some sync } }
+
+let test_background_running_sync_waits_for_watcher_deadline () =
+  Unix.putenv "OPENROUTER_API_KEY" "";
+  with_ready_service ~vault_contents:[] (fun service vault ->
+      set_running_sync_for_background "background-running-sync-dirty";
+      let work = ref 0 in
+      Service.set_work_observer service
+        {
+          Service.run =
+            (fun ~name:_ ~attrs:_ f ->
+              incr work;
+              f ());
+        };
+      write_file (Filename.concat vault "during.md")
+        "# During\n\nbackground_running_sync_dirty\n";
+      Service.observe_watch_event service
+        { Watcher.vault_path = Some "during.md"; kind = Watcher.Created };
+      with_background service (fun mono_clock ->
+          Eio.Time.Mono.sleep mono_clock 0.2;
+          Alcotest.(check bool)
+            "dirty embedding demand does not spin before debounce" true (!work <= 2);
+          Alcotest.(check bool)
+            "watcher deadline reconciles running Sync" true
+            (await_until mono_clock 40 (fun () ->
+                 match Service.health service with
+                 | Ok health -> health.Health.current_documents = 1
+                 | Error message -> Alcotest.fail message))))
+
+let test_background_running_sync_uses_watcher_without_worker_deadline () =
+  Unix.putenv "OPENROUTER_API_KEY" "";
+  with_ready_service ~vault_contents:[] (fun service vault ->
+      let work = ref 0 in
+      Service.set_work_observer service
+        {
+          Service.run =
+            (fun ~name:_ ~attrs:_ f ->
+              incr work;
+              f ());
+        };
+      with_background service (fun mono_clock ->
+          Alcotest.(check bool)
+            "initial embedding demand settles" true
+            (await_until mono_clock 20 (fun () -> !work >= 2));
+          set_running_sync_for_background "background-running-sync-no-worker";
+          write_file (Filename.concat vault "during.md")
+            "# During\n\nbackground_running_sync_no_worker\n";
+          Service.observe_watch_event service
+            { Watcher.vault_path = Some "during.md"; kind = Watcher.Created };
+          Alcotest.(check bool)
+            "watcher deadline is sufficient for running Sync" true
+            (await_until mono_clock 40 (fun () ->
+                 match Service.health service with
+                 | Ok health -> health.Health.current_documents = 1
+                 | Error message -> Alcotest.fail message))))
+
 let test_watch_path_event_incremental_reconcile () =
   with_ready_service
     ~vault_contents:
@@ -6519,6 +6759,7 @@ let test_watch_overflow_retries_after_vault_returns () =
             "recovery remains degraded" "degraded" h.Health.watcher_status);
       Unix.rename unavailable vault;
       write_file (Filename.concat vault "b.md") "# B\n\noverflow_retry_b\n";
+      Unix.sleepf 1.1;
       Service.run_maintenance_once service;
       let status, _ =
         call_handler service ~method_:"POST" ~path:"/note/show"
@@ -9734,6 +9975,19 @@ let () =
             test_watch_runtime_exclusions;
           Alcotest.test_case "watch coalesce quiet period" `Quick
             test_watch_coalesce_waits_quiet_period;
+          Alcotest.test_case "background Sync wake" `Quick
+            test_background_sync_wakes_without_polling;
+          Alcotest.test_case "background quiescence" `Quick
+            test_background_quiescence_has_no_periodic_work;
+          Alcotest.test_case "background watcher wake" `Quick
+            test_background_watcher_wakes_without_polling;
+          Alcotest.test_case "background persistence failure exits" `Quick
+            test_background_exits_on_job_persistence_failure;
+          Alcotest.test_case "background running Sync watcher deadline" `Quick
+            test_background_running_sync_waits_for_watcher_deadline;
+          Alcotest.test_case "background running Sync without worker deadline"
+            `Quick
+            test_background_running_sync_uses_watcher_without_worker_deadline;
           Alcotest.test_case "accepted rebuild serves previous generation" `Quick
             test_accepted_rebuild_serves_previous_generation;
           Alcotest.test_case "http top must be positive" `Quick

@@ -7,6 +7,10 @@ type effect_runner = {
 
 type planner_runner = { run : 'a. (unit -> 'a) -> 'a }
 
+type work_observer = {
+  run : 'a. name:string -> attrs:(string * string) list -> (unit -> 'a) -> 'a;
+}
+
 val create :
   config:Config.t ->
   conn:Db.Connection.t ->
@@ -24,6 +28,8 @@ val close : t -> unit
 val set_http_client : t -> Eta_http.Client.t -> unit
 val set_effect_runner : t -> effect_runner -> unit
 val set_planner_runner : t -> planner_runner -> unit
+val set_work_observer : t -> work_observer -> unit
+val set_monotonic_clock : t -> _ Eio.Time.Mono.t -> unit
 val ready : t -> bool
 val instance_id : t -> string
 val base_url : t -> string
@@ -45,6 +51,9 @@ val job_status :
 val health : t -> (Health.t, string) result
 val run_maintenance_once : t -> unit
 val process_embeddings_once : t -> bypass_quiet:bool -> unit
+val run_background :
+  t -> mono_clock:_ Eio.Time.Mono.t -> stop:unit Eio.Promise.t -> unit
+val interrupt : t -> unit
 
 (** Record a watcher event (path change or overflow) for coalesced reconcile. *)
 val observe_watch_event : t -> Watcher.event -> unit

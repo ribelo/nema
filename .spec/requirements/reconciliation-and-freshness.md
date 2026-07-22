@@ -21,6 +21,7 @@ successfully indexed representation to be deleted.
 - While the Service is running, when a `.md` file beneath the Vault is added, modified, moved, or deleted outside `.obsidian/`, the system shall automatically reconcile the change without requiring a client request. ^rcn-zcoj
 - When one or more filesystem events are pending, the system shall coalesce them into a change manifest and reconcile only the added, modified, deleted, and moved Vault paths named by that manifest. ^rcn-oydo
 - While filesystem events continue to arrive, the system shall wait until 500 milliseconds after the latest event before starting the triggered reconciliation. ^rcn-0lc1
+- When no watcher work, maintenance job, embedding-demand change, or retry, quiet-period, or recovery deadline is due, the Service background maintenance fiber shall block until an inotify event, durably accepted job, due deadline, or shutdown signal wakes it, and shall not poll LadybugDB periodically. ^rcn-qies
 - When `nema sync` is invoked, the system shall enumerate the Vault to detect additions, modifications, moves, and deletions, but shall parse and structurally reindex only Documents whose current filesystem state differs from the committed Corpus. ^rcn-uy5j
 - During startup reconciliation and explicit Sync, the system shall content-hash every eligible Markdown file even when its filesystem metadata is unchanged. ^rcn-hash
 - During watcher-triggered reconciliation, the system shall content-hash only paths in the coalesced change manifest. ^rcn-whsh

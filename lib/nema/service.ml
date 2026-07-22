@@ -12,6 +12,10 @@ type effect_runner = {
 
 type planner_runner = { run : 'a. (unit -> 'a) -> 'a }
 
+type work_observer = {
+  run : 'a. name:string -> attrs:(string * string) list -> (unit -> 'a) -> 'a;
+}
+
 type t = {
   config : Config.t;
   mutable conn : Db.Connection.t;
@@ -36,15 +40,23 @@ type t = {
   mutable http_client : Eta_http.Client.t option;
   mutable effect_runner : effect_runner option;
   mutable planner_runner : planner_runner;
+  mutable work_observer : work_observer;
   gate : Gate.t;
   jobs_mutex : Eio.Mutex.t;
+  wake : Eio.Condition.t;
+  mutable wake_generation : int;
   mutable embedding_attempts : int;
+  mutable embedding_dirty : bool;
+  mutable worker_deadline_mono : float option;
   file_mtimes : (string, int64) Hashtbl.t;
   mutable rebuild_required_reason : string option;
   mutable watcher : Watcher.t option;
   pending_watch_paths : (string, bool) Hashtbl.t;
   mutable pending_watch_overflow : bool;
   mutable watch_last_event_mono : float option;
+  mutable watch_retry_at_mono : float option;
+  mutable now_mono : unit -> float;
+  mutable monotonic_clock_set : bool;
   mutable buffering_startup_events : bool;
   mutable tag_catalog : Tag_catalog.t;
 }
@@ -147,15 +159,27 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
     http_client = None;
     effect_runner = None;
     planner_runner = { run = (fun f -> f ()) };
+    work_observer = { run = (fun ~name:_ ~attrs:_ f -> f ()) };
     gate = Gate.create ();
     jobs_mutex = Eio.Mutex.create ();
+    wake = Eio.Condition.create ();
+    wake_generation = 0;
     embedding_attempts = attempts;
+    embedding_dirty = true;
+    worker_deadline_mono =
+      Option.bind next_batch_at (fun timestamp ->
+          match Time_util.of_rfc3339 timestamp with
+          | Ok deadline -> Some deadline
+          | Error _ -> None);
     file_mtimes = Hashtbl.create 256;
     rebuild_required_reason = rebuild_required;
     watcher = None;
     pending_watch_paths = Hashtbl.create 64;
     pending_watch_overflow = false;
     watch_last_event_mono = None;
+    watch_retry_at_mono = None;
+    now_mono = Unix.gettimeofday;
+    monotonic_clock_set = false;
     buffering_startup_events = false;
     tag_catalog = Tag_catalog.empty ();
   }
@@ -172,6 +196,45 @@ let with_jobs t f =
 
 let set_effect_runner t runner = t.effect_runner <- Some runner
 let set_planner_runner t runner = t.planner_runner <- runner
+let set_work_observer t observer = t.work_observer <- observer
+
+let monotonic_seconds clock =
+  Eio.Time.Mono.now clock |> Mtime.to_uint64_ns |> Int64.to_float
+  |> fun nanoseconds -> nanoseconds /. 1_000_000_000.
+
+let set_monotonic_clock t clock =
+  if not t.monotonic_clock_set then (
+    let remaining =
+      Option.bind t.worker.next_batch_at (fun timestamp ->
+          match Time_util.of_rfc3339 timestamp with
+          | Ok deadline -> Some (max 0. (deadline -. Time_util.now_unix ()))
+          | Error _ -> None)
+    in
+    t.now_mono <- (fun () -> monotonic_seconds clock);
+    t.worker_deadline_mono <-
+      Option.map (fun delay -> t.now_mono () +. delay) remaining;
+    if Option.is_some t.watch_last_event_mono then
+      t.watch_last_event_mono <- Some (t.now_mono ());
+    t.monotonic_clock_set <- true)
+
+let clear_worker_deadline t =
+  t.worker.next_batch_at <- None;
+  t.worker_deadline_mono <- None
+
+let set_worker_deadline t deadline =
+  t.worker.next_batch_at <- Some (Time_util.to_rfc3339 deadline);
+  let delay = max 0. (deadline -. Time_util.now_unix ()) in
+  t.worker_deadline_mono <- Some (t.now_mono () +. delay)
+
+let set_worker_delay t delay =
+  let deadline = Time_util.now_unix () +. delay in
+  t.worker.next_batch_at <- Some (Time_util.to_rfc3339 deadline);
+  t.worker_deadline_mono <- Some (t.now_mono () +. delay);
+  deadline
+
+let signal_background t =
+  t.wake_generation <- t.wake_generation + 1;
+  Eio.Condition.broadcast t.wake
 
 let api_key () =
   match Sys.getenv_opt "OPENROUTER_API_KEY" with
@@ -521,6 +584,8 @@ let accept_job t kind =
             update_slot state kind (fun slot -> { slot with active = Some job })
           in
           let* () = save_state state in
+          if kind = Service_state.Sync then t.embedding_dirty <- true;
+          signal_background t;
           Ok job)
 
 let accept_sync t = accept_job t Service_state.Sync
@@ -808,6 +873,16 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
         |> function
         | [] -> None
         | (path, message) :: _ -> Some (path ^ ": " ^ message));
+      if
+        plan.force_generation_bump
+        || List.exists
+             (function
+               | Upsert _ | Mark_stale _ | Delete _ -> true
+               | Unindexed _ | Clear_error _ -> false)
+             plan.changes
+      then (
+        t.embedding_dirty <- true;
+        signal_background t);
       Ok
         {
           Indexer.documents_added = plan.added;
@@ -861,13 +936,17 @@ let is_obsidian_path path =
 let mark_watch_activity t =
   t.watcher_last_event_at <-
     Some (Time_util.to_rfc3339 (Time_util.now_unix ()));
-  t.watch_last_event_mono <- Some (Unix.gettimeofday ())
+  t.watch_last_event_mono <- Some (t.now_mono ())
+
+let schedule_watch_retry t =
+  t.watch_retry_at_mono <- Some (t.now_mono () +. 1.)
 
 let note_watch_event t (ev : Watcher.event) =
   match ev.kind with
   | Watcher.Overflow ->
       mark_watch_activity t;
       t.pending_watch_overflow <- true;
+      t.watch_retry_at_mono <- None;
       t.watcher_status <- "degraded";
       t.watcher_last_error <- Some "inotify queue overflow; running authoritative rescan"
   | _ -> (
@@ -1096,6 +1175,7 @@ let flush_watch_manifest t =
     match start_watcher t with
     | Error message ->
         t.watcher_last_error <- Some message;
+        schedule_watch_retry t;
         false
     | Ok () ->
         t.pending_watch_overflow <- false;
@@ -1109,6 +1189,7 @@ let flush_watch_manifest t =
             Hashtbl.clear t.pending_watch_paths;
             t.watcher_status <- "degraded";
             t.watcher_last_error <- Some message;
+            schedule_watch_retry t;
             false
         | Ok summary ->
             merge_running_sync_reconcile t summary;
@@ -1119,10 +1200,12 @@ let flush_watch_manifest t =
               t.watcher_status <- "degraded";
               t.watcher_last_error <-
                 Some "inotify queue overflowed again during recovery";
+              schedule_watch_retry t;
               false)
             else (
               t.watcher_status <- "healthy";
               t.watcher_last_error <- None;
+              t.watch_retry_at_mono <- None;
               if Hashtbl.length t.pending_watch_paths = 0 then
                 t.watch_last_event_mono <- None;
               Hashtbl.length t.pending_watch_paths = 0)))
@@ -1140,6 +1223,7 @@ let flush_watch_manifest t =
         t.pending_watch_overflow <- true;
         t.watcher_status <- "degraded";
         t.watcher_last_error <- Some message;
+        schedule_watch_retry t;
         false
     | Ok plan when plan.changes = [] && plan.failures = [] ->
         t.watcher_status <- "healthy";
@@ -1156,11 +1240,13 @@ let flush_watch_manifest t =
             t.pending_watch_overflow <- true;
             t.watcher_status <- "degraded";
             t.watcher_last_error <- Some message;
+            schedule_watch_retry t;
             false
         | Ok summary ->
             merge_running_sync_reconcile t summary;
             t.watcher_status <- "healthy";
             t.watcher_last_error <- None;
+            t.watch_retry_at_mono <- None;
             true)
 
 let flush_pending_paths_if_quiet t =
@@ -1168,7 +1254,7 @@ let flush_pending_paths_if_quiet t =
   | None when Hashtbl.length t.pending_watch_paths = 0 -> true
   | None -> flush_watch_manifest t
   | Some last ->
-      let quiet = Unix.gettimeofday () -. last in
+      let quiet = t.now_mono () -. last in
       if quiet >= 0.5 then flush_watch_manifest t else false
 
 let maybe_coalesce_watch t =
@@ -1178,7 +1264,10 @@ let maybe_coalesce_watch t =
   if t.buffering_startup_events then (
     ignore (drain_watcher t);
     false)
-  else if t.pending_watch_overflow then flush_watch_manifest t
+  else if t.pending_watch_overflow then
+    (match t.watch_retry_at_mono with
+    | Some retry_at when retry_at > t.now_mono () -> false
+    | None | Some _ -> flush_watch_manifest t)
   else (
     (match t.watcher with
     | None -> ()
@@ -1193,7 +1282,9 @@ let maybe_coalesce_watch t =
     && not t.pending_watch_overflow
     && Hashtbl.length t.pending_watch_paths = 0)
 
-let observe_watch_event t event = note_watch_event t event
+let observe_watch_event t event =
+  note_watch_event t event;
+  signal_background t
 
 let close t = stop_watcher t
 
@@ -1388,21 +1479,27 @@ let mark_embedding_idle_or_waiting t ~now =
       let message = Indexer.show_error error in
       t.worker.last_error <- Some message;
       t.worker.state <- Health.Backoff;
-      t.worker.next_batch_at <-
-        Some (Time_util.to_rfc3339 (Time_util.now_unix () +. 1.));
-      Output.Stderr.error message
+      ignore (set_worker_delay t 1.);
+      t.embedding_dirty <- false;
+      Error message
   | Ok (eligible, waiting, next_eligible_at)
     when eligible = 0 && waiting > 0 ->
       t.worker.state <- Health.Waiting;
-      t.worker.next_batch_at <-
-        Option.map Time_util.to_rfc3339 next_eligible_at
+      (match next_eligible_at with
+      | Some deadline -> set_worker_deadline t deadline
+      | None -> clear_worker_deadline t);
+      t.embedding_dirty <- false;
+      Ok ()
   | Ok (eligible, _waiting, _) when eligible > 0 ->
       (* More eligible demand remains for a later maintenance tick. *)
       t.worker.state <- Health.Idle;
-      t.worker.next_batch_at <- None
+      clear_worker_deadline t;
+      t.embedding_dirty <- true;
+      Ok ()
   | Ok _ ->
       t.worker.state <- Health.Idle;
-      t.worker.next_batch_at <- None;
+      clear_worker_deadline t;
+      t.embedding_dirty <- false;
       let readiness =
         Gate.with_write t.gate (fun () ->
             if not t.embedding_compatible then Ok ()
@@ -1432,11 +1529,11 @@ let mark_embedding_idle_or_waiting t ~now =
       (match readiness with
       | Ok () -> (
           match clear_retry_error t with
-          | Ok () -> ()
-          | Error error -> log_persistence_error error)
+          | Ok () -> Ok ()
+          | Error error -> Error error.Error.message)
       | Error message ->
           t.worker.last_error <- Some message;
-          Output.Stderr.error message)
+          Error message)
 
 let materialize_cached_embeddings t =
   Gate.with_write t.gate (fun () ->
@@ -1455,11 +1552,13 @@ let restore_intrinsic_worker_availability t =
       t.worker.last_error <- Some "effect runtime is not configured"
   | Some _, Some _, Some _ -> ()
 
-let rec process_embeddings_step t ~bypass_quiet =
+let rec process_embeddings_step_raw t ~bypass_quiet =
+  t.embedding_dirty <- false;
   if not t.embedding_compatible then (
     let state, error = worker_availability ~embedding_compatible:false in
     t.worker.state <- state;
     t.worker.last_error <- error;
+    clear_worker_deadline t;
     Ok ())
   else
     match materialize_cached_embeddings t with
@@ -1468,12 +1567,12 @@ let rec process_embeddings_step t ~bypass_quiet =
         t.worker.last_error <- Some message;
         Error message
     | Ok _ ->
+        let explicit_bypass = bypass_quiet || t.worker.bypass_quiet in
         let now = Time_util.now_unix () in
         (match
            Indexer.pending_embeddings t.conn
              ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
-             ~bypass_quiet:(bypass_quiet || t.worker.bypass_quiet)
-             ~now
+             ~bypass_quiet:explicit_bypass ~now
          with
         | Error error ->
             let message = Indexer.show_error error in
@@ -1491,52 +1590,58 @@ let rec process_embeddings_step t ~bypass_quiet =
                 Error message
             | Ok (0, 0, _) ->
                 t.worker.last_error <- None;
-                t.worker.next_batch_at <- None;
+                clear_worker_deadline t;
                 t.worker.bypass_quiet <- false;
                 t.embedding_attempts <- 0;
                 (match clear_retry_error t with
                 | Error error -> Error error.Error.message
-                | Ok () ->
-                    mark_embedding_idle_or_waiting t ~now;
-                    restore_intrinsic_worker_availability t;
-                    Ok ())
+                | Ok () -> (
+                    match mark_embedding_idle_or_waiting t ~now with
+                    | Error _ as error -> error
+                    | Ok () ->
+                        restore_intrinsic_worker_availability t;
+                        Ok ()))
             | Ok _ ->
-                process_embeddings_with_provider t ~bypass_quiet ~now
-                  ~pending:[])
+                process_embeddings_with_provider t ~bypass_quiet:explicit_bypass
+                  ~now ~pending:[])
         | Ok pending ->
-            process_embeddings_with_provider t ~bypass_quiet ~now ~pending)
+            process_embeddings_with_provider t ~bypass_quiet:explicit_bypass ~now
+              ~pending)
 
 and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
   match api_key (), t.http_client, t.effect_runner with
   | None, _, _ ->
       t.worker.state <- Health.Unavailable;
       t.worker.last_error <- Some "OPENROUTER_API_KEY is not set";
+      clear_worker_deadline t;
+      t.embedding_dirty <- false;
       Ok ()
   | _, None, _ ->
       t.worker.state <- Health.Unavailable;
       t.worker.last_error <- Some "HTTP client is not configured";
+      clear_worker_deadline t;
+      t.embedding_dirty <- false;
       Ok ()
   | _, _, None ->
       t.worker.state <- Health.Unavailable;
       t.worker.last_error <- Some "effect runtime is not configured";
+      clear_worker_deadline t;
+      t.embedding_dirty <- false;
       Ok ()
   | Some api_key, Some http, Some { run = runner } -> (
       let in_backoff =
-        match (t.worker.state, t.worker.next_batch_at) with
-        | Health.Backoff, Some ts -> (
-            match Time_util.of_rfc3339 ts with
-            | Ok when_ -> when_ > now
-            | Error _ -> false)
+        match (t.worker.state, t.worker_deadline_mono) with
+        | Health.Backoff, Some deadline -> deadline > t.now_mono ()
         | _ -> false
       in
       (* Sync bypasses only the embedding quiet period. Provider Retry-After and
          bounded-cycle backoff remain authoritative. *)
       if in_backoff then
         (t.worker.state <- Health.Backoff;
+         t.embedding_dirty <- false;
          Ok ())
       else if pending = [] then (
-        mark_embedding_idle_or_waiting t ~now;
-        Ok ())
+        mark_embedding_idle_or_waiting t ~now)
       else
         let rec take n = function
           | [] -> []
@@ -1565,15 +1670,11 @@ and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
                   ~jitter:(Random.float 1.)
               in
               t.embedding_attempts <- attempts';
-              t.worker.next_batch_at <-
-                Some (Time_util.to_rfc3339 (now +. delay));
+              let retry_deadline = set_worker_delay t delay in
+              t.embedding_dirty <- false;
               let retry_after_until =
                 match Embedding_retry.parse_retry_after message with
-                | Some seconds when seconds > 0. ->
-                    Option.bind t.worker.next_batch_at (fun timestamp ->
-                        match Time_util.of_rfc3339 timestamp with
-                        | Ok deadline -> Some deadline
-                        | Error _ -> None)
+                | Some seconds when seconds > 0. -> Some retry_deadline
                 | _ -> None
               in
               (match
@@ -1586,6 +1687,7 @@ and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
                   if attempts' = 0 then fail_active_sync_embedding t ~message;
                   Ok ())
           | Ok vectors ->
+              Eio.Fiber.check ();
               let items =
                 List.map2
                   (fun (id, key, _) vector -> (id, key, vector))
@@ -1624,24 +1726,40 @@ and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
                   let message = Indexer.show_error error in
                   t.worker.state <- Health.Backoff;
                   t.worker.last_error <- Some message;
+                  ignore (set_worker_delay t 1.);
+                  t.embedding_dirty <- false;
                   Error message
               | Ok () ->
                   t.worker.last_error <- None;
-                  t.worker.next_batch_at <- None;
+                  clear_worker_deadline t;
                   t.embedding_attempts <- 0;
                   (match clear_retry_error t with
                   | Error error -> Error error.Error.message
                   | Ok () ->
-                      if bypass_quiet || t.worker.bypass_quiet then
-                        process_embeddings_step t ~bypass_quiet
-                      else (
-                        mark_embedding_idle_or_waiting t ~now;
-                        Ok ()))))
+                      t.worker.state <- Health.Idle;
+                      t.embedding_dirty <- true;
+                      Ok ())))
+
+let process_embeddings_step t ~bypass_quiet =
+  match process_embeddings_step_raw t ~bypass_quiet with
+  | Ok () -> Ok ()
+  | Error message ->
+      let existing_backoff =
+        match (t.worker.state, t.worker_deadline_mono) with
+        | Health.Backoff, Some deadline -> deadline > t.now_mono ()
+        | _ -> false
+      in
+      t.worker.state <- Health.Backoff;
+      if not existing_backoff then ignore (set_worker_delay t 1.);
+      t.worker.last_error <- Some message;
+      t.embedding_dirty <- false;
+      Error message
 
 let process_embeddings_once t ~bypass_quiet =
   match process_embeddings_step t ~bypass_quiet with
   | Ok () -> ()
-  | Error message -> Output.Stderr.error message
+  | Error message ->
+      Output.Stderr.error message
 
 
 type sync_completion =
@@ -2171,6 +2289,160 @@ let run_maintenance_once t =
       match job.state with
       | Accepted | Running -> ignore (run_rebuild_job t job)
       | Completed | Failed -> ignore (maybe_coalesce_watch t))
+
+let interrupt t = Db.Connection.interrupt t.conn
+
+let next_job t =
+  match load_state () with
+  | Ok state -> Service_state.next_job state
+  | Error error -> failwith error.Error.message
+
+let worker_deadline t ~now_mono =
+  if t.embedding_dirty then Some now_mono
+  else t.worker_deadline_mono
+
+let watcher_deadline t ~now_mono =
+  if t.pending_watch_overflow then
+    Some (Option.value t.watch_retry_at_mono ~default:now_mono)
+  else if Hashtbl.length t.pending_watch_paths = 0 then None
+  else
+    Some
+      (match t.watch_last_event_mono with
+      | None -> now_mono
+      | Some last_event -> last_event +. 0.5)
+
+let job_deadline t ~now_mono =
+  match next_job t with
+  | None -> None
+  | Some (_, { Service_state.state = Accepted; _ }) -> Some now_mono
+  | Some (Service_state.Sync, { state = Running; _ }) -> (
+      match watcher_deadline t ~now_mono with
+      | Some _ as deadline -> deadline
+      | None -> (
+          match worker_deadline t ~now_mono with
+          | Some _ as deadline -> deadline
+          | None ->
+              failwith
+                "running Sync has neither watcher work, embedding work, nor a deadline"))
+  | Some (Rebuild, { state = Running; _ }) ->
+      failwith "running Rebuild returned without completing"
+  | Some (_, { state = Completed | Failed; _ }) -> None
+
+let earliest_deadline deadlines =
+  List.fold_left
+    (fun earliest -> function
+      | None -> earliest
+      | Some deadline ->
+          Some
+            (match earliest with
+            | None -> deadline
+            | Some current -> min current deadline))
+    None deadlines
+
+let due now = function Some deadline -> deadline <= now | None -> false
+
+let observe_work t ~name attrs f = t.work_observer.run ~name ~attrs f
+
+let run_due_background_work t ~initial =
+  let now_mono = t.now_mono () in
+  let watch_due = due now_mono (watcher_deadline t ~now_mono) in
+  let job_due = initial || due now_mono (job_deadline t ~now_mono) in
+  let embedding_due = due now_mono (worker_deadline t ~now_mono) in
+  let did_work = ref false in
+  if watch_due then (
+    did_work := true;
+    ignore
+      (observe_work t ~name:"nema.maintenance.watcher" [] (fun () ->
+           maybe_coalesce_watch t)));
+  if job_due then (
+    did_work := true;
+    let selected = next_job t in
+    observe_work t ~name:"nema.maintenance.job" [] (fun () ->
+        run_maintenance_once t);
+    (match (selected, next_job t) with
+    | ( Some (_, { Service_state.id = before_id; state = Accepted; _ }),
+        Some (_, { id = after_id; state = Accepted; _ }) )
+      when String.equal before_id after_id ->
+        failwith ("accepted maintenance job did not start: " ^ before_id)
+    | _ -> ()));
+  let no_job = Option.is_none (next_job t) in
+  if no_job && (embedding_due || t.embedding_dirty) then (
+    did_work := true;
+    match
+      observe_work t ~name:"nema.maintenance.embeddings" [] (fun () ->
+          process_embeddings_step t ~bypass_quiet:false)
+    with
+    | Ok () ->
+        ()
+    | Error message ->
+        Output.Stderr.error message);
+  !did_work
+
+type background_wake = Stop | Signal | Watcher | Deadline
+
+let wait_for_background_wake t ~mono_clock ~stop ~observed_generation ~deadline =
+  let wait_signal () =
+    Eio.Condition.loop_no_mutex t.wake (fun () ->
+        if t.wake_generation <> observed_generation then Some Signal else None)
+  in
+  let wait_watcher () =
+    match t.watcher with
+    | None -> Eio.Fiber.await_cancel ()
+    | Some watcher ->
+        Eio_unix.await_readable (Watcher.fd watcher);
+        Watcher
+  in
+  let wait_deadline () =
+    match deadline with
+    | None -> Eio.Fiber.await_cancel ()
+    | Some deadline ->
+        Eio.Time.Mono.sleep mono_clock (max 0. (deadline -. t.now_mono ()));
+        Deadline
+  in
+  Eio.Fiber.first
+    (fun () ->
+      Eio.Promise.await stop;
+      Stop)
+    (fun () ->
+      Eio.Fiber.first wait_signal (fun () ->
+          Eio.Fiber.first wait_watcher wait_deadline))
+
+let run_background t ~mono_clock ~stop =
+  set_monotonic_clock t mono_clock;
+  let rec loop ~initial =
+    if Eio.Promise.is_resolved stop then ()
+    else
+      let observed_generation = t.wake_generation in
+      let did_work = run_due_background_work t ~initial in
+      if Eio.Promise.is_resolved stop then ()
+      else if did_work then (
+        Eio.Fiber.yield ();
+        loop ~initial:false)
+      else
+        let now_mono = t.now_mono () in
+        let no_job = Option.is_none (next_job t) in
+        let deadline =
+          earliest_deadline
+            [
+              watcher_deadline t ~now_mono;
+              job_deadline t ~now_mono;
+              (if no_job then worker_deadline t ~now_mono else None);
+            ]
+        in
+        match
+          wait_for_background_wake t ~mono_clock ~stop ~observed_generation
+            ~deadline
+        with
+        | Stop -> ()
+        | Signal | Deadline -> loop ~initial:false
+        | Watcher ->
+            ignore
+              (observe_work t ~name:"nema.maintenance.inotify" [] (fun () ->
+                   drain_watcher t));
+            loop ~initial:false
+  in
+  try loop ~initial:true
+  with exn -> if Eio.Promise.is_resolved stop then () else raise exn
 
 
 let rebuild_blocks_queries t = t.rebuild_in_progress
