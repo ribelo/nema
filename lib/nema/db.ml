@@ -101,11 +101,21 @@ let connect_database operation path =
           Ok conn)
 
 let close_connection conn =
-  (match Connection.close conn with Ok () | Error _ -> ());
+  (match Connection.close conn with
+  | Ok () -> ()
+  | Error cause ->
+      Output.Stderr.error
+        (Format.asprintf "closing database connection failed: %a"
+           Eta_ladybug.pp_error cause));
   let rec take acc = function
     | [] -> List.rev acc
     | (c, database) :: rest when c == conn ->
-        ignore (Database.close database);
+        (match Database.close database with
+        | Ok () -> ()
+        | Error cause ->
+            Output.Stderr.error
+              (Format.asprintf "closing database failed: %a" Eta_ladybug.pp_error
+                 cause));
         List.rev_append acc rest
     | item :: rest -> take (item :: acc) rest
   in
