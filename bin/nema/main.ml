@@ -297,7 +297,17 @@ let handle_response ~json ~pretty ~path ~status body =
           Output.Stderr.error ("invalid service response: " ^ message);
           Output.Exit.code Internal_error
       | Ok (Error.Http_error error) ->
-          Output.Stderr.error error.message;
+          let rendered =
+            if json then Output.Json.to_string (Error.envelope error)
+            else
+              let code = Error.code_to_string error.code in
+              match error.details with
+              | Output.Json.Null -> Printf.sprintf "%s: %s" code error.message
+              | details ->
+                  Printf.sprintf "%s: %s; details=%s" code error.message
+                    (Output.Json.to_string details)
+          in
+          Output.Stderr.error rendered;
           Error.cli_exit error.code
       | Ok (Error.Http_success value) ->
           (match Response_contract.validate ~path ~status value with

@@ -27,4 +27,5 @@ location and per-command selection never change that target.
 - While stdout is not a TTY, the CLI shall emit JSONL with one record per line; while stdout is a TTY, it shall emit human-readable output. ^cli-qs5c
 - The `--json` flag shall force JSONL and the `--pretty` flag shall force human-readable output regardless of TTY. ^cli-ac92
 - The CLI shall write results to stdout and shall write logs, warnings, and errors to stderr. ^cli-7nwy
+- For a valid common Service error, the CLI shall preserve its error code and details on stderr; with `--json`, it shall emit the complete common error envelope rather than flattening it to the message. ^cli-err1
 - The CLI shall exit `0` for success; `64` for `invalid_request`, `not_found`, `ambiguous_reference`, or `cypher_not_read_only`; `65` for `embedding_incomplete` or `rebuild_required`; `69` for a connection failure, `embedding_provider_unavailable`, `rebuild_in_progress`, `service_unavailable`, or `cypher_timeout`; and `70` for `internal_error` or an invalid or unrecognized Service response. ^cli-hmti
