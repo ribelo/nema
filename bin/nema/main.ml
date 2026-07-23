@@ -465,9 +465,6 @@ let run_service () =
                           let eta_runtime =
                             Eta_eio.Runtime.create ~sw ~clock ()
                           in
-                          let cypher_runtime =
-                            Eta_eio.Runtime.create ~sw ~clock ()
-                          in
                           let maintenance_runtime =
                             Eta_eio.Runtime.create ~sw ~clock ()
                           in
@@ -499,18 +496,21 @@ let run_service () =
                                 | Some result -> result
                                 | None -> failwith "effect failed")
                           in
-                          let run_cypher effect =
-                            match Eta.Runtime.run cypher_runtime effect with
+                          let run_io : type a error.
+                              (a, error) Eta.Effect.t -> (a, error) result =
+                           fun effect ->
+                            let runtime = Eta_eio.Runtime.create ~sw ~clock () in
+                            match Eta.Runtime.run runtime effect with
                             | Eta.Exit.Ok value -> Ok value
                             | Eta.Exit.Error cause -> (
                                 match Eta.Exit.to_result (Eta.Exit.Error cause) with
                                 | Some result -> result
-                                | None -> failwith "Cypher effect failed")
+                                | None -> failwith "I/O effect failed")
                           in
                           let runtime : Service.runtime =
                             {
                               effects =
-                                { Service.run = run_effect; run_cypher };
+                                { Service.run = run_effect; run_io };
                               planner =
                                 {
                                   Service.run =

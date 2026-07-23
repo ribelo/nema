@@ -7,7 +7,7 @@ type worker_snapshot = {
 
 type effect_runner = {
   run : 'a. ('a, Query_embed.error) Eta.Effect.t -> ('a, Query_embed.error) result;
-  run_cypher : 'a. ('a, Cypher.error) Eta.Effect.t -> ('a, Cypher.error) result;
+  run_io : 'a 'error. ('a, 'error) Eta.Effect.t -> ('a, 'error) result;
 }
 
 type planner_runner = { run : 'a. (unit -> 'a) -> 'a }
@@ -282,7 +282,8 @@ let note_internal_error_response t error =
 let show_note t ~ref =
   match t.resolve_index with
   | Error message -> Error (Note.Invalid_data message)
-  | Ok index -> Note.show_with_index t.conn ~index ~ref
+  | Ok index ->
+      t.runtime.effects.run_io (Note.show_with_index t.conn ~index ~ref)
 
 let parse_json_body request =
   Eta_http.Server.Body.read_all (Eta_http.Server.Request.body request)
@@ -2458,7 +2459,7 @@ let with_json_body request ~allowed f =
 let run_cypher t ~cypher ~params =
   with_query_read_response t (fun () ->
       match
-        t.runtime.effects.run_cypher (Cypher.query t.conn ~cypher ~params)
+        t.runtime.effects.run_io (Cypher.query t.conn ~cypher ~params)
       with
       | Error (Cypher.Api error) -> error_response error
       | Error error ->

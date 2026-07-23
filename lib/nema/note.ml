@@ -144,7 +144,7 @@ let validate_ref ref =
          ~message:"note ref must not be an absolute filesystem path" ())
   else Ok ()
 
-let show_with_index conn ~index ~ref =
+let show_with_index_now conn ~index ~ref =
   match validate_ref ref with
   | Error error -> Error (Api error)
   | Ok () -> (
@@ -186,10 +186,18 @@ let show_with_index conn ~index ~ref =
                    (Error.make ~code:Internal_error
                       ~message:"multiple documents for path" ())))
 
-let show conn ~ref =
+let show_now conn ~ref =
   match load_index conn with
   | Error _ as error -> error
-  | Ok index -> show_with_index conn ~index ~ref
+  | Ok index -> show_with_index_now conn ~index ~ref
+
+let show_with_index conn ~index ~ref =
+  Eta.Effect.sync_result (fun () -> show_with_index_now conn ~index ~ref)
+  |> Eta.Effect.named "nema.note.show"
+
+let show conn ~ref =
+  Eta.Effect.sync_result (fun () -> show_now conn ~ref)
+  |> Eta.Effect.named "nema.note.show_with_resolution"
 
 let show_to_json record =
   Output.Json.Object

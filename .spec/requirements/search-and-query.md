@@ -100,6 +100,7 @@ query partial, incompatible, or superseded embedding sets.
 - Search shall include stale evidence in its default candidate universe with no score or distance penalty, no default exclusion, and no freshness tie-break. ^srch-35me
 - The Service shall not expose `POST /note/context` in V1; callers requiring context beyond a search hit shall use `POST /note/show`. ^note-2izs
 - The Service shall publish a generation-scoped note-resolution index atomically with structural Corpus publication and shall use that snapshot for note and neighborhood reference lookup rather than rebuilding it for each request. ^note-idx1
+- Note retrieval shall construct a lazy typed Eta effect; its LadybugDB read shall occur only when the Service runtime interprets that effect, not while the query operation is being assembled. ^note-eff1
 - After request validation, the system shall map the Service's single structural availability state to exactly one of `rebuild_in_progress`, `rebuild_required`, or `service_unavailable`; once structurally serving, vector or hybrid search shall prefer `embedding_provider_unavailable` over `embedding_incomplete`. ^srch-bxaz
 - Whenever health reports `ready=false` because the Vault is unavailable, every query endpoint shall return `service_unavailable`. ^srch-vunv
 - Vector and hybrid precondition error selection shall not depend on the implementation's check order. ^srch-1lyr

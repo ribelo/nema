@@ -2,7 +2,7 @@ type t
 
 type effect_runner = {
   run : 'a. ('a, Query_embed.error) Eta.Effect.t -> ('a, Query_embed.error) result;
-  run_cypher : 'a. ('a, Cypher.error) Eta.Effect.t -> ('a, Cypher.error) result;
+  run_io : 'a 'error. ('a, 'error) Eta.Effect.t -> ('a, 'error) result;
 }
 
 type planner_runner = { run : 'a. (unit -> 'a) -> 'a }

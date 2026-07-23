@@ -33,6 +33,22 @@ let with_db f =
           rm dir)
         (fun () -> f conn embedding)
 
+let run_eta_effect : type a error.
+    (a, error) Eta.Effect.t -> (a, error) result =
+ fun effect ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let runtime = Eta_eio.Runtime.create ~sw ~clock () in
+  match Eta.Runtime.run runtime effect with
+  | Eta.Exit.Ok value -> Ok value
+  | Eta.Exit.Error cause -> (
+      match Eta.Exit.to_result (Eta.Exit.Error cause) with
+      | Some result -> result
+      | None -> failwith "I/O effect failed")
+
+let show_note conn ~ref = run_eta_effect (Note.show conn ~ref)
+
 let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
     ~embedding_compatible ~provider_available ~covered ~total ~worker_state
     ~next_batch_at =
@@ -108,6 +124,29 @@ let test_index_and_bm25 () =
                           | Ok (hit :: _) ->
                               Alcotest.(check string)
                                 "path" "notes/a.md" hit.document_path))))))
+
+let test_note_show_defers_database_read_until_run () =
+  with_db (fun conn embedding ->
+      let effect = Note.show conn ~ref:"late.md" in
+      let document =
+        match
+          Project.of_source ~path:"late.md"
+            ~source:"# Late\n\nvisible after construction\n"
+            ~embedding_config:embedding
+        with
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok document -> document
+      in
+      (match
+         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) document
+       with
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+      | Ok () -> ());
+      match run_eta_effect effect with
+      | Error error -> Alcotest.fail (Note.show_error error)
+      | Ok note -> Alcotest.(check string) "late note" "late.md" note.path)
 
 let test_search_rejects_corrupt_hydration_row () =
   with_db (fun conn embedding ->
@@ -674,7 +713,7 @@ let test_graph_and_note_after_index () =
       (match Nema__Corpus_store.resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
-      (match Note.show conn ~ref:"hub.md" with
+      (match show_note conn ~ref:"hub.md" with
       | Error e -> Alcotest.fail (Note.show_error e)
       | Ok note -> Alcotest.(check string) "path" "hub.md" note.path);
       (match Graph_query.links conn ~document_path:"hub.md" with
@@ -859,18 +898,6 @@ let run_query_effect effect =
       | Some result -> result
       | None -> failwith "effect failed")
 
-let run_cypher_effect effect =
-  Eio_main.run @@ fun env ->
-  Eio.Switch.run @@ fun sw ->
-  let clock = Eio.Stdenv.clock env in
-  let runtime = Eta_eio.Runtime.create ~sw ~clock () in
-  match Eta.Runtime.run runtime effect with
-  | Eta.Exit.Ok value -> Ok value
-  | Eta.Exit.Error cause -> (
-      match Eta.Exit.to_result (Eta.Exit.Error cause) with
-      | Some result -> result
-      | None -> failwith "Cypher effect failed")
-
 let create_service ~config ~conn ~embedding_compatible ?rebuild_required
     ?work_observer ?(effects : Service.effect_runner option)
     ?(planner : Service.planner_runner = { run = (fun f -> f ()) })
@@ -889,7 +916,7 @@ let create_service ~config ~conn ~embedding_compatible ?rebuild_required
   in
   let effects : Service.effect_runner =
     Option.value effects
-      ~default:{ Service.run = run_query_effect; run_cypher = run_cypher_effect }
+      ~default:{ Service.run = run_query_effect; run_io = run_eta_effect }
   in
   let runtime : Service.runtime =
     { effects; planner; now_mono; embedding_provider }
@@ -1517,7 +1544,7 @@ let test_note_rejects_absolute_path () =
   with_db (fun conn _embedding ->
       List.iter
         (fun ref_ ->
-          match Note.show conn ~ref:ref_ with
+          match show_note conn ~ref:ref_ with
           | Error (Note.Api err) ->
               Alcotest.(check string)
                 ("invalid_request " ^ ref_) "invalid_request"
@@ -3310,7 +3337,7 @@ let test_ambiguous_frontmatter_alias_ref () =
       in
       upsert "a.md" "---\naliases: [Shared]\n---\n# A\n\nbody\n";
       upsert "b.md" "---\naliases: [Shared]\n---\n# B\n\nbody\n";
-      match Note.show conn ~ref:"Shared" with
+      match show_note conn ~ref:"Shared" with
       | Error (Note.Api err) ->
           Alcotest.(check string)
             "ambiguous" "ambiguous_reference"
@@ -3375,7 +3402,7 @@ let test_frontmatter_alias_resolves_wikilink () =
       | Ok other ->
           Alcotest.fail
             ("expected notes/real.md, got " ^ String.concat "," other));
-      match Note.show conn ~ref:"Nickname" with
+      match show_note conn ~ref:"Nickname" with
       | Error e -> Alcotest.fail (Note.show_error e)
       | Ok record ->
           Alcotest.(check string) "note show alias" "notes/real.md" record.path)
@@ -3656,7 +3683,7 @@ let test_sync_honors_embedding_retry_delay () =
                       Error
                         (Query_embed.make_error ~retry_after_s:60.
                            "provider down"));
-                  run_cypher = (fun _effect -> failwith "unused Cypher runner");
+                  run_io = (fun _effect -> failwith "unused Cypher runner");
                 }
               in
               let embedding_provider =
@@ -3796,7 +3823,7 @@ let test_repeated_retry_after_attempts_are_bounded () =
                       Error
                         (Query_embed.make_error ~retry_after_s:0.001
                            (Printf.sprintf "provider failure %d" !calls)));
-                  run_cypher = (fun _effect -> failwith "unused Cypher runner");
+                  run_io = (fun _effect -> failwith "unused Cypher runner");
                 }
               in
               let embedding_provider =
@@ -3899,7 +3926,7 @@ let test_restart_restores_failed_sync_cooldown () =
                   Error
                     (Query_embed.make_error ~retry_after_s:120.
                        "newest automatic failure"));
-              run_cypher = (fun _effect -> failwith "unused Cypher runner");
+              run_io = (fun _effect -> failwith "unused Cypher runner");
             }
           in
           let embedding_provider =
@@ -4024,7 +4051,7 @@ let test_automatic_retry_success_clears_failed_sync_cooldown () =
                   Error
                     (Query_embed.make_error
                        "provider must not be called after cache hit"));
-              run_cypher = (fun _effect -> failwith "unused Cypher runner");
+              run_io = (fun _effect -> failwith "unused Cypher runner");
             }
           in
           let embedding_provider =
@@ -4835,7 +4862,7 @@ let test_worker_waiting_during_quiet_period () =
                     (fun _effect ->
                       Error
                         (Query_embed.make_error "provider must not be called"));
-                  run_cypher = (fun _effect -> failwith "unused Cypher runner");
+                  run_io = (fun _effect -> failwith "unused Cypher runner");
                 }
               in
               let embedding_provider =
@@ -8254,7 +8281,7 @@ let test_note_show_null_frontmatter () =
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> ());
-          match Note.show conn ~ref:"nofm.md" with
+          match show_note conn ~ref:"nofm.md" with
           | Error e -> Alcotest.fail (Note.show_error e)
           | Ok record ->
               Alcotest.(check string) "path" "nofm.md" record.path;
@@ -8290,7 +8317,7 @@ let test_note_show_rejects_corrupt_derived_rows () =
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
       | Ok () -> ());
-      (match Note.show conn ~ref:"strict.md" with
+      (match show_note conn ~ref:"strict.md" with
       | Error error -> Alcotest.fail (Note.show_error error)
       | Ok record ->
           Alcotest.(check string) "exact body" "Body exactly.\n" record.body;
@@ -8307,7 +8334,7 @@ let test_note_show_rejects_corrupt_derived_rows () =
       (match Nema__Corpus_store.mark_stale conn ~path:"strict.md" with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
       | Ok () -> ());
-      (match Note.show conn ~ref:"strict.md" with
+      (match show_note conn ~ref:"strict.md" with
       | Error error -> Alcotest.fail (Note.show_error error)
       | Ok record ->
           Alcotest.(check string)
@@ -8319,14 +8346,14 @@ let test_note_show_rejects_corrupt_derived_rows () =
        with
       | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
       | Ok () -> ());
-      (match Note.show conn ~ref:"Ghost" with
+      (match show_note conn ~ref:"Ghost" with
       | Error (Note.Api error) ->
           Alcotest.(check string)
             "derived alias ignored" "not_found"
             (Error.code_to_string error.code)
       | Error error -> Alcotest.fail (Note.show_error error)
       | Ok _ -> Alcotest.fail "derived alias overrode Markdown source");
-      (match Note.show conn ~ref:"Nick" with
+      (match show_note conn ~ref:"Nick" with
       | Error error -> Alcotest.fail (Note.show_error error)
       | Ok record ->
           Alcotest.(check string) "source alias retained" "strict.md" record.path);
@@ -8341,7 +8368,7 @@ let test_note_show_rejects_corrupt_derived_rows () =
        with
       | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
       | Ok () -> ());
-      (match Note.show conn ~ref:"strict.md" with
+      (match show_note conn ~ref:"strict.md" with
       | Error (Note.Invalid_data _) -> ()
       | Error error -> Alcotest.fail (Note.show_error error)
       | Ok _ -> Alcotest.fail "mismatched frontmatter was accepted");
@@ -8352,7 +8379,7 @@ let test_note_show_rejects_corrupt_derived_rows () =
        with
       | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
       | Ok () -> ());
-      (match Note.show conn ~ref:"strict.md" with
+      (match show_note conn ~ref:"strict.md" with
       | Error (Note.Invalid_data _) -> ()
       | Error error -> Alcotest.fail (Note.show_error error)
       | Ok _ -> Alcotest.fail "invalid frontmatter JSON was accepted");
@@ -8369,7 +8396,7 @@ let test_note_show_rejects_corrupt_derived_rows () =
        with
       | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
       | Ok () -> ());
-      (match Note.show conn ~ref:"strict.md" with
+      (match show_note conn ~ref:"strict.md" with
       | Error (Note.Invalid_data _) -> ()
       | Error error -> Alcotest.fail (Note.show_error error)
       | Ok _ -> Alcotest.fail "invalid persisted Markdown source was accepted");
@@ -8429,7 +8456,7 @@ let test_note_ref_does_not_guess_invalid_path_basename () =
             | Ok () -> ())
       in
       upsert "target.md" "# Target\n\nbody\n";
-      (match Note.show conn ~ref:"../target.md" with
+      (match show_note conn ~ref:"../target.md" with
       | Error (Note.Api error) ->
           Alcotest.(check string)
             "not found" "not_found" (Error.code_to_string error.code)
@@ -8437,7 +8464,7 @@ let test_note_ref_does_not_guess_invalid_path_basename () =
       | Ok _ -> Alcotest.fail "invalid path resolved through basename fallback");
       upsert "nested.md"
         "---\naliases:\n  nested: Ghost\n---\n# Nested\n";
-      (match Note.show conn ~ref:"Ghost" with
+      (match show_note conn ~ref:"Ghost" with
       | Error (Note.Api error) ->
           Alcotest.(check string)
             "nested alias ignored" "not_found"
@@ -8446,7 +8473,7 @@ let test_note_ref_does_not_guess_invalid_path_basename () =
       | Ok _ -> Alcotest.fail "nested alias object was interpreted as an alias");
       upsert "alias.md"
         "---\naliases: [\"../Special\"]\n---\n# Alias\n";
-      match Note.show conn ~ref:"../Special" with
+      match show_note conn ~ref:"../Special" with
       | Error error -> Alcotest.fail (Note.show_error error)
       | Ok record ->
           Alcotest.(check string) "exact arbitrary alias" "alias.md" record.path;
@@ -8456,7 +8483,7 @@ let test_note_ref_does_not_guess_invalid_path_basename () =
            with
           | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
           | Ok () -> ());
-          (match Note.show conn ~ref:"target.md" with
+          (match show_note conn ~ref:"target.md" with
           | Error (Note.Invalid_data _) -> ()
           | Error error -> Alcotest.fail (Note.show_error error)
           | Ok _ -> Alcotest.fail "invalid persisted Document path was exposed"))
@@ -8954,7 +8981,7 @@ let test_note_ambiguous_reference () =
       in
       upsert "a/note.md" "# Note\n\none\n";
       upsert "b/note.md" "# Note\n\ntwo\n";
-      match Note.show conn ~ref:"note" with
+      match show_note conn ~ref:"note" with
       | Error (Note.Api err) ->
           Alcotest.(check string)
             "ambiguous" "ambiguous_reference"
@@ -10080,6 +10107,8 @@ let () =
       ( "indexer-search",
         [
           Alcotest.test_case "index and bm25" `Quick test_index_and_bm25;
+          Alcotest.test_case "note DB read is a lazy Eta effect" `Quick
+            test_note_show_defers_database_read_until_run;
           Alcotest.test_case "rejects corrupt hydration row" `Quick
             test_search_rejects_corrupt_hydration_row;
           Alcotest.test_case "embedding verify incomplete" `Quick
