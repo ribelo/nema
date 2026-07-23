@@ -27,6 +27,7 @@ directory target logically mounted through a supported symlink.
 - The system shall not index or watch Markdown through a file symlink. ^vlt-sym3
 - Vault enumeration and recursive watch establishment shall use one canonical traversal and one symlink/exclusion policy; the watcher shall arm directories discovered by that traversal rather than implement a second filesystem walk. ^vlt-top1
 - If a Vault `.md` file is not valid UTF-8, then the system shall handle it as an isolated malformed file and report its path and decoding error. ^vlt-k2jx
+- Vault source content shall be read only through the vault-relative, final-component-no-follow read boundary; the library shall not expose an arbitrary absolute-path content reader. ^vlt-rd1
 - Filesystem failures at Vault, configuration, durable-state, watcher, lock, and lifecycle boundaries shall report the failed operation, its argument when present, and the OS-provided cause rather than presenting the syscall argument as the error message. ^vlt-io1
 - The system shall not exclude a Vault `.md` file from indexing because of its file size. ^vlt-0pvi
 - The system shall maintain exactly one index and one graph for the configured Vault. ^src-nzlg

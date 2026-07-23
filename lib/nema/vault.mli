@@ -24,5 +24,4 @@ val walk_with_directories :
   (file list * error list, error) result
 val walk : t -> (file list * error list, error) result
 val read_file : t -> vault_path:string -> (string, error) result
-val content_hash_file : absolute_path:string -> (string, error) result
 val normalize_vault_path : string -> (string, string) result

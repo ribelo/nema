@@ -1506,6 +1506,20 @@ let test_vault_errors_include_os_cause () =
         "OS cause is reported" true
         (String.ends_with ~suffix:(Unix.error_message Unix.ENOENT) message)
 
+let test_vault_read_rejects_malformed_utf8 () =
+  let root = Filename.temp_file "nema-vault-utf8" "" in
+  Sys.remove root;
+  Unix.mkdir root 0o755;
+  let path = Filename.concat root "bad.md" in
+  Out_channel.with_open_bin path (fun channel ->
+      output_bytes channel (Bytes.of_string "\xc3\x28"));
+  match Vault.read_file (Vault.make root) ~vault_path:"bad.md" with
+  | Error (Vault.Io_error message) ->
+      Alcotest.(check string)
+        "malformed source diagnostic" "bad.md: file is not valid UTF-8" message
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok _ -> Alcotest.fail "malformed UTF-8 source was accepted"
+
 let test_error_exit_and_http_matrix () =
   let cases =
     [
@@ -2097,6 +2111,8 @@ let () =
           Alcotest.test_case "contract" `Quick test_error_contract;
           Alcotest.test_case "filesystem diagnostics include OS cause" `Quick
             test_vault_errors_include_os_cause;
+          Alcotest.test_case "Vault read rejects malformed UTF-8" `Quick
+            test_vault_read_rejects_malformed_utf8;
           Alcotest.test_case "exit and http matrix" `Quick
             test_error_exit_and_http_matrix;
           Alcotest.test_case "HTTP response contract" `Quick

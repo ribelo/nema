@@ -314,13 +314,11 @@ let read_file vault ~vault_path =
                | _ -> raise (Sys_error (absolute ^ ": not a regular file")))
          in
          let valid = ref true in
-         (try
-            Uutf.String.fold_utf_8
-              (fun () _ -> function
-                | `Uchar _ -> ()
-                | `Malformed _ -> valid := false)
-              () source
-          with _ -> valid := false);
+         Uutf.String.fold_utf_8
+           (fun () _ -> function
+             | `Uchar _ -> ()
+             | `Malformed _ -> valid := false)
+           () source;
          if not !valid then
            Error
              (Io_error (vault_path ^ ": file is not valid UTF-8"))
@@ -333,9 +331,3 @@ let read_file vault ~vault_path =
       | Unix.Unix_error (error, operation, argument) ->
           Error (Io_error (Os_error.message error ~operation ~argument))
       | Sys_error message -> Error (Io_error message))
-
-let content_hash_file ~absolute_path =
-  try
-    let source = In_channel.with_open_bin absolute_path In_channel.input_all in
-    Ok (Ids.content_hash source)
-  with Sys_error message -> Error (Io_error message)
