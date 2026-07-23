@@ -854,7 +854,7 @@ let test_resolve_prefers_source_directory () =
 
 let test_json_number_canonical_equality () =
   let canonical value =
-    match Private.Json_number.canonical value with
+    match Output.Json.Number.canonical value with
     | Ok value -> value
     | Error message -> Alcotest.fail message
   in

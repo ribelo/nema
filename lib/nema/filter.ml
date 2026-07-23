@@ -119,7 +119,7 @@ let validate_eq_value value_type value =
   | Number, Output.Json.Int _ -> Ok ()
   | Number, Output.Json.Float f when Float.is_finite f -> Ok ()
   | Number, Output.Json.Number value ->
-      Result.map (fun _ -> ()) (Json_number.canonical value)
+      Result.map (fun _ -> ()) (Output.Json.Number.canonical value)
   | Date, Output.Json.String text ->
       if Frontmatter.is_iso_date text then
         (* Reject impossible calendar dates by round-tripping through Unix. *)
@@ -270,7 +270,7 @@ let rec parse_filter json =
                         let* value =
                           match value_type with
                           | Number ->
-                              Json_number.canonical (Output.Json.to_string value)
+                              Output.Json.Number.canonical (Output.Json.to_string value)
                               |> Result.map (fun value -> Output.Json.Number value)
                           | _ -> Ok value
                         in

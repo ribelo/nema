@@ -64,7 +64,7 @@ let rec yaml_to_json (yaml : Ast.yaml) =
 let rec property_json (yaml : Ast.yaml) =
   match yaml.value with
   | Ast.Yaml_number value -> (
-      match Json_number.canonical value with
+      match Output.Json.Number.canonical value with
       | Ok value -> Output.Json.Number value
       | Error _ -> Output.Json.String value)
   | Yaml_list values -> Output.Json.List (List.map property_json values)

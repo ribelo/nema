@@ -15,7 +15,7 @@ let error_at ~start_offset ~line_start ~line_length message =
 let trim = String.trim
 
 let is_number text =
-  Result.is_ok (Json_number.canonical text)
+  Result.is_ok (Output.Json.Number.canonical text)
 
 let is_iso_date text =
   String.length text = 10

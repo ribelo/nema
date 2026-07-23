@@ -1,4 +1,8 @@
 module Json : sig
+  module Number : sig
+    val canonical : string -> (string, string) result
+  end
+
   type t =
     | Null
     | Bool of bool

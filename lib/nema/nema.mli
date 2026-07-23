@@ -44,7 +44,6 @@ module Private : sig
   module Filter = Filter
   module Search_payload = Search_payload
   module Resolve = Resolve
-  module Json_number = Json_number
   module Ids = Ids
   module Tag_catalog = Tag_catalog
 end
