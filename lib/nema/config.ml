@@ -370,10 +370,12 @@ let load () =
 
 let init ~absolute_vault_path =
   let path = Paths.config_path () in
-  if Sys.file_exists path then
+  let already_initialized () =
     Error
       (Already_initialized
          (Printf.sprintf "nema is already initialized at %s" path))
+  in
+  if Sys.file_exists path then already_initialized ()
   else if Filename.is_relative absolute_vault_path then
     invalid "vault" "path must be absolute"
   else if
@@ -385,12 +387,33 @@ let init ~absolute_vault_path =
     match Paths.ensure_config_dir () with
     | Error message -> Error (Io_error message)
     | Ok () -> (
-        try
-          Out_channel.with_open_bin path (fun oc ->
-              output_string oc
-                (default_config_toml ~vault:absolute_vault_path));
-          Ok path
-        with Sys_error message -> Error (Io_error message))
+        let directory = Filename.dirname path in
+        match
+          Filename.open_temp_file ~temp_dir:directory "config.toml.tmp." ""
+        with
+        | exception Sys_error message -> Error (Io_error message)
+        | temp, oc ->
+          (try
+           Fun.protect
+             ~finally:(fun () -> close_out_noerr oc)
+             (fun () ->
+               output_string oc (default_config_toml ~vault:absolute_vault_path);
+               flush oc;
+               Unix.fsync (Unix.descr_of_out_channel oc));
+           Unix.link temp path;
+           Unix.unlink temp;
+           let dir_fd = Unix.openfile directory [ Unix.O_RDONLY ] 0 in
+           Fun.protect
+             ~finally:(fun () -> Unix.close dir_fd)
+             (fun () -> Unix.fsync dir_fd);
+           Ok path
+         with
+        | Unix.Unix_error (Unix.EEXIST, _, _) ->
+            (try Unix.unlink temp with _ -> ());
+            already_initialized ()
+        | Sys_error message | Unix.Unix_error (_, _, message) ->
+            (try Unix.unlink temp with _ -> ());
+            Error (Io_error message)))
 
 let base_url config =
   let host =

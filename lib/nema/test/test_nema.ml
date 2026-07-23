@@ -1196,6 +1196,33 @@ let test_state_dir_rejects_regular_file_parent () =
         (state_home ^ " exists but is not a directory") message
   | Ok () -> Alcotest.fail "regular file accepted as state directory parent"
 
+let test_config_init_is_atomic_and_exclusive () =
+  let config_home = Filename.temp_file "nema-atomic-cfghome" "" in
+  Sys.remove config_home;
+  Unix.mkdir config_home 0o755;
+  Unix.putenv "XDG_CONFIG_HOME" config_home;
+  let vault = Filename.temp_file "nema-atomic-vault" "" in
+  Sys.remove vault;
+  Unix.mkdir vault 0o755;
+  let child () =
+    match Config.init ~absolute_vault_path:vault with
+    | Ok _ -> exit 0
+    | Error (Config.Already_initialized _) -> exit 10
+    | Error _ -> exit 20
+  in
+  let first = match Unix.fork () with 0 -> child () | pid -> pid in
+  let second = match Unix.fork () with 0 -> child () | pid -> pid in
+  let code pid =
+    match snd (Unix.waitpid [] pid) with
+    | Unix.WEXITED code -> code
+    | Unix.WSIGNALED signal | Unix.WSTOPPED signal -> 128 + signal
+  in
+  let outcomes = List.sort compare [ code first; code second ] in
+  Alcotest.(check (list int)) "one writer wins" [ 0; 10 ] outcomes;
+  match Config.load () with
+  | Error error -> Alcotest.fail (Config.show_error error)
+  | Ok config -> Alcotest.(check string) "complete config" vault config.vault
+
 let test_config_default_toml_roundtrip () =
   let root = Filename.temp_file "nema-vault" "" in
   Sys.remove root;
@@ -1722,6 +1749,8 @@ let () =
             test_config_init_absolute_only;
           Alcotest.test_case "state dir rejects file parent" `Quick
             test_state_dir_rejects_regular_file_parent;
+          Alcotest.test_case "init is atomic and exclusive" `Quick
+            test_config_init_is_atomic_and_exclusive;
           Alcotest.test_case "rejects invalid embedding" `Quick
             test_config_rejects_invalid_embedding;
         ] );
