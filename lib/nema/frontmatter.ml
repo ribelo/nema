@@ -245,7 +245,10 @@ let parse_quoted_scalar ~start_offset raw text =
                   | None ->
                       scalar_error ~start_offset raw "frontmatter unicode escape is invalid"
                   | Some code -> Result.bind (add_code code) (fun () -> loop (index + 10)))
-              | other -> Buffer.add_char buffer other; loop (index + 2)
+	              | other ->
+	                  scalar_error ~start_offset raw
+	                    (Printf.sprintf
+	                       "frontmatter double-quoted escape \\%c is invalid" other)
           in
           loop 1
     | _ -> Ok text

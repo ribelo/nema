@@ -3122,6 +3122,9 @@ let test_frontmatter_rejects_unsupported_yaml_features () =
       ( "block scalar",
         "---\nvalue: |\n  multi\n---\n# A\n",
         "frontmatter block scalars are not supported" );
+	      ( "invalid quoted escape",
+	        "---\nvalue: \"a\\q\"\n---\n# A\n",
+	        "frontmatter double-quoted escape \\q is invalid" );
     ]
   in
   List.iter
