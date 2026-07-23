@@ -22,6 +22,11 @@ type structural_summary = {
   failures : (string * string) list;
 }
 
+type structural_change =
+  | Upsert of Project.t
+  | Mark_stale of string
+  | Delete of string
+
 let pp_error ppf = function
   | Db_error { operation; cause } ->
       Format.fprintf ppf "%s: %a" operation Eta_ladybug.pp_error cause
@@ -895,6 +900,52 @@ let publish_with_transaction conn f =
       in
       Error (Db_error { operation; cause })
 
+let publish_structural conn ~embedding_config ~now ~changes ~tag_displays
+    ~force_generation_bump =
+  let as_ladybug_error = function
+    | Db_error { cause; _ } -> cause
+    | error -> Eta_ladybug.Invalid_value (show_error error)
+  in
+  publish_with_transaction conn (fun conn ->
+      let rec apply = function
+        | [] -> Ok ()
+        | Upsert document :: rest -> (
+            match upsert_document conn ~embedding_config ~now document with
+            | Ok () -> apply rest
+            | Error error -> Error (as_ladybug_error error))
+        | Mark_stale path :: rest -> (
+            match mark_stale conn ~path with
+            | Ok () -> apply rest
+            | Error error -> Error (as_ladybug_error error))
+        | Delete path :: rest -> (
+            match delete_document conn ~path with
+            | Ok () -> apply rest
+            | Error error -> Error (as_ladybug_error error))
+      in
+      match apply changes with
+      | Error _ as error -> error
+      | Ok () -> (
+          match reconcile_tag_displays conn tag_displays with
+          | Error error -> Error (as_ladybug_error error)
+          | Ok () -> (
+              match resolve_all_references conn with
+              | Error error -> Error (as_ladybug_error error)
+              | Ok () -> (
+                  match read_generation conn with
+                  | Error error -> Error (as_ladybug_error error)
+                  | Ok generation ->
+                      let generation =
+                        match (changes, force_generation_bump) with
+                        | [], false -> Ok generation
+                        | _ -> bump_generation conn ~from_generation:generation
+                      in
+                      match generation with
+                      | Error error -> Error (as_ladybug_error error)
+                      | Ok generation -> (
+                          match load_resolve_index conn with
+                          | Error error -> Error (as_ladybug_error error)
+                          | Ok index -> Ok (generation, index))))))
+
 let materialize_cached_embeddings conn =
   (* embd-tf34 / rcn-vec1: copy every compatible cache hit inside Ladybug so
      vectors never cross the Arrow boundary. [OPTIONAL MATCH] keeps corrupt
@@ -974,3 +1025,24 @@ let publish_embeddings conn ~embedding_config ~items =
                     ~vector_literal:literal)
                 (Ok ()) ids))
     (Ok ()) items
+
+type embedding_batch_publication = Published | Superseded
+
+let publish_embedding_batch conn ~embedding_config ~generation_at_prepare ~items =
+  let as_ladybug_error = function
+    | Db_error { cause; _ } -> cause
+    | error -> Eta_ladybug.Invalid_value (show_error error)
+  in
+  publish_with_transaction conn (fun conn ->
+      match read_generation conn with
+      | Error error -> Error (as_ladybug_error error)
+      | Ok generation_now
+        when not
+               (generation_still_current
+                  ~generation_at_prepare:(Some generation_at_prepare)
+                  ~generation_now:(Some generation_now)) ->
+          Ok Superseded
+      | Ok _ -> (
+          match publish_embeddings conn ~embedding_config ~items with
+          | Ok () -> Ok Published
+          | Error error -> Error (as_ladybug_error error)))

@@ -25,6 +25,22 @@ type structural_summary = {
   failures : (string * string) list;
 }
 
+type structural_change =
+  | Upsert of Project.t
+  | Mark_stale of string
+  | Delete of string
+
+val publish_structural :
+  Db.Connection.t ->
+  embedding_config:Embedding_config.t ->
+  now:float ->
+  changes:structural_change list ->
+  tag_displays:(string * string option) list ->
+  force_generation_bump:bool ->
+  ((int64 * Resolve.index), error) result
+(** Atomically apply structural changes, reconcile tag display winners, resolve
+    references, and publish one Corpus generation. *)
+
 val read_document_hashes :
   Db.Connection.t -> ((string * string * string) list, error) result
 (** [(path, content_hash, state)] *)
@@ -115,7 +131,13 @@ val publish_embeddings :
   (unit, error) result
 (** [(search_chunk_id, embedding_key, vector)] *)
 
-val publish_with_transaction :
+type embedding_batch_publication = Published | Superseded
+
+val publish_embedding_batch :
   Db.Connection.t ->
-  (Db.Connection.t -> ('a, Eta_ladybug.error) result) ->
-  ('a, error) result
+  embedding_config:Embedding_config.t ->
+  generation_at_prepare:int64 ->
+  items:(string * string * float list) list ->
+  (embedding_batch_publication, error) result
+(** Under the caller-held publication gate, atomically publish a prepared batch
+    only when its Corpus generation is still current. *)

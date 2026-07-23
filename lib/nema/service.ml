@@ -748,72 +748,19 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
             }
 
 let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~now =
+  let changes =
+    List.filter_map
+      (function
+        | Upsert document -> Some (Indexer.Upsert document)
+        | Mark_stale (path, _) -> Some (Indexer.Mark_stale path)
+        | Delete path -> Some (Indexer.Delete path)
+        | Unindexed _ | Clear_error _ -> None)
+      plan.changes
+  in
   match
-    Indexer.publish_with_transaction t.conn (fun conn ->
-        let rec apply = function
-          | [] -> Ok ()
-          | Upsert doc :: rest -> (
-              match
-                Indexer.upsert_document conn ~embedding_config:t.embedding_config
-                  ~now doc
-              with
-              | Error error ->
-                  Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
-              | Ok () -> apply rest)
-          | Mark_stale (path, _) :: rest -> (
-              match Indexer.mark_stale conn ~path with
-              | Error error ->
-                  Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
-              | Ok () -> apply rest)
-          | Delete path :: rest -> (
-              match Indexer.delete_document conn ~path with
-              | Error error ->
-                  Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
-              | Ok () -> apply rest)
-          | Unindexed _ :: rest | Clear_error _ :: rest -> apply rest
-        in
-        match apply plan.changes with
-        | Error _ as error -> error
-        | Ok () -> (
-            match Indexer.reconcile_tag_displays conn tags.displays with
-            | Error error ->
-                Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
-            | Ok () -> (
-                match Indexer.resolve_all_references conn with
-                | Error error ->
-                    Error (Eta_ladybug.Invalid_value (Indexer.show_error error))
-                | Ok () -> (
-                    match Indexer.read_generation conn with
-                    | Error error ->
-                        Error
-                          (Eta_ladybug.Invalid_value (Indexer.show_error error))
-                    | Ok generation ->
-                        let corpus_changed =
-                          plan.force_generation_bump
-                          || List.exists
-                            (function
-                              | Upsert _ | Mark_stale _ | Delete _ -> true
-                              | Unindexed _ | Clear_error _ -> false)
-                            plan.changes
-                        in
-                        let generation =
-                          if not corpus_changed then Ok generation
-                          else
-                            Indexer.bump_generation conn
-                              ~from_generation:generation
-                        in
-                        (match generation with
-                        | Error error ->
-                            Error
-                              (Eta_ladybug.Invalid_value
-                                 (Indexer.show_error error))
-                        | Ok generation -> (
-                            match Indexer.load_resolve_index conn with
-                            | Error error ->
-                                Error
-                                  (Eta_ladybug.Invalid_value
-                                     (Indexer.show_error error))
-                            | Ok index -> Ok (generation, index)))))))
+    Indexer.publish_structural t.conn ~embedding_config:t.embedding_config ~now
+      ~changes ~tag_displays:tags.displays
+      ~force_generation_bump:plan.force_generation_bump
   with
   | Error
       (Indexer.Db_error
@@ -1700,32 +1647,12 @@ and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
               in
               (match
                  Gate.with_write t.gate (fun () ->
-                     Indexer.publish_with_transaction t.conn (fun conn ->
-                         match
-                           (generation_at_prepare, Indexer.read_generation conn)
-                         with
-                         | Error error, _ | _, Error error ->
-                             Error
-                               (Eta_ladybug.Invalid_value
-                                  (Indexer.show_error error))
-                         | Ok generation_at_prepare, Ok generation_now ->
-                           if
-                             not
-                               (Indexer.generation_still_current
-                                  ~generation_at_prepare:
-                                    (Some generation_at_prepare)
-                                  ~generation_now:(Some generation_now))
-                           then Ok () (* superseded; drop the batch *)
-                           else (
-                             match
-                               Indexer.publish_embeddings conn
-                                 ~embedding_config:t.embedding_config ~items
-                             with
-                             | Ok () -> Ok ()
-                             | Error error ->
-                                 Error
-                                   (Eta_ladybug.Invalid_value
-                                      (Indexer.show_error error)))))
+                     match generation_at_prepare with
+                     | Error error -> Error error
+                     | Ok generation_at_prepare ->
+                         Indexer.publish_embedding_batch t.conn
+                           ~embedding_config:t.embedding_config
+                           ~generation_at_prepare ~items)
                with
               | Error error ->
                   let message = Indexer.show_error error in
@@ -1734,7 +1661,7 @@ and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
                   ignore (set_worker_delay t 1.);
                   t.embedding_dirty <- false;
                   Error message
-              | Ok () ->
+              | Ok (Indexer.Published | Indexer.Superseded) ->
                   t.worker.last_error <- None;
                   clear_worker_deadline t;
                   t.embedding_attempts <- 0;

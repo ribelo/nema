@@ -4478,6 +4478,41 @@ let test_pending_applies_embedding_cache_before_dispatch () =
                         "total chunks" (List.length chunks) total;
                       Alcotest.(check int) "covered via cache" total covered))
 
+let test_structural_publication_owns_generation () =
+  with_db (fun conn embedding ->
+      let project path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Ok document -> document
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+      in
+      let a = project "a.md" "# A\n\nalpha\n" in
+      let b = project "b.md" "# B\n\nbeta\n" in
+      let publish changes =
+        match
+          Indexer.publish_structural conn ~embedding_config:embedding
+            ~now:(Time_util.now_unix ()) ~changes ~tag_displays:[]
+            ~force_generation_bump:false
+        with
+        | Ok result -> result
+        | Error error -> Alcotest.fail (Indexer.show_error error)
+      in
+      let generation, _ =
+        publish [ Indexer.Upsert a; Indexer.Upsert b ]
+      in
+      Alcotest.(check int64) "one atomic generation" 1L generation;
+      let generation, _ =
+        publish [ Indexer.Mark_stale "a.md"; Indexer.Delete "b.md" ]
+      in
+      Alcotest.(check int64) "second atomic generation" 2L generation;
+      match Indexer.read_document_hashes conn with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok rows ->
+          Alcotest.(check (list string))
+            "all structural changes committed"
+            [ "a.md:stale" ]
+            (List.map (fun (path, _, state) -> path ^ ":" ^ state) rows))
+
 let test_cached_embedding_materialization_is_transactional () =
   with_db (fun conn embedding ->
       let source = "# First\n\nfirst cache body\n\n## Second\n\nsecond cache body\n" in
@@ -10109,6 +10144,8 @@ let () =
             test_worker_waiting_during_quiet_period;
           Alcotest.test_case "pending applies embedding cache" `Quick
             test_pending_applies_embedding_cache_before_dispatch;
+          Alcotest.test_case "structural publication owns generation" `Quick
+            test_structural_publication_owns_generation;
           Alcotest.test_case "cached embedding materialization transactional"
             `Quick test_cached_embedding_materialization_is_transactional;
           Alcotest.test_case "property wikilink reference resolves" `Quick
