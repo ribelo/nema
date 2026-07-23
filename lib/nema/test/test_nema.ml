@@ -1123,12 +1123,19 @@ let test_config_rejects_invalid_embedding () =
       (Printf.sprintf
          "vault = %S\n[embedding]\nquiet_period_seconds = -1\n" vault)
   in
-  match Config.load_file path with
+  (match Config.load_file path with
   | Error
       (Config.Invalid_value { key = "embedding.quiet_period_seconds"; _ }) ->
       ()
   | Error e -> Alcotest.fail (Config.show_error e)
-  | Ok _ -> Alcotest.fail "negative quiet period should fail"
+  | Ok _ -> Alcotest.fail "negative quiet period should fail");
+  match
+    Config.make ~vault ~bind:{ host = "127.0.0.1"; port = 0 }
+      ~embedding:Config.default_embedding
+  with
+  | Error (Config.Invalid_value { key = "bind"; _ }) -> ()
+  | Error error -> Alcotest.fail (Config.show_error error)
+  | Ok _ -> Alcotest.fail "smart constructor accepted an invalid port"
 
 let test_service_state_instance_shape () =
   let now = 1_700_000_000. in

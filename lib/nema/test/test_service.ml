@@ -748,6 +748,16 @@ let parse_json_body body =
   | Ok json -> json
   | Error message -> Alcotest.fail ("invalid JSON response: " ^ message)
 
+let make_config ?(host = "127.0.0.1") ?(port = 6362)
+    ?(model = "test-model") ?(dimensions = 8) ?(quiet_period_seconds = 0)
+    vault =
+  match
+    Config.make ~vault ~bind:{ host; port }
+      ~embedding:{ model; dimensions; quiet_period_seconds }
+  with
+  | Ok config -> config
+  | Error error -> Alcotest.fail (Config.show_error error)
+
 let create_service ~config ~conn ~embedding_compatible ?rebuild_required
     ~instance_id ~base_url () =
   let persisted_state =
@@ -778,12 +788,7 @@ let with_ready_service ?(startup = true) ~vault_contents f =
       write_file absolute contents)
     vault_contents;
   let cfg =
-    {
-      Config.vault;
-      bind = { host = "127.0.0.1"; port = 0 };
-      embedding =
-        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-    }
+    make_config vault
   in
   let embedding = Embedding_config.of_config cfg in
   match Paths.ensure_state_dir () with
@@ -980,12 +985,7 @@ let test_search_snapshot_db_failure_is_internal () =
       let state = temp_dir "nema-snapshot-state" in
       Unix.putenv "XDG_STATE_HOME" state;
       let config =
-        {
-          Config.vault;
-          bind = { host = "127.0.0.1"; port = 0 };
-          embedding =
-            { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-        }
+        make_config vault
       in
       let service =
         create_service ~config ~conn ~embedding_compatible:true
@@ -3382,12 +3382,7 @@ let test_rebuild_required_blocks_queries () =
   write_file (Filename.concat vault "a.md")
     "# A\n\nunique_rebuild_required_token\n";
   let cfg =
-    {
-      Config.vault;
-      bind = { host = "127.0.0.1"; port = 0 };
-      embedding =
-        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-    }
+    make_config vault
   in
   let embedding = Embedding_config.of_config cfg in
   match Paths.ensure_state_dir () with
@@ -3542,12 +3537,7 @@ let test_sync_honors_embedding_retry_delay () =
   Unix.putenv "OPENROUTER_API_KEY" "test-key-for-sync-fail";
   write_file (Filename.concat vault "a.md") "# A\n\nneeds_embed_sync_fail\n";
   let cfg =
-    {
-      Config.vault;
-      bind = { host = "127.0.0.1"; port = 0 };
-      embedding =
-        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-    }
+    make_config vault
   in
   let embedding = Embedding_config.of_config cfg in
   match Paths.ensure_state_dir () with
@@ -3680,12 +3670,7 @@ let test_repeated_retry_after_attempts_are_bounded () =
   Unix.putenv "OPENROUTER_API_KEY" "repeated-retry-after-key";
   write_file (Filename.concat vault "a.md") "# A\n\nrepeated_retry_after\n";
   let cfg =
-    {
-      Config.vault;
-      bind = { host = "127.0.0.1"; port = 0 };
-      embedding =
-        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-    }
+    make_config vault
   in
   let embedding = Embedding_config.of_config cfg in
   match Paths.ensure_state_dir () with
@@ -3791,12 +3776,7 @@ let test_restart_restores_failed_sync_cooldown () =
           sync = { Service_state.empty.sync with history = [ failed ] };
         };
       let cfg =
-        {
-          Config.vault;
-          bind = { host = "127.0.0.1"; port = 0 };
-          embedding =
-            { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-        }
+        make_config vault
       in
       let service =
         create_service ~config:cfg ~conn ~embedding_compatible:true
@@ -3912,12 +3892,7 @@ let test_automatic_retry_success_clears_failed_sync_cooldown () =
           sync = { Service_state.empty.sync with history = [ failed ] };
         };
       let cfg =
-        {
-          Config.vault;
-          bind = { host = "127.0.0.1"; port = 0 };
-          embedding =
-            { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-        }
+        make_config vault
       in
       let service =
         create_service ~config:cfg ~conn ~embedding_compatible:true
@@ -3988,12 +3963,7 @@ let test_persisted_retry_does_not_override_missing_api_key () =
           sync = { Service_state.empty.sync with history = [ failed ] };
         };
       let cfg =
-        {
-          Config.vault;
-          bind = { host = "127.0.0.1"; port = 0 };
-          embedding =
-            { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-        }
+        make_config vault
       in
       let service =
         create_service ~config:cfg ~conn ~embedding_compatible:true
@@ -4102,12 +4072,7 @@ let test_no_pending_embeddings_clear_retry_without_provider () =
           sync = { Service_state.empty.sync with active = Some running };
         };
       let cfg =
-        {
-          Config.vault;
-          bind = { host = "127.0.0.1"; port = 0 };
-          embedding =
-            { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-        }
+        make_config vault
       in
       let service =
         create_service ~config:cfg ~conn ~embedding_compatible:true
@@ -4654,12 +4619,7 @@ let test_worker_waiting_during_quiet_period () =
   write_file (Filename.concat vault "wait.md")
     "# Wait\n\nneeds_embedding_while_quiet\n";
   let cfg =
-    {
-      Config.vault;
-      bind = { host = "127.0.0.1"; port = 0 };
-      embedding =
-        { model = "test-model"; dimensions = 8; quiet_period_seconds = 300 };
-    }
+    make_config ~quiet_period_seconds:300 vault
   in
   let embedding = Embedding_config.of_config cfg in
   match Paths.ensure_state_dir () with
@@ -7779,12 +7739,7 @@ let test_vault_unavailable_health () =
   Unix.putenv "XDG_CONFIG_HOME" config_home;
   write_file (Filename.concat vault "a.md") "# A\n\nx\n";
   let cfg =
-    {
-      Config.vault;
-      bind = { host = "127.0.0.1"; port = 0 };
-      embedding =
-        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-    }
+    make_config vault
   in
   let embedding = Embedding_config.of_config cfg in
   match Paths.ensure_state_dir () with
@@ -8201,12 +8156,7 @@ let test_note_show_rejects_corrupt_derived_rows () =
       let state = temp_dir "nema-note-state" in
       Unix.putenv "XDG_STATE_HOME" state;
       let config =
-        {
-          Config.vault;
-          bind = { host = "127.0.0.1"; port = 0 };
-          embedding =
-            { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-        }
+        make_config vault
       in
       let service =
         create_service ~config ~conn ~embedding_compatible:true
@@ -9313,12 +9263,7 @@ let test_schema_mismatch_health_check () =
   Unix.putenv "XDG_CONFIG_HOME" config_home;
   write_file (Filename.concat vault "a.md") "# A\n\nhealth_schema\n";
   let cfg =
-    {
-      Config.vault;
-      bind = { host = "127.0.0.1"; port = 0 };
-      embedding =
-        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-    }
+    make_config vault
   in
   let embedding = Embedding_config.of_config cfg in
   match Paths.ensure_state_dir () with
@@ -9393,12 +9338,7 @@ let test_partial_schema_health_is_always_available () =
       let state = temp_dir ("nema-health-partial-state-" ^ label) in
       Unix.putenv "XDG_STATE_HOME" state;
       let cfg =
-        {
-          Config.vault;
-          bind = { host = "127.0.0.1"; port = 0 };
-          embedding =
-            { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-        }
+        make_config vault
       in
       let embedding = Embedding_config.of_config cfg in
       match Paths.ensure_state_dir () with
@@ -9481,12 +9421,7 @@ let test_partial_schema_startup_health_observes_available_facts () =
   let state = temp_dir "nema-health-partial-startup-state" in
   Unix.putenv "XDG_STATE_HOME" state;
   let cfg =
-    {
-      Config.vault;
-      bind = { host = "127.0.0.1"; port = 0 };
-      embedding =
-        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-    }
+    make_config vault
   in
   let embedding = Embedding_config.of_config cfg in
   match Paths.ensure_state_dir () with
@@ -9572,19 +9507,9 @@ let test_embedding_config_mismatch_health_check () =
   Unix.putenv "XDG_STATE_HOME" state;
   Unix.putenv "XDG_CONFIG_HOME" config_home;
   let old_config =
-    {
-      Config.vault;
-      bind = { host = "127.0.0.1"; port = 0 };
-      embedding =
-        { model = "old-model"; dimensions = 8; quiet_period_seconds = 0 };
-    }
+    make_config ~model:"old-model" vault
   in
-  let live_config =
-    {
-      old_config with
-      embedding = { old_config.embedding with model = "new-model" };
-    }
-  in
+  let live_config = make_config ~model:"new-model" vault in
   let old_embedding = Embedding_config.of_config old_config in
   let live_embedding = Embedding_config.of_config live_config in
   match Paths.ensure_state_dir () with
@@ -9646,12 +9571,7 @@ let test_schema_mismatch_rebuild_resets_meta () =
   Unix.putenv "XDG_CONFIG_HOME" config_home;
   write_file (Filename.concat vault "a.md") "# A\n\nschema_mismatch_token\n";
   let cfg =
-    {
-      Config.vault;
-      bind = { host = "127.0.0.1"; port = 0 };
-      embedding =
-        { model = "test-model"; dimensions = 8; quiet_period_seconds = 0 };
-    }
+    make_config vault
   in
   let embedding = Embedding_config.of_config cfg in
   match Paths.ensure_state_dir () with

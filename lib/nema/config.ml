@@ -174,6 +174,26 @@ let absolute_existing_dir path =
     invalid "vault" "path must name an existing directory"
   else Ok path
 
+let make ~vault ~bind ~embedding =
+  let ( let* ) = Result.bind in
+  let* vault = absolute_existing_dir vault in
+  let* () =
+    if bind.port <= 0 || bind.port > 65535 then
+      invalid "bind" "port must be between 1 and 65535"
+    else if not (is_loopback_host bind.host) then
+      invalid "bind" "must be a loopback address"
+    else Ok ()
+  in
+  let* () =
+    if embedding.model = "" then invalid "embedding.model" "must not be empty"
+    else if embedding.dimensions <= 0 then
+      invalid "embedding.dimensions" "must be positive"
+    else if embedding.quiet_period_seconds < 0 then
+      invalid "embedding.quiet_period_seconds" "must not be negative"
+    else Ok ()
+  in
+  Ok { vault; bind; embedding }
+
 let parse_embedding table =
   match reject_unknown ~prefix:"embedding" known_embedding_keys table with
   | Error _ as error -> error
@@ -221,7 +241,7 @@ let of_table table =
     | Ok None -> Ok default_embedding
     | Ok (Some embedding_table) -> parse_embedding embedding_table
   in
-  Ok { vault; bind; embedding }
+  make ~vault ~bind ~embedding
 
 let trim_comment line =
   let rec loop i quote escaped =

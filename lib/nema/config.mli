@@ -9,7 +9,7 @@ type embedding = {
   quiet_period_seconds : int;
 }
 
-type t = {
+type t = private {
   vault : string;
   bind : bind;
   embedding : embedding;
@@ -31,6 +31,7 @@ val show_error : error -> string
 val default_bind : bind
 val default_embedding : embedding
 val default_config_toml : vault:string -> string
+val make : vault:string -> bind:bind -> embedding:embedding -> (t, error) result
 
 val load : unit -> (t, error) result
 val load_file : string -> (t, error) result
