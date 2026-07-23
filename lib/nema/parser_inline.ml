@@ -532,14 +532,19 @@ let scan_extended_path text start =
   in
   trim_extended_autolink_path text start (loop start)
 
+let is_extended_email_local_char = function
+  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '.' | '-' | '_' | '+' -> true
+  | _ -> false
+
+let is_extended_email_boundary text index =
+  index = 0 || not (is_extended_email_local_char text.[index - 1])
+
 let scan_extended_email text start =
   let len = String.length text in
   let local_stop =
     let rec loop i =
       if i < len then
-        match text.[i] with
-        | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '.' | '-' | '_' | '+' -> loop (i + 1)
-        | _ -> i
+        if is_extended_email_local_char text.[i] then loop (i + 1) else i
       else i
     in
     loop start
@@ -589,10 +594,11 @@ let bare_autolink_at text index =
     (match scan_extended_email text (index + prefix_len) with
     | None -> None
     | Some stop -> Some (stop, String.sub text index (stop - index)))
-  else
+  else if is_extended_email_boundary text index then
     match scan_extended_email text index with
     | Some stop when stop > index -> Some (stop, String.sub text index (stop - index))
     | _ -> None
+  else None
 
 (* Find the closing [==] for a highlight opened just before [start]. A nested
    [==] that can only open (whitespace before it) is treated as an inner pair

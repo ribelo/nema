@@ -1494,6 +1494,24 @@ let test_ordered_list_marker_is_bounded () =
   | Ok { blocks = [ { value = Ast.Paragraph _; _ } ]; _ } -> ()
   | Ok _ -> Alcotest.fail "an overlong CommonMark list marker must remain text"
 
+let test_plain_inline_parse_is_linear () =
+  let source = String.make (80 * 1024) 'a' in
+  let started_at = Unix.gettimeofday () in
+  let parsed = Parser.parse source in
+  let elapsed = Unix.gettimeofday () -. started_at in
+  (match parsed with
+  | Ok
+      {
+        blocks = [ { Ast.value = Paragraph [ { Ast.value = Text text; _ } ]; _ } ];
+        _;
+      } ->
+      Alcotest.(check string) "plain text preserved" source text
+  | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+  | _ -> Alcotest.fail "plain text must produce one text inline");
+  Alcotest.(check bool)
+    "80 KiB plain inline parse completes without quadratic rescanning" true
+    (elapsed < 1.0)
+
 let test_project_title_and_chunks () =
   let source = "---\ntitle: Hello\n---\n\n# Heading\n\nBody text.\n" in
   let embedding_config =
@@ -1680,6 +1698,8 @@ let () =
             test_parse_json_preserves_large_numbers;
           Alcotest.test_case "ordered list marker is bounded" `Quick
             test_ordered_list_marker_is_bounded;
+          Alcotest.test_case "plain inline parse is linear" `Quick
+            test_plain_inline_parse_is_linear;
           Alcotest.test_case "emit roundtrip" `Quick
             test_parse_emit_parse_roundtrip;
         ] );
