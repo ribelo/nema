@@ -24,6 +24,6 @@ defines a Nema-specific Markdown dialect.
 - The parser shall attach a byte-range source position to every AST node, expressed as byte offsets in the UTF-8 source. ^prsr-3jwa
 - The parser shall interpret wikilinks only as the Obsidian-core subset `[[target#heading|alias]]` and `[[target#^block|alias]]`, and embeds with the same grammar, leaving unsupported special characters as literal text. ^prsr-9xxs
 - The parser shall store math and Mermaid contents as opaque strings without interpreting them. ^prsr-av37
-- The canonical parser projection shall preserve tables, strikethrough, every task marker state, and unresolved Markdown-link destinations without dropping nodes, downgrading semantics, or fabricating an empty destination. ^prsr-rich
+- The canonical parser shall produce the public AST directly and shall preserve tables, strikethrough, every task marker state, and unresolved Markdown-link destinations without an intermediate AST, semantic downgrade, or fabricated empty destination. ^prsr-rich
 - If frontmatter uses an unsupported YAML feature such as anchors, aliases, tags, or block scalars, then the parser shall return a parse error identifying the line. ^prsr-qatc
 - The parser shall accept a frontmatter YAML subset of scalars, ISO dates, lists, and nested objects that round-trips through JSON. ^prsr-oh54

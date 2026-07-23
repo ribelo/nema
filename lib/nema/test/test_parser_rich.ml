@@ -1,5 +1,5 @@
 open Nema
-module R = Nema__Rich_ast
+module R = Ast
 
 let parse source =
   match Nema__Parser_rich.parse source with
@@ -15,7 +15,7 @@ let literal_text (inlines : R.inline list) =
     | R.Code_span _ -> "Code_span"
     | R.Emphasis _ -> "Emphasis"
     | R.Strong _ -> "Strong"
-    | R.Link _ -> "Link"
+    | R.Markdown_link _ -> "Markdown_link"
     | R.Image _ -> "Image"
     | R.Autolink _ -> "Autolink"
     | R.Html_inline _ -> "Html_inline"
@@ -42,9 +42,9 @@ let test_frontmatter_offsets_body_parse () =
   let doc = parse source in
   Alcotest.(check int) "body start" 20 doc.R.body_start;
   match doc.blocks with
-  | [ { R.value = Heading { level; content = [ { value = Text "Heading"; _ } ] }; span; _ } ] ->
+  | [ { R.value = Heading { level; content = [ { value = Text "Heading"; _ } ] }; position; _ } ] ->
       Alcotest.(check int) "heading starts after frontmatter" 20
-        (Position.start_offset span);
+        (Position.start_offset position);
       Alcotest.(check int) "heading level" 1 level
   | _ -> Alcotest.fail "expected rich heading after frontmatter"
 
@@ -58,12 +58,11 @@ let test_reference_link_resolves_definition () =
          [
            {
              value =
-               Link
+               Markdown_link
                  {
                    label = [ { value = Text "label"; _ } ];
                    destination = Some "https://example.com";
                    title = Some "Title";
-                   reference_label = Some "ref";
                  };
              _;
            };
@@ -95,7 +94,7 @@ let test_cmarkit_extensions_are_rich_nodes () =
   let has_task =
     List.exists
       (function
-        | { R.value = List { items = [ { task = Some Checked; _ } ]; _ }; _ } -> true
+        | { R.value = List [ { task = Some Checked; _ } ]; _ } -> true
         | _ -> false)
       doc.blocks
   in
@@ -107,7 +106,7 @@ let test_cmarkit_extensions_are_rich_nodes () =
   let has_math =
     List.exists
       (function
-        | { R.value = Math_block { contents = "x"; _ }; _ } -> true
+        | { R.value = Math_block "x"; _ } -> true
         | _ -> false)
       doc.blocks
   in
@@ -115,7 +114,7 @@ let test_cmarkit_extensions_are_rich_nodes () =
   Alcotest.(check bool) "table" true has_table;
   Alcotest.(check bool) "math" true has_math
 
-let test_canonical_projection_preserves_rich_nodes () =
+let test_canonical_ast_preserves_rich_nodes () =
   let source = "~~gone~~\n\n| A |\n|---|\n| B |\n" in
   let document =
     match Parser.parse source with
@@ -140,41 +139,7 @@ let test_canonical_projection_preserves_rich_nodes () =
       document.blocks
   in
   Alcotest.(check bool) "strikethrough preserved" true has_strikethrough;
-  Alcotest.(check bool) "table preserved" true has_table;
-  let span = Position.unsafe_make ~start_offset:0 ~end_offset:1 in
-  let unresolved : R.document =
-    {
-      span;
-      frontmatter = None;
-      body_start = 0;
-      blocks =
-        [
-          {
-            span;
-            block_id = None;
-            value =
-              Paragraph
-                [
-                  {
-                    span;
-                    value =
-                      Link
-                        {
-                          label = [ { span; value = Text "label" } ];
-                          destination = None;
-                          title = None;
-                          reference_label = Some "missing";
-                        };
-                  };
-                ];
-          };
-        ];
-    }
-  in
-  match (Nema__Parser_rich.to_document unresolved).blocks with
-  | [ { Ast.value = Paragraph [ { value = Markdown_link { destination = None; _ }; _ } ]; _ } ] ->
-      ()
-  | _ -> Alcotest.fail "missing link destination was fabricated"
+  Alcotest.(check bool) "table preserved" true has_table
 
 let test_obsidian_inline_extensions_in_text_nodes () =
   let doc = parse "See [[Target#Heading|Alias]] #tag ==mark==\n" in
@@ -312,7 +277,7 @@ let test_obsidian_extensions_do_not_enter_code_spans () =
   match doc.blocks with
   | [ { R.value = Paragraph [ { value = Code_span "[[Not a link]] #tag ==mark=="; _ } ]; _ } ] ->
       ()
-  | _ -> Alcotest.fail "expected code span to stay opaque"
+  | _ -> Alcotest.fail "expected code position to stay opaque"
 
 let test_obsidian_block_id_and_callout () =
   let doc = parse "Paragraph ^p\n\n> [!warning] Careful\n> Body [[Note]]\n" in
@@ -355,8 +320,8 @@ let () =
             test_reference_link_resolves_definition;
           Alcotest.test_case "cmarkit extensions are rich nodes" `Quick
             test_cmarkit_extensions_are_rich_nodes;
-          Alcotest.test_case "canonical projection preserves rich nodes" `Quick
-            test_canonical_projection_preserves_rich_nodes;
+          Alcotest.test_case "canonical AST preserves rich nodes" `Quick
+            test_canonical_ast_preserves_rich_nodes;
           Alcotest.test_case "obsidian inline extensions in text nodes" `Quick
             test_obsidian_inline_extensions_in_text_nodes;
           Alcotest.test_case "obsidian wikilink uses raw source escapes" `Quick

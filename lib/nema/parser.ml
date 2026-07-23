@@ -1,4 +1,4 @@
 let parse source =
-  Parser_rich.parse source |> Result.map Parser_rich.to_document
+  Parser_rich.parse source
 
 module Rich = Parser_rich
