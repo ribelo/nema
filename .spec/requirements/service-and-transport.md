@@ -43,7 +43,7 @@ The service binds loopback as a transport choice, not a security control.
 - A stale registry process id shall be treated only as registry evidence and shall never be signalled without successful HTTP identity verification. ^svc-spid
 - If `nema stop` targets a process that is not an identity-verified Nema service, then the system shall refuse to terminate it. ^svc-go0g
 - If a client cannot reach the service, then the CLI shall fail with an error naming how to start the service, and shall not start the service implicitly. ^svc-0uh3
-- The service shall store its derived database, PID, instance registry, and daemon log under `$XDG_STATE_HOME/nema/`, falling back to `~/.local/state/nema/` when `XDG_STATE_HOME` is unset. ^svc-qk36
+- The service shall store its derived database, PID, instance registry, and daemon log under `$XDG_STATE_HOME/nema/`, falling back to `~/.local/state/nema/` when `XDG_STATE_HOME` is unset; daemon and restart shall fail before forking when that state directory cannot be prepared. ^svc-qk36
 - The service shall persist PID and instance-registry data together with retained Sync and Rebuild records in one atomically replaced service-state file under the Nema XDG state directory. ^svc-stfl
 - The service-state file shall be a versioned JSON object containing exactly `schema_version`, `instance`, `sync`, and `rebuild`. ^svc-sshp
 - Service-state `instance` shall contain exactly `id`, `pid`, `base_url`, and an RFC 3339 UTC `started_at`; each operation slot shall contain exactly nullable `active` and newest-first `history`. ^svc-ssin

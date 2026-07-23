@@ -47,6 +47,11 @@ let rec mkdir_p path =
 let ensure_state_dir () = mkdir_p (state_dir ())
 let ensure_config_dir () = mkdir_p (config_dir ())
 
+let prepare_daemon_log_path () =
+  match ensure_state_dir () with
+  | Error _ as error -> error
+  | Ok () -> Ok (daemon_log_path ())
+
 (** Acquire exclusive ownership of the derived database. The returned
     descriptor must stay open for the process lifetime; closing it releases
     the lock. *)

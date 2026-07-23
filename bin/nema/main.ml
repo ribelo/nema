@@ -609,9 +609,12 @@ let daemon_cmd =
     | Error error ->
         Output.Stderr.error (Config.show_error error);
         Output.Exit.code Usage_error
-    | Ok config ->
-        let log_path = Paths.daemon_log_path () in
-        ignore (Paths.ensure_state_dir ());
+    | Ok config -> (
+        match Paths.prepare_daemon_log_path () with
+        | Error message ->
+            Output.Stderr.error ("failed to prepare daemon state: " ^ message);
+            70
+        | Ok log_path ->
         (* Cold Vault reconciliation may legitimately take longer than a few
            seconds. The PID returned by [spawn_daemon] is the only process this
            parent may terminate on startup failure. *)
@@ -634,7 +637,7 @@ let daemon_cmd =
                 Output.Stderr.error
                   (readiness_error_message error
                  ^ "; inspect `nema doctor` and run `nema rebuild` if required");
-                readiness_error_exit error))
+                readiness_error_exit error)))
   in
   Cmd.v
     (Cmd.info "daemon" ~doc:"Start the Nema service in the background."
@@ -804,9 +807,13 @@ let restart_cmd =
     match Config.load () with
     | Error error ->
         Error (Invalid_readiness_state (Config.show_error error))
-    | Ok config ->
-        let log_path = Paths.daemon_log_path () in
-        ignore (Paths.ensure_state_dir ());
+    | Ok config -> (
+        match Paths.prepare_daemon_log_path () with
+        | Error message ->
+            Error
+              (Invalid_readiness_state
+                 ("failed to prepare daemon state: " ^ message))
+        | Ok log_path ->
         let base_url = Config.base_url config in
         (match spawn_daemon ~log_path with
         | Error message ->
@@ -819,7 +826,7 @@ let restart_cmd =
             | Error (Readiness_rebuild_required _ as error) -> Error error
             | Error error ->
                 terminate_spawned_child expected_pid;
-                Error error))
+                Error error)))
   in
   let run () =
     match Service_state.load () with

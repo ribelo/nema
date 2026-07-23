@@ -1368,12 +1368,12 @@ let test_config_init_absolute_only () =
 let test_state_dir_rejects_regular_file_parent () =
   let state_home = Filename.temp_file "nema-state-file" "" in
   Unix.putenv "XDG_STATE_HOME" state_home;
-  match Paths.ensure_state_dir () with
+  match Paths.prepare_daemon_log_path () with
   | Error message ->
       Alcotest.(check string)
-        "actionable path error"
+        "daemon preparation reports actionable path error"
         (state_home ^ " exists but is not a directory") message
-  | Ok () -> Alcotest.fail "regular file accepted as state directory parent"
+  | Ok _ -> Alcotest.fail "regular file accepted as daemon state directory parent"
 
 let test_config_init_is_atomic_and_exclusive () =
   let config_home = Filename.temp_file "nema-atomic-cfghome" "" in
