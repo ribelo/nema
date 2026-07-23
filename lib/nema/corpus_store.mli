@@ -124,13 +124,6 @@ val queued_embedding_demand :
     embeddings. [next_eligible_at] is a Unix timestamp for the earliest queued
     chunk still inside its quiet period. *)
 
-val publish_embeddings :
-  Db.Connection.t ->
-  embedding_config:Embedding_config.t ->
-  items:(string * string * float list) list ->
-  (unit, error) result
-(** [(search_chunk_id, embedding_key, vector)] *)
-
 type embedding_batch_publication = Published | Superseded
 
 val publish_embedding_batch :

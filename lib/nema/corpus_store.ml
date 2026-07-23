@@ -792,95 +792,6 @@ let queued_demand_from_rows rows ~quiet_period_seconds ~now =
         Ok (eligible, waiting + 1, next_eligible_at))
     (Ok (0, 0, None)) rows
 
-let replace_search_chunk_vector conn ~id ~embedding_key ~vector_literal =
-  (* detach-delete and recreate under same id with vector (rcn-vec1). *)
-  let ( let* ) = Result.bind in
-  let q =
-    Db.Query.raw
-      ~cypher:
-        "MATCH (c:SearchChunk {id: $id}) RETURN c.section_id AS section_id, c.byte_start AS byte_start, c.byte_end AS byte_end, c.text AS text, c.search_text AS search_text, c.embedding_input_changed_at AS changed_at"
-      ~params:[ Db.Param.string "id" id ]
-      ~decode:
-        Db.Decode.(
-          tuple2
-            (tuple3 (string "section_id") (int "byte_start") (int "byte_end"))
-            (tuple3 (string "text") (string "search_text") (value "changed_at")))
-      ()
-  in
-  let* rows = query conn ~operation:"load chunk for replace" q in
-  match rows with
-  | [
-   ((section_id, byte_start, byte_end), (text, search_text, changed_at));
-  ] ->
-      let section_q =
-        Db.Query.raw
-          ~cypher:
-            "MATCH (s:Section {id: $section_id}) RETURN count(s) AS count"
-          ~params:[ Db.Param.string "section_id" section_id ]
-          ~decode:Db.Decode.(int "count") ()
-      in
-      let* section_rows =
-        query conn ~operation:"verify chunk section for replace" section_q
-      in
-      if section_rows <> [ 1L ] then
-        Error
-          (File_error
-             (Printf.sprintf "missing parent section %s for search chunk %s"
-                section_id id))
-      else
-        let* changed_at =
-          timestamp_micros ~field:"SearchChunk.embedding_input_changed_at" changed_at
-        in
-        let changed = Time_util.to_rfc3339_micros changed_at in
-        let* () =
-          exec conn ~operation:"delete chunk for replace"
-            ~params:[ Db.Param.string "id" id ]
-            "MATCH (c:SearchChunk {id: $id}) DETACH DELETE c"
-        in
-        let cypher =
-          Printf.sprintf
-            "MATCH (s:Section {id: $section_id}) CREATE (c:SearchChunk {id: $id, section_id: $section_id, byte_start: $byte_start, byte_end: $byte_end, text: $text, search_text: $search_text, embedding_key: $embedding_key, embedding_input_changed_at: timestamp('%s'), embedding: %s}) CREATE (s)-[:HasSearchChunk]->(c)"
-            changed vector_literal
-        in
-        exec conn ~operation:"recreate chunk with vector"
-          ~params:
-            [
-              Db.Param.string "id" id;
-              Db.Param.string "section_id" section_id;
-              Db.Param.int "byte_start" byte_start;
-              Db.Param.int "byte_end" byte_end;
-              Db.Param.string "text" text;
-              Db.Param.string "search_text" search_text;
-              Db.Param.string "embedding_key" embedding_key;
-            ]
-          cypher
-  | _ -> Error (File_error ("missing search chunk " ^ id))
-
-let current_chunk_key conn ~id =
-  let q =
-    Db.Query.raw
-      ~cypher:
-        "MATCH (c:SearchChunk {id: $id}) RETURN c.embedding_key AS embedding_key"
-      ~params:[ Db.Param.string "id" id ]
-      ~decode:Db.Decode.(string "embedding_key")
-      ()
-  in
-  match query conn ~operation:"read current chunk key" q with
-  | Error _ as error -> error
-  | Ok [ key ] -> Ok (Some key)
-  | Ok [] -> Ok None
-  | Ok _ -> Error (File_error ("ambiguous search chunk " ^ id))
-
-let current_chunk_ids_by_key conn ~embedding_key =
-  let q =
-    Db.Query.raw
-      ~cypher:
-        "MATCH (c:SearchChunk) WHERE c.embedding_key = $embedding_key RETURN c.id AS id ORDER BY c.id"
-      ~params:[ Db.Param.string "embedding_key" embedding_key ]
-      ~decode:Db.Decode.(string "id") ()
-  in
-  query conn ~operation:"read chunks for embedding key" q
-
 let publish_with_transaction conn f =
   let body_completed = ref false in
   match
@@ -953,7 +864,7 @@ let materialize_cached_embeddings conn =
   let q =
     Db.Query.raw
       ~cypher:
-        "MATCH (m:Meta {id: 'meta'}), (c:SearchChunk), (e:EmbeddingCache {key: c.embedding_key}) WHERE c.embedding IS NULL AND e.embedding_config_hash = m.embedding_config_hash OPTIONAL MATCH (s:Section {id: c.section_id}) WITH s, c, e.vector AS vector, c.id AS id, c.section_id AS section_id, c.byte_start AS byte_start, c.byte_end AS byte_end, c.text AS text, c.search_text AS search_text, c.embedding_key AS embedding_key, c.embedding_input_changed_at AS changed_at DETACH DELETE c CREATE (replacement:SearchChunk {id: id, section_id: section_id, byte_start: byte_start, byte_end: byte_end, text: text, search_text: search_text, embedding_key: embedding_key, embedding_input_changed_at: changed_at, embedding: vector}) CREATE (s)-[:HasSearchChunk]->(replacement) RETURN count(replacement) AS applied, count(s) AS parented"
+        "MATCH (m:Meta {id: 'meta'}), (c:SearchChunk), (e:EmbeddingCache {key: c.embedding_key}) WHERE c.embedding IS NULL AND e.embedding_config_hash = m.embedding_config_hash OPTIONAL MATCH (s:Section {id: c.section_id}) WITH s, c, e.vector AS vector, c.id AS id, c.section_id AS section_id, c.byte_start AS byte_start, c.byte_end AS byte_end, c.text AS text, c.search_text AS search_text, c.embedding_key AS embedding_key, c.embedding_input_changed_at AS changed_at DETACH DELETE c CREATE (replacement:SearchChunk {id: id, section_id: section_id, byte_start: byte_start, byte_end: byte_end, text: text, embedding_key: embedding_key, embedding_input_changed_at: changed_at, embedding: vector}) SET replacement.search_text = search_text CREATE (s)-[:HasSearchChunk]->(replacement) RETURN count(replacement) AS applied, count(s) AS parented"
       ~decode:Db.Decode.(tuple2 (int "applied") (int "parented")) ()
   in
   match
@@ -987,44 +898,74 @@ let queued_embedding_demand conn ~quiet_period_seconds ~now =
 
 let publish_embeddings conn ~embedding_config ~items =
   let ( let* ) = Result.bind in
-  let published_keys = Hashtbl.create (List.length items) in
-  List.fold_left
-    (fun acc (id, embedding_key, vector) ->
-      match acc with
+  let* rows, params =
+    List.mapi
+      (fun ordinal (id, embedding_key, vector) ->
+        match Db.vector_literal vector with
+        | Error message -> Error (File_error message)
+        | Ok vector ->
+            let id_param = Printf.sprintf "id_%d" ordinal in
+            let key_param = Printf.sprintf "key_%d" ordinal in
+            Ok
+              ( Printf.sprintf
+                  "{ordinal: %d, id: $%s, embedding_key: $%s, vector: %s}"
+                  ordinal id_param key_param vector,
+                [
+                  Db.Param.string id_param id;
+                  Db.Param.string key_param embedding_key;
+                ] ))
+      items
+    |> List.fold_left
+         (fun result item ->
+           let* rows, params = result in
+           let* row, row_params = item in
+           Ok (row :: rows, List.rev_append row_params params))
+         (Ok ([], []))
+    |> Result.map (fun (rows, params) -> (List.rev rows, List.rev params))
+  in
+  match rows with
+  | [] -> Ok ()
+  | _ ->
+      let cypher =
+        Printf.sprintf
+          "UNWIND [%s] AS item\n\
+           MATCH (current:SearchChunk)\n\
+           WHERE current.id = CAST(item.id AS STRING) AND current.embedding_key = CAST(item.embedding_key AS STRING)\n\
+           WITH CAST(item.embedding_key AS STRING) AS embedding_key, CAST(item.vector AS FLOAT[%d]) AS vector, CAST(item.ordinal AS INT64) AS publication_order ORDER BY publication_order SKIP 0\n\
+           MERGE (e:EmbeddingCache {key: embedding_key})\n\
+           SET e.embedding_config_hash = $embedding_config_hash, e.vector = vector\n\
+           WITH embedding_key, min(publication_order) AS publication_order\n\
+           MATCH (c:SearchChunk), (e:EmbeddingCache)\n\
+           WHERE c.embedding_key = embedding_key AND e.key = c.embedding_key\n\
+           OPTIONAL MATCH (s:Section {id: c.section_id})\n\
+           WITH s, c, e.vector AS vector, c.id AS id, c.section_id AS section_id, c.byte_start AS byte_start, c.byte_end AS byte_end, c.text AS text, c.search_text AS search_text, c.embedding_key AS embedding_key, c.embedding_input_changed_at AS changed_at, publication_order ORDER BY publication_order, id SKIP 0\n\
+           DETACH DELETE c\n\
+           CREATE (replacement:SearchChunk {id: id, section_id: section_id, byte_start: byte_start, byte_end: byte_end, text: text, embedding_key: embedding_key, embedding_input_changed_at: changed_at, embedding: vector})\n\
+           SET replacement.search_text = search_text\n\
+           CREATE (s)-[:HasSearchChunk]->(replacement)\n\
+           RETURN count(replacement) AS applied, count(s) AS parented"
+          (String.concat ", " rows) embedding_config.Embedding_config.dimensions
+      in
+      let q =
+        Db.Query.raw ~cypher
+          ~params:
+            (Db.Param.string "embedding_config_hash"
+               embedding_config.Embedding_config.hash
+            :: params)
+          ~decode:Db.Decode.(tuple2 (int "applied") (int "parented")) ()
+      in
+      (match query conn ~operation:"publish embedding batch" q with
       | Error _ as error -> error
-      | Ok () when Hashtbl.mem published_keys embedding_key -> Ok ()
-      | Ok () ->
-          let* current = current_chunk_key conn ~id in
-          (match current with
-          | None -> Ok () (* superseded/deleted *)
-          | Some key when not (String.equal key embedding_key) -> Ok ()
-          | Some _ ->
-              Hashtbl.add published_keys embedding_key ();
-              let* literal =
-                match Db.vector_literal vector with
-                | Ok literal -> Ok literal
-                | Error message -> Error (File_error message)
-              in
-              let* () =
-                exec conn ~operation:"upsert embedding cache"
-                  ~params:
-                    [
-                      Db.Param.string "key" embedding_key;
-                      Db.Param.string "hash"
-                        embedding_config.Embedding_config.hash;
-                    ]
-                  (Printf.sprintf
-                     "MERGE (e:EmbeddingCache {key: $key}) SET e.embedding_config_hash = $hash, e.vector = %s"
-                     literal)
-              in
-              let* ids = current_chunk_ids_by_key conn ~embedding_key in
-              List.fold_left
-                (fun result id ->
-                  let* () = result in
-                  replace_search_chunk_vector conn ~id ~embedding_key
-                    ~vector_literal:literal)
-                (Ok ()) ids))
-    (Ok ()) items
+      | Ok [] -> Ok ()
+      | Ok [ (applied, parented) ] when applied = parented -> Ok ()
+      | Ok [ (applied, parented) ] ->
+          Error
+            (File_error
+               (Printf.sprintf
+                  "embedding publication integrity failure: applied=%Ld parented=%Ld"
+                  applied parented))
+      | Ok _ ->
+          Error (File_error "embedding publication returned invalid counts"))
 
 type embedding_batch_publication = Published | Superseded
 

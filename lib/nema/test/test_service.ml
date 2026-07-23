@@ -57,6 +57,21 @@ let graph_orphans conn = run_eta_effect (Graph_query.orphans conn)
 let graph_neighborhood conn ~document_path ~depth =
   run_eta_effect (Graph_query.neighborhood conn ~document_path ~depth)
 
+let publish_embeddings conn ~embedding_config ~items =
+  match Nema__Corpus_store.read_meta conn with
+  | Error _ as error -> error
+  | Ok meta -> (
+      match
+        Nema__Corpus_store.publish_embedding_batch conn ~embedding_config
+          ~generation_at_prepare:meta.corpus_generation ~items
+      with
+      | Error _ as error -> error
+      | Ok Nema__Corpus_store.Published -> Ok ()
+      | Ok Superseded ->
+          Error
+            (Nema__Corpus_store.File_error
+               "test embedding publication was unexpectedly superseded"))
+
 let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
     ~embedding_compatible ~provider_available ~covered ~total ~worker_state
     ~next_batch_at =
@@ -313,7 +328,7 @@ let test_embedding_verify_requires_matching_cache_rows () =
       in
       let vector = [ 0.1; 0.2; 0.3; 0.4; 0.5; 0.6; 0.7; 0.8 ] in
       (match
-         Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+         publish_embeddings conn ~embedding_config:embedding
            ~items:[ (chunk.id, chunk.embedding_key, vector) ]
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -3275,7 +3290,7 @@ let test_embedding_ready_requires_matching_generation () =
           | chunk :: _ ->
               let vector = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
               (match
-                 Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+                 publish_embeddings conn ~embedding_config:embedding
                    ~items:[ (chunk.id, chunk.embedding_key, vector) ]
                with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -4269,7 +4284,7 @@ let test_no_pending_embeddings_clear_retry_without_provider () =
         | [] -> Alcotest.fail "expected cached SearchChunk"
       in
       (match
-         Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+         publish_embeddings conn ~embedding_config:embedding
            ~items:
              [
                ( chunk.id,
@@ -4671,7 +4686,7 @@ let test_pending_applies_embedding_cache_before_dispatch () =
                   chunks
               in
               (match
-                 Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+                 publish_embeddings conn ~embedding_config:embedding
                    ~items
                with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -4795,7 +4810,7 @@ let test_cached_embedding_materialization_is_transactional () =
                 List.init embedding.dimensions (fun i -> float_of_int (i + 1))
               in
               (match
-                 Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+                 publish_embeddings conn ~embedding_config:embedding
                    ~items:
                      [
                        (first.id, first.embedding_key, vector);
@@ -5296,7 +5311,7 @@ let test_shared_embedding_cache_keeps_distinct_chunks () =
         (List.length pending_keys);
       let vector = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
       (match
-         Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+         publish_embeddings conn ~embedding_config:embedding
            ~items:[ (ca.id, ca.embedding_key, vector) ]
        with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5359,7 +5374,7 @@ let test_search_chunk_embedding_matches_cache () =
           | chunk :: _ ->
               let vector = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
               (match
-                 Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+                 publish_embeddings conn ~embedding_config:embedding
                    ~items:[ (chunk.id, chunk.embedding_key, vector) ]
                with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5433,7 +5448,7 @@ let test_embedding_input_changed_at_updates_on_key_change () =
       Alcotest.(check bool)
         "same key preserves timestamp" true (ts1 = ts_same);
       (match
-         Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+         publish_embeddings conn ~embedding_config:embedding
            ~items:
              [
                ( c1.id,
@@ -7497,7 +7512,7 @@ let test_vector_search_exposes_distance () =
           | chunk :: _ ->
               let vector = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
               (match
-                 Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+                 publish_embeddings conn ~embedding_config:embedding
                    ~items:[ (chunk.id, chunk.embedding_key, vector) ]
                with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -7617,7 +7632,7 @@ let test_hybrid_search_with_vectors () =
         | [] -> Alcotest.fail "chunk"
         | chunk :: _ -> (
             match
-              Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+              publish_embeddings conn ~embedding_config:embedding
                 ~items:[ (chunk.id, chunk.embedding_key, vector) ]
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8606,7 +8621,7 @@ let test_embedding_cache_reuse_on_reindex () =
           | chunk :: _ -> (
               let vector = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
               (match
-                 Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+                 publish_embeddings conn ~embedding_config:embedding
                    ~items:[ (chunk.id, chunk.embedding_key, vector) ]
                with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8694,7 +8709,7 @@ let test_embedding_cache_and_superseded_skip () =
           | chunk :: _ -> (
               let vector = [ 0.1; 0.2; 0.3; 0.4; 0.5; 0.6; 0.7; 0.8 ] in
               (match
-                 Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+                 publish_embeddings conn ~embedding_config:embedding
                    ~items:[ (chunk.id, chunk.embedding_key, vector) ]
                with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8715,11 +8730,69 @@ let test_embedding_cache_and_superseded_skip () =
               | Ok _ -> Alcotest.fail "cache count");
               (* Superseded key is skipped without error. *)
               match
-                Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding
+                publish_embeddings conn ~embedding_config:embedding
                   ~items:[ (chunk.id, "stale-key", vector) ]
               with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
               | Ok () -> ())))
+
+let test_set_oriented_embedding_batch_preserves_search_indexes () =
+  with_db (fun conn embedding ->
+      let project path title =
+        match
+          Project.of_source ~path
+            ~source:("# " ^ title ^ "\n\nset_oriented_batch_token\n")
+            ~embedding_config:embedding
+        with
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok document -> document
+      in
+      let first = project "batch-a.md" "Batch A" in
+      let second = project "batch-b.md" "Batch B" in
+      List.iter
+        (fun document ->
+          match
+            Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              ~now:(Time_util.now_unix ()) document
+          with
+          | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+          | Ok () -> ())
+        [ first; second ];
+      let vector = [ 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. ] in
+      let items =
+        List.concat_map
+          (fun document ->
+            List.map
+              (fun chunk -> (chunk.Project.id, chunk.embedding_key, vector))
+              document.Project.search_chunks)
+          [ first; second ]
+      in
+      (match publish_embeddings conn ~embedding_config:embedding ~items with
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+      | Ok () -> ());
+      (match Nema__Corpus_store.embedding_coverage conn with
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+      | Ok (covered, total) ->
+          Alcotest.(check int) "all batch vectors attached" total covered;
+          Alcotest.(check int) "expected batch chunks" (List.length items) total);
+      match
+        search conn ~mode:Search.Bm25 ~query:"set_oriented_batch_token" ~top:10
+          ~filter:None ~query_vec:None ~embedding_ready:true
+          ~embedding_compatible:true ~provider_available:true
+          ~covered:(List.length items) ~total:(List.length items)
+          ~worker_state:"idle" ~next_batch_at:None
+      with
+      | Error error -> Alcotest.fail (Search.show_error error)
+      | Ok hits ->
+          let paths =
+            hits
+            |> List.map (fun hit -> hit.Search.document_path)
+            |> List.sort_uniq String.compare
+          in
+          Alcotest.(check (list string))
+            "FTS survives set-oriented vector attachment"
+            [ "batch-a.md"; "batch-b.md" ] paths)
 
 let test_nested_tag_hierarchy () =
   with_db (fun conn embedding ->
@@ -9450,7 +9523,7 @@ let test_hybrid_fuses_before_cap_and_top () =
         @ items_for lexical distant
       in
       (match
-         Nema__Corpus_store.publish_embeddings conn ~embedding_config:embedding ~items
+         publish_embeddings conn ~embedding_config:embedding ~items
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
       | Ok () -> ());
@@ -10267,6 +10340,8 @@ let () =
             test_embedding_cache_reuse_on_reindex;
           Alcotest.test_case "embedding cache and superseded" `Quick
             test_embedding_cache_and_superseded_skip;
+          Alcotest.test_case "set-oriented embedding batch preserves indexes"
+            `Quick test_set_oriented_embedding_batch_preserves_search_indexes;
           Alcotest.test_case "tag casefold tagged query" `Quick
             test_tag_casefold_and_tagged_query;
           Alcotest.test_case "tag display recomputed" `Quick

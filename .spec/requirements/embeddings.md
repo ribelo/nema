@@ -35,6 +35,7 @@ environment, and its absence never prevents structural service startup.
 - The system shall not truncate, pad, reorder, or partially accept embedding-provider vectors. ^embd-rsp3
 - The system shall make an embedding set queryable only when every current SearchChunk has a compatible embedding and the active vector index corresponds to the same committed Corpus generation. ^embd-z8qa
 - If the Corpus generation changes while an embedding set is being prepared, then the system shall not publish that set for the superseded generation. ^embd-l7v4
+- A current embedding batch shall upsert its compatible cache rows and attach vectors to every matching SearchChunk with one set-oriented Ladybug statement, without per-key or per-chunk database queries, while preserving both FTS and HNSW index membership. ^embd-set1
 - The system shall fix embedding dimensionality at initialization, and if it later changes the system shall make vector and hybrid search unavailable and require a rebuild rather than migrate vectors, while keeping structurally compatible BM25 and graph queries available. ^embd-4r9x
 - The system shall read the provider API key only from the environment and never from a config file; a missing key at an operation that requires it shall be a clear error. ^embd-fxyq
 - If `OPENROUTER_API_KEY` is absent when the Service starts, then the Service shall become structurally ready and report the Embedding worker as unavailable. ^embd-tm3d
