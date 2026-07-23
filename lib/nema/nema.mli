@@ -7,7 +7,6 @@ module Rich_ast = Rich_ast
 module Document = Document
 module Frontmatter = Frontmatter
 module Parser = Parser
-module Emitter = Emitter
 module Output = Output
 module Json_view = Json_view
 module Error = Error

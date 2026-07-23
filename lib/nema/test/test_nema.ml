@@ -1513,35 +1513,6 @@ let test_embedding_batch_validation () =
   expect_invalid "out-of-range index"
     [ (Some 0, first); (Some 2, second) ]
 
-let test_parse_emit_parse_roundtrip () =
-  let sources =
-    [
-      "# Title\n\nParagraph with **bold** and *em*.\n";
-      "---\ntitle: Hello\ntags: [a, b]\n---\n\n# H1\n\nBody [[note]] and #tag.\n";
-      "# Blocks\n\nParagraph ^bid\n\n- item one\n- item two\n";
-      "# Code\n\n```ocaml\nlet x = 1\n```\n";
-    ]
-  in
-  List.iteri
-    (fun i source ->
-      match Parser.parse source with
-      | Error e ->
-          Alcotest.fail
-            (Printf.sprintf "parse %d: %s" i (Format.asprintf "%a" Parse_error.pp e))
-      | Ok doc -> (
-          let emitted = Emitter.emit doc in
-          match Parser.parse emitted with
-          | Error e ->
-              Alcotest.fail
-                (Printf.sprintf "reparse %d: %s" i
-                   (Format.asprintf "%a" Parse_error.pp e))
-          | Ok doc2 ->
-              let emitted2 = Emitter.emit doc2 in
-              Alcotest.(check string)
-                (Printf.sprintf "stable emit %d" i)
-                emitted emitted2))
-    sources
-
 let test_frontmatter_flow_plain_scalars_allow_apostrophes () =
   let source =
     "---\ntags: [zettel, moore's-law]\nalias: [AI vs Moore's Law, Seven Times Faster]\n---\n\nBody.\n"
@@ -1806,7 +1777,5 @@ let () =
             test_ordered_list_marker_is_bounded;
           Alcotest.test_case "plain inline parse is linear" `Quick
             test_plain_inline_parse_is_linear;
-          Alcotest.test_case "emit roundtrip" `Quick
-            test_parse_emit_parse_roundtrip;
         ] );
     ]
