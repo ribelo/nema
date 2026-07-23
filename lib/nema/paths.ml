@@ -66,5 +66,8 @@ let try_acquire_db_lock () =
       with Unix.Unix_error (_, _, message) -> Error message)
 
 let release_db_lock fd =
-  (try Unix.lockf fd Unix.F_ULOCK 0 with _ -> ());
+  (try Unix.lockf fd Unix.F_ULOCK 0
+   with exn ->
+     Output.Stderr.error
+       ("releasing database lock failed: " ^ Printexc.to_string exn));
   Unix.close fd

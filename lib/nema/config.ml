@@ -429,10 +429,17 @@ let init ~absolute_vault_path =
            Ok path
          with
         | Unix.Unix_error (Unix.EEXIST, _, _) ->
-            (try Unix.unlink temp with _ -> ());
+            (try Unix.unlink temp
+             with exn ->
+               Output.Stderr.error
+                 ("removing unpublished config failed: " ^ Printexc.to_string exn));
             already_initialized ()
         | Sys_error message | Unix.Unix_error (_, _, message) ->
-            (try Unix.unlink temp with _ -> ());
+            (try Unix.unlink temp
+             with exn ->
+               Output.Stderr.error
+                 ("removing failed config temp file failed: "
+                ^ Printexc.to_string exn));
             Error (Io_error message)))
 
 let base_url config =

@@ -25,6 +25,13 @@ type t = {
 let diagnostic t ~vault_path message =
   t.diagnostics <- (vault_path ^ ": " ^ message) :: t.diagnostics
 
+let report_cleanup_error operation = function
+  | Unix.Unix_error (error, function_, argument) ->
+      Output.Stderr.error
+        (Printf.sprintf "%s failed: %s (%s %s)" operation
+           (Unix.error_message error) function_ argument)
+  | exn -> Output.Stderr.error (operation ^ " failed: " ^ Printexc.to_string exn)
+
 let is_markdown name =
   Filename.check_suffix name ".md"
 
@@ -176,10 +183,10 @@ let start ~vault_root =
        ~logical_root_real:root_real ~found:(ref [])
    with
   | exn ->
-      (try Unix.close fd with _ -> ());
+      (try Unix.close fd with exn -> report_cleanup_error "closing failed watcher" exn);
       raise exn);
   if Hashtbl.length t.by_wd = 0 then (
-    (try Unix.close fd with _ -> ());
+    (try Unix.close fd with exn -> report_cleanup_error "closing empty watcher" exn);
     raise
       (Unix.Unix_error (Unix.ENOSPC, "inotify_add_watch", root)));
   t
@@ -233,7 +240,8 @@ let forget_directory t ~absolute_dir ~vault_prefix =
       Hashtbl.remove t.by_abs absolute;
       Hashtbl.remove t.by_wd wd;
       unregister_abs t absolute;
-      try Inotify.rm_watch t.fd wd with _ -> ())
+      try Inotify.rm_watch t.fd wd
+      with exn -> report_cleanup_error "removing forgotten inotify watch" exn)
     watched;
   let files =
     Hashtbl.fold
@@ -413,9 +421,14 @@ let poll t =
   List.rev !events
 
 let close t =
-  Hashtbl.iter (fun wd _ -> try Inotify.rm_watch t.fd wd with _ -> ()) t.by_wd;
+  Hashtbl.iter
+    (fun wd _ ->
+      try Inotify.rm_watch t.fd wd
+      with exn -> report_cleanup_error "removing inotify watch" exn)
+    t.by_wd;
   Hashtbl.clear t.by_wd;
   Hashtbl.clear t.by_abs;
   Hashtbl.clear t.by_real;
   Hashtbl.clear t.real_by_abs;
-  try Unix.close t.fd with _ -> ()
+  try Unix.close t.fd
+  with exn -> report_cleanup_error "closing inotify descriptor" exn

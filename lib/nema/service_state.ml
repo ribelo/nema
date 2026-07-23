@@ -880,9 +880,13 @@ let save state =
            ~finally:(fun () -> Unix.close dir_fd)
            (fun () -> Unix.fsync dir_fd);
          Ok ()
-       with
+      with
       | Sys_error message | Unix.Unix_error (_, _, message) ->
-          (try Unix.unlink temp with _ -> ());
+          (try Unix.unlink temp
+           with exn ->
+             Output.Stderr.error
+               ("removing failed service-state temp file failed: "
+              ^ Printexc.to_string exn));
           Error message))
 
 let trim_history history = history |> fun xs ->
