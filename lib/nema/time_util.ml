@@ -1,12 +1,19 @@
 let now_unix () = Unix.gettimeofday ()
 
 let to_rfc3339 t =
-  let secs = floor t in
-  let millis = int_of_float ((t -. secs) *. 1000.) in
-  let tm = Unix.gmtime secs in
+  let thousand = 1_000L in
+  let total_millis = Int64.of_float (floor (t *. 1000.)) in
+  let seconds = Int64.div total_millis thousand in
+  let remainder = Int64.rem total_millis thousand in
+  let seconds, millis =
+    if remainder < 0L then
+      (Int64.sub seconds 1L, Int64.add remainder thousand)
+    else (seconds, remainder)
+  in
+  let tm = Unix.gmtime (Int64.to_float seconds) in
   Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ" (tm.Unix.tm_year + 1900)
     (tm.Unix.tm_mon + 1) tm.Unix.tm_mday tm.Unix.tm_hour tm.Unix.tm_min
-    tm.Unix.tm_sec millis
+    tm.Unix.tm_sec (Int64.to_int millis)
 
 let to_rfc3339_micros micros =
   let million = 1_000_000L in

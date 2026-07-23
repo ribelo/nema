@@ -73,38 +73,13 @@ let worker_availability ~embedding_compatible =
         (Health.Unavailable, Some "OPENROUTER_API_KEY is not set")
     | Some _ -> (Health.Idle, None)
 
-let retry_of_error (error : Service_state.job_error) =
-  if error.code <> "embedding_provider_unavailable" then None
-  else
-    match error.details with
-      | Output.Json.Object fields -> (
-          match
-            ( List.assoc_opt "attempts_in_cycle" fields,
-              List.assoc_opt "not_before" fields,
-              List.assoc_opt "bypass_quiet" fields )
-          with
-          | ( Some (Output.Json.Int attempts),
-              Some (Output.Json.String not_before),
-              Some (Output.Json.Bool bypass_quiet) ) -> (
-              match Time_util.of_rfc3339 not_before with
-              | Ok deadline ->
-                  Some
-                    ( attempts,
-                      deadline,
-                      not_before,
-                      bypass_quiet,
-                      error.message )
-              | Error _ -> None)
-          | _ -> None)
-      | _ -> None
-
 let retry_of_state (state : Service_state.t) =
   match state.sync.active with
-  | Some { state = Service_state.Running; error = Some error; _ } ->
-      retry_of_error error
+  | Some ({ state = Service_state.Running; _ } as job) ->
+      Service_state.sync_retry job
   | _ -> (
       match state.sync.history with
-      | { state = Failed; error = Some error; _ } :: _ -> retry_of_error error
+      | ({ state = Failed; _ } as job) :: _ -> Service_state.sync_retry job
       | [] | _ :: _ -> None)
 
 let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_required
@@ -116,15 +91,18 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     match (worker_state, persisted_retry) with
     | Health.Unavailable, _ ->
         (worker_state, None, worker_error, false, 0)
-    | _, Some (attempts, deadline, not_before, bypass_quiet, message)
-      when deadline > now ->
+    | _, Some retry when retry.not_before > now ->
         ( Health.Backoff,
-          Some not_before,
-          Some message,
-          bypass_quiet,
-          attempts )
-    | _, Some (attempts, _, _, bypass_quiet, message) when attempts > 0 ->
-        (worker_state, None, Some message, bypass_quiet, attempts)
+          Some (Time_util.to_rfc3339 retry.not_before),
+          Some retry.message,
+          retry.bypass_quiet,
+          retry.attempts_in_cycle )
+    | _, Some retry when retry.attempts_in_cycle > 0 ->
+        ( worker_state,
+          None,
+          Some retry.message,
+          retry.bypass_quiet,
+          retry.attempts_in_cycle )
     | _, Some _ | _, None -> (worker_state, None, worker_error, false, 0)
   in
   {
@@ -466,30 +444,21 @@ let save_retry_error t ~message ?retry_after_until () =
       let* state = load_state () in
       let* not_before =
         match t.worker.next_batch_at with
-        | Some timestamp -> Ok timestamp
+        | Some timestamp ->
+            Result.map_error (persistence_error "save")
+              (Time_util.of_rfc3339 timestamp)
         | None ->
             Error
               (persistence_error "save"
                  "embedding retry requires a not-before deadline")
       in
-      let retry_after_until =
-        match retry_after_until with
-        | None -> Output.Json.Null
-        | Some _ -> Output.Json.String not_before
-      in
-      let retry_fields =
-        [
-          ("attempts_in_cycle", Output.Json.Int t.embedding_attempts);
-          ("not_before", Output.Json.String not_before);
-          ("retry_after_until", retry_after_until);
-          ("bypass_quiet", Output.Json.Bool t.worker.bypass_quiet);
-        ]
-      in
-      let running_error =
+      let retry : Service_state.sync_retry =
         {
-          Service_state.code = "embedding_provider_unavailable";
+          attempts_in_cycle = t.embedding_attempts;
+          not_before;
+          retry_after_until = Option.map (fun _ -> not_before) retry_after_until;
+          bypass_quiet = t.worker.bypass_quiet;
           message;
-          details = Output.Json.Object retry_fields;
         }
       in
       match state.sync.active with
@@ -498,40 +467,25 @@ let save_retry_error t ~message ?retry_after_until () =
             {
               state with
               sync =
-                { state.sync with active = Some { job with error = Some running_error } };
+                {
+                  state.sync with
+                  active = Some (Service_state.with_sync_retry job retry);
+                };
             }
       | _ -> (
           match state.sync.history with
           | ({ state = Service_state.Failed; error = Some prior; _ } as job)
             :: rest
-            when prior.code = "embedding_provider_unavailable" -> (
-              match prior.details with
-              | Output.Json.Object fields -> (
-                  match
-                    ( List.assoc_opt "covered_chunks" fields,
-                      List.assoc_opt "total_chunks" fields )
-                  with
-                  | Some covered, Some total ->
-                      let error =
-                        {
-                          running_error with
-                          details =
-                            Output.Json.Object
-                              (("covered_chunks", covered)
-                              :: ("total_chunks", total) :: retry_fields);
-                        }
-                      in
-                      save_state
-                        {
-                          state with
-                          sync =
-                            {
-                              state.sync with
-                              history = { job with error = Some error } :: rest;
-                            };
-                        }
-                  | _ -> Ok ())
-              | _ -> Ok ())
+            when prior.code = "embedding_provider_unavailable" ->
+              save_state
+                {
+                  state with
+                  sync =
+                    {
+                      state.sync with
+                      history = Service_state.with_sync_retry job retry :: rest;
+                    };
+                }
           | _ -> Ok ()))
 
 let clear_retry_error t =
@@ -539,46 +493,31 @@ let clear_retry_error t =
       let ( let* ) = Result.bind in
       let* state = load_state () in
       match state.sync.active with
-      | Some job when job.state = Service_state.Running && Option.is_some job.error ->
+      | Some job
+        when job.state = Service_state.Running
+             && Option.is_some (Service_state.sync_retry job) ->
           save_state
             {
               state with
-              sync = { state.sync with active = Some { job with error = None } };
+              sync =
+                {
+                  state.sync with
+                  active = Some (Service_state.without_operational job);
+                };
             }
       | _ -> (
           match state.sync.history with
-          | ({ state = Service_state.Failed; error = Some prior; _ } as job)
-            :: rest
-            when prior.code = "embedding_provider_unavailable" -> (
-              match prior.details with
-              | Output.Json.Object fields -> (
-                  match
-                    ( List.assoc_opt "covered_chunks" fields,
-                      List.assoc_opt "total_chunks" fields )
-                  with
-                  | Some covered, Some total ->
-                      let error =
-                        {
-                          prior with
-                          details =
-                            Output.Json.Object
-                              [
-                                ("covered_chunks", covered);
-                                ("total_chunks", total);
-                              ];
-                        }
-                      in
-                      save_state
-                        {
-                          state with
-                          sync =
-                            {
-                              state.sync with
-                              history = { job with error = Some error } :: rest;
-                            };
-                        }
-                  | _ -> Ok ())
-              | _ -> Ok ())
+          | ({ state = Service_state.Failed; _ } as job) :: rest
+            when Option.is_some (Service_state.sync_retry job) ->
+              save_state
+                {
+                  state with
+                  sync =
+                    {
+                      state.sync with
+                      history = Service_state.without_operational job :: rest;
+                    };
+                }
           | _ -> Ok ()))
 
 let update_slot (state : Service_state.t) kind f =
@@ -617,6 +556,7 @@ let accept_job t kind =
               generation = None;
               summary = None;
               error = None;
+              operational = None;
             }
           in
           let state =
@@ -1452,23 +1392,28 @@ let fail_running_sync_unlocked t (job : Service_state.job) ~code ~message ~cover
     ~total =
   t.worker.bypass_quiet <- false;
   let details =
+    Output.Json.Object
+      [
+        ("covered_chunks", Output.Json.Int covered);
+        ("total_chunks", Output.Json.Int total);
+      ]
+  in
+  let operational =
     match (code, t.worker.state, t.worker.next_batch_at) with
-    | Error.Embedding_provider_unavailable, Health.Backoff, Some not_before ->
-        Output.Json.Object
-          [
-            ("covered_chunks", Output.Json.Int covered);
-            ("total_chunks", Output.Json.Int total);
-            ("attempts_in_cycle", Output.Json.Int t.embedding_attempts);
-            ("not_before", Output.Json.String not_before);
-            ("retry_after_until", Output.Json.Null);
-            ("bypass_quiet", Output.Json.Bool false);
-          ]
-    | _ ->
-        Output.Json.Object
-          [
-            ("covered_chunks", Output.Json.Int covered);
-            ("total_chunks", Output.Json.Int total);
-          ]
+    | Error.Embedding_provider_unavailable, Health.Backoff, Some not_before -> (
+        match Time_util.of_rfc3339 not_before with
+        | Error _ -> None
+        | Ok not_before ->
+            Some
+              (Service_state.Sync_retry
+                 {
+                   attempts_in_cycle = t.embedding_attempts;
+                   not_before;
+                   retry_after_until = None;
+                   bypass_quiet = false;
+                   message;
+                 }))
+    | _ -> None
   in
   let finished =
     {
@@ -1484,6 +1429,7 @@ let fail_running_sync_unlocked t (job : Service_state.job) ~code ~message ~cover
             message;
             details;
           };
+      operational;
     }
   in
   t.worker.bypass_quiet <- false;
@@ -1878,6 +1824,7 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                                                  ~total
                                                  ~generation:(Some generation));
                                           error = None;
+                                          operational = None;
                                         }
                                       in
                                       t.worker.bypass_quiet <- false;
@@ -1981,6 +1928,7 @@ let run_sync_job t (job : Service_state.job) =
                 message;
                 details = Output.Json.Null;
               };
+          operational = None;
         }
       in
       (match load_state () with
@@ -2243,6 +2191,7 @@ let run_rebuild_job t (job : Service_state.job) =
                 message;
                 details = Output.Json.Null;
               };
+          operational = None;
         }
       in
       (match load_state () with
@@ -2279,6 +2228,7 @@ let run_rebuild_job t (job : Service_state.job) =
                     message;
                     details = Output.Json.Null;
                   };
+              operational = None;
             }
           in
           (match load_state () with
@@ -2307,6 +2257,7 @@ let run_rebuild_job t (job : Service_state.job) =
                        embedding_queue_size = List.length items;
                      });
               error = None;
+              operational = None;
             }
           in
           (match load_state () with

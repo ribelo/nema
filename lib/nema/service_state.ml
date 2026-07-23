@@ -30,6 +30,16 @@ type summary =
   | Sync_summary of sync_summary
   | Rebuild_summary of rebuild_summary
 
+type sync_retry = {
+  attempts_in_cycle : int;
+  not_before : float;
+  retry_after_until : float option;
+  bypass_quiet : bool;
+  message : string;
+}
+
+type operational = Sync_retry of sync_retry | Rebuild_mutation_started
+
 type job = {
   kind : job_kind;
   id : string;
@@ -40,6 +50,7 @@ type job = {
   generation : int64 option;
   summary : summary option;
   error : job_error option;
+  operational : operational option;
 }
 
 type instance = {
@@ -61,7 +72,7 @@ type t = {
   rebuild : operation_slot;
 }
 
-let schema_version = 1
+let schema_version = 2
 let history_limit = 100
 let empty_slot = { active = None; history = [] }
 let empty =
@@ -163,6 +174,24 @@ let option_to_json f = function
   | None -> Output.Json.Null
   | Some value -> f value
 
+let operational_to_json = function
+  | Sync_retry retry ->
+      Output.Json.Object
+        [
+          ("kind", Output.Json.String "sync_retry");
+          ("attempts_in_cycle", Output.Json.Int retry.attempts_in_cycle);
+          ( "not_before",
+            Output.Json.String (Time_util.to_rfc3339 retry.not_before) );
+          ( "retry_after_until",
+            option_to_json
+              (fun value -> Output.Json.String (Time_util.to_rfc3339 value))
+              retry.retry_after_until );
+          ("bypass_quiet", Output.Json.Bool retry.bypass_quiet);
+          ("message", Output.Json.String retry.message);
+        ]
+  | Rebuild_mutation_started ->
+      Output.Json.Object [ ("kind", Output.Json.String "rebuild_mutation_started") ]
+
 let job_to_json (job : job) =
   let fields =
     [
@@ -196,6 +225,12 @@ let job_to_json (job : job) =
     match job.error with
     | None -> fields
     | Some error -> fields @ [ ("error", job_error_to_json error) ]
+  in
+  let fields =
+    match job.operational with
+    | None -> fields
+    | Some operational ->
+        fields @ [ ("operational", operational_to_json operational) ]
   in
   Output.Json.Object fields
 
@@ -299,6 +334,60 @@ let parse_job_error = function
       Ok (Some { code; message; details })
   | Some _ -> Error "job error must be an object"
 
+let parse_operational = function
+  | None -> Ok None
+  | Some (Output.Json.Object _ as obj) ->
+      let ( let* ) = Result.bind in
+      let* kind = require_string obj "kind" in
+      if kind = "rebuild_mutation_started" then
+        let* () =
+          validate_fields ~context:"rebuild operational state"
+            ~required:[ "kind" ] ~optional:[] obj
+        in
+        Ok (Some Rebuild_mutation_started)
+      else if kind = "sync_retry" then
+        let* () =
+          validate_fields ~context:"Sync retry operational state"
+            ~required:
+              [
+                "kind";
+                "attempts_in_cycle";
+                "not_before";
+                "retry_after_until";
+                "bypass_quiet";
+                "message";
+              ]
+            ~optional:[] obj
+        in
+        let* attempts_in_cycle = require_int obj "attempts_in_cycle" in
+        let* not_before_text = require_string obj "not_before" in
+        let* not_before = Time_util.of_rfc3339 not_before_text in
+        let* retry_after_until =
+          match find_field "retry_after_until" obj with
+          | Some Output.Json.Null -> Ok None
+          | Some (Output.Json.String text) ->
+              Result.map Option.some (Time_util.of_rfc3339 text)
+          | _ -> Error "retry_after_until must be null or an RFC 3339 UTC string"
+        in
+        let* bypass_quiet =
+          match find_field "bypass_quiet" obj with
+          | Some (Output.Json.Bool value) -> Ok value
+          | _ -> Error "bypass_quiet must be a boolean"
+        in
+        let* message = require_string obj "message" in
+        Ok
+          (Some
+             (Sync_retry
+                {
+                  attempts_in_cycle;
+                  not_before;
+                  retry_after_until;
+                  bypass_quiet;
+                  message;
+                }))
+      else Error ("unknown operational state kind: " ^ kind)
+  | Some _ -> Error "job operational state must be an object"
+
 let parse_sync_summary obj =
   let ( let* ) = Result.bind in
   let* () =
@@ -387,6 +476,7 @@ let parse_job = function
               "generation";
               "summary";
               "error";
+              "operational";
             ]
           obj
       in
@@ -414,6 +504,7 @@ let parse_job = function
       in
       let* summary = parse_summary kind (find_field "summary" obj) in
       let* error = parse_job_error (find_field "error" obj) in
+      let* operational = parse_operational (find_field "operational" obj) in
       Ok
         {
           kind;
@@ -425,6 +516,7 @@ let parse_job = function
           generation;
           summary;
           error;
+          operational;
         }
   | _ -> Error "job must be an object"
 
@@ -526,113 +618,44 @@ let validate_summary = function
       in
       require_nonnegative "embedding_queue_size" summary.embedding_queue_size
 
-let validate_running_sync_retry_error (error : job_error) =
+let validate_sync_retry retry =
   let ( let* ) = Result.bind in
-  if error.code <> "embedding_provider_unavailable" then
-    Error "running Sync error code must be embedding_provider_unavailable"
-  else
-    let* () =
-      validate_fields ~context:"running Sync retry details"
-        ~required:
-          [
-            "attempts_in_cycle";
-            "not_before";
-            "retry_after_until";
-            "bypass_quiet";
-          ]
-        ~optional:[] error.details
-    in
-    let* attempts = require_int error.details "attempts_in_cycle" in
-    let* not_before = require_string error.details "not_before" in
-    let* () =
-      if attempts < 0 || attempts > 3 then
-        Error "attempts_in_cycle must be between zero and three"
-      else Ok ()
-    in
-    let* _ = Time_util.of_rfc3339 not_before in
-    let* () =
-      match find_field "retry_after_until" error.details with
-      | Some Output.Json.Null -> Ok ()
-      | Some (Output.Json.String deadline) when deadline = not_before ->
-          Result.map (fun _ -> ()) (Time_util.of_rfc3339 deadline)
-      | Some (Output.Json.String _) ->
-          Error "retry_after_until must equal not_before"
-      | _ -> Error "retry_after_until must be null or an RFC 3339 UTC string"
-    in
-    match find_field "bypass_quiet" error.details with
-    | Some (Output.Json.Bool _) -> Ok ()
-    | _ -> Error "bypass_quiet must be a boolean"
+  let* () =
+    if retry.attempts_in_cycle < 0 || retry.attempts_in_cycle > 3 then
+      Error "attempts_in_cycle must be between zero and three"
+    else Ok ()
+  in
+  match retry.retry_after_until with
+  | None -> Ok ()
+  | Some deadline when deadline = retry.not_before -> Ok ()
+  | Some _ -> Error "retry_after_until must equal not_before"
 
-let rebuild_mutation_marker =
-  {
-    code = "rebuild_in_progress";
-    message = "rebuild database mutation has started";
-    details = Output.Json.Object [ ("phase", Output.Json.String "mutation") ];
-  }
+let with_sync_retry job retry = { job with operational = Some (Sync_retry retry) }
+let without_operational job = { job with operational = None }
 
-let validate_running_rebuild_marker (error : job_error) =
-  let ( let* ) = Result.bind in
-  if error.code <> rebuild_mutation_marker.code then
-    Error "running Rebuild marker code must be rebuild_in_progress"
-  else if error.message <> rebuild_mutation_marker.message then
-    Error "running Rebuild marker message is invalid"
-  else
-    let* () =
-      validate_fields ~context:"running Rebuild marker details"
-        ~required:[ "phase" ] ~optional:[] error.details
-    in
-    match find_field "phase" error.details with
-    | Some (Output.Json.String "mutation") -> Ok ()
-    | _ -> Error "running Rebuild marker phase must be mutation"
+let sync_retry (job : job) =
+  match job.operational with Some (Sync_retry retry) -> Some retry | _ -> None
 
 let with_rebuild_mutation_started job =
-  { job with error = Some rebuild_mutation_marker }
+  { job with operational = Some Rebuild_mutation_started }
 
 let rebuild_mutation_started (job : job) =
-  match (job.kind, job.state, job.error) with
-  | Rebuild, Running, Some error ->
-      Result.is_ok (validate_running_rebuild_marker error)
+  match (job.kind, job.state, job.operational) with
+  | Rebuild, Running, Some Rebuild_mutation_started -> true
   | _ -> false
 
 let validate_failed_sync_provider_error (error : job_error) =
   let ( let* ) = Result.bind in
-  let field_names =
-    match error.details with
-    | Output.Json.Object fields -> List.map fst fields |> List.sort String.compare
-    | _ -> []
+  let* () =
+    validate_fields ~context:"failed Sync provider error"
+      ~required:[ "covered_chunks"; "total_chunks" ] ~optional:[] error.details
   in
-  let coverage_only = [ "covered_chunks"; "total_chunks" ] in
-  let retry_fields =
-    [
-      "attempts_in_cycle";
-      "bypass_quiet";
-      "covered_chunks";
-      "not_before";
-      "retry_after_until";
-      "total_chunks";
-    ]
-  in
-  if field_names <> coverage_only && field_names <> retry_fields then
-    Error "failed Sync provider error has invalid details fields"
-  else
-    let* covered = require_int error.details "covered_chunks" in
-    let* total = require_int error.details "total_chunks" in
-    let* () = require_nonnegative "covered_chunks" covered in
-    let* () = require_nonnegative "total_chunks" total in
-    if covered > total then Error "covered_chunks must not exceed total_chunks"
-    else if field_names = coverage_only then Ok ()
-    else
-      let retry_details =
-        match error.details with
-        | Output.Json.Object fields ->
-            Output.Json.Object
-              (List.filter
-                 (fun (name, _) ->
-                   name <> "covered_chunks" && name <> "total_chunks")
-                 fields)
-        | _ -> assert false
-      in
-      validate_running_sync_retry_error { error with details = retry_details }
+  let* covered = require_int error.details "covered_chunks" in
+  let* total = require_int error.details "total_chunks" in
+  let* () = require_nonnegative "covered_chunks" covered in
+  let* () = require_nonnegative "total_chunks" total in
+  if covered > total then Error "covered_chunks must not exceed total_chunks"
+  else Ok ()
 
 let validate_job (job : job) =
   let ( let* ) = Result.bind in
@@ -663,33 +686,50 @@ let validate_job (job : job) =
         || Option.is_some job.generation
         || Option.is_some job.summary
         || Option.is_some job.error
+        || Option.is_some job.operational
       then Error "accepted job contains fields that apply only after work starts"
       else Ok ()
   | Running ->
       if Option.is_none job.started_at then Error "running job requires started_at"
       else if Option.is_some job.finished_at then
         Error "running job must not contain finished_at"
+      else if Option.is_some job.error then Error "running job must not contain error"
       else
-        (match (job.kind, job.error) with
-        | Sync, Some error -> validate_running_sync_retry_error error
-        | Rebuild, Some error -> validate_running_rebuild_marker error
-        | Sync, None | Rebuild, None -> Ok ())
+        (match (job.kind, job.operational) with
+        | Sync, Some (Sync_retry retry) -> validate_sync_retry retry
+        | Rebuild, Some Rebuild_mutation_started -> Ok ()
+        | Sync, Some Rebuild_mutation_started ->
+            Error "running Sync contains Rebuild operational state"
+        | Rebuild, Some (Sync_retry _) ->
+            Error "running Rebuild contains Sync operational state"
+        | _, None -> Ok ())
   | Completed ->
       if Option.is_none job.started_at || Option.is_none job.finished_at then
         Error "completed job requires started_at and finished_at"
       else if Option.is_none job.generation || Option.is_none job.summary then
         Error "completed job requires generation and summary"
       else if Option.is_some job.error then Error "completed job must not contain error"
+      else if Option.is_some job.operational then
+        Error "completed job must not contain operational state"
       else Ok ()
   | Failed ->
       if Option.is_none job.started_at || Option.is_none job.finished_at then
         Error "failed job requires started_at and finished_at"
       else if Option.is_none job.error then Error "failed job requires error"
       else
-        (match (job.kind, job.error) with
-        | Sync, Some error when error.code = "embedding_provider_unavailable" ->
+        (match (job.kind, job.error, job.operational) with
+        | Sync, Some error, Some (Sync_retry retry)
+          when error.code = "embedding_provider_unavailable" ->
+            let* () = validate_failed_sync_provider_error error in
+            validate_sync_retry retry
+        | Sync, Some error, None when error.code = "embedding_provider_unavailable" ->
             validate_failed_sync_provider_error error
-        | _ -> Ok ())
+        | Sync, _, Some Rebuild_mutation_started
+        | Rebuild, _, Some _ ->
+            Error "failed job contains incompatible operational state"
+        | Sync, _, Some (Sync_retry _) ->
+            Error "Sync retry requires an embedding provider failure"
+        | _, _, None -> Ok ())
 
 let job_of_json json =
   let ( let* ) = Result.bind in

@@ -30,6 +30,16 @@ type summary =
   | Sync_summary of sync_summary
   | Rebuild_summary of rebuild_summary
 
+type sync_retry = {
+  attempts_in_cycle : int;
+  not_before : float;
+  retry_after_until : float option;
+  bypass_quiet : bool;
+  message : string;
+}
+
+type operational = Sync_retry of sync_retry | Rebuild_mutation_started
+
 type job = {
   kind : job_kind;
   id : string;
@@ -40,6 +50,7 @@ type job = {
   generation : int64 option;
   summary : summary option;
   error : job_error option;
+  operational : operational option;
 }
 
 type instance = {
@@ -74,6 +85,9 @@ val rebuild_mutation_started : job -> bool
 (** The durable in-place mutation marker carried only by a running Rebuild.
     Terminal jobs never retain this operational marker. *)
 val find_job : t -> kind:job_kind -> id:string -> job option
+val with_sync_retry : job -> sync_retry -> job
+val without_operational : job -> job
+val sync_retry : job -> sync_retry option
 val active_job : t -> kind:job_kind -> job option
 val next_job : t -> (job_kind * job) option
 (** Select the previously running job first. When none is running, select the

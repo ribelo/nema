@@ -206,6 +206,7 @@ let test_service_state_next_job_order () =
       generation = None;
       summary = None;
       error = None;
+      operational = None;
     }
   in
   let select sync rebuild =
@@ -280,6 +281,7 @@ let test_service_state_save_load_roundtrip () =
                          total_chunks = 1;
                        });
                 error = None;
+                operational = None;
               };
             ];
         };
@@ -361,6 +363,7 @@ let test_service_state_rejects_impossible_jobs () =
       generation = None;
       summary = None;
       error = None;
+      operational = None;
     }
   in
   let sync = running Service_state.Sync "sync-running" in
@@ -520,6 +523,10 @@ let test_time_util_strict_rfc3339 () =
   Alcotest.(check string)
     "negative microsecond format" "1969-12-31T23:59:59.999999Z"
     (Time_util.to_rfc3339_micros (-1L));
+  let modern = "2026-07-23T14:50:51.646Z" in
+  Alcotest.(check string)
+    "millisecond parse-format is idempotent" modern
+    (Time_util.to_rfc3339 (parse modern));
   List.iter
     (fun text ->
       match Time_util.of_rfc3339 text with
@@ -550,6 +557,7 @@ let test_service_state_history_trim () =
       generation = None;
       summary = None;
       error = None;
+      operational = None;
     }
   in
   let jobs = List.init 150 make in
@@ -1126,6 +1134,7 @@ let test_service_state_instance_shape () =
                total_chunks = 1;
              });
       error = None;
+      operational = None;
     }
   in
   match Service_state.job_to_json job with

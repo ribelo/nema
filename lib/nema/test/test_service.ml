@@ -2529,6 +2529,7 @@ let pending_job ~kind ~state ~id ~accepted_at =
     generation = None;
     summary = None;
     error = None;
+    operational = None;
   }
 
 let save_test_state state =
@@ -2561,13 +2562,18 @@ let failed_sync_retry ~id ~not_before ~attempts ~covered ~total =
               [
                 ("covered_chunks", Output.Json.Int covered);
                 ("total_chunks", Output.Json.Int total);
-                ("attempts_in_cycle", Output.Json.Int attempts);
-                ( "not_before",
-                  Output.Json.String (Time_util.to_rfc3339 not_before) );
-                ("retry_after_until", Output.Json.Null);
-                ("bypass_quiet", Output.Json.Bool false);
               ];
         };
+    operational =
+      Some
+        (Service_state.Sync_retry
+           {
+             attempts_in_cycle = attempts;
+             not_before;
+             retry_after_until = None;
+             bypass_quiet = false;
+             message = "provider down";
+           });
   }
 
 let test_resume_running_sync_before_accepted_rebuild () =
@@ -3599,32 +3605,22 @@ let test_sync_honors_embedding_retry_delay () =
               in
               let persisted = load_test_state () in
               (match persisted.sync.active with
-              | Some { error = Some error; _ } -> (
+              | Some
+                  {
+                    error = None;
+                    operational = Some (Service_state.Sync_retry retry);
+                    _;
+                  } ->
+                  Alcotest.(check int)
+                    "retry attempt persisted" 1 retry.attempts_in_cycle;
                   Alcotest.(check string)
-                    "transient error code" "embedding_provider_unavailable"
-                    error.code;
-                  match error.details with
-                  | Output.Json.Object details ->
-                      Alcotest.(check (list string))
-                        "strict retry fields"
-                        [
-                          "attempts_in_cycle";
-                          "bypass_quiet";
-                          "not_before";
-                          "retry_after_until";
-                        ]
-                        (List.map fst details |> List.sort String.compare);
-                      Alcotest.(check bool)
-                        "retry values persisted" true
-                        (List.assoc_opt "attempts_in_cycle" details
-                           = Some (Output.Json.Int 1)
-                        && List.assoc_opt "not_before" details
-                           = Some (Output.Json.String next_batch_at)
-                        && List.assoc_opt "retry_after_until" details
-                           = Some (Output.Json.String next_batch_at)
-                        && List.assoc_opt "bypass_quiet" details
-                           = Some (Output.Json.Bool true))
-                  | _ -> Alcotest.fail "retry details must be an object")
+                    "retry deadline persisted" next_batch_at
+                    (Time_util.to_rfc3339 retry.not_before);
+                  Alcotest.(check (option string))
+                    "provider deadline persisted" (Some next_batch_at)
+                    (Option.map Time_util.to_rfc3339 retry.retry_after_until);
+                  Alcotest.(check bool)
+                    "quiet bypass persisted" true retry.bypass_quiet
               | _ -> Alcotest.fail "running Sync retry was not persisted");
               let restarted =
                 create_service ~config:cfg ~conn ~embedding_compatible:true
@@ -3751,18 +3747,14 @@ let test_repeated_retry_after_attempts_are_bounded () =
                   Alcotest.(check bool)
                     "Retry-After keeps Sync running" true
                     (running.state = Service_state.Running);
-                  (match running.error with
-                  | Some error -> (
+                  (match Service_state.sync_retry running with
+                  | Some retry ->
                       Alcotest.(check string)
                         "newest error persisted"
-                        "provider failure 4" error.message;
-                      match error.details with
-                      | Output.Json.Object details ->
-                          Alcotest.(check bool)
-                            "attempt counter saturates at three" true
-                            (List.assoc_opt "attempts_in_cycle" details
-                            = Some (Output.Json.Int 3))
-                      | _ -> Alcotest.fail "retry details must be an object")
+                        "provider failure 4" retry.message;
+                      Alcotest.(check int)
+                        "attempt counter saturates at three" 3
+                        retry.attempts_in_cycle
                   | None -> Alcotest.fail "missing running retry error")))
 
 let test_restart_restores_failed_sync_cooldown () =
@@ -3790,32 +3782,8 @@ let test_restart_restores_failed_sync_cooldown () =
       let not_before = Time_util.now_unix () -. 1. in
       let not_before_text = Time_util.to_rfc3339 not_before in
       let failed =
-        {
-          Service_state.kind = Service_state.Sync;
-          id = "failed-sync-cooldown";
-          state = Service_state.Failed;
-          accepted_at = not_before -. 10.;
-          started_at = Some (not_before -. 9.);
-          finished_at = Some (not_before -. 8.);
-          generation = None;
-          summary = None;
-          error =
-            Some
-              {
-                code = "embedding_provider_unavailable";
-                message = "provider down";
-                details =
-                  Output.Json.Object
-                    [
-                      ("covered_chunks", Output.Json.Int 0);
-                      ("total_chunks", Output.Json.Int 1);
-                      ("attempts_in_cycle", Output.Json.Int 0);
-                      ("not_before", Output.Json.String not_before_text);
-                      ("retry_after_until", Output.Json.Null);
-                      ("bypass_quiet", Output.Json.Bool false);
-                    ];
-              };
-        }
+        failed_sync_retry ~id:"failed-sync-cooldown" ~not_before ~attempts:0
+          ~covered:0 ~total:1
       in
       save_test_state
         {
@@ -3858,14 +3826,11 @@ let test_restart_restores_failed_sync_cooldown () =
           let persisted = load_test_state () in
           let refreshed_deadline, refreshed_message =
             match persisted.sync.history with
-            | { error = Some error; _ } :: _ -> (
-                match error.details with
-                | Output.Json.Object details ->
-                    ( (match List.assoc_opt "not_before" details with
-                      | Some (Output.Json.String value) -> value
-                      | _ -> Alcotest.fail "missing refreshed not_before"),
-                      error.message )
-                | _ -> Alcotest.fail "failed retry details must be an object")
+            | job :: _ -> (
+                match Service_state.sync_retry job with
+                | Some retry ->
+                    (Time_util.to_rfc3339 retry.not_before, retry.message)
+                | None -> Alcotest.fail "failed retry state is missing")
             | _ -> Alcotest.fail "missing failed Sync history"
           in
           Alcotest.(check string)
@@ -4108,7 +4073,6 @@ let test_no_pending_embeddings_clear_retry_without_provider () =
       | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
       | Ok () -> ());
       let not_before = Time_util.now_unix () +. 300. in
-      let not_before_text = Time_util.to_rfc3339 not_before in
       let running =
         {
           Service_state.kind = Service_state.Sync;
@@ -4119,20 +4083,17 @@ let test_no_pending_embeddings_clear_retry_without_provider () =
           finished_at = None;
           generation = None;
           summary = None;
-          error =
+          error = None;
+          operational =
             Some
-              {
-                code = "embedding_provider_unavailable";
-                message = "provider cooldown";
-                details =
-                  Output.Json.Object
-                    [
-                      ("attempts_in_cycle", Output.Json.Int 1);
-                      ("not_before", Output.Json.String not_before_text);
-                      ("retry_after_until", Output.Json.Null);
-                      ("bypass_quiet", Output.Json.Bool true);
-                    ];
-              };
+              (Service_state.Sync_retry
+                 {
+                   attempts_in_cycle = 1;
+                   not_before;
+                   retry_after_until = None;
+                   bypass_quiet = true;
+                   message = "provider cooldown";
+                 });
         }
       in
       save_test_state
