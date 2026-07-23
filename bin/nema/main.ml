@@ -588,7 +588,6 @@ let run_service () =
                                   match rebuild_required with
                                   | Some reason ->
                                       Output.Stderr.error reason;
-                                      Service.set_ready service false;
                                       Ok ()
                                   | None -> Service.startup_reconcile service
                               in

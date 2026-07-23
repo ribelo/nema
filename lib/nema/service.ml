@@ -26,6 +26,22 @@ type runtime = {
   embedding_provider : embedding_provider;
 }
 
+type recovery_phase = Recover_starting | Recover_serving
+
+type unavailability =
+  | Vault_unavailable of {
+      message : string;
+      recover_to : recovery_phase;
+    }
+  | Rebuild_required of string
+  | Corpus_unavailable of string
+
+type availability =
+  | Starting
+  | Serving
+  | Rebuilding
+  | Unavailable of unavailability
+
 type work_observer = {
   run : 'a. name:string -> attrs:(string * string) list -> (unit -> 'a) -> 'a;
 }
@@ -39,14 +55,12 @@ type t = {
   base_url : string;
   pid : int;
   started_at : float;
-  mutable ready : bool;
-  mutable rebuild_in_progress : bool;
+  mutable availability : availability;
   mutable rebuild_health : Health.t option;
   mutable health_snapshot : Health.t option;
   unindexed : (string, string) Hashtbl.t;
   reconciliation_errors : (string, string) Hashtbl.t;
   mutable corpus_last_error : string option;
-  mutable vault_unavailable : bool;
   mutable watcher_status : Health.watcher_status;
   mutable watcher_last_event_at : string option;
   mutable watcher_last_error : string option;
@@ -62,7 +76,6 @@ type t = {
   mutable embedding_dirty : bool;
   mutable worker_deadline_mono : float option;
   file_mtimes : (string, int64) Hashtbl.t;
-  mutable rebuild_required_reason : string option;
   mutable watcher : Watcher.t option;
   pending_watch_paths : (string, bool) Hashtbl.t;
   mutable pending_watch_overflow : bool;
@@ -128,14 +141,15 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     base_url;
     pid = Unix.getpid ();
     started_at = Time_util.now_unix ();
-    ready = false;
-    rebuild_in_progress = false;
+    availability =
+      (match rebuild_required with
+      | None -> Starting
+      | Some message -> Unavailable (Rebuild_required message));
     rebuild_health = None;
     health_snapshot = None;
     unindexed = Hashtbl.create 16;
     reconciliation_errors = Hashtbl.create 16;
     corpus_last_error = None;
-    vault_unavailable = false;
     watcher_status = Health.Watcher_healthy;
     watcher_last_event_at = None;
     watcher_last_error = None;
@@ -161,7 +175,6 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
           runtime.now_mono () +. max 0. (deadline -. Time_util.now_unix ()))
         next_batch_at;
     file_mtimes = Hashtbl.create 256;
-    rebuild_required_reason = rebuild_required;
     watcher = None;
     pending_watch_paths = Hashtbl.create 64;
     pending_watch_overflow = false;
@@ -173,7 +186,48 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
       Result.map_error Corpus_store.show_error (Corpus_store.load_resolve_index conn);
   }
 
-let ready t = t.ready
+let ready t = match t.availability with Serving -> true | _ -> false
+
+let rebuilding t =
+  match t.availability with Rebuilding -> true | _ -> false
+
+let rebuild_required_reason t =
+  match t.availability with
+  | Unavailable (Rebuild_required message) -> Some message
+  | Starting | Serving | Rebuilding
+  | Unavailable (Vault_unavailable _ | Corpus_unavailable _) -> None
+
+let vault_is_unavailable t =
+  match t.availability with
+  | Unavailable (Vault_unavailable _) -> true
+  | Starting | Serving | Rebuilding
+  | Unavailable (Rebuild_required _ | Corpus_unavailable _) -> false
+
+let mark_vault_unavailable t message =
+  let recover_to =
+    match t.availability with
+    | Serving -> Recover_serving
+    | Unavailable (Vault_unavailable { recover_to; _ }) -> recover_to
+    | Starting | Rebuilding
+    | Unavailable (Rebuild_required _ | Corpus_unavailable _) -> Recover_starting
+  in
+  t.availability <- Unavailable (Vault_unavailable { message; recover_to })
+
+let clear_vault_unavailable t =
+  match t.availability with
+  | Unavailable (Vault_unavailable { recover_to = Recover_serving; _ }) ->
+      t.availability <- Serving
+  | Unavailable (Vault_unavailable { recover_to = Recover_starting; _ }) ->
+      t.availability <- Starting
+  | Starting | Serving | Rebuilding
+  | Unavailable (Rebuild_required _ | Corpus_unavailable _) -> ()
+
+let mark_corpus_unavailable t message =
+  match t.availability with
+  | Unavailable (Vault_unavailable _ | Rebuild_required _) -> ()
+  | Starting | Serving | Rebuilding | Unavailable (Corpus_unavailable _) ->
+      t.availability <- Unavailable (Corpus_unavailable message)
+
 let instance_id t = t.instance_id
 let base_url t = t.base_url
 let pid t = t.pid
@@ -379,7 +433,7 @@ let unavailable_health t ?previous ?observation ~check_id reason =
     ~embedding_last_error:t.worker.last_error ~check_id ~reason ()
 
 let health t =
-  if t.rebuild_in_progress then
+  if rebuilding t then
     Ok
       (match t.rebuild_health with
       | Some snapshot -> snapshot
@@ -391,7 +445,7 @@ let health t =
       Hashtbl.to_seq t.reconciliation_errors |> List.of_seq
     in
     match
-      Health.collect t.conn ~pid:t.pid ~instance_id:t.instance_id ~ready:t.ready
+      Health.collect t.conn ~pid:t.pid ~instance_id:t.instance_id ~ready:(ready t)
         ~watcher_status:t.watcher_status
         ~watcher_last_event_at:t.watcher_last_event_at
         ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
@@ -400,14 +454,14 @@ let health t =
         ~embedding_compatible:t.embedding_compatible
         ~unindexed_documents:(Hashtbl.length t.unindexed) ~reconciliation_errors
         ~corpus_last_error:t.corpus_last_error
-        ~vault_unavailable:t.vault_unavailable
-        ?rebuild_required:t.rebuild_required_reason ()
+        ~vault_unavailable:(vault_is_unavailable t)
+        ?rebuild_required:(rebuild_required_reason t) ()
     with
     | Ok snapshot ->
         t.health_snapshot <- Some snapshot;
         Ok snapshot
     | Error message ->
-      let reason = Option.value t.rebuild_required_reason ~default:message in
+      let reason = Option.value (rebuild_required_reason t) ~default:message in
       let observation, observation_errors = Health.observe t.conn in
       List.iter Output.Stderr.error observation_errors;
       Ok
@@ -515,11 +569,12 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
   let vault = Vault.make t.config.vault in
   match t.runtime.planner.run (fun () -> Vault.walk vault) with
   | Error error ->
-      t.vault_unavailable <- true;
-      t.corpus_last_error <- Some (Vault.show_error error);
-      Error (Vault.show_error error)
+      let message = Vault.show_error error in
+      mark_vault_unavailable t message;
+      t.corpus_last_error <- Some message;
+      Error message
   | Ok (files, diagnostics) ->
-      t.vault_unavailable <- false;
+      clear_vault_unavailable t;
       List.iter
         (fun diagnostic -> Output.Stderr.error (Vault.show_error diagnostic))
         diagnostics;
@@ -649,7 +704,7 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
         ({ operation = "commit/checkpoint published transaction"; cause } as
          publication_error)) ->
       let message = Corpus_store.show_error (Corpus_store.Db_error publication_error) in
-      t.ready <- false;
+      mark_corpus_unavailable t message;
       t.corpus_last_error <- Some message;
       Output.Stderr.error message;
       Error (Eta_ladybug.show_error cause)
@@ -991,7 +1046,7 @@ let merge_running_sync_reconcile t (summary : Corpus_store.structural_summary) =
 let flush_watch_manifest t =
   (* rcn-wsta / rcn-wbuf: hold path manifests until startup reconcile commits. *)
   if t.buffering_startup_events then false
-  else if t.rebuild_in_progress then false
+  else if rebuilding t then false
   else if t.pending_watch_overflow then (
     Hashtbl.clear t.pending_watch_paths;
     t.watcher_status <- Health.Watcher_degraded;
@@ -1172,8 +1227,12 @@ let startup_reconcile t =
               (match flush_startup_watch_manifest t 16 with
               | Error _ as error -> error
               | Ok () ->
-                  (* Readiness is set only after resume_pending_jobs. *)
-                  t.ready <- false;
+                  (* Availability advances only after resume_pending_jobs. *)
+                  (match t.availability with
+                  | Unavailable (Rebuild_required _) -> ()
+                  | Starting | Serving | Rebuilding
+                  | Unavailable (Vault_unavailable _ | Corpus_unavailable _) ->
+                      t.availability <- Starting);
                   Ok ()))
 
 
@@ -1806,8 +1865,7 @@ let run_rebuild_job t (job : Service_state.job) =
               Some
                 (unavailable_health t ?previous:t.health_snapshot
                    ~check_id:"rebuild" "rebuild is in progress"));
-        t.rebuild_in_progress <- true;
-        t.ready <- false;
+        t.availability <- Rebuilding;
         (try
            Gate.with_write t.gate (fun () ->
                (* Mutate Meta first, so the durable job phase cannot claim
@@ -1830,14 +1888,13 @@ let run_rebuild_job t (job : Service_state.job) =
     | Error _ as error -> error
     | Ok () -> plan_and_publish ()
   in
-  t.rebuild_in_progress <- false;
   t.rebuild_health <- None;
   let invalidate_after_mutation message =
-    t.ready <- false;
-    t.rebuild_required_reason <-
-      Some
+    t.availability <-
+      Unavailable
+        (Rebuild_required
         (message
-       ^ "; partial rebuild left the database inaccessible — run `nema rebuild`");
+       ^ "; partial rebuild left the database inaccessible — run `nema rebuild`"));
     match persist_rebuild_required_marker t with
     | Ok () -> true
     | Error marker_error ->
@@ -1846,7 +1903,7 @@ let run_rebuild_job t (job : Service_state.job) =
   in
   match result with
   | Error message ->
-      t.ready <- false;
+      mark_corpus_unavailable t message;
       let recovery_marker_persisted =
         if !mutation_began || resumed_may_have_mutated then
           (* Only a durable mutation marker proves that an earlier process reached
@@ -1868,8 +1925,7 @@ let run_rebuild_job t (job : Service_state.job) =
       | Error error -> log_persistence_error error);
       Rebuild_not_completed)
   | Ok summary ->
-      t.rebuild_required_reason <- None;
-      t.ready <- true;
+      t.availability <- Serving;
       (match
          Corpus_store.pending_embeddings t.conn
            ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
@@ -1912,7 +1968,7 @@ let run_rebuild_job t (job : Service_state.job) =
            with
           | Ok _ -> Rebuild_completed
           | Error error ->
-              t.ready <- false;
+              mark_corpus_unavailable t error.Error.message;
               log_persistence_error error;
               Rebuild_not_completed))
 
@@ -2132,22 +2188,21 @@ let run_background t ~mono_clock ~stop =
   with exn -> if Eio.Promise.is_resolved stop then () else raise exn
 
 
-let rebuild_blocks_queries t = t.rebuild_in_progress
+let rebuild_blocks_queries t = rebuilding t
 
 let guard_query t =
-  if rebuild_blocks_queries t then
-    Error
-      (Error.make ~code:Error.Rebuild_in_progress
-         ~message:"rebuild is in progress" ())
-  else if (not t.ready) || t.vault_unavailable then
-    Error
-      (Error.make ~code:Error.Service_unavailable
-         ~message:"service is not ready" ())
-  else
-    match t.rebuild_required_reason with
-    | Some message ->
-        Error (Error.make ~code:Error.Rebuild_required ~message ())
-    | None -> Ok ()
+  match t.availability with
+  | Rebuilding ->
+      Error
+        (Error.make ~code:Error.Rebuild_in_progress
+           ~message:"rebuild is in progress" ())
+  | Unavailable (Rebuild_required message) ->
+      Error (Error.make ~code:Error.Rebuild_required ~message ())
+  | Starting | Unavailable (Vault_unavailable _ | Corpus_unavailable _) ->
+      Error
+        (Error.make ~code:Error.Service_unavailable
+           ~message:"service is not ready" ())
+  | Serving -> Ok ()
 
 let with_query_read_result t f =
   match guard_query t with
@@ -2420,7 +2475,7 @@ let handler t request =
   | "GET", "/health" ->
       respond
         (match
-           if t.rebuild_in_progress then health t
+           if rebuilding t then health t
            else Gate.with_read t.gate (fun () -> health t)
          with
         | Error message ->
@@ -2600,35 +2655,31 @@ let handler t request =
         (error_response
            (Error.make ~code:Error.Not_found ~message:"route not found" ()))
 
-let set_ready_after_startup_resume t =
-  if
-    (not t.rebuild_in_progress)
-    && Option.is_none t.rebuild_required_reason
-    && not t.vault_unavailable
-  then t.ready <- true
+let mark_serving_after_startup_resume t =
+  match t.availability with Starting -> t.availability <- Serving | _ -> ()
 
 let resume_pending_jobs t =
   match Job_store.next_job t.jobs with
   | Error error -> log_persistence_error error
   | Ok next ->
       match next with
-      | None -> set_ready_after_startup_resume t
+      | None -> mark_serving_after_startup_resume t
       | Some (Service_state.Sync, job) -> (
           match Service_state.state job with
           | Service_state.Accepted ->
               (* jobs-rsm1 / sync-rsm1: accepted Sync resumes under the same id with
                  full structural+embed work after startup reconciliation. *)
               run_sync_job t job;
-              set_ready_after_startup_resume t
+              mark_serving_after_startup_resume t
           | Running ->
               continue_running_sync t job;
-              set_ready_after_startup_resume t
-          | Completed | Failed -> set_ready_after_startup_resume t)
+              mark_serving_after_startup_resume t
+          | Completed | Failed -> mark_serving_after_startup_resume t)
       | Some (Rebuild, job) -> (
           match Service_state.state job with
           | Accepted | Running -> (
               match run_rebuild_job t job with
-              | Rebuild_completed -> set_ready_after_startup_resume t
+              | Rebuild_completed -> mark_serving_after_startup_resume t
               | Rebuild_not_completed -> ())
           | Completed | Failed -> ())
 
@@ -2638,7 +2689,4 @@ let resume_pending_rebuild t =
   | Ok next -> (
       match next with
       | Some (Service_state.Rebuild, _) -> resume_pending_jobs t
-      | None | Some (Sync, _) -> set_ready_after_startup_resume t)
-
-
-let set_ready t value = t.ready <- value
+      | None | Some (Sync, _) -> mark_serving_after_startup_resume t)

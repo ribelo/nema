@@ -82,6 +82,8 @@ HTTP Service --> Job_store (serialized durable Sync/Rebuild transitions)
 - **Runtime composition**: construct the Service inside Eio with one immutable
   runtime containing Eta effect runners, the domain planner, monotonic clock,
   and a complete embedding provider or explicit unavailable reason.
+- **Availability**: one closed state (`Starting`, `Serving`, `Rebuilding`, or
+  `Unavailable reason`) drives readiness, health, and query admission.
 - **Watcher**: coalesce 500ms, path-scoped content-hash reconcile; overflow
   triggers authoritative rescan.
 - **Sync**: async job; structural reconcile + embedding quiet-period bypass.

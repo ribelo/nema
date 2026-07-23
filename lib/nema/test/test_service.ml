@@ -944,7 +944,6 @@ let with_ready_service ?(startup = true) ?work_observer ?effects ?planner
                 match Service.startup_reconcile service with
                 | Error message -> Alcotest.fail message
                 | Ok () -> Service.resume_pending_jobs service);
-              Service.set_ready service true;
               f service vault))
 
 let with_background service f =
@@ -1097,7 +1096,7 @@ let test_search_snapshot_db_failure_is_internal () =
       Fun.protect
         ~finally:(fun () -> Service.close service)
         (fun () ->
-          Service.set_ready service true;
+          Service.resume_pending_rebuild service;
           (match Db.Connection.exec conn "MATCH (m:Meta) DETACH DELETE m" with
           | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
           | Ok () -> ());
@@ -2275,8 +2274,7 @@ let test_rebuild_fails_when_vault_unavailable_preserves_corpus () =
                   | _ -> Alcotest.fail "error object")
               | _ -> Alcotest.fail "status object");
           (* Vault unavailability keeps the previous corpus stored, but the
-             readiness gate must not expose it until enumeration recovers. *)
-          Service.set_ready service true;
+             availability gate must not expose it until enumeration recovers. *)
           let status, body =
             call_handler service ~method_:"POST" ~path:"/note/show"
               ~body:{|{"ref":"keep.md"}|} ()
@@ -2311,7 +2309,6 @@ let test_sync_vault_unavailable_does_not_delete () =
           Service.run_maintenance_once service);
       (* Enumeration failure must not report readiness or expose the retained
          generation through query endpoints. *)
-      Service.set_ready service true;
       let status, body =
         call_handler service ~method_:"POST" ~path:"/note/show"
           ~body:{|{"ref":"keep.md"}|} ()
@@ -2476,8 +2473,7 @@ let test_startup_rebuild_resume_leaves_sync_for_maintenance () =
       match Service.accept_sync service with
       | Error error -> Alcotest.fail error.Error.message
       | Ok job ->
-          Service.set_ready service false;
-          Service.resume_pending_rebuild service;
+              Service.resume_pending_rebuild service;
           Alcotest.(check bool)
             "structurally ready" true (Service.ready service);
           match
@@ -2593,7 +2589,6 @@ let test_resume_preserves_sync_waiter_during_rebuild () =
         && Service_state.state sync = Service_state.Accepted);
       (* Simulate restart: rebuild resumes first and finishes; sync waiter must
          keep the same accepted id until later maintenance starts it. *)
-      Service.set_ready service false;
       Service.resume_pending_jobs service;
       (match
          Service.job_status service ~kind:Service_state.Rebuild ~id:(Service_state.id rebuild)
@@ -2704,7 +2699,6 @@ let test_resume_running_sync_before_accepted_rebuild () =
           sync = { persisted.sync with active = Some sync };
           rebuild = { persisted.rebuild with active = Some rebuild };
         };
-      Service.set_ready service false;
       Service.resume_pending_jobs service;
       let rebuild_after =
         match
@@ -2790,8 +2784,7 @@ let test_resume_pending_sync_job () =
             "accepted" true
             (Service_state.state job = Service_state.Accepted);
           (* Simulate restart before the accepted Sync runs. *)
-          Service.set_ready service false;
-          Service.resume_pending_jobs service;
+              Service.resume_pending_jobs service;
           let rec pump n =
             Service.run_maintenance_once service;
             match
@@ -2841,8 +2834,7 @@ let test_resume_pending_rebuild_job () =
       | Error e -> Alcotest.fail e.Error.message
       | Ok job ->
           (* Simulate restart: resume_pending_jobs should continue the same id. *)
-          Service.set_ready service false;
-          Service.resume_pending_jobs service;
+              Service.resume_pending_jobs service;
           let rec pump n =
             if n <= 0 then Alcotest.fail "rebuild did not complete"
             else (
@@ -2910,7 +2902,6 @@ let test_resume_running_rebuild_preserves_started_at () =
         };
       service_ref := Some service;
       job_ref := Some job;
-      Service.set_ready service false;
       Service.resume_pending_rebuild service;
       match
         Service.job_status service ~kind:Service_state.Rebuild ~id:(Service_state.id job)
@@ -2957,7 +2948,6 @@ let check_failed_resumed_rebuild_recovery ~marked ~expect_rebuild_required =
       Service.close service;
       Unix.unlink (Filename.concat vault "a.md");
       Unix.rmdir vault;
-      Service.set_ready service false;
       Service.resume_pending_rebuild service;
       (match
          Service.job_status service ~kind:Service_state.Rebuild ~id:(Service_state.id job)
@@ -3544,25 +3534,8 @@ let test_rebuild_required_blocks_queries () =
                   Alcotest.(check bool)
                     "resume cannot override rebuild requirement" false
                     (Service.ready service);
-                  (* service_unavailable precedes rebuild_required when both
-                     preconditions fail (srch-bxaz). *)
-                  let status, body =
-                    call_handler service ~method_:"POST" ~path:"/search"
-                      ~body:"{\"query\":\"unique_rebuild_required_token\"}" ()
-                  in
-                  Alcotest.(check int) "unready status" 503 status;
-                  (match parse_json_body body with
-                  | Output.Json.Object fields -> (
-                      match List.assoc_opt "error" fields with
-                      | Some (Output.Json.Object error) ->
-                          Alcotest.(check bool)
-                            "service_unavailable first" true
-                            (List.assoc_opt "code" error
-                            = Some (Output.Json.String "service_unavailable"))
-                      | _ -> Alcotest.fail "missing error")
-                  | _ -> Alcotest.fail "expected error object");
-                  (* Even if readiness is forced, queries stay blocked. *)
-                  Service.set_ready service true;
+                  (* Rebuild-required is one closed unavailable state, not a
+                     second flag layered on top of generic unreadiness. *)
                   let status, body =
                     call_handler service ~method_:"POST" ~path:"/search"
                       ~body:"{\"query\":\"unique_rebuild_required_token\"}" ()
@@ -3704,7 +3677,7 @@ let test_sync_honors_embedding_retry_delay () =
               (match Service.startup_reconcile service with
               | Error message -> Alcotest.fail message
               | Ok () -> ());
-              Service.set_ready service true;
+              Service.resume_pending_rebuild service;
               let job =
                 match Service.accept_sync service with
                 | Error e -> Alcotest.fail e.Error.message
@@ -3848,7 +3821,7 @@ let test_repeated_retry_after_attempts_are_bounded () =
               (match Service.startup_reconcile service with
               | Error message -> Alcotest.fail message
               | Ok () -> ());
-              Service.set_ready service true;
+              Service.resume_pending_rebuild service;
               let job =
                 match Service.accept_sync service with
                 | Error error -> Alcotest.fail error.Error.message
@@ -4883,7 +4856,7 @@ let test_worker_waiting_during_quiet_period () =
               (match Service.startup_reconcile service with
               | Error message -> Alcotest.fail message
               | Ok () -> ());
-              Service.set_ready service true;
+              Service.resume_pending_rebuild service;
               Service.process_embeddings_once service ~bypass_quiet:false;
               Service.process_embeddings_once service ~bypass_quiet:false;
               match Service.health service with
@@ -8413,7 +8386,7 @@ let test_note_show_rejects_corrupt_derived_rows () =
       Fun.protect
         ~finally:(fun () -> Service.close service)
         (fun () ->
-          Service.set_ready service true;
+          Service.resume_pending_rebuild service;
           let status, body =
             call_handler service ~method_:"POST" ~path:"/note/show"
               ~body:{|{"ref":"strict.md"}|} ()
@@ -9120,10 +9093,9 @@ let test_http_vsearch_incomplete_details () =
       | _ -> Alcotest.fail "envelope")
 
 let test_service_unavailable_when_not_ready () =
-  with_ready_service
+  with_ready_service ~startup:false
     ~vault_contents:[ ("a.md", "# A\n\nready_gate\n") ]
     (fun service _vault_path ->
-      Service.set_ready service false;
       let status, body =
         call_handler service ~method_:"GET" ~path:"/health" ()
       in
@@ -9539,8 +9511,7 @@ let test_schema_mismatch_health_check () =
                   ?rebuild_required ~instance_id:"hc-instance"
                   ~base_url:"http://127.0.0.1:0" ()
               in
-              Service.set_ready service false;
-              match Service.health service with
+                      match Service.health service with
               | Error message -> Alcotest.fail message
               | Ok h ->
                   Alcotest.(check bool) "not ready" false h.Health.ready;
@@ -9608,7 +9579,7 @@ let test_partial_schema_health_is_always_available () =
                   Service.close service;
                   Db.close_connection conn)
                 (fun () ->
-                  Service.set_ready service true;
+                  Service.resume_pending_rebuild service;
                   let baseline =
                     match Service.health service with
                     | Error message -> Alcotest.fail message
@@ -9783,7 +9754,7 @@ let test_embedding_config_mismatch_health_check () =
                   ?rebuild_required ~instance_id:"embedding-hc-instance"
                   ~base_url:"http://127.0.0.1:0" ()
               in
-              Service.set_ready service true;
+              Service.resume_pending_rebuild service;
               Service.process_embeddings_once service ~bypass_quiet:true;
               match Service.health service with
               | Error message -> Alcotest.fail message
@@ -9853,8 +9824,7 @@ let test_schema_mismatch_rebuild_resets_meta () =
               Service.close service;
               Db.close_connection conn)
             (fun () ->
-              Service.set_ready service false;
-              (match Service.accept_rebuild service with
+                      (match Service.accept_rebuild service with
               | Error e -> Alcotest.fail e.Error.message
               | Ok job ->
                   let rec pump n =

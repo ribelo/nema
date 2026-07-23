@@ -53,7 +53,6 @@ val resume_pending_jobs : t -> unit
 val resume_pending_rebuild : t -> unit
 (** Resume a Rebuild that must finish before the Service begins accepting
     queries. Pending Sync work is left to background maintenance. *)
-val set_ready : t -> bool -> unit
 val handler : t -> Eta_http.Server.handler
 
 val accept_sync : t -> (Service_state.job, Error.t) result
