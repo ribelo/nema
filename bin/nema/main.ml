@@ -1,5 +1,6 @@
 open Cmdliner
 open Nema
+module Paths = Nema__Paths
 
 [@@@alert "-unsafe_multidomain"]
 
@@ -44,7 +45,31 @@ let run_io_effect : type value error.
   | Eta.Exit.Error cause -> (
       match Eta.Exit.to_result (Eta.Exit.Error cause) with
       | Some result -> result
-      | None -> failwith "configuration I/O effect failed")
+      | None -> failwith "I/O effect failed")
+
+let lifecycle_io name operation =
+  Eta.Effect.sync_result operation |> Eta.Effect.named name |> run_io_effect
+
+let load_service_state () =
+  lifecycle_io "nema.lifecycle.load_state" Service_state.load
+
+let save_service_state state =
+  lifecycle_io "nema.lifecycle.save_state" (fun () -> Service_state.save state)
+
+let prepare_daemon_log_path () =
+  lifecycle_io "nema.lifecycle.prepare_daemon_log" Paths.prepare_daemon_log_path
+
+let acquire_lock () =
+  lifecycle_io "nema.lifecycle.acquire_database_lock" Paths.try_acquire_db_lock
+
+let release_lock fd =
+  lifecycle_io "nema.lifecycle.release_database_lock" (fun () ->
+      Paths.release_db_lock fd)
+
+let report_release_lock fd =
+  match release_lock fd with
+  | Ok () -> ()
+  | Error message -> Output.Stderr.error ("database lock release failed: " ^ message)
 
 let render ~json ~pretty value =
   let mode = Output.Mode.resolve ~json:(Some json) ~pretty:(Some pretty) () in
@@ -59,7 +84,7 @@ let render ~json ~pretty value =
   | Pretty -> print_endline (Output.Json.to_string ~pretty:true value)
 
 let load_base_url () =
-  match Service_state.load () with
+  match load_service_state () with
   | Ok { instance = Some instance; _ } -> Ok instance.base_url
   | Ok { instance = None; _ } -> Error "service is not registered"
   | Error message -> Error ("invalid service state: " ^ message)
@@ -194,7 +219,7 @@ let wait_for_ready_instance ~base_url ~expected_pid =
           (Readiness_unavailable
              ("service process " ^ process_status_message status))
     | 0, _ -> (
-      match Service_state.load () with
+      match load_service_state () with
       | Error message ->
           Error (Invalid_readiness_state ("invalid service state: " ^ message))
       | Ok ({ instance = Some instance; _ } as state)
@@ -411,11 +436,9 @@ let parse_cmd =
   let term = Term.(const run $ json $ pretty $ file) in
   Cmd.v (Cmd.info "parse" ~doc:"Parse a markdown file locally." ~exits:exit_infos) term
 
-let acquire_lock () = Paths.try_acquire_db_lock ()
-
 let persist_instance ~instance_id ~base_url =
   let ( let* ) = Result.bind in
-  let* state = Service_state.load () in
+  let* state = load_service_state () in
   let state =
     {
       state with
@@ -429,7 +452,7 @@ let persist_instance ~instance_id ~base_url =
           };
     }
   in
-  let* () = Service_state.save state in
+  let* () = save_service_state state in
   Ok state
 
 let resolve_once resolver =
@@ -452,7 +475,7 @@ let run_service () =
           let db_path = Paths.database_path () in
           (match Db.open_existing ~path:db_path ~embedding_config with
           | Error error ->
-              Unix.close lock_fd;
+              report_release_lock lock_fd;
               Output.Stderr.error (Db.show_error error);
               Output.Exit.code Internal_error
           | Ok { conn; embedding_compatible; rebuild_required } ->
@@ -461,13 +484,13 @@ let run_service () =
               (match instance_id with
               | Error message ->
                   Db.close_connection conn;
-                  Unix.close lock_fd;
+                  report_release_lock lock_fd;
                   Output.Stderr.error ("instance id generation failed: " ^ message);
                   Output.Exit.code Internal_error
               | Ok instance_id -> (match persist_instance ~instance_id ~base_url with
               | Error message ->
                   Db.close_connection conn;
-                  Unix.close lock_fd;
+                  report_release_lock lock_fd;
                   Output.Stderr.error ("service-state persistence failed: " ^ message);
                   Output.Exit.code Internal_error
               | Ok persisted_state ->
@@ -637,8 +660,12 @@ let run_service () =
               in
               Option.iter Service.close !service_ref;
               Db.close_connection conn;
-              Unix.close lock_fd;
-              exit_code))))
+              (match release_lock lock_fd with
+              | Ok () -> exit_code
+              | Error message ->
+                  Output.Stderr.error
+                    ("database lock release failed: " ^ message);
+                  Output.Exit.code Internal_error)))))
 
 let serve_cmd =
   let run () = run_service () in
@@ -654,7 +681,7 @@ let daemon_cmd =
         Output.Stderr.error (Config.show_error error);
         Output.Exit.code Usage_error
     | Ok config -> (
-        match Paths.prepare_daemon_log_path () with
+        match prepare_daemon_log_path () with
         | Error message ->
             Output.Stderr.error ("failed to prepare daemon state: " ^ message);
             70
@@ -690,7 +717,7 @@ let daemon_cmd =
 
 let status_cmd =
   let run json pretty =
-    match Service_state.load () with
+    match load_service_state () with
     | Error message ->
         Output.Stderr.error message;
         70
@@ -763,7 +790,7 @@ let doctor_cmd =
 
 let stop_cmd =
   let run () =
-    match Service_state.load () with
+    match load_service_state () with
     | Error message ->
         Output.Stderr.error message;
         70
@@ -854,7 +881,7 @@ let restart_cmd =
     | Error error ->
         Error (Invalid_readiness_state (Config.show_error error))
     | Ok config -> (
-        match Paths.prepare_daemon_log_path () with
+        match prepare_daemon_log_path () with
         | Error message ->
             Error
               (Invalid_readiness_state
@@ -875,7 +902,7 @@ let restart_cmd =
                 Error error)))
   in
   let run () =
-    match Service_state.load () with
+    match load_service_state () with
     | Error message ->
         Output.Stderr.error message;
         70

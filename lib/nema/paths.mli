@@ -16,4 +16,4 @@ val prepare_daemon_log_path : unit -> (string, string) result
 
 (** Non-blocking exclusive lock for single-instance Service ownership. *)
 val try_acquire_db_lock : unit -> (Unix.file_descr, string) result
-val release_db_lock : Unix.file_descr -> unit
+val release_db_lock : Unix.file_descr -> (unit, string) result

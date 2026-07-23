@@ -1,4 +1,10 @@
 open Nema
+module Paths = Nema__Paths
+
+let release_db_lock fd =
+  match Paths.release_db_lock fd with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message
 
 let temp_dir prefix =
   let path = Filename.temp_file prefix "" in
@@ -7974,7 +7980,7 @@ let test_db_lock_single_owner () =
   | Error message -> Alcotest.fail message
   | Ok fd ->
       Fun.protect
-        ~finally:(fun () -> Paths.release_db_lock fd)
+        ~finally:(fun () -> release_db_lock fd)
         (fun () ->
           (* lockf is process-owned: a second open in this process still
              succeeds, so probe exclusivity from a child. *)
@@ -7982,7 +7988,7 @@ let test_db_lock_single_owner () =
           | 0 -> (
               match Paths.try_acquire_db_lock () with
               | Ok fd2 ->
-                  Paths.release_db_lock fd2;
+                  release_db_lock fd2;
                   exit 2
               | Error message ->
                   if
@@ -8001,7 +8007,13 @@ let test_db_lock_single_owner () =
               | _ -> Alcotest.fail "child did not exit cleanly"));
       match Paths.try_acquire_db_lock () with
       | Error message -> Alcotest.fail message
-      | Ok fd -> Paths.release_db_lock fd
+      | Ok fd -> release_db_lock fd;
+      let closed_path = Filename.concat state "closed-lock" in
+      let closed_fd = Unix.openfile closed_path [ Unix.O_CREAT; Unix.O_RDWR ] 0o600 in
+      Unix.close closed_fd;
+      (match Paths.release_db_lock closed_fd with
+      | Error _ -> ()
+      | Ok () -> Alcotest.fail "releasing a closed lock descriptor succeeded")
 
 let test_vault_disjoint_symlink_indexed () =
   let vault = temp_dir "nema-vault-symlink" in

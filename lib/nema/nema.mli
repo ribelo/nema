@@ -9,7 +9,6 @@ module Output = Output
 module Ast_json = Ast_json
 module Error = Error
 module Response_contract = Response_contract
-module Paths = Paths
 module Config = Config
 module Embedding_config = Embedding_config
 module Embedding = Embedding

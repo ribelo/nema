@@ -74,8 +74,22 @@ let try_acquire_db_lock () =
         Error (Os_error.message error ~operation ~argument))
 
 let release_db_lock fd =
-  (try Unix.lockf fd Unix.F_ULOCK 0
-   with exn ->
-     Output.Stderr.error
-       ("releasing database lock failed: " ^ Printexc.to_string exn));
-  Unix.close fd
+  let unlock =
+    try
+      Unix.lockf fd Unix.F_ULOCK 0;
+      Ok ()
+    with Unix.Unix_error (error, operation, argument) ->
+      Error (Os_error.message error ~operation ~argument)
+  in
+  let close =
+    try
+      Unix.close fd;
+      Ok ()
+    with Unix.Unix_error (error, operation, argument) ->
+      Error (Os_error.message error ~operation ~argument)
+  in
+  match (unlock, close) with
+  | Ok (), Ok () -> Ok ()
+  | Error message, Ok () | Ok (), Error message -> Error message
+  | Error unlock, Error close ->
+      Error (unlock ^ "; closing database lock also failed: " ^ close)

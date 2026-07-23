@@ -1,4 +1,5 @@
 open Nema
+module Paths = Nema__Paths
 
 let run_eta_effect : type value error.
     (value, error) Eta.Effect.t -> (value, error) result =
