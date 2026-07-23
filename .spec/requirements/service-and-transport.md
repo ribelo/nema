@@ -53,6 +53,7 @@ The service binds loopback as a transport choice, not a security control.
 - A service-state job shall use the settled job-status fields and common error object. ^svc-ssjb
 - If the service-state schema version is incompatible, then the service shall fail loudly rather than migrate, ignore, or guess at its contents. ^svc-ssvr
 - If service-state cannot be loaded or atomically replaced for an HTTP operation, then the service shall return the common `internal_error` response and shall not accept, start, or expose a job transition that was not durably persisted. ^svc-sserr
+- Durable job lookup and transition operations shall construct lazy typed Eta effects; they shall not load, lock, or replace service-state before those effects are interpreted. ^jobs-eff1
 - The system shall not introduce a second database for durable process or operation state. ^svc-nodb
 - The system shall not create a `.nema/` directory or other Nema-owned control state inside the Vault. ^cfg-2se3
 - The system shall read the Vault path, HTTP binding, and embedding settings from `$XDG_CONFIG_HOME/nema/config.toml`, falling back to `~/.config/nema/config.toml` when `XDG_CONFIG_HOME` is unset. ^cfg-tnld

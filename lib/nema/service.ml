@@ -232,6 +232,7 @@ let instance_id t = t.instance_id
 let base_url t = t.base_url
 let pid t = t.pid
 let new_instance_id () = Ids.instance ()
+let run_job_effect t effect = t.runtime.effects.run_io effect
 
 let worker_next_batch_at t =
   Option.map Time_util.to_rfc3339 t.worker.next_batch_at
@@ -490,10 +491,11 @@ let save_retry_error t ~message ?retry_after_until () =
           message;
         }
       in
-      Result.map ignore (Job_store.set_sync_retry t.jobs ~retry)
+      Job_store.set_sync_retry t.jobs ~retry |> run_job_effect t
+      |> Result.map ignore
 
 let clear_retry_error t =
-  Result.map ignore (Job_store.clear_sync_retry t.jobs)
+  Job_store.clear_sync_retry t.jobs |> run_job_effect t |> Result.map ignore
 
 let accept_job t kind =
   match
@@ -510,6 +512,7 @@ let accept_job t kind =
            ~message:("generating job id failed: " ^ message) ())
   | Ok id ->
       Job_store.accept t.jobs ~kind ~id ~accepted_at:(Time_util.now_unix ())
+      |> run_job_effect t
   |> Result.map (fun (job, created) ->
          if created then (
            if kind = Service_state.Sync then t.embedding_dirty <- true;
@@ -520,7 +523,7 @@ let accept_sync t = accept_job t Service_state.Sync
 let accept_rebuild t = accept_job t Service_state.Rebuild
 
 let job_status t ~kind ~id =
-  match Job_store.find_job t.jobs ~kind ~id with
+  match Job_store.find_job t.jobs ~kind ~id |> run_job_effect t with
   | Error _ as error -> error
   | Ok (Some job) -> Ok job
   | Ok None ->
@@ -1050,7 +1053,9 @@ let merge_running_sync_reconcile t (summary : Corpus_store.structural_summary) =
     in
     Ok (summary.generation, merged_summary)
   in
-  match Job_store.checkpoint_running_sync_with t.jobs merge with
+  match
+    Job_store.checkpoint_running_sync_with t.jobs merge |> run_job_effect t
+  with
   | Ok _ -> ()
   | Error error -> log_persistence_error error
 
@@ -1310,12 +1315,15 @@ let fail_running_sync t (job : Service_state.job) ~code ~message ~covered
              ~generation:(Service_state.generation active)))
       ~error:{ code = Error.code_to_string code; message; details }
       ~operational
+    |> run_job_effect t
   with
   | Ok _ -> ()
   | Error error -> log_persistence_error error
 
 let fail_active_sync_embedding t ~message =
-  match Job_store.active_job t.jobs ~kind:Service_state.Sync with
+  match
+    Job_store.active_job t.jobs ~kind:Service_state.Sync |> run_job_effect t
+  with
   | Error error -> log_persistence_error error
   | Ok job -> (match job with
       | Some job when Service_state.state job = Service_state.Running ->
@@ -1647,6 +1655,7 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                             ~summary:(fun active ->
                               sync_summary_of_job active ~covered ~total
                                 ~generation:(Some generation))
+                          |> run_job_effect t
                         in
                         (match persisted with
                         | Ok _ ->
@@ -1657,7 +1666,9 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                               (error.Error.message, Some (covered, total)))))))
 
 let active_running_sync t id =
-  match Job_store.find_job t.jobs ~kind:Service_state.Sync ~id with
+  match
+    Job_store.find_job t.jobs ~kind:Service_state.Sync ~id |> run_job_effect t
+  with
   | Error error ->
       log_persistence_error error;
       None
@@ -1709,6 +1720,7 @@ let run_sync_job t (job : Service_state.job) =
   let started =
     Job_store.start t.jobs ~kind:Service_state.Sync ~id:(Service_state.id job)
       ~started_at:(Time_util.now_unix ())
+    |> run_job_effect t
   in
   match started with
   | Error error -> log_persistence_error error
@@ -1723,6 +1735,7 @@ let run_sync_job t (job : Service_state.job) =
            ~summary:(fun active -> Service_state.summary active)
            ~error:{ code = "internal_error"; message; details = Output.Json.Null }
            ~operational:None
+         |> run_job_effect t
        with
       | Ok _ -> ()
       | Error error -> log_persistence_error error)
@@ -1742,6 +1755,7 @@ let run_sync_job t (job : Service_state.job) =
       (match
          Job_store.checkpoint_with t.jobs ~kind:Service_state.Sync ~id:(Service_state.id job)
            (fun _ -> Ok (summary.generation, sync_summary))
+         |> run_job_effect t
        with
       | Error error -> log_persistence_error error
       | Ok job ->
@@ -1792,6 +1806,7 @@ let run_sync_job t (job : Service_state.job) =
                                    ( generation,
                                      sync_summary_of_job current ~covered ~total
                                        ~generation:(Service_state.generation current) ))
+                         |> run_job_effect t
                        with
                       | Ok _ -> ()
                       | Error error -> log_persistence_error error))))
@@ -1815,7 +1830,8 @@ let rebuild_schema_in_place t =
 type rebuild_outcome = Rebuild_completed | Rebuild_not_completed
 
 let persist_rebuild_mutation_started t id =
-  Result.map ignore (Job_store.mark_rebuild_mutation_started t.jobs ~id)
+  Job_store.mark_rebuild_mutation_started t.jobs ~id |> run_job_effect t
+  |> Result.map ignore
 
 let persist_rebuild_required_marker t =
   match
@@ -1839,6 +1855,7 @@ let run_rebuild_job t (job : Service_state.job) =
   let started =
     Job_store.start t.jobs ~kind:Service_state.Rebuild ~id:(Service_state.id job)
       ~started_at:(Time_util.now_unix ())
+    |> run_job_effect t
   in
   match started with
   | Error error ->
@@ -1933,6 +1950,7 @@ let run_rebuild_job t (job : Service_state.job) =
            ~summary:(fun active -> Service_state.summary active)
            ~error:{ code = "internal_error"; message; details = Output.Json.Null }
            ~operational:None
+         |> run_job_effect t
        with
       | Ok _ -> ()
       | Error error -> log_persistence_error error);
@@ -1958,6 +1976,7 @@ let run_rebuild_job t (job : Service_state.job) =
                ~error:
                  { code = "internal_error"; message; details = Output.Json.Null }
                ~operational:None
+             |> run_job_effect t
            with
           | Ok _ -> ()
           | Error error -> log_persistence_error error);
@@ -1978,6 +1997,7 @@ let run_rebuild_job t (job : Service_state.job) =
              Job_store.complete t.jobs ~kind:Service_state.Rebuild ~id:(Service_state.id job)
                ~finished_at:(Time_util.now_unix ())
                ~generation:summary.generation ~summary:(fun _ -> rebuild_summary)
+             |> run_job_effect t
            with
           | Ok _ -> Rebuild_completed
           | Error error ->
@@ -1987,7 +2007,7 @@ let run_rebuild_job t (job : Service_state.job) =
 
 
 let run_maintenance_once t =
-  let selected = Job_store.next_job t.jobs in
+  let selected = Job_store.next_job t.jobs |> run_job_effect t in
   match selected with
   | Error error -> log_persistence_error error
   | Ok None -> ignore (maybe_coalesce_watch t)
@@ -2007,7 +2027,7 @@ let run_maintenance_once t =
 let interrupt t = Db.Connection.interrupt t.conn
 
 let next_job t =
-  match Job_store.next_job t.jobs with
+  match Job_store.next_job t.jobs |> run_job_effect t with
   | Ok job -> job
   | Error error -> failwith error.Error.message
 
@@ -2681,7 +2701,7 @@ let mark_serving_after_startup_resume t =
   match t.availability with Starting -> t.availability <- Serving | _ -> ()
 
 let resume_pending_jobs t =
-  match Job_store.next_job t.jobs with
+  match Job_store.next_job t.jobs |> run_job_effect t with
   | Error error -> log_persistence_error error
   | Ok next ->
       match next with
@@ -2706,7 +2726,7 @@ let resume_pending_jobs t =
           | Completed | Failed -> ())
 
 let resume_pending_rebuild t =
-  match Job_store.next_job t.jobs with
+  match Job_store.next_job t.jobs |> run_job_effect t with
   | Error error -> log_persistence_error error
   | Ok next -> (
       match next with

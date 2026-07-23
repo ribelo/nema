@@ -17,9 +17,9 @@ let load () =
 let save state =
   Result.map_error (persistence_error "save") (Service_state.save state)
 
-let read t = with_lock t load
+let read_now t = with_lock t load
 
-let transact t mutation =
+let transact_now t mutation =
   with_lock t (fun () ->
       let ( let* ) = Result.bind in
       let* state = load () in
@@ -61,8 +61,8 @@ let active (state : Service_state.t) ~kind ~id =
   | Some job when String.equal (Service_state.id job) id -> Ok job
   | _ -> Error (mutation_error ("active job changed: " ^ id))
 
-let accept t ~kind ~id ~accepted_at =
-  transact t (fun state ->
+let accept_now t ~kind ~id ~accepted_at =
+  transact_now t (fun state ->
       match (slot state kind).active with
       | Some job
         when Service_state.state job = Service_state.Accepted
@@ -72,25 +72,25 @@ let accept t ~kind ~id ~accepted_at =
           let job = Service_state.accepted_job ~kind ~id ~accepted_at in
           Ok (Replace (replace_active state kind job, (job, true))))
 
-let find_job t ~kind ~id =
+let find_job_now t ~kind ~id =
   Result.map
     (fun state -> Service_state.find_job state ~kind ~id)
-    (read t)
+    (read_now t)
 
-let active_job t ~kind =
-  Result.map (fun state -> (slot state kind).active) (read t)
+let active_job_now t ~kind =
+  Result.map (fun state -> (slot state kind).active) (read_now t)
 
-let next_job t = Result.map Service_state.next_job (read t)
+let next_job_now t = Result.map Service_state.next_job (read_now t)
 
-let start t ~kind ~id ~started_at =
-  transact t (fun state ->
+let start_now t ~kind ~id ~started_at =
+  transact_now t (fun state ->
       let ( let* ) = Result.bind in
       let* job = active state ~kind ~id in
       let* job = transition (Service_state.start_job ~started_at job) in
       Ok (Replace (replace_active state kind job, job)))
 
-let checkpoint_with t ~kind ~id make_checkpoint =
-  transact t (fun state ->
+let checkpoint_with_now t ~kind ~id make_checkpoint =
+  transact_now t (fun state ->
       let ( let* ) = Result.bind in
       let* job = active state ~kind ~id in
       let* generation, summary =
@@ -101,8 +101,8 @@ let checkpoint_with t ~kind ~id make_checkpoint =
       in
       Ok (Replace (replace_active state kind job, job)))
 
-let checkpoint_running_sync_with t make_checkpoint =
-  transact t (fun state ->
+let checkpoint_running_sync_with_now t make_checkpoint =
+  transact_now t (fun state ->
       match state.sync.active with
       | Some job when Service_state.state job = Service_state.Running ->
           let ( let* ) = Result.bind in
@@ -115,8 +115,8 @@ let checkpoint_running_sync_with t make_checkpoint =
           Ok (Replace (replace_active state Service_state.Sync job, true))
       | _ -> Ok (Unchanged false))
 
-let set_sync_retry t ~retry =
-  transact t (fun state ->
+let set_sync_retry_now t ~retry =
+  transact_now t (fun state ->
       match state.sync.active with
       | Some job when Service_state.state job = Service_state.Running ->
           let ( let* ) = Result.bind in
@@ -138,8 +138,8 @@ let set_sync_retry t ~retry =
               Ok (Replace (state, true))
           | _ -> Ok (Unchanged false)))
 
-let clear_sync_retry t =
-  transact t (fun state ->
+let clear_sync_retry_now t =
+  transact_now t (fun state ->
       match state.sync.active with
       | Some job
         when Service_state.state job = Service_state.Running
@@ -160,8 +160,8 @@ let clear_sync_retry t =
               Ok (Replace (state, true))
           | _ -> Ok (Unchanged false)))
 
-let mark_rebuild_mutation_started t ~id =
-  transact t (fun state ->
+let mark_rebuild_mutation_started_now t ~id =
+  transact_now t (fun state ->
       let ( let* ) = Result.bind in
       let* job = active state ~kind:Service_state.Rebuild ~id in
       let* job =
@@ -169,8 +169,8 @@ let mark_rebuild_mutation_started t ~id =
       in
       Ok (Replace (replace_active state Rebuild job, job)))
 
-let complete t ~kind ~id ~finished_at ~generation ~summary =
-  transact t (fun state ->
+let complete_now t ~kind ~id ~finished_at ~generation ~summary =
+  transact_now t (fun state ->
       let ( let* ) = Result.bind in
       let* job = active state ~kind ~id in
       let* job =
@@ -180,8 +180,8 @@ let complete t ~kind ~id ~finished_at ~generation ~summary =
       in
       Ok (Replace (finish state kind job, job)))
 
-let fail t ~kind ~id ~finished_at ~generation ~summary ~error ~operational =
-  transact t (fun state ->
+let fail_now t ~kind ~id ~finished_at ~generation ~summary ~error ~operational =
+  transact_now t (fun state ->
       let ( let* ) = Result.bind in
       let* job = active state ~kind ~id in
       let* job =
@@ -190,3 +190,47 @@ let fail t ~kind ~id ~finished_at ~generation ~summary ~error ~operational =
              ~summary:(summary job) ~error ~operational job)
       in
       Ok (Replace (finish state kind job, job)))
+
+let effect name operation =
+  Eta.Effect.sync_result operation |> Eta.Effect.named ("nema.jobs." ^ name)
+
+let accept t ~kind ~id ~accepted_at =
+  effect "accept" (fun () -> accept_now t ~kind ~id ~accepted_at)
+
+let find_job t ~kind ~id =
+  effect "find" (fun () -> find_job_now t ~kind ~id)
+
+let active_job t ~kind =
+  effect "active" (fun () -> active_job_now t ~kind)
+
+let next_job t = effect "next" (fun () -> next_job_now t)
+
+let start t ~kind ~id ~started_at =
+  effect "start" (fun () -> start_now t ~kind ~id ~started_at)
+
+let checkpoint_with t ~kind ~id make_checkpoint =
+  effect "checkpoint" (fun () ->
+      checkpoint_with_now t ~kind ~id make_checkpoint)
+
+let checkpoint_running_sync_with t make_checkpoint =
+  effect "checkpoint_sync" (fun () ->
+      checkpoint_running_sync_with_now t make_checkpoint)
+
+let set_sync_retry t ~retry =
+  effect "set_sync_retry" (fun () -> set_sync_retry_now t ~retry)
+
+let clear_sync_retry t =
+  effect "clear_sync_retry" (fun () -> clear_sync_retry_now t)
+
+let mark_rebuild_mutation_started t ~id =
+  effect "mark_rebuild_mutation" (fun () ->
+      mark_rebuild_mutation_started_now t ~id)
+
+let complete t ~kind ~id ~finished_at ~generation ~summary =
+  effect "complete" (fun () ->
+      complete_now t ~kind ~id ~finished_at ~generation ~summary)
+
+let fail t ~kind ~id ~finished_at ~generation ~summary ~error ~operational =
+  effect "fail" (fun () ->
+      fail_now t ~kind ~id ~finished_at ~generation ~summary ~error
+        ~operational)

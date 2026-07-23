@@ -612,9 +612,18 @@ let test_job_store_transaction_validation () =
   | Ok () -> ()
   | Error message -> Alcotest.fail message);
   let store = Nema__Job_store.create () in
+  let accept_effect =
+    Nema__Job_store.accept store ~kind:Service_state.Sync
+      ~id:"transactional-sync" ~accepted_at:1.
+  in
+  (match Service_state.load () with
+  | Error message -> Alcotest.fail message
+  | Ok state ->
+      Alcotest.(check bool)
+        "effect assembly does not persist acceptance" true
+        (Service_state.active_job state ~kind:Service_state.Sync = None));
   (match
-     Nema__Job_store.accept store ~kind:Service_state.Sync
-       ~id:"transactional-sync" ~accepted_at:1.
+     run_eta_effect accept_effect
    with
   | Ok (_, true) -> ()
   | Ok (_, false) -> Alcotest.fail "new job was not accepted"
@@ -632,30 +641,34 @@ let test_job_store_transaction_validation () =
       }
   in
   (match
-     Nema__Job_store.complete store ~kind:Service_state.Sync
-       ~id:"transactional-sync" ~finished_at:2. ~generation:1L
-       ~summary:(fun _ -> summary)
+     run_eta_effect
+       (Nema__Job_store.complete store ~kind:Service_state.Sync
+          ~id:"transactional-sync" ~finished_at:2. ~generation:1L
+          ~summary:(fun _ -> summary))
    with
   | Error _ -> ()
   | Ok _ -> Alcotest.fail "accepted job completed without starting");
   match
-    Nema__Job_store.find_job store ~kind:Service_state.Sync
-      ~id:"transactional-sync"
+    run_eta_effect
+      (Nema__Job_store.find_job store ~kind:Service_state.Sync
+         ~id:"transactional-sync")
   with
   | Error error -> Alcotest.fail error.Error.message
   | Ok (Some job) ->
       Alcotest.(check bool) "last valid state remains" true
         (Service_state.state job = Service_state.Accepted);
       (match
-         Nema__Job_store.start store ~kind:Service_state.Sync
-           ~id:"transactional-sync" ~started_at:3.
+         run_eta_effect
+           (Nema__Job_store.start store ~kind:Service_state.Sync
+              ~id:"transactional-sync" ~started_at:3.)
        with
       | Ok _ -> ()
       | Error error -> Alcotest.fail error.Error.message);
       (match
-         Nema__Job_store.complete store ~kind:Service_state.Sync
-           ~id:"transactional-sync" ~finished_at:4. ~generation:1L
-           ~summary:(fun _ -> summary)
+         run_eta_effect
+           (Nema__Job_store.complete store ~kind:Service_state.Sync
+              ~id:"transactional-sync" ~finished_at:4. ~generation:1L
+              ~summary:(fun _ -> summary))
        with
       | Ok completed ->
           Alcotest.(check bool) "typed transaction completes" true

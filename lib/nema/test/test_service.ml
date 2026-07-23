@@ -1330,12 +1330,16 @@ let test_job_does_not_start_when_running_state_cannot_persist () =
 let test_job_does_not_complete_when_terminal_state_cannot_persist () =
   let made_unwritable = ref false in
   let armed = ref false in
+  let effects_after_armed = ref 0 in
   let effects : Service.effect_runner =
     {
       run = run_eta_effect;
       run_io =
         (fun effect ->
-          if !armed && not !made_unwritable then (
+          if !armed then incr effects_after_armed;
+          (* Selection and Running publication are the first two durable effects.
+             Fail the later rebuild work so only terminal publication is denied. *)
+          if !effects_after_armed = 3 && not !made_unwritable then (
             made_unwritable := true;
             Unix.chmod (Filename.dirname (Paths.service_state_path ())) 0o500);
           run_eta_effect effect);
