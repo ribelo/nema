@@ -425,20 +425,15 @@ let run_cypher effect =
 
 let test_cypher_classifier () =
   with_db (fun conn _embedding ->
-      (match
-         Db.Connection.classify_read_only conn
-           "MATCH (d:Document) RETURN d.path AS path"
-       with
-      | Ok true -> ()
-      | Ok false -> Alcotest.fail "MATCH should be read-only"
-      | Error e -> Alcotest.fail (Eta_ladybug.show_error e));
-      (match
-         Db.Connection.classify_read_only conn
-           "CREATE (d:Document {path: 'x.md'}) RETURN d.path AS path"
-       with
-      | Ok false -> ()
-      | Ok true -> Alcotest.fail "CREATE should be mutating"
-      | Error e -> Alcotest.fail (Eta_ladybug.show_error e));
+      let classify cypher expected message =
+        match Db.Connection.classify_read_only conn cypher with
+        | Ok actual -> Alcotest.(check bool) message expected actual
+        | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      in
+      classify "MATCH (d:Document) RETURN d.path AS path" true
+        "MATCH should be read-only";
+      classify "CREATE (d:Document {path: 'x.md'}) RETURN d.path AS path" false
+        "CREATE should be mutating";
       (match
          run_cypher
            (Cypher.query conn
@@ -446,27 +441,37 @@ let test_cypher_classifier () =
        with
       | Error message -> Alcotest.fail message
       | Ok rows -> Alcotest.(check bool) "rows" true (rows <> []));
-      match
-        run_cypher
-          (Cypher.query conn
-             ~cypher:
-               "CREATE (d:Document {path: 'nope.md'}) RETURN d.path AS path"
-             ~params:[])
-      with
+      (match
+         run_cypher
+           (Cypher.query conn
+              ~cypher:
+                "CREATE (d:Document {path: 'nope.md'}) RETURN d.path AS path"
+              ~params:[])
+       with
       | Ok _ -> Alcotest.fail "expected cypher_not_read_only"
       | Error message ->
           let lower = String.lowercase_ascii message in
+          let contains needle =
+            let n = String.length needle in
+            let rec loop i =
+              i + n <= String.length lower
+              && (String.sub lower i n = needle || loop (i + 1))
+            in
+            loop 0
+          in
           Alcotest.(check bool)
             "rejected as mutating" true
-            (let contains needle =
-               let n = String.length needle in
-               let rec loop i =
-                 i + n <= String.length lower
-                 && (String.sub lower i n = needle || loop (i + 1))
-               in
-               loop 0
-             in
-             contains "not read-only" || contains "mutating" || contains "create"))
+            (contains "not read-only" || contains "mutating" || contains "create"));
+      (match run_cypher (Cypher.query conn ~cypher:"MATCH (" ~params:[]) with
+      | Ok _ -> Alcotest.fail "invalid Cypher unexpectedly succeeded"
+      | Error _ -> ());
+      match
+        run_cypher
+          (Cypher.query conn
+             ~cypher:"MATCH (d:Document) RETURN count(d) AS n" ~params:[])
+      with
+      | Error message -> Alcotest.fail ("transaction was not rolled back: " ^ message)
+      | Ok _ -> ())
 
 let json_field name = function
   | Output.Json.Object fields -> List.assoc_opt name fields

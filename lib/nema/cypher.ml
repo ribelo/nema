@@ -207,7 +207,11 @@ let commit conn =
 
 let rollback conn =
   match Db.Connection.exec conn "ROLLBACK" with
-  | Ok () | Error _ -> ()
+  | Ok () -> ()
+  | Error cause ->
+      Output.Stderr.error
+        (Format.asprintf "rollback Cypher transaction failed: %a"
+           Eta_ladybug.pp_error cause)
 
 let row_to_json ?pk_by_id (row : (string * Db.Value.t) list) =
   Db.cypher_row_to_json ?pk_by_id row
