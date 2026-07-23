@@ -46,6 +46,7 @@ let start ~vault_root =
       Filename.concat (Sys.getcwd ()) vault_root
     else vault_root
   in
+  ignore (Unix.realpath root);
   let fd = Inotify.init ~nonblock:true in
   let t =
     {
