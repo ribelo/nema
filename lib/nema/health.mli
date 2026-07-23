@@ -30,9 +30,9 @@ type t = {
 
 type observation
 
-val observe : Db.Connection.t -> observation
+val observe : Db.Connection.t -> observation * string list
 (** Best-effort independent reads of health facts that may remain available in
-    a partial schema. Never mutates the database and never fails as a whole. *)
+    a partial schema. Every failed read is returned for mandatory logging. *)
 
 val worker_state_to_string : worker_state -> string
 val to_json : t -> Output.Json.t

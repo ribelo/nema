@@ -445,7 +445,8 @@ let health t =
         Ok snapshot
     | Error message ->
       let reason = Option.value t.rebuild_required_reason ~default:message in
-      let observation = Health.observe t.conn in
+      let observation, observation_errors = Health.observe t.conn in
+      List.iter Output.Stderr.error observation_errors;
       Ok
           (unavailable_health t ?previous:t.health_snapshot ~observation
              ~check_id:"schema" reason)

@@ -61,21 +61,38 @@ let observed_document_count conn state =
       ~decode:Db.Decode.(int "document_count") ()
   in
   match Db.Connection.query conn query with
-  | Ok [ count ] -> Some (Int64.to_int count)
-  | Error _ | Ok _ -> None
+  | Ok [ count ] -> Ok (Int64.to_int count)
+  | Error cause ->
+      Error
+        (Format.asprintf "observe %s Document count: %a" state
+           Eta_ladybug.pp_error cause)
+  | Ok _ -> Error (Printf.sprintf "observe %s Document count: invalid row" state)
 
 let observe conn =
-  let generation =
-    match Indexer.read_generation conn with Ok value -> Some value | Error _ -> None
-  in
-  let current_documents = observed_document_count conn "current" in
-  let stale_documents = observed_document_count conn "stale" in
-  let embedding_coverage =
-    match Indexer.embedding_coverage conn with
+  let errors = ref [] in
+  let keep operation show = function
     | Ok value -> Some value
-    | Error _ -> None
+    | Error error ->
+        errors := (operation ^ ": " ^ show error) :: !errors;
+        None
   in
-  { generation; current_documents; stale_documents; embedding_coverage }
+  let generation =
+    keep "observe generation" Indexer.show_error (Indexer.read_generation conn)
+  in
+  let current_documents =
+    keep "observe current Documents" Fun.id
+      (observed_document_count conn "current")
+  in
+  let stale_documents =
+    keep "observe stale Documents" Fun.id
+      (observed_document_count conn "stale")
+  in
+  let embedding_coverage =
+    keep "observe embedding coverage" Indexer.show_error
+      (Indexer.embedding_coverage conn)
+  in
+  ( { generation; current_documents; stale_documents; embedding_coverage },
+    List.rev !errors )
 
 let unavailable ?previous ?observation ~pid ~instance_id ~unindexed_documents
     ~watcher_status ~watcher_last_event_at ~watcher_last_error ~worker_state
