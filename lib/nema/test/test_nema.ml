@@ -735,6 +735,30 @@ let test_service_startup_state_is_lazy_and_job_facade_is_public () =
   | Output.Json.Object _ -> ()
   | _ -> Alcotest.fail "public job JSON must be an object"
 
+let test_maintenance_owns_jobs_and_wake_generation () =
+  (match Service_state.save Service_state.empty with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message);
+  let maintenance =
+    Nema__Maintenance.create
+      ~runner:{ Nema__Maintenance.run = (fun effect -> run_eta_effect effect) }
+  in
+  let observed = Nema__Maintenance.observed_generation maintenance in
+  Nema__Maintenance.signal maintenance;
+  Nema__Maintenance.wait_for_signal maintenance ~observed_generation:observed;
+  Alcotest.(check int)
+    "wake generation" (observed + 1)
+    (Nema__Maintenance.observed_generation maintenance);
+  match
+    Nema__Maintenance.accept maintenance ~kind:Service_state.Sync
+      ~id:"maintenance-owned" ~accepted_at:1.
+  with
+  | Error error -> Alcotest.fail error.Error.message
+  | Ok (job, accepted) ->
+      Alcotest.(check bool) "accepted" true accepted;
+      Alcotest.(check string)
+        "owned job" "maintenance-owned" (Service_state.id job)
+
 let test_time_util_strict_rfc3339 () =
   let parse text =
     match Time_util.of_rfc3339 text with
@@ -2326,6 +2350,8 @@ let () =
             test_job_store_publishes_durable_snapshot;
           Alcotest.test_case "lazy startup state and public job facade" `Quick
             test_service_startup_state_is_lazy_and_job_facade_is_public;
+          Alcotest.test_case "maintenance owns jobs and wake generation" `Quick
+            test_maintenance_owns_jobs_and_wake_generation;
           Alcotest.test_case "identity matches" `Quick
             test_service_state_identity_matches;
           Alcotest.test_case "decode health identity" `Quick

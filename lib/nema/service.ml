@@ -73,9 +73,7 @@ type t = {
   runtime : runtime;
   work_observer : work_observer;
   gate : Gate.t;
-  jobs : Job_store.t;
-  wake : Eio.Condition.t;
-  mutable wake_generation : int;
+  maintenance : Maintenance.t;
   file_mtimes : (string, int64) Hashtbl.t;
   mutable watcher : Watcher.t option;
   pending_watch_paths : (string, bool) Hashtbl.t;
@@ -166,9 +164,9 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     runtime;
     work_observer;
     gate = Gate.create ();
-    jobs = Job_store.create ();
-    wake = Eio.Condition.create ();
-    wake_generation = 0;
+    maintenance =
+      Maintenance.create
+        ~runner:{ Maintenance.run = (fun effect -> runtime.effects.run_io effect) };
     file_mtimes = Hashtbl.create 256;
     watcher = None;
     pending_watch_paths = Hashtbl.create 64;
@@ -231,8 +229,6 @@ let load_startup_state () =
   Eta.Effect.sync_result Service_state.load
   |> Eta.Effect.named "nema.service.load_startup_state"
 
-let run_job_effect t effect = t.runtime.effects.run_io effect
-
 let worker_next_batch_at t =
   Option.map Time_util.to_rfc3339 (Embedding_worker.next_batch_at t.worker)
 
@@ -250,8 +246,7 @@ let set_worker_delay t delay =
   deadline
 
 let signal_background t =
-  t.wake_generation <- t.wake_generation + 1;
-  Eio.Condition.broadcast t.wake
+  Maintenance.signal t.maintenance
 
 let json_headers =
   match
@@ -365,11 +360,11 @@ let save_retry_error t ~message ?retry_after_until () =
           message;
         }
       in
-      Job_store.set_sync_retry t.jobs ~retry |> run_job_effect t
+      Maintenance.set_sync_retry t.maintenance ~retry
       |> Result.map ignore
 
 let clear_retry_error t =
-  Job_store.clear_sync_retry t.jobs |> run_job_effect t |> Result.map ignore
+  Maintenance.clear_sync_retry t.maintenance |> Result.map ignore
 
 let accept_job t kind =
   match
@@ -385,8 +380,7 @@ let accept_job t kind =
         (Error.make ~code:Error.Internal_error
            ~message:("generating job id failed: " ^ message) ())
   | Ok id ->
-      Job_store.accept t.jobs ~kind ~id ~accepted_at:(Time_util.now_unix ())
-      |> run_job_effect t
+      Maintenance.accept t.maintenance ~kind ~id ~accepted_at:(Time_util.now_unix ())
   |> Result.map (fun (job, created) ->
          if created then (
            if kind = Service_state.Sync then Embedding_worker.set_dirty t.worker true;
@@ -397,7 +391,7 @@ let accept_sync t = accept_job t Service_state.Sync
 let accept_rebuild t = accept_job t Service_state.Rebuild
 
 let job_status t ~kind ~id =
-  match Job_store.find_job t.jobs ~kind ~id |> run_job_effect t with
+  match Maintenance.find_job t.maintenance ~kind ~id with
   | Error _ as error -> error
   | Ok (Some job) -> Ok job
   | Ok None ->
@@ -928,7 +922,7 @@ let merge_running_sync_reconcile t (summary : Corpus_store.structural_summary) =
     Ok (summary.generation, merged_summary)
   in
   match
-    Job_store.checkpoint_running_sync_with t.jobs merge |> run_job_effect t
+    Maintenance.checkpoint_running_sync_with t.maintenance merge
   with
   | Ok _ -> ()
   | Error error -> log_persistence_error error
@@ -1184,7 +1178,7 @@ let fail_running_sync t (job : Service_state.job) ~code ~message ~covered
   in
   Embedding_worker.set_bypass_quiet t.worker false;
   match
-    Job_store.fail t.jobs ~kind:Service_state.Sync ~id:(Service_state.id job)
+    Maintenance.fail t.maintenance ~kind:Service_state.Sync ~id:(Service_state.id job)
       ~finished_at:(Time_util.now_unix ())
       ~generation:(fun active -> Service_state.generation active)
       ~summary:(fun active ->
@@ -1193,14 +1187,13 @@ let fail_running_sync t (job : Service_state.job) ~code ~message ~covered
              ~generation:(Service_state.generation active)))
       ~error:{ code = Error.code_to_string code; message; details }
       ~operational
-    |> run_job_effect t
   with
   | Ok _ -> ()
   | Error error -> log_persistence_error error
 
 let fail_active_sync_embedding t ~message =
   match
-    Job_store.active_job t.jobs ~kind:Service_state.Sync |> run_job_effect t
+    Maintenance.active_job t.maintenance ~kind:Service_state.Sync
   with
   | Error error -> log_persistence_error error
   | Ok job -> (match job with
@@ -1526,13 +1519,12 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                           (Corpus_store.show_error error, Some (covered, total))
                     | Ok () ->
                         let persisted =
-                          Job_store.complete t.jobs ~kind:Service_state.Sync
+                          Maintenance.complete t.maintenance ~kind:Service_state.Sync
                             ~id:(Service_state.id job) ~finished_at:(Time_util.now_unix ())
                             ~generation
                             ~summary:(fun active ->
                               sync_summary_of_job active ~covered ~total
                                 ~generation:(Some generation))
-                          |> run_job_effect t
                         in
                         (match persisted with
                         | Ok _ ->
@@ -1544,7 +1536,7 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
 
 let active_running_sync t id =
   match
-    Job_store.find_job t.jobs ~kind:Service_state.Sync ~id |> run_job_effect t
+    Maintenance.find_job t.maintenance ~kind:Service_state.Sync ~id
   with
   | Error error ->
       log_persistence_error error;
@@ -1595,9 +1587,8 @@ let continue_running_sync t (job : Service_state.job) =
 
 let run_sync_job t (job : Service_state.job) =
   let started =
-    Job_store.start t.jobs ~kind:Service_state.Sync ~id:(Service_state.id job)
+    Maintenance.start t.maintenance ~kind:Service_state.Sync ~id:(Service_state.id job)
       ~started_at:(Time_util.now_unix ())
-    |> run_job_effect t
   in
   match started with
   | Error error -> log_persistence_error error
@@ -1606,13 +1597,12 @@ let run_sync_job t (job : Service_state.job) =
       (match structural_reconcile t ~force_reparse:false () with
   | Error message ->
       (match
-         Job_store.fail t.jobs ~kind:Service_state.Sync ~id:(Service_state.id job)
+         Maintenance.fail t.maintenance ~kind:Service_state.Sync ~id:(Service_state.id job)
            ~finished_at:(Time_util.now_unix ())
            ~generation:(fun active -> Service_state.generation active)
            ~summary:(fun active -> Service_state.summary active)
            ~error:{ code = "internal_error"; message; details = Output.Json.Null }
            ~operational:None
-         |> run_job_effect t
        with
       | Ok _ -> ()
       | Error error -> log_persistence_error error)
@@ -1630,9 +1620,8 @@ let run_sync_job t (job : Service_state.job) =
           }
       in
       (match
-         Job_store.checkpoint_with t.jobs ~kind:Service_state.Sync ~id:(Service_state.id job)
+         Maintenance.checkpoint_with t.maintenance ~kind:Service_state.Sync ~id:(Service_state.id job)
            (fun _ -> Ok (summary.generation, sync_summary))
-         |> run_job_effect t
        with
       | Error error -> log_persistence_error error
       | Ok job ->
@@ -1672,7 +1661,7 @@ let run_sync_job t (job : Service_state.job) =
                         ~covered ~total
                     else
                       (match
-                         Job_store.checkpoint_with t.jobs
+                         Maintenance.checkpoint_with t.maintenance
                            ~kind:Service_state.Sync ~id:(Service_state.id active) (fun current ->
                              match Service_state.generation current with
                              | None ->
@@ -1683,7 +1672,6 @@ let run_sync_job t (job : Service_state.job) =
                                    ( generation,
                                      sync_summary_of_job current ~covered ~total
                                        ~generation:(Service_state.generation current) ))
-                         |> run_job_effect t
                        with
                       | Ok _ -> ()
                       | Error error -> log_persistence_error error))))
@@ -1706,7 +1694,7 @@ let rebuild_schema_in_place t =
 type rebuild_outcome = Rebuild_completed | Rebuild_not_completed
 
 let persist_rebuild_mutation_started t id =
-  Job_store.mark_rebuild_mutation_started t.jobs ~id |> run_job_effect t
+  Maintenance.mark_rebuild_mutation_started t.maintenance ~id
   |> Result.map ignore
 
 let persist_rebuild_required_marker t =
@@ -1729,9 +1717,8 @@ let persist_rebuild_required_marker t =
 let run_rebuild_job t (job : Service_state.job) =
   let resumed_may_have_mutated = Service_state.rebuild_mutation_started job in
   let started =
-    Job_store.start t.jobs ~kind:Service_state.Rebuild ~id:(Service_state.id job)
+    Maintenance.start t.maintenance ~kind:Service_state.Rebuild ~id:(Service_state.id job)
       ~started_at:(Time_util.now_unix ())
-    |> run_job_effect t
   in
   match started with
   | Error error ->
@@ -1820,13 +1807,12 @@ let run_rebuild_job t (job : Service_state.job) =
       if not recovery_marker_persisted then Rebuild_not_completed
       else (
       (match
-         Job_store.fail t.jobs ~kind:Service_state.Rebuild ~id:(Service_state.id job)
+         Maintenance.fail t.maintenance ~kind:Service_state.Rebuild ~id:(Service_state.id job)
            ~finished_at:(Time_util.now_unix ())
            ~generation:(fun active -> Service_state.generation active)
            ~summary:(fun active -> Service_state.summary active)
            ~error:{ code = "internal_error"; message; details = Output.Json.Null }
            ~operational:None
-         |> run_job_effect t
        with
       | Ok _ -> ()
       | Error error -> log_persistence_error error);
@@ -1845,14 +1831,13 @@ let run_rebuild_job t (job : Service_state.job) =
           if not recovery_marker_persisted then Rebuild_not_completed
           else (
           (match
-             Job_store.fail t.jobs ~kind:Service_state.Rebuild ~id:(Service_state.id job)
+             Maintenance.fail t.maintenance ~kind:Service_state.Rebuild ~id:(Service_state.id job)
                ~finished_at:(Time_util.now_unix ())
                ~generation:(fun _ -> Some summary.generation)
                ~summary:(fun active -> Service_state.summary active)
                ~error:
                  { code = "internal_error"; message; details = Output.Json.Null }
                ~operational:None
-             |> run_job_effect t
            with
           | Ok _ -> ()
           | Error error -> log_persistence_error error);
@@ -1870,10 +1855,9 @@ let run_rebuild_job t (job : Service_state.job) =
               }
           in
           (match
-             Job_store.complete t.jobs ~kind:Service_state.Rebuild ~id:(Service_state.id job)
+             Maintenance.complete t.maintenance ~kind:Service_state.Rebuild ~id:(Service_state.id job)
                ~finished_at:(Time_util.now_unix ())
                ~generation:summary.generation ~summary:(fun _ -> rebuild_summary)
-             |> run_job_effect t
            with
           | Ok _ -> Rebuild_completed
           | Error error ->
@@ -1883,7 +1867,7 @@ let run_rebuild_job t (job : Service_state.job) =
 
 
 let run_maintenance_once t =
-  let selected = Job_store.next_job t.jobs |> run_job_effect t in
+  let selected = Maintenance.next_job t.maintenance in
   match selected with
   | Error error -> log_persistence_error error
   | Ok None -> ignore (maybe_coalesce_watch t)
@@ -1903,7 +1887,7 @@ let run_maintenance_once t =
 let interrupt t = Db.Connection.interrupt t.conn
 
 let next_job t =
-  match Job_store.next_job t.jobs |> run_job_effect t with
+  match Maintenance.next_job t.maintenance with
   | Ok job -> job
   | Error error -> failwith error.Error.message
 
@@ -2030,8 +2014,8 @@ type background_wake = Stop | Signal | Watcher | Deadline
 
 let wait_for_background_wake t ~mono_clock ~stop ~observed_generation ~deadline =
   let wait_signal () =
-    Eio.Condition.loop_no_mutex t.wake (fun () ->
-        if t.wake_generation <> observed_generation then Some Signal else None)
+    Maintenance.wait_for_signal t.maintenance ~observed_generation;
+    Signal
   in
   let wait_watcher () =
     match t.watcher with
@@ -2059,7 +2043,7 @@ let run_background t ~mono_clock ~stop =
   let rec loop ~initial =
     if Eio.Promise.is_resolved stop then ()
     else
-      let observed_generation = t.wake_generation in
+      let observed_generation = Maintenance.observed_generation t.maintenance in
       let did_work = run_due_background_work t ~initial in
       if Eio.Promise.is_resolved stop then ()
       else if did_work then (
@@ -2578,7 +2562,7 @@ let mark_serving_after_startup_resume t =
   match t.availability with Starting -> t.availability <- Serving | _ -> ()
 
 let resume_pending_jobs t =
-  match Job_store.next_job t.jobs |> run_job_effect t with
+  match Maintenance.next_job t.maintenance with
   | Error error -> log_persistence_error error
   | Ok next ->
       match next with
@@ -2603,7 +2587,7 @@ let resume_pending_jobs t =
           | Completed | Failed -> ())
 
 let resume_pending_rebuild t =
-  match Job_store.next_job t.jobs |> run_job_effect t with
+  match Maintenance.next_job t.maintenance with
   | Error error -> log_persistence_error error
   | Ok next -> (
       match next with
