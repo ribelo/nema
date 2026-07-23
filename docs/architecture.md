@@ -75,6 +75,10 @@ LadybugDB (fixed schema)
 HTTP Service --> Job_store (serialized durable Sync/Rebuild transitions)
 ```
 
+The public library facade exposes job observations through `Service.Job`; the
+durable service-state JSON schema and its restoration operations remain internal
+to the Service/CLI lifecycle.
+
 ## Data flow
 
 - **Startup**: establish watches, full structural reconcile, flush buffered

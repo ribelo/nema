@@ -1,5 +1,6 @@
 open Nema
 module Paths = Nema__Paths
+module Service_state = Nema__Service_state
 
 let release_db_lock fd =
   match Paths.release_db_lock fd with

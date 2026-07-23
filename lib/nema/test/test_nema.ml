@@ -1,5 +1,6 @@
 open Nema
 module Paths = Nema__Paths
+module Service_state = Nema__Service_state
 
 let run_eta_effect : type value error.
     (value, error) Eta.Effect.t -> (value, error) result =
@@ -704,6 +705,35 @@ let test_job_store_publishes_durable_snapshot () =
             (Service_state.state job = Service_state.Accepted)
       | Ok None -> Alcotest.fail "snapshot job disappeared"
       | Error error -> Alcotest.fail error.Error.message)
+
+let test_service_startup_state_is_lazy_and_job_facade_is_public () =
+  let state_home = Filename.temp_file "nema-startup-state" "" in
+  Sys.remove state_home;
+  Unix.mkdir state_home 0o755;
+  Unix.putenv "XDG_STATE_HOME" state_home;
+  (match Paths.ensure_state_dir () with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message);
+  Out_channel.with_open_bin (Paths.service_state_path ()) (fun channel ->
+      output_string channel "{not-json");
+  let load = Service.load_startup_state () in
+  (match Service_state.save Service_state.empty with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message);
+  (match run_eta_effect load with
+  | Ok _ -> ()
+  | Error message -> Alcotest.fail ("startup state loaded eagerly: " ^ message));
+  let job =
+    Service_state.accepted_job ~kind:Service_state.Sync ~id:"public-job"
+      ~accepted_at:1.
+  in
+  Alcotest.(check string) "public job id" "public-job" (Service.Job.id job);
+  Alcotest.(check bool)
+    "public job state" true
+    (Service.Job.state job = Service.Job.Accepted);
+  match Service.Job.to_json job with
+  | Output.Json.Object _ -> ()
+  | _ -> Alcotest.fail "public job JSON must be an object"
 
 let test_time_util_strict_rfc3339 () =
   let parse text =
@@ -2258,6 +2288,8 @@ let () =
             test_job_store_transaction_validation;
           Alcotest.test_case "durable snapshot publication" `Quick
             test_job_store_publishes_durable_snapshot;
+          Alcotest.test_case "lazy startup state and public job facade" `Quick
+            test_service_startup_state_is_lazy_and_job_facade_is_public;
           Alcotest.test_case "identity matches" `Quick
             test_service_state_identity_matches;
           Alcotest.test_case "decode health identity" `Quick

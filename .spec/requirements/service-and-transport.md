@@ -56,6 +56,7 @@ The service binds loopback as a transport choice, not a security control.
 - Durable job lookup and transition operations shall construct lazy typed Eta effects; they shall not load, lock, or replace service-state before those effects are interpreted. ^jobs-eff1
 - A Job store shall load its durable state lazily under its transaction mutex, serve subsequent operations from one owned snapshot, and publish a replacement snapshot only after its atomic service-state save succeeds. ^jobs-snap1
 - CLI lifecycle operations that load or save service-state, prepare daemon state, or acquire or release database ownership shall run as named Eta effects; lock release failures shall be reported rather than discarded. ^svc-leff1
+- The supported library facade shall keep the durable service-state schema internal, expose queryable job identity/state through `Service.Job`, and load the opaque Service startup state lazily as an Eta effect. ^svc-facd1
 - The system shall not introduce a second database for durable process or operation state. ^svc-nodb
 - The system shall not create a `.nema/` directory or other Nema-owned control state inside the Vault. ^cfg-2se3
 - The system shall read the Vault path, HTTP binding, and embedding settings from `$XDG_CONFIG_HOME/nema/config.toml`, falling back to `~/.config/nema/config.toml` when `XDG_CONFIG_HOME` is unset. ^cfg-tnld

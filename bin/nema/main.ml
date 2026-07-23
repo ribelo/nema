@@ -1,6 +1,7 @@
 open Cmdliner
 open Nema
 module Paths = Nema__Paths
+module Service_state = Nema__Service_state
 
 [@@@alert "-unsafe_multidomain"]
 

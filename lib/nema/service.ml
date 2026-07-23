@@ -1,3 +1,15 @@
+type startup_state = Service_state.t
+
+module Job = struct
+  type t = Service_state.job
+  type kind = Service_state.job_kind = Sync | Rebuild
+  type state = Service_state.job_state = Accepted | Running | Completed | Failed
+
+  let id = Service_state.id
+  let state = Service_state.state
+  let to_json = Service_state.job_to_json
+end
+
 type effect_runner = {
   run : 'a. ('a, Query_embed.error) Eta.Effect.t -> ('a, Query_embed.error) result;
   run_io : 'a 'error. ('a, 'error) Eta.Effect.t -> ('a, 'error) result;
@@ -215,6 +227,10 @@ let instance_id t = t.instance_id
 let base_url t = t.base_url
 let pid t = t.pid
 let new_instance_id () = Ids.instance ()
+let load_startup_state () =
+  Eta.Effect.sync_result Service_state.load
+  |> Eta.Effect.named "nema.service.load_startup_state"
+
 let run_job_effect t effect = t.runtime.effects.run_io effect
 
 let worker_next_batch_at t =
