@@ -1743,6 +1743,42 @@ let test_http_response_contract () =
             ("extra", Output.Json.Bool true);
           ]))
 
+let test_request_contract_rejects_invalid_members () =
+  let reject expected = function
+    | Error error -> Alcotest.(check string) "request error" expected error.Error.message
+    | Ok _ -> Alcotest.fail ("invalid request accepted: " ^ expected)
+  in
+  reject "duplicate request member: query"
+    (Nema__Request_contract.validate_object_members ~allowed:[ "query" ]
+       (Output.Json.Object
+          [
+            ("query", Output.Json.String "one");
+            ("query", Output.Json.String "two");
+          ]));
+  reject "unknown request member: extra"
+    (Nema__Request_contract.validate_object_members ~allowed:[ "query" ]
+       (Output.Json.Object [ ("extra", Output.Json.Bool true) ]));
+  reject "query is required"
+    (Nema__Request_contract.require_string (Output.Json.Object []) "query");
+  reject "top must be a positive integer"
+    (Nema__Request_contract.optional_positive_int
+       (Output.Json.Object [ ("top", Output.Json.Int 0) ])
+       "top" ~default:20);
+  reject "request body must be an empty object"
+    (Nema__Request_contract.require_empty_object
+       (Output.Json.Object [ ("extra", Output.Json.Null) ]));
+  reject "duplicate Cypher parameter: path"
+    (Nema__Request_contract.cypher_params
+       (Output.Json.Object
+          [
+            ( "params",
+              Output.Json.Object
+                [
+                  ("path", Output.Json.String "one.md");
+                  ("path", Output.Json.String "two.md");
+                ] );
+          ]))
+
 let test_schema_fixed_tables () =
   let nodes =
     Nema__Schema.node_tables ~embedding_dimensions:8
@@ -2360,6 +2396,8 @@ let () =
             test_error_exit_and_http_matrix;
           Alcotest.test_case "HTTP response contract" `Quick
             test_http_response_contract;
+          Alcotest.test_case "strict request contract" `Quick
+            test_request_contract_rejects_invalid_members;
         ] );
       ( "output",
         [

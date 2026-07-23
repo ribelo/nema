@@ -299,129 +299,6 @@ let parse_json_body request =
                   ~message:("invalid JSON body: " ^ message)
                   ()))
 
-let validate_object_members ~allowed = function
-  | Output.Json.Object fields as body ->
-      let seen = Hashtbl.create (List.length fields) in
-      let rec loop = function
-        | [] -> Ok body
-        | (name, _) :: rest ->
-            if Hashtbl.mem seen name then
-              Error
-                (Error.make ~code:Error.Invalid_request
-                   ~message:("duplicate request member: " ^ name) ())
-            else if not (List.mem name allowed) then
-              Error
-                (Error.make ~code:Error.Invalid_request
-                   ~message:("unknown request member: " ^ name) ())
-            else (
-              Hashtbl.add seen name ();
-              loop rest)
-      in
-      loop fields
-  | _ ->
-      Error
-        (Error.make ~code:Error.Invalid_request
-           ~message:"request body must be an object" ())
-
-let json_field name = function
-  | Output.Json.Object fields ->
-      List.find_map
-        (fun (key, value) -> if key = name then Some value else None)
-        fields
-  | _ -> None
-
-let require_string_field obj name =
-  match json_field name obj with
-  | Some (Output.Json.String value) -> Ok value
-  | Some _ ->
-      Error
-        (Error.make ~code:Error.Invalid_request
-           ~message:(name ^ " must be a string")
-           ())
-  | None ->
-      Error
-        (Error.make ~code:Error.Invalid_request
-           ~message:(name ^ " is required")
-           ())
-
-let optional_positive_int obj name ~default =
-  match json_field name obj with
-  | None -> Ok default
-  | Some (Output.Json.Int n) when n > 0 -> Ok n
-  | Some _ ->
-      Error
-        (Error.make ~code:Error.Invalid_request
-           ~message:(name ^ " must be a positive integer")
-           ())
-
-let rec ladybug_value_of_json = function
-  | Output.Json.Null -> Db.Value.Null
-  | Bool value -> Db.Value.Bool value
-  | Int value -> Db.Value.Int (Int64.of_int value)
-  | Float value -> Db.Value.Float value
-  | Number value -> (
-      match Int64.of_string_opt value with
-      | Some value -> Db.Value.Int value
-      | None -> Db.Value.Float (float_of_string value))
-  | String value -> Db.Value.String value
-  | List values -> Db.Value.List (List.map ladybug_value_of_json values)
-  | Object fields ->
-      Db.Value.Map
-        (List.map
-           (fun (name, value) -> (name, ladybug_value_of_json value))
-           fields)
-
-let ladybug_param_of_json name = function
-  | Output.Json.Null -> Db.Param.null name
-  | Bool value -> Db.Param.bool name value
-  | Int value -> Db.Param.int name (Int64.of_int value)
-  | Float value -> Db.Param.float name value
-  | Number value -> (
-      match Int64.of_string_opt value with
-      | Some value -> Db.Param.int name value
-      | None -> Db.Param.float name (float_of_string value))
-  | String value -> Db.Param.string name value
-  | List values ->
-      Db.Param.list name (List.map ladybug_value_of_json values)
-  | Object fields ->
-      Db.Param.map name
-        (List.map
-           (fun (field, value) -> (field, ladybug_value_of_json value))
-           fields)
-
-let cypher_params body =
-  match json_field "params" body with
-  | None -> Ok []
-  | Some (Output.Json.Object fields) ->
-      let seen = Hashtbl.create (List.length fields) in
-      let rec loop acc = function
-        | [] -> Ok (List.rev acc)
-        | (name, value) :: rest ->
-            if Hashtbl.mem seen name then
-              Error
-                (Error.make ~code:Error.Invalid_request
-                   ~message:("duplicate Cypher parameter: " ^ name) ())
-            else (
-              Hashtbl.add seen name ();
-              loop (ladybug_param_of_json name value :: acc) rest)
-      in
-      loop [] fields
-  | Some _ ->
-      Error
-        (Error.make ~code:Error.Invalid_request
-           ~message:"params must be an object" ())
-
-let require_empty_object = function
-  | Output.Json.Object [] -> Ok ()
-  | Object _ ->
-      Error
-        (Error.make ~code:Error.Invalid_request
-           ~message:"request body must be an empty object" ())
-  | _ ->
-      Error
-        (Error.make ~code:Error.Invalid_request
-           ~message:"request body must be an object" ())
-
 let unavailable_health t ?previous ?observation ~check_id reason =
   Health.unavailable ?previous ?observation ~pid:t.pid ~instance_id:t.instance_id
     ~unindexed_documents:(Hashtbl.length t.unindexed)
@@ -2281,14 +2158,14 @@ let search_handler t mode body =
   match body with
   | Error error -> error_response error
   | Ok body -> (
-      match require_string_field body "query" with
+      match Request_contract.require_string body "query" with
       | Error error -> error_response error
       | Ok query -> (
-          match optional_positive_int body "top" ~default:20 with
+          match Request_contract.optional_positive_int body "top" ~default:20 with
           | Error error -> error_response error
           | Ok top -> (
               let filter =
-                match json_field "filter" body with
+                match Request_contract.field "filter" body with
                 | None -> Ok None
                 | Some value -> Filter.parse (Some value)
               in
@@ -2487,7 +2364,7 @@ let accept_job_response ~kind (job : Service_state.job) =
 let with_json_body request ~allowed f =
   parse_json_body request
   |> Eta.Effect.map (fun body ->
-         f (Result.bind body (validate_object_members ~allowed)))
+         f (Result.bind body (Request_contract.validate_object_members ~allowed)))
 
 let run_cypher t ~cypher ~params =
   with_query_read_response t (fun () ->
@@ -2531,7 +2408,7 @@ let handler t request =
       with_json_body request ~allowed:[] (function
         | Error e -> error_response e
         | Ok body -> (
-            match require_empty_object body with
+            match Request_contract.require_empty_object body with
             | Error e -> error_response e
             | Ok () -> (
                 match accept_sync t with
@@ -2541,7 +2418,7 @@ let handler t request =
       with_json_body request ~allowed:[] (function
         | Error e -> error_response e
         | Ok body -> (
-            match require_empty_object body with
+            match Request_contract.require_empty_object body with
             | Error e -> error_response e
             | Ok () -> (
                 match accept_rebuild t with
@@ -2563,7 +2440,7 @@ let handler t request =
       with_json_body request ~allowed:[ "ref" ] (function
         | Error e -> error_response e
         | Ok body -> (
-            match require_string_field body "ref" with
+            match Request_contract.require_string body "ref" with
             | Error e -> error_response e
             | Ok ref_ -> (
                 match Note.validate_ref ref_ with
@@ -2582,10 +2459,10 @@ let handler t request =
       with_json_body request ~allowed:[ "query"; "params" ] (function
         | Error e -> error_response e
         | Ok body -> (
-            match require_string_field body "query" with
+            match Request_contract.require_string body "query" with
             | Error e -> error_response e
             | Ok cypher -> (
-                match cypher_params body with
+                match Request_contract.cypher_params body with
                 | Error e -> error_response e
                 | Ok params -> (
                     match guard_query t with
@@ -2602,7 +2479,7 @@ let handler t request =
         (function
         | Error e -> error_response e
         | Ok body -> (
-            match require_string_field body "ref" with
+            match Request_contract.require_string body "ref" with
             | Error e -> error_response e
             | Ok ref_ -> (
                 match Note.validate_ref ref_ with
@@ -2610,7 +2487,7 @@ let handler t request =
                 | Ok () ->
                     let depth =
                       if String.equal op "/graph/neighborhood" then
-                        optional_positive_int body "depth" ~default:1
+                        Request_contract.optional_positive_int body "depth" ~default:1
                       else Ok 1
                     in
                     (match depth with
@@ -2651,7 +2528,7 @@ let handler t request =
       with_json_body request ~allowed:[ "tag" ] (function
         | Error e -> error_response e
         | Ok body -> (
-            match require_string_field body "tag" with
+            match Request_contract.require_string body "tag" with
             | Error e -> error_response e
             | Ok tag -> (
                 match Graph_query.validate_tag tag with
@@ -2676,7 +2553,7 @@ let handler t request =
       with_json_body request ~allowed:[] (function
         | Error e -> error_response e
         | Ok body -> (
-            match require_empty_object body with
+            match Request_contract.require_empty_object body with
             | Error e -> error_response e
             | Ok () -> (
                 match guard_query t with
