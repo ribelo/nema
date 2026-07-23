@@ -106,19 +106,20 @@ let filter_cypher filter =
     let name = "filter_" ^ string_of_int next in
     ("$" ^ name, Db.Param.string name value, next + 1)
   in
-  let rec compile next = function
-    | Filter.All children -> compile_children next " AND " children
-    | Any children -> compile_children next " OR " children
-    | Not child ->
+  let rec compile next filter =
+    match Filter.view filter with
+    | Filter.V_all children -> compile_children next " AND " children
+    | Filter.V_any children -> compile_children next " OR " children
+    | Filter.V_not child ->
       let text, params, next = compile next child in
       ("NOT (" ^ text ^ ")", params, next)
-  | Path { op = Path_eq; value } ->
+  | Filter.V_path { op = Filter.Path_eq; value } ->
       let name, param, next = parameter next value in
       ("d.path = " ^ name, [ param ], next)
-  | Path { op = Path_under; value } ->
+  | Filter.V_path { op = Filter.Path_under; value } ->
       let name, param, next = parameter next (value ^ "/") in
       ("d.path STARTS WITH " ^ name, [ param ], next)
-  | Tag tag ->
+  | Filter.V_tag tag ->
       let key = Unicode_string.casefold tag in
       let exact, exact_param, next = parameter next key in
       let prefix, prefix_param, next = parameter next (key ^ "/") in
@@ -127,9 +128,9 @@ let filter_cypher filter =
           exact prefix,
         [ exact_param; prefix_param ],
         next )
-  | Freshness Current -> ("d.state = 'current'", [], next)
-  | Freshness Stale -> ("d.state = 'stale'", [], next)
-  | Property { origin; path; op } ->
+  | Filter.V_freshness Current -> ("d.state = 'current'", [], next)
+  | Filter.V_freshness Stale -> ("d.state = 'stale'", [], next)
+  | Filter.V_property { origin; path; op } ->
       let origin_clause =
         match origin with
         | Frontmatter -> "p.origin = 'frontmatter' AND "
@@ -163,7 +164,7 @@ let filter_cypher filter =
               origin_clause path_name type_name value_name,
             [ path_param; type_param; value_param ],
             next ))
-  | Reference { direction; document_path } -> (
+  | Filter.V_reference { direction; document_path } -> (
       (* Expand ResolvesTo* separately: Ladybug mishandles relationship-type
          unions with coalesce inside some EXISTS shapes (see orphans). *)
       match direction with

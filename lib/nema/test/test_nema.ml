@@ -22,7 +22,13 @@ let test_filter_path_and_tag () =
   in
   match Filter.parse (Some json) with
   | Error message -> Alcotest.fail message
-  | Ok (Some (Filter.All [ Path _; Tag "inbox" ])) -> ()
+  | Ok (Some filter) -> (
+      match Filter.view filter with
+      | V_all [ path; tag ] -> (
+          match (Filter.view path, Filter.view tag) with
+          | V_path _, V_tag "inbox" -> ()
+          | _ -> Alcotest.fail "unexpected filter children")
+      | _ -> Alcotest.fail "unexpected filter shape")
   | Ok _ -> Alcotest.fail "unexpected filter shape"
 
 let test_filter_path_and_tag_validation () =
@@ -77,7 +83,10 @@ let test_filter_singleton_all_and_any () =
             ]))
   in
   (match all_one with
-  | Ok (Some (Filter.All [ Filter.Tag "solo" ])) -> ()
+  | Ok (Some filter) -> (
+      match Filter.view filter with
+      | V_all [ tag ] when Filter.view tag = V_tag "solo" -> ()
+      | _ -> Alcotest.fail "unexpected singleton all")
   | Ok _ -> Alcotest.fail "unexpected singleton all"
   | Error e -> Alcotest.fail e);
   let any_one =
@@ -101,7 +110,13 @@ let test_filter_singleton_all_and_any () =
             ]))
   in
   match any_one with
-  | Ok (Some (Filter.Any [ Filter.Path _ ])) -> ()
+  | Ok (Some filter) -> (
+      match Filter.view filter with
+      | V_any [ path ] -> (
+          match Filter.view path with
+          | V_path _ -> ()
+          | _ -> Alcotest.fail "unexpected singleton any child")
+      | _ -> Alcotest.fail "unexpected singleton any")
   | Ok _ -> Alcotest.fail "unexpected singleton any"
   | Error e -> Alcotest.fail e
 
@@ -126,8 +141,15 @@ let test_filter_not_and_any () =
             ]))
   in
   (match nested with
-  | Ok (Some (Filter.Not (Filter.Any [ Filter.Tag "a"; Filter.Tag "b" ]))) ->
-      ()
+  | Ok (Some filter) -> (
+      match Filter.view filter with
+      | V_not child -> (
+          match Filter.view child with
+          | V_any [ a; b ]
+            when Filter.view a = V_tag "a" && Filter.view b = V_tag "b" ->
+              ()
+          | _ -> Alcotest.fail "unexpected not child")
+      | _ -> Alcotest.fail "unexpected not/any shape")
   | Ok _ -> Alcotest.fail "unexpected not/any shape"
   | Error e -> Alcotest.fail e);
   let empty_any =
@@ -624,7 +646,10 @@ let test_filter_path_under () =
             ]))
   in
   match filter with
-  | Ok (Some (Filter.Path { op = Path_under; value = "notes" })) -> ()
+  | Ok (Some filter) -> (
+      match Filter.view filter with
+      | V_path { op = Path_under; value = "notes" } -> ()
+      | _ -> Alcotest.fail "unexpected path under filter")
   | Ok _ -> Alcotest.fail "unexpected path under filter"
   | Error e -> Alcotest.fail e
 
@@ -646,9 +671,16 @@ let test_filter_property_and_reference () =
             ]))
   in
   (match property with
-  | Ok (Some (Filter.Property { origin = Frontmatter; path = "/status"; op = Eq (String, Output.Json.String "open") }))
-    ->
-      ()
+  | Ok (Some filter) -> (
+      match Filter.view filter with
+      | V_property
+          {
+            origin = Frontmatter;
+            path = "/status";
+            op = Eq (String, Output.Json.String "open");
+          } ->
+          ()
+      | _ -> Alcotest.fail "unexpected property filter")
   | Ok _ -> Alcotest.fail "unexpected property filter"
   | Error e -> Alcotest.fail e);
   let bad_date =
@@ -684,11 +716,10 @@ let test_filter_property_and_reference () =
             ]))
   in
   match reference with
-  | Ok
-      (Some
-         (Filter.Reference { direction = Outgoing; document_path = "spoke.md" }))
-    ->
-      ()
+  | Ok (Some filter) -> (
+      match Filter.view filter with
+      | V_reference { direction = Outgoing; document_path = "spoke.md" } -> ()
+      | _ -> Alcotest.fail "unexpected reference filter")
   | Ok _ -> Alcotest.fail "unexpected reference filter"
   | Error e -> Alcotest.fail e
 
@@ -710,8 +741,11 @@ let test_filter_property_json_pointer_validation () =
   List.iter
     (fun pointer ->
       match property pointer with
-      | Ok (Some (Filter.Property { path; _ })) ->
-          Alcotest.(check string) "accepted pointer" pointer path
+      | Ok (Some filter) -> (
+          match Filter.view filter with
+          | V_property { path; _ } ->
+              Alcotest.(check string) "accepted pointer" pointer path
+          | _ -> Alcotest.fail (pointer ^ " produced unexpected filter"))
       | Ok _ -> Alcotest.fail (pointer ^ " produced unexpected filter")
       | Error error -> Alcotest.fail (pointer ^ ": " ^ error))
     [ ""; "/status"; "/a~0b~1c"; "/" ];

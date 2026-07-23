@@ -326,7 +326,7 @@ let test_rrf_and_candidate_depth () =
       (Some (Output.Json.Object [ ("freshness", Output.Json.String "stale") ]))
   in
   (match freshness with
-  | Ok (Some (Filter.Freshness Stale)) -> ()
+  | Ok (Some filter) when Filter.view filter = V_freshness Stale -> ()
   | Ok _ -> Alcotest.fail "unexpected filter"
   | Error e -> Alcotest.fail e);
   let oversized =

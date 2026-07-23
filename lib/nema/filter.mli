@@ -6,19 +6,22 @@ and value_type = Null | String | Number | Boolean | Date
 
 type reference_direction = Outgoing | Incoming
 
-type t =
-  | All of t list
-  | Any of t list
-  | Not of t
-  | Path of { op : path_op; value : string }
-  | Tag of string
-  | Property of {
+type t
+
+type view =
+  | V_all of t list
+  | V_any of t list
+  | V_not of t
+  | V_path of { op : path_op; value : string }
+  | V_tag of string
+  | V_property of {
       origin : property_origin;
       path : string;
       op : property_op;
     }
-  | Reference of { direction : reference_direction; document_path : string }
-  | Freshness of freshness
+  | V_reference of { direction : reference_direction; document_path : string }
+  | V_freshness of freshness
 
 val parse : Output.Json.t option -> (t option, string) result
+val view : t -> view
 val normalize_vault_path : string -> (string, string) result

@@ -20,6 +20,31 @@ type t =
   | Reference of { direction : reference_direction; document_path : string }
   | Freshness of freshness
 
+type view =
+  | V_all of t list
+  | V_any of t list
+  | V_not of t
+  | V_path of { op : path_op; value : string }
+  | V_tag of string
+  | V_property of {
+      origin : property_origin;
+      path : string;
+      op : property_op;
+    }
+  | V_reference of { direction : reference_direction; document_path : string }
+  | V_freshness of freshness
+
+let view = function
+  | All filters -> V_all filters
+  | Any filters -> V_any filters
+  | Not filter -> V_not filter
+  | Path { op; value } -> V_path { op; value }
+  | Tag tag -> V_tag tag
+  | Property { origin; path; op } -> V_property { origin; path; op }
+  | Reference { direction; document_path } ->
+      V_reference { direction; document_path }
+  | Freshness freshness -> V_freshness freshness
+
 let normalize_vault_path value =
   if value = "" then Error "path must not be empty"
   else if String.contains value '\\' then Error "path must use / separators"
