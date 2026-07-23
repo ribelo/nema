@@ -165,6 +165,7 @@ let ready t = t.ready
 let instance_id t = t.instance_id
 let base_url t = t.base_url
 let pid t = t.pid
+let new_instance_id () = Ids.instance ()
 
 let with_jobs t f =
   Eio.Mutex.lock t.jobs_mutex;

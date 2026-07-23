@@ -35,6 +35,7 @@ val ready : t -> bool
 val instance_id : t -> string
 val base_url : t -> string
 val pid : t -> int
+val new_instance_id : unit -> string
 
 val startup_reconcile : t -> (unit, string) result
 val resume_pending_jobs : t -> unit

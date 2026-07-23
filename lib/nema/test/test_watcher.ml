@@ -1,10 +1,10 @@
 let skip_if_no_inotify () =
   try
-    let fd = Nema.Inotify.init ~nonblock:true in
+    let fd = Nema__Inotify.init ~nonblock:true in
     let dir = Filename.temp_file "nema-w" "" in
     Sys.remove dir;
     Unix.mkdir dir 0o755;
-    (try ignore (Nema.Inotify.add_watch fd dir ~mask:Nema.Inotify.mask_watch)
+    (try ignore (Nema__Inotify.add_watch fd dir ~mask:Nema__Inotify.mask_watch)
      with Unix.Unix_error (Unix.ENOSPC, _, _) ->
        Unix.close fd;
        Alcotest.skip ());
@@ -16,11 +16,11 @@ let test_raw_inotify () =
   let dir = Filename.temp_file "nema-w" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
-  let fd = Nema.Inotify.init ~nonblock:true in
+  let fd = Nema__Inotify.init ~nonblock:true in
   Fun.protect
     ~finally:(fun () -> Unix.close fd)
     (fun () ->
-      let wd = Nema.Inotify.add_watch fd dir ~mask:Nema.Inotify.mask_watch in
+      let wd = Nema__Inotify.add_watch fd dir ~mask:Nema__Inotify.mask_watch in
       Alcotest.(check bool) "wd ok" true (wd >= 0);
       let path = Filename.concat dir "x.md" in
       Out_channel.with_open_bin path (fun oc -> output_string oc "# x\n");
@@ -28,7 +28,7 @@ let test_raw_inotify () =
       let rec drain acc n =
         if n <= 0 then acc
         else
-          match Nema.Inotify.read_events fd with
+          match Nema__Inotify.read_events fd with
           | [] ->
               Unix.sleepf 0.05;
               drain acc (n - 1)

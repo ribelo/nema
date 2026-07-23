@@ -433,7 +433,7 @@ let run_service () =
               Output.Stderr.error (Db.show_error error);
               Output.Exit.code Internal_error
           | Ok { conn; embedding_compatible; rebuild_required } ->
-              let instance_id = Nema.Private.Ids.instance () in
+              let instance_id = Service.new_instance_id () in
               let base_url = Config.base_url config in
               (match persist_instance ~instance_id ~base_url with
               | Error message ->

@@ -3113,13 +3113,13 @@ let test_gate_writer_blocks_new_readers () =
   Eio_main.run @@ fun env ->
   let clock = Eio.Stdenv.clock env in
   Eio.Switch.run @@ fun sw ->
-  let gate = Gate.create () in
+  let gate = Nema__Gate.create () in
   let writer_holding = Atomic.make false in
   let reader_entered = Atomic.make false in
   let release_writer = Atomic.make false in
   Eio.Fiber.fork ~sw (fun () ->
       ignore
-        (Gate.with_write gate (fun () ->
+        (Nema__Gate.with_write gate (fun () ->
              Atomic.set writer_holding true;
              while not (Atomic.get release_writer) do
                Eio.Fiber.yield ()
@@ -3130,7 +3130,7 @@ let test_gate_writer_blocks_new_readers () =
   done;
   Eio.Fiber.fork ~sw (fun () ->
       ignore
-        (Gate.with_read gate (fun () ->
+        (Nema__Gate.with_read gate (fun () ->
              Atomic.set reader_entered true;
              ())));
   Eio.Time.sleep clock 0.05;
@@ -8476,11 +8476,11 @@ let test_tag_casefold_and_tagged_query () =
 
 let test_tag_display_recomputed_deterministically () =
   with_db (fun conn embedding ->
-      let catalog = Private.Tag_catalog.empty () in
+      let catalog = Nema__Tag_catalog.empty () in
       let reconcile affected =
         match
           Indexer.reconcile_tag_displays conn
-            (Private.Tag_catalog.displays catalog affected)
+            (Nema__Tag_catalog.displays catalog affected)
         with
         | Error error -> Alcotest.fail (Indexer.show_error error)
         | Ok () -> ()
@@ -8496,7 +8496,7 @@ let test_tag_display_recomputed_deterministically () =
             with
             | Error error -> Alcotest.fail (Indexer.show_error error)
             | Ok () ->
-                Private.Tag_catalog.replace catalog ~path doc.tags |> reconcile)
+                Nema__Tag_catalog.replace catalog ~path doc.tags |> reconcile)
       in
       let display key =
         let q =
@@ -8521,7 +8521,7 @@ let test_tag_display_recomputed_deterministically () =
       upsert "a.md" "# A\n\n#MIXED/MORE\n";
       Alcotest.(check string)
         "earlier supplier restored" "MIXED" (display "mixed");
-      let affected = Private.Tag_catalog.remove catalog ~path:"a.md" in
+      let affected = Nema__Tag_catalog.remove catalog ~path:"a.md" in
       (match Indexer.delete_document conn ~path:"a.md" with
       | Error error -> Alcotest.fail (Indexer.show_error error)
       | Ok () -> ());
@@ -9642,7 +9642,7 @@ let test_schema_mismatch_rebuild_resets_meta () =
               | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
               | Ok [ version ] ->
                   Alcotest.(check int)
-                    "schema_version restored" Schema.schema_version
+                    "schema_version restored" Nema__Schema.schema_version
                     (Int64.to_int version)
               | Ok _ -> Alcotest.fail "expected one Meta row");
               write_file (Filename.concat vault "after-rebuild.md")

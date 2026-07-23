@@ -589,32 +589,32 @@ let test_service_state_history_trim () =
 
 let test_search_payload_version_constant () =
   Alcotest.(check string)
-    "payload version" "search-payload-v1" Schema.search_payload_version;
+    "payload version" "search-payload-v1" Nema__Schema.search_payload_version;
   let cfg = Embedding_config.openrouter ~model:"m" ~dimensions:8 in
   Alcotest.(check string)
-    "config payload version" Schema.search_payload_version cfg.payload_version;
+    "config payload version" Nema__Schema.search_payload_version cfg.payload_version;
   let key =
-    Ids.embedding_key ~embedding_config_hash:cfg.hash
+    Nema__Ids.embedding_key ~embedding_config_hash:cfg.hash
       ~payload_version:cfg.payload_version ~search_text:"hello"
   in
   (* Version is hashed into the key, so changing it must change the key. *)
   let key2 =
-    Ids.embedding_key ~embedding_config_hash:cfg.hash ~payload_version:"other"
+    Nema__Ids.embedding_key ~embedding_config_hash:cfg.hash ~payload_version:"other"
       ~search_text:"hello"
   in
   Alcotest.(check bool) "version changes key" true (not (String.equal key key2))
 
 let test_embedding_key_includes_payload_version () =
   let key1 =
-    Ids.embedding_key ~embedding_config_hash:"cfg" ~payload_version:"v1"
+    Nema__Ids.embedding_key ~embedding_config_hash:"cfg" ~payload_version:"v1"
       ~search_text:"hello"
   in
   let key2 =
-    Ids.embedding_key ~embedding_config_hash:"cfg" ~payload_version:"v2"
+    Nema__Ids.embedding_key ~embedding_config_hash:"cfg" ~payload_version:"v2"
       ~search_text:"hello"
   in
   let key3 =
-    Ids.embedding_key ~embedding_config_hash:"cfg" ~payload_version:"v1"
+    Nema__Ids.embedding_key ~embedding_config_hash:"cfg" ~payload_version:"v1"
       ~search_text:"hello"
   in
   Alcotest.(check bool) "stable" true (String.equal key1 key3);
@@ -623,10 +623,10 @@ let test_embedding_key_includes_payload_version () =
 let test_ids_length_prefix_external_parts () =
   let separator = "\x1f" in
   let left =
-    Ids.block ~document_path:("a" ^ separator ^ "b") ~block_id:"c"
+    Nema__Ids.block ~document_path:("a" ^ separator ^ "b") ~block_id:"c"
   in
   let right =
-    Ids.block ~document_path:"a" ~block_id:("b" ^ separator ^ "c")
+    Nema__Ids.block ~document_path:"a" ~block_id:("b" ^ separator ^ "c")
   in
   Alcotest.(check bool)
     "separator placement cannot collide" true (not (String.equal left right))
@@ -827,27 +827,27 @@ let test_search_payload_prefers_latest_blank_boundary () =
 let test_resolve_does_not_invent_timestamp_alias () =
   let path = "202606191451-nbis.md" in
   let index =
-    Private.Resolve.build
-      [ { Private.Resolve.path; title = "Timestamp"; aliases = [] } ]
+    Nema__Resolve.build
+      [ { Nema__Resolve.path; title = "Timestamp"; aliases = [] } ]
   in
-  (match Private.Resolve.resolve_ref index "nbis" with
+  (match Nema__Resolve.resolve_ref index "nbis" with
   | Error `Not_found -> ()
   | Error `Ambiguous -> Alcotest.fail "unexpected ambiguous timestamp alias"
   | Ok resolved -> Alcotest.fail ("invented timestamp alias: " ^ resolved));
-  match Private.Resolve.resolve_ref index "202606191451-nbis" with
+  match Nema__Resolve.resolve_ref index "202606191451-nbis" with
   | Ok resolved -> Alcotest.(check string) "actual stem" path resolved
   | Error _ -> Alcotest.fail "actual filename stem did not resolve"
 
 let test_resolve_prefers_source_directory () =
   let document path =
-    ({ Private.Resolve.path; title = path; aliases = [] }
-      : Private.Resolve.document)
+    ({ Nema__Resolve.path; title = path; aliases = [] }
+      : Nema__Resolve.document)
   in
   let index =
-    Private.Resolve.build [ document "target.md"; document "dir/target.md" ]
+    Nema__Resolve.build [ document "target.md"; document "dir/target.md" ]
   in
   match
-    Private.Resolve.resolve_document index ~source_path:"dir/source.md" "target"
+    Nema__Resolve.resolve_document index ~source_path:"dir/source.md" "target"
   with
   | Some path -> Alcotest.(check string) "same directory" "dir/target.md" path
   | None -> Alcotest.fail "source-relative basename did not resolve"
@@ -1401,8 +1401,8 @@ let test_http_response_contract () =
 
 let test_schema_fixed_tables () =
   let nodes =
-    Schema.node_tables ~embedding_dimensions:8
-    |> List.map (fun (t : Schema.node_table) -> t.name)
+    Nema__Schema.node_tables ~embedding_dimensions:8
+    |> List.map (fun (t : Nema__Schema.node_table) -> t.name)
     |> List.sort String.compare
   in
   Alcotest.(check (list string))
@@ -1421,8 +1421,8 @@ let test_schema_fixed_tables () =
     ]
     nodes;
   let rels =
-    Schema.rel_tables ()
-    |> List.map (fun (t : Schema.rel_table) -> t.name)
+    Nema__Schema.rel_tables ()
+    |> List.map (fun (t : Nema__Schema.rel_table) -> t.name)
     |> List.sort String.compare
   in
   Alcotest.(check (list string))
@@ -1443,7 +1443,7 @@ let test_schema_fixed_tables () =
     ]
     rels;
   let tagged =
-    List.find (fun (t : Schema.rel_table) -> t.name = "Tagged") (Schema.rel_tables ())
+    List.find (fun (t : Nema__Schema.rel_table) -> t.name = "Tagged") (Nema__Schema.rel_tables ())
   in
   Alcotest.(check (list string))
     "Tagged props" [ "origin" ] (List.map fst tagged.properties)
