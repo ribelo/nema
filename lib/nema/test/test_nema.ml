@@ -585,54 +585,56 @@ let test_job_store_transaction_validation () =
   | Ok () -> ()
   | Error message -> Alcotest.fail message);
   let store = Nema__Job_store.create () in
-  let accepted =
-    Service_state.accepted_job ~kind:Service_state.Sync ~id:"transactional-sync"
-      ~accepted_at:1.
-  in
   (match
-     Nema__Job_store.transact store (fun state ->
-         Ok
-           (Nema__Job_store.Replace
-              ( { state with
-                  sync = { state.sync with active = Some accepted };
-                },
-                () )))
+     Nema__Job_store.accept store ~kind:Service_state.Sync
+       ~id:"transactional-sync" ~accepted_at:1.
    with
-  | Ok () -> ()
+  | Ok (_, true) -> ()
+  | Ok (_, false) -> Alcotest.fail "new job was not accepted"
   | Error error -> Alcotest.fail error.Error.message);
-  let running kind id =
-    let accepted = Service_state.accepted_job ~kind ~id ~accepted_at:2. in
-    match Service_state.start_job ~started_at:3. accepted with
-    | Ok job -> job
-    | Error message -> Alcotest.fail message
-  in
-  let invalid =
-    {
-      Service_state.empty with
-      sync =
-        {
-          Service_state.empty.sync with
-          active = Some (running Service_state.Sync "sync-running");
-        };
-      rebuild =
-        {
-          Service_state.empty.rebuild with
-          active = Some (running Service_state.Rebuild "rebuild-running");
-        };
-    }
+  let summary =
+    Service_state.Sync_summary
+      {
+        generation = 1L;
+        documents_added = 0;
+        documents_updated = 0;
+        documents_deleted = 0;
+        documents_failed = 0;
+        embedded_chunks = 0;
+        total_chunks = 0;
+      }
   in
   (match
-     Nema__Job_store.transact store (fun _ ->
-         Ok (Nema__Job_store.Replace (invalid, ())))
+     Nema__Job_store.complete store ~kind:Service_state.Sync
+       ~id:"transactional-sync" ~finished_at:2. ~generation:1L
+       ~summary:(fun _ -> summary)
    with
   | Error _ -> ()
-  | Ok () -> Alcotest.fail "invalid transaction was durably published");
-  match Nema__Job_store.read store with
+  | Ok _ -> Alcotest.fail "accepted job completed without starting");
+  match
+    Nema__Job_store.find_job store ~kind:Service_state.Sync
+      ~id:"transactional-sync"
+  with
   | Error error -> Alcotest.fail error.Error.message
-  | Ok state ->
+  | Ok (Some job) ->
       Alcotest.(check bool) "last valid state remains" true
-        (Option.map (fun (job : Service_state.job) -> job.id) state.sync.active
-        = Some "transactional-sync")
+        (job.state = Service_state.Accepted);
+      (match
+         Nema__Job_store.start store ~kind:Service_state.Sync
+           ~id:"transactional-sync" ~started_at:3.
+       with
+      | Ok _ -> ()
+      | Error error -> Alcotest.fail error.Error.message);
+      (match
+         Nema__Job_store.complete store ~kind:Service_state.Sync
+           ~id:"transactional-sync" ~finished_at:4. ~generation:1L
+           ~summary:(fun _ -> summary)
+       with
+      | Ok completed ->
+          Alcotest.(check bool) "typed transaction completes" true
+            (completed.state = Service_state.Completed)
+      | Error error -> Alcotest.fail error.Error.message)
+  | Ok None -> Alcotest.fail "accepted job disappeared"
 
 let test_time_util_strict_rfc3339 () =
   let parse text =

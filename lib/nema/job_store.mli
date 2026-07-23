@@ -1,13 +1,73 @@
 type t
-type 'a mutation = Unchanged of 'a | Replace of Service_state.t * 'a
 
 val create : unit -> t
 
-val read : t -> (Service_state.t, Error.t) result
-
-val transact :
+val accept :
   t ->
-  (Service_state.t -> ('a mutation, Error.t) result) ->
-  ('a, Error.t) result
-(** Serialize one load, validated mutation, durable replacement, and result
-    publication under the store mutex. The callback must not perform I/O. *)
+  kind:Service_state.job_kind ->
+  id:string ->
+  accepted_at:float ->
+  (Service_state.job * bool, Error.t) result
+(** Return the existing active job and [false], or durably accept the supplied
+    identity and return [true]. *)
+
+val find_job :
+  t ->
+  kind:Service_state.job_kind ->
+  id:string ->
+  (Service_state.job option, Error.t) result
+
+val active_job :
+  t ->
+  kind:Service_state.job_kind ->
+  (Service_state.job option, Error.t) result
+
+val next_job :
+  t -> ((Service_state.job_kind * Service_state.job) option, Error.t) result
+
+val start :
+  t ->
+  kind:Service_state.job_kind ->
+  id:string ->
+  started_at:float ->
+  (Service_state.job, Error.t) result
+
+val checkpoint_with :
+  t ->
+  kind:Service_state.job_kind ->
+  id:string ->
+  (Service_state.job -> (int64 * Service_state.summary, string) result) ->
+  (Service_state.job, Error.t) result
+
+val checkpoint_running_sync_with :
+  t ->
+  (Service_state.job -> (int64 * Service_state.summary, string) result) ->
+  (bool, Error.t) result
+
+val set_sync_retry :
+  t -> retry:Service_state.sync_retry -> (bool, Error.t) result
+
+val clear_sync_retry : t -> (bool, Error.t) result
+
+val mark_rebuild_mutation_started :
+  t -> id:string -> (Service_state.job, Error.t) result
+
+val complete :
+  t ->
+  kind:Service_state.job_kind ->
+  id:string ->
+  finished_at:float ->
+  generation:int64 ->
+  summary:(Service_state.job -> Service_state.summary) ->
+  (Service_state.job, Error.t) result
+
+val fail :
+  t ->
+  kind:Service_state.job_kind ->
+  id:string ->
+  finished_at:float ->
+  generation:(Service_state.job -> int64 option) ->
+  summary:(Service_state.job -> Service_state.summary option) ->
+  error:Service_state.job_error ->
+  operational:Service_state.operational option ->
+  (Service_state.job, Error.t) result
