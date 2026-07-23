@@ -833,10 +833,17 @@ let parse_json_body body =
 let make_config ?(host = "127.0.0.1") ?(port = 6362)
     ?(model = "test-model") ?(dimensions = 8) ?(quiet_period_seconds = 0)
     vault =
-  match
-    Config.make ~vault ~bind:{ host; port }
-      ~embedding:{ model; dimensions; quiet_period_seconds }
-  with
+  let bind =
+    match Config.make_bind ~host ~port with
+    | Ok bind -> bind
+    | Error error -> Alcotest.fail (Config.show_error error)
+  in
+  let embedding =
+    match Config.make_embedding ~model ~dimensions ~quiet_period_seconds with
+    | Ok embedding -> embedding
+    | Error error -> Alcotest.fail (Config.show_error error)
+  in
+  match Config.make ~vault ~bind ~embedding with
   | Ok config -> config
   | Error error -> Alcotest.fail (Config.show_error error)
 

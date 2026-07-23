@@ -1174,13 +1174,27 @@ let test_config_rejects_invalid_embedding () =
       ()
   | Error e -> Alcotest.fail (Config.show_error e)
   | Ok _ -> Alcotest.fail "negative quiet period should fail");
-  match
-    Config.make ~vault ~bind:{ host = "127.0.0.1"; port = 0 }
-      ~embedding:Config.default_embedding
-  with
+  (match Config.make_bind ~host:"127.0.0.1" ~port:0 with
   | Error (Config.Invalid_value { key = "bind"; _ }) -> ()
   | Error error -> Alcotest.fail (Config.show_error error)
-  | Ok _ -> Alcotest.fail "smart constructor accepted an invalid port"
+  | Ok _ -> Alcotest.fail "bind constructor accepted an invalid port");
+  (match Config.make_bind ~host:"0.0.0.0" ~port:6362 with
+  | Error (Config.Invalid_value { key = "bind"; _ }) -> ()
+  | Error error -> Alcotest.fail (Config.show_error error)
+  | Ok _ -> Alcotest.fail "bind constructor accepted a non-loopback host");
+  let reject_embedding label ~model ~dimensions ~quiet_period_seconds expected_key =
+    match Config.make_embedding ~model ~dimensions ~quiet_period_seconds with
+    | Error (Config.Invalid_value { key; _ }) ->
+        Alcotest.(check string) label expected_key key
+    | Error error -> Alcotest.fail (Config.show_error error)
+    | Ok _ -> Alcotest.fail (label ^ ": embedding constructor accepted invalid input")
+  in
+  reject_embedding "empty model" ~model:"" ~dimensions:8
+    ~quiet_period_seconds:0 "embedding.model";
+  reject_embedding "zero dimensions" ~model:"model" ~dimensions:0
+    ~quiet_period_seconds:0 "embedding.dimensions";
+  reject_embedding "negative quiet period" ~model:"model" ~dimensions:8
+    ~quiet_period_seconds:(-1) "embedding.quiet_period_seconds"
 
 let test_service_state_instance_shape () =
   let now = 1_700_000_000. in

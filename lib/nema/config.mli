@@ -1,9 +1,9 @@
-type bind = {
+type bind = private {
   host : string;
   port : int;
 }
 
-type embedding = {
+type embedding = private {
   model : string;
   dimensions : int;
   quiet_period_seconds : int;
@@ -30,6 +30,14 @@ val show_error : error -> string
 
 val default_bind : bind
 val default_embedding : embedding
+val make_bind : host:string -> port:int -> (bind, error) result
+
+val make_embedding :
+  model:string ->
+  dimensions:int ->
+  quiet_period_seconds:int ->
+  (embedding, error) result
+
 val default_config_toml : vault:string -> string
 val make : vault:string -> bind:bind -> embedding:embedding -> (t, error) result
 

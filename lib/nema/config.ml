@@ -138,6 +138,21 @@ let is_loopback_host host =
   | "127" :: rest -> List.length rest = 3 && List.for_all is_octet rest
   | _ -> false
 
+let make_bind ~host ~port =
+  if port <= 0 || port > 65535 then
+    invalid "bind" "port must be between 1 and 65535"
+  else if not (is_loopback_host host) then
+    invalid "bind" "must be a loopback address"
+  else Ok { host; port }
+
+let make_embedding ~model ~dimensions ~quiet_period_seconds =
+  if model = "" then invalid "embedding.model" "must not be empty"
+  else if dimensions <= 0 then
+    invalid "embedding.dimensions" "must be positive"
+  else if quiet_period_seconds < 0 then
+    invalid "embedding.quiet_period_seconds" "must not be negative"
+  else Ok { model; dimensions; quiet_period_seconds }
+
 let parse_bind text =
   let host_and_port =
     if String.starts_with ~prefix:"[" text then
@@ -161,11 +176,7 @@ let parse_bind text =
         else None
       with
       | None -> invalid "bind" "port must be a decimal integer"
-      | Some port when port <= 0 || port > 65535 ->
-          invalid "bind" "port must be between 1 and 65535"
-      | Some port when not (is_loopback_host host) ->
-          invalid "bind" "must be a loopback address"
-      | Some port -> Ok { host; port })
+      | Some port -> make_bind ~host ~port)
   | _ -> invalid "bind" {|expected "HOST:PORT", e.g. "127.0.0.1:6362"|}
 
 let absolute_existing_dir path =
@@ -177,20 +188,10 @@ let absolute_existing_dir path =
 let make ~vault ~bind ~embedding =
   let ( let* ) = Result.bind in
   let* vault = absolute_existing_dir vault in
-  let* () =
-    if bind.port <= 0 || bind.port > 65535 then
-      invalid "bind" "port must be between 1 and 65535"
-    else if not (is_loopback_host bind.host) then
-      invalid "bind" "must be a loopback address"
-    else Ok ()
-  in
-  let* () =
-    if embedding.model = "" then invalid "embedding.model" "must not be empty"
-    else if embedding.dimensions <= 0 then
-      invalid "embedding.dimensions" "must be positive"
-    else if embedding.quiet_period_seconds < 0 then
-      invalid "embedding.quiet_period_seconds" "must not be negative"
-    else Ok ()
+  let* bind = make_bind ~host:bind.host ~port:bind.port in
+  let* embedding =
+    make_embedding ~model:embedding.model ~dimensions:embedding.dimensions
+      ~quiet_period_seconds:embedding.quiet_period_seconds
   in
   Ok { vault; bind; embedding }
 
@@ -203,26 +204,21 @@ let parse_embedding table =
         match optional_string table "model" with
         | Error _ as error -> error
         | Ok None -> Ok default_embedding.model
-        | Ok (Some "") -> invalid "embedding.model" "must not be empty"
         | Ok (Some model) -> Ok model
       in
       let* dimensions =
         match optional_int table "dimensions" with
         | Error _ as error -> error
         | Ok None -> Ok default_embedding.dimensions
-        | Ok (Some n) when n <= 0 ->
-            invalid "embedding.dimensions" "must be positive"
         | Ok (Some n) -> Ok n
       in
       let* quiet_period_seconds =
         match optional_int table "quiet_period_seconds" with
         | Error _ as error -> error
         | Ok None -> Ok default_embedding.quiet_period_seconds
-        | Ok (Some n) when n < 0 ->
-            invalid "embedding.quiet_period_seconds" "must not be negative"
         | Ok (Some n) -> Ok n
       in
-      Ok { model; dimensions; quiet_period_seconds }
+      make_embedding ~model ~dimensions ~quiet_period_seconds
 
 let of_table table =
   let ( let* ) = Result.bind in

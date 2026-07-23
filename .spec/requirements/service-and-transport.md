@@ -55,7 +55,7 @@ The service binds loopback as a transport choice, not a security control.
 - The V1 `config.toml` root shall contain required `vault` and optional `bind`, and its optional `[embedding]` table shall contain only `model`, `dimensions`, and `quiet_period_seconds`. ^cfg-shp1
 - The system shall reject unknown or duplicate configuration keys, unknown tables, and values of the wrong type. ^cfg-val1
 - The system shall reject a Vault path that is not absolute or does not name an existing directory, and shall reject a malformed or non-loopback bind address. ^cfg-val2
-- Library callers shall construct configuration only through the same validating boundary used by TOML loading; the validated configuration type shall not expose a public record constructor. ^cfg-type
+- Library callers shall construct configuration, bind settings, and embedding settings only through the same validating boundaries used by TOML loading; none of those validated types shall expose a public record constructor. ^cfg-type
 - The system shall reject an empty embedding model, non-positive dimensions, or a negative quiet period. ^cfg-val3
 - A configuration error shall name the exact key and expected form, and the system shall not ignore or repair invalid configuration. ^cfg-err1
 - OpenRouter shall be the only V1 embedding provider and shall not be configurable. ^cfg-prov
