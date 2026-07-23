@@ -748,6 +748,16 @@ let parse_json_body body =
   | Ok json -> json
   | Error message -> Alcotest.fail ("invalid JSON response: " ^ message)
 
+let create_service ~config ~conn ~embedding_compatible ?rebuild_required
+    ~instance_id ~base_url () =
+  let persisted_state =
+    match Service_state.load () with
+    | Ok state -> state
+    | Error message -> Alcotest.fail ("service-state load: " ^ message)
+  in
+  Service.create ~config ~conn ~embedding_compatible ~persisted_state
+    ?rebuild_required ~instance_id ~base_url ()
+
 let with_ready_service ?(startup = true) ~vault_contents f =
   (* [f] receives [service] and absolute [vault] path. *)
   let vault = temp_dir "nema-vault" in
@@ -785,7 +795,7 @@ let with_ready_service ?(startup = true) ~vault_contents f =
       | Error e -> Alcotest.fail (Db.show_error e)
       | Ok conn ->
           let service =
-            Service.create ~config:cfg ~conn ~embedding_compatible:true
+            create_service ~config:cfg ~conn ~embedding_compatible:true
               ~instance_id:"test-instance" ~base_url:"http://127.0.0.1:0" ()
           in
           Fun.protect
@@ -978,7 +988,7 @@ let test_search_snapshot_db_failure_is_internal () =
         }
       in
       let service =
-        Service.create ~config ~conn ~embedding_compatible:true
+        create_service ~config ~conn ~embedding_compatible:true
           ~instance_id:"snapshot-corruption" ~base_url:"http://127.0.0.1:0" ()
       in
       Fun.protect
@@ -3402,7 +3412,7 @@ let test_rebuild_required_blocks_queries () =
                   | None -> Alcotest.fail "expected rebuild_required"
                   | Some _ -> ());
                   let service =
-                    Service.create ~config:cfg ~conn ~embedding_compatible
+                    create_service ~config:cfg ~conn ~embedding_compatible
                       ?rebuild_required ~instance_id:"rbld-req"
                       ~base_url:"http://127.0.0.1:0" ()
                   in
@@ -3543,7 +3553,7 @@ let test_sync_honors_embedding_retry_delay () =
       | Error e -> Alcotest.fail (Db.show_error e)
       | Ok conn ->
           let service =
-            Service.create ~config:cfg ~conn ~embedding_compatible:true
+            create_service ~config:cfg ~conn ~embedding_compatible:true
               ~instance_id:"sync-fail-instance" ~base_url:"http://127.0.0.1:0"
               ()
           in
@@ -3617,7 +3627,7 @@ let test_sync_honors_embedding_retry_delay () =
                   | _ -> Alcotest.fail "retry details must be an object")
               | _ -> Alcotest.fail "running Sync retry was not persisted");
               let restarted =
-                Service.create ~config:cfg ~conn ~embedding_compatible:true
+                create_service ~config:cfg ~conn ~embedding_compatible:true
                   ~instance_id:"sync-fail-restarted"
                   ~base_url:"http://127.0.0.1:0" ()
               in
@@ -3691,7 +3701,7 @@ let test_repeated_retry_after_attempts_are_bounded () =
       | Error error -> Alcotest.fail (Db.show_error error)
       | Ok conn ->
           let service =
-            Service.create ~config:cfg ~conn ~embedding_compatible:true
+            create_service ~config:cfg ~conn ~embedding_compatible:true
               ~instance_id:"repeated-retry-after"
               ~base_url:"http://127.0.0.1:0" ()
           in
@@ -3821,7 +3831,7 @@ let test_restart_restores_failed_sync_cooldown () =
         }
       in
       let service =
-        Service.create ~config:cfg ~conn ~embedding_compatible:true
+        create_service ~config:cfg ~conn ~embedding_compatible:true
           ~instance_id:"failed-sync-restart" ~base_url:"http://127.0.0.1:0" ()
       in
       Fun.protect
@@ -3865,7 +3875,7 @@ let test_restart_restores_failed_sync_cooldown () =
             "automatic cooldown refreshed" true
             (refreshed_deadline <> not_before_text);
           let restarted =
-            Service.create ~config:cfg ~conn ~embedding_compatible:true
+            create_service ~config:cfg ~conn ~embedding_compatible:true
               ~instance_id:"failed-sync-restarted"
               ~base_url:"http://127.0.0.1:0" ()
           in
@@ -3945,7 +3955,7 @@ let test_automatic_retry_success_clears_failed_sync_cooldown () =
         }
       in
       let service =
-        Service.create ~config:cfg ~conn ~embedding_compatible:true
+        create_service ~config:cfg ~conn ~embedding_compatible:true
           ~instance_id:"auto-retry-success" ~base_url:"http://127.0.0.1:0" ()
       in
       Fun.protect
@@ -3981,7 +3991,7 @@ let test_automatic_retry_success_clears_failed_sync_cooldown () =
               | _ -> Alcotest.fail "failed Sync details must be an object")
           | _ -> Alcotest.fail "missing failed Sync history");
           let restarted =
-            Service.create ~config:cfg ~conn ~embedding_compatible:true
+            create_service ~config:cfg ~conn ~embedding_compatible:true
               ~instance_id:"auto-retry-success-restarted"
               ~base_url:"http://127.0.0.1:0" ()
           in
@@ -4021,7 +4031,7 @@ let test_persisted_retry_does_not_override_missing_api_key () =
         }
       in
       let service =
-        Service.create ~config:cfg ~conn ~embedding_compatible:true
+        create_service ~config:cfg ~conn ~embedding_compatible:true
           ~instance_id:"retry-no-key" ~base_url:"http://127.0.0.1:0" ()
       in
       Fun.protect ~finally:(fun () -> Service.close service) (fun () ->
@@ -4139,7 +4149,7 @@ let test_no_pending_embeddings_clear_retry_without_provider () =
         }
       in
       let service =
-        Service.create ~config:cfg ~conn ~embedding_compatible:true
+        create_service ~config:cfg ~conn ~embedding_compatible:true
           ~instance_id:"no-pending" ~base_url:"http://127.0.0.1:0" ()
       in
       Fun.protect ~finally:(fun () -> Service.close service) (fun () ->
@@ -4700,7 +4710,7 @@ let test_worker_waiting_during_quiet_period () =
       | Error e -> Alcotest.fail (Db.show_error e)
       | Ok conn ->
           let service =
-            Service.create ~config:cfg ~conn ~embedding_compatible:true
+            create_service ~config:cfg ~conn ~embedding_compatible:true
               ~instance_id:"wait-instance" ~base_url:"http://127.0.0.1:0" ()
           in
           Fun.protect
@@ -7822,7 +7832,7 @@ let test_vault_unavailable_health () =
             ~finally:(fun () -> Db.close_connection conn)
             (fun () ->
               let service =
-                Service.create ~config:cfg ~conn ~embedding_compatible:true
+                create_service ~config:cfg ~conn ~embedding_compatible:true
                   ~instance_id:"unavail" ~base_url:"http://127.0.0.1:0" ()
               in
               (* Remove vault directory so enumeration fails. *)
@@ -8232,7 +8242,7 @@ let test_note_show_rejects_corrupt_derived_rows () =
         }
       in
       let service =
-        Service.create ~config ~conn ~embedding_compatible:true
+        create_service ~config ~conn ~embedding_compatible:true
           ~instance_id:"note-corruption" ~base_url:"http://127.0.0.1:0" ()
       in
       Fun.protect
@@ -9365,7 +9375,7 @@ let test_schema_mismatch_health_check () =
             ~finally:(fun () -> Db.close_connection conn)
             (fun () ->
               let service =
-                Service.create ~config:cfg ~conn ~embedding_compatible
+                create_service ~config:cfg ~conn ~embedding_compatible
                   ?rebuild_required ~instance_id:"hc-instance"
                   ~base_url:"http://127.0.0.1:0" ()
               in
@@ -9434,7 +9444,7 @@ let test_partial_schema_health_is_always_available () =
           | Error error -> Alcotest.fail (Db.show_error error)
           | Ok conn ->
               let service =
-                Service.create ~config:cfg ~conn ~embedding_compatible:true
+                create_service ~config:cfg ~conn ~embedding_compatible:true
                   ~instance_id:("partial-" ^ label)
                   ~base_url:"http://127.0.0.1:0" ()
               in
@@ -9562,7 +9572,7 @@ let test_partial_schema_startup_health_observes_available_facts () =
             ~finally:(fun () -> Db.close_connection conn)
             (fun () ->
               let service =
-                Service.create ~config:cfg ~conn ~embedding_compatible
+                create_service ~config:cfg ~conn ~embedding_compatible
                   ?rebuild_required ~instance_id:"partial-startup-facts"
                   ~base_url:"http://127.0.0.1:0" ()
               in
@@ -9629,7 +9639,7 @@ let test_embedding_config_mismatch_health_check () =
                 "structural schema compatible" true
                 (Option.is_none rebuild_required);
               let service =
-                Service.create ~config:live_config ~conn ~embedding_compatible
+                create_service ~config:live_config ~conn ~embedding_compatible
                   ?rebuild_required ~instance_id:"embedding-hc-instance"
                   ~base_url:"http://127.0.0.1:0" ()
               in
@@ -9699,7 +9709,7 @@ let test_schema_mismatch_rebuild_resets_meta () =
           | None -> Alcotest.fail "expected rebuild_required"
           | Some _ -> ());
           let service =
-            Service.create ~config:cfg ~conn ~embedding_compatible
+            create_service ~config:cfg ~conn ~embedding_compatible
               ?rebuild_required ~instance_id:"mm-instance"
               ~base_url:"http://127.0.0.1:0" ()
           in

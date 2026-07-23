@@ -383,7 +383,7 @@ let acquire_lock () = Paths.try_acquire_db_lock ()
 let persist_instance ~instance_id ~base_url =
   let ( let* ) = Result.bind in
   let* state = Service_state.load () in
-  Service_state.save
+  let state =
     {
       state with
       instance =
@@ -395,6 +395,9 @@ let persist_instance ~instance_id ~base_url =
             started_at = Time_util.now_unix ();
           };
     }
+  in
+  let* () = Service_state.save state in
+  Ok state
 
 let resolve_once resolver =
   let resolved = Atomic.make false in
@@ -428,9 +431,9 @@ let run_service () =
                   Unix.close lock_fd;
                   Output.Stderr.error ("service-state persistence failed: " ^ message);
                   Output.Exit.code Internal_error
-              | Ok () ->
+              | Ok persisted_state ->
               let service =
-                Service.create ~config ~conn ~embedding_compatible
+                Service.create ~config ~conn ~embedding_compatible ~persisted_state
                   ?rebuild_required ~instance_id ~base_url ()
               in
               let exit_code =
@@ -537,12 +540,9 @@ let run_service () =
                                   Eta_http_eio.Server.run_h1_on_socket ~sw ~clock
                                     ~stop ~socket handler);
                               let rebuild_resumes_first =
-                                match Service_state.load () with
-                                | Ok state -> (
-                                    match Service_state.next_job state with
-                                    | Some (Service_state.Rebuild, _) -> true
-                                    | None | Some (Sync, _) -> false)
-                                | Error _ -> false
+                                match Service_state.next_job persisted_state with
+                                | Some (Service_state.Rebuild, _) -> true
+                                | None | Some (Sync, _) -> false
                               in
                               let startup =
                                 if rebuild_resumes_first then Ok ()

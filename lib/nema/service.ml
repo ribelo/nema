@@ -107,13 +107,10 @@ let retry_of_state (state : Service_state.t) =
       | { state = Failed; error = Some error; _ } :: _ -> retry_of_error error
       | [] | _ :: _ -> None)
 
-let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~base_url () =
+let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_required
+    ~instance_id ~base_url () =
   let worker_state, worker_error = worker_availability ~embedding_compatible in
-  let persisted_retry =
-    match Service_state.load () with
-    | Ok state -> retry_of_state state
-    | Error _ -> None
-  in
+  let persisted_retry = retry_of_state persisted_state in
   let now = Time_util.now_unix () in
   let worker_state, next_batch_at, worker_error, bypass_quiet, attempts =
     match (worker_state, persisted_retry) with

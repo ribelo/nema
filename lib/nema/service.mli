@@ -15,6 +15,7 @@ val create :
   config:Config.t ->
   conn:Db.Connection.t ->
   embedding_compatible:bool ->
+  persisted_state:Service_state.t ->
   ?rebuild_required:string ->
   instance_id:string ->
   base_url:string ->
