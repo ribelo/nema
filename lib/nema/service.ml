@@ -42,7 +42,7 @@ type t = {
   mutable planner_runner : planner_runner;
   work_observer : work_observer;
   gate : Gate.t;
-  jobs_mutex : Eio.Mutex.t;
+  jobs : Job_store.t;
   wake : Eio.Condition.t;
   mutable wake_generation : int;
   mutable embedding_attempts : int;
@@ -138,7 +138,7 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     planner_runner = { run = (fun f -> f ()) };
     work_observer;
     gate = Gate.create ();
-    jobs_mutex = Eio.Mutex.create ();
+    jobs = Job_store.create ();
     wake = Eio.Condition.create ();
     wake_generation = 0;
     embedding_attempts = attempts;
@@ -166,10 +166,6 @@ let instance_id t = t.instance_id
 let base_url t = t.base_url
 let pid t = t.pid
 let new_instance_id () = Ids.instance ()
-
-let with_jobs t f =
-  Eio.Mutex.lock t.jobs_mutex;
-  Fun.protect ~finally:(fun () -> Eio.Mutex.unlock t.jobs_mutex) f
 
 let set_effect_runner t runner = t.effect_runner <- Some runner
 let set_planner_runner t runner = t.planner_runner <- runner
@@ -432,17 +428,12 @@ let health t =
           (unavailable_health t ?previous:t.health_snapshot ~observation
              ~check_id:"schema" reason)
 
-let persistence_error operation message =
-  Error.make ~code:Error.Internal_error
-    ~message:(Printf.sprintf "service-state %s failed: %s" operation message) ()
-
-let load_state () =
-  Result.map_error (persistence_error "load") (Service_state.load ())
-
-let save_state state =
-  Result.map_error (persistence_error "save") (Service_state.save state)
-
-let transition result = Result.map_error (persistence_error "transition") result
+let transition result =
+  Result.map_error
+    (fun message ->
+      Error.make ~code:Error.Internal_error
+        ~message:("service-state transition failed: " ^ message) ())
+    result
 
 let require_transition = function
   | Ok job -> job
@@ -450,16 +441,19 @@ let require_transition = function
 
 let log_persistence_error error = Output.Stderr.error error.Error.message
 
+let job_state_error message =
+  Error.make ~code:Error.Internal_error
+    ~message:("service-state mutation failed: " ^ message) ()
+
 let save_retry_error t ~message ?retry_after_until () =
-  with_jobs t (fun () ->
+  Job_store.transact t.jobs (fun state ->
       let ( let* ) = Result.bind in
-      let* state = load_state () in
       let* not_before =
         match t.worker.next_batch_at with
         | Some timestamp -> Ok timestamp
         | None ->
             Error
-              (persistence_error "save"
+              (job_state_error
                  "embedding retry requires a not-before deadline")
       in
       let retry : Service_state.sync_retry =
@@ -473,74 +467,52 @@ let save_retry_error t ~message ?retry_after_until () =
       in
       match state.sync.active with
       | Some job when job.state = Service_state.Running ->
-          save_state
-            {
-              state with
-              sync =
-                {
-                  state.sync with
-                  active =
-                    Some
-                      (Service_state.with_sync_retry job retry
-                      |> require_transition);
-                };
-            }
+          let job =
+            Service_state.with_sync_retry job retry |> require_transition
+          in
+          let state =
+            { state with sync = { state.sync with active = Some job } }
+          in
+          Ok (Job_store.Replace (state, ()))
       | _ -> (
           match state.sync.history with
           | ({ state = Service_state.Failed; error = Some prior; _ } as job)
             :: rest
             when prior.code = "embedding_provider_unavailable" ->
-              save_state
-                {
-                  state with
-                  sync =
-                    {
-                      state.sync with
-                      history =
-                        (Service_state.with_sync_retry job retry
-                        |> require_transition)
-                        :: rest;
-                    };
-                }
-          | _ -> Ok ()))
+              let job =
+                Service_state.with_sync_retry job retry |> require_transition
+              in
+              let state =
+                { state with sync = { state.sync with history = job :: rest } }
+              in
+              Ok (Job_store.Replace (state, ()))
+          | _ -> Ok (Job_store.Unchanged ())))
 
 let clear_retry_error t =
-  with_jobs t (fun () ->
-      let ( let* ) = Result.bind in
-      let* state = load_state () in
+  Job_store.transact t.jobs (fun state ->
       match state.sync.active with
       | Some job
         when job.state = Service_state.Running
              && Option.is_some (Service_state.sync_retry job) ->
-          save_state
-            {
-              state with
-              sync =
-                {
-                  state.sync with
-                  active =
-                    Some
-                      (Service_state.without_operational job
-                      |> require_transition);
-                };
-            }
+          let job =
+            Service_state.without_operational job |> require_transition
+          in
+          let state =
+            { state with sync = { state.sync with active = Some job } }
+          in
+          Ok (Job_store.Replace (state, ()))
       | _ -> (
           match state.sync.history with
           | ({ state = Service_state.Failed; _ } as job) :: rest
             when Option.is_some (Service_state.sync_retry job) ->
-              save_state
-                {
-                  state with
-                  sync =
-                    {
-                      state.sync with
-                      history =
-                        (Service_state.without_operational job
-                        |> require_transition)
-                        :: rest;
-                    };
-                }
-          | _ -> Ok ()))
+              let job =
+                Service_state.without_operational job |> require_transition
+              in
+              let state =
+                { state with sync = { state.sync with history = job :: rest } }
+              in
+              Ok (Job_store.Replace (state, ()))
+          | _ -> Ok (Job_store.Unchanged ())))
 
 let update_slot (state : Service_state.t) kind f =
   match kind with
@@ -549,9 +521,7 @@ let update_slot (state : Service_state.t) kind f =
   | Rebuild -> { state with rebuild = f state.rebuild }
 
 let accept_job t kind =
-  with_jobs t (fun () ->
-      let ( let* ) = Result.bind in
-      let* state = load_state () in
+  Job_store.transact t.jobs (fun state ->
       let slot =
         match kind with
         | Service_state.Sync -> state.sync
@@ -561,7 +531,7 @@ let accept_job t kind =
       | Some job
         when job.state = Service_state.Accepted || job.state = Service_state.Running
         ->
-          Ok job
+          Ok (Job_store.Unchanged (job, false))
       | _ ->
           let job =
             Service_state.accepted_job ~kind
@@ -575,16 +545,18 @@ let accept_job t kind =
           let state =
             update_slot state kind (fun slot -> { slot with active = Some job })
           in
-          let* () = save_state state in
-          if kind = Service_state.Sync then t.embedding_dirty <- true;
-          signal_background t;
-          Ok job)
+          Ok (Job_store.Replace (state, (job, true))))
+  |> Result.map (fun (job, created) ->
+         if created then (
+           if kind = Service_state.Sync then t.embedding_dirty <- true;
+           signal_background t);
+         job)
 
 let accept_sync t = accept_job t Service_state.Sync
 let accept_rebuild t = accept_job t Service_state.Rebuild
 
 let job_status t ~kind ~id =
-  match load_state () with
+  match Job_store.read t.jobs with
   | Error _ as error -> error
   | Ok state -> (
       match Service_state.find_job state ~kind ~id with
@@ -1079,10 +1051,9 @@ let plan_paths t (paths : (string * bool) list) =
         }
 
 let merge_running_sync_reconcile t (summary : Corpus_store.structural_summary) =
-  with_jobs t (fun () ->
-      match load_state () with
-      | Error error -> log_persistence_error error
-      | Ok state -> (match state.sync.active with
+  match
+    Job_store.transact t.jobs (fun state ->
+      match state.sync.active with
       | Some job when job.state = Service_state.Running ->
           let prior =
             match job.summary with
@@ -1115,10 +1086,13 @@ let merge_running_sync_reconcile t (summary : Corpus_store.structural_summary) =
               ~summary:merged_summary job
             |> require_transition
           in
-          (match save_state { state with sync = { state.sync with active = Some job } } with
-          | Ok () -> ()
-          | Error error -> log_persistence_error error)
-      | _ -> ()))
+          Ok
+            (Job_store.Replace
+               ({ state with sync = { state.sync with active = Some job } }, ()))
+      | _ -> Ok (Job_store.Unchanged ()))
+  with
+  | Ok () -> ()
+  | Error error -> log_persistence_error error
 
 let flush_watch_manifest t =
   (* rcn-wsta / rcn-wbuf: hold path manifests until startup reconcile commits. *)
@@ -1323,6 +1297,14 @@ let finish_job state kind job =
   let history = take 100 (job :: slot.history) in
   update_slot state kind (fun _ -> { active = None; history })
 
+let persist_finished_job t kind (job : Service_state.job) =
+  Job_store.transact t.jobs (fun state ->
+      match Service_state.active_job state ~kind with
+      | Some active
+        when active.id = job.id && active.state = Service_state.Running ->
+          Ok (Job_store.Replace (finish_job state kind job, true))
+      | _ -> Ok (Job_store.Unchanged false))
+
 let sync_summary_of_job (job : Service_state.job) ~covered ~total ~generation =
   match job.summary with
   | Some (Service_state.Sync_summary s) ->
@@ -1351,7 +1333,7 @@ let job_embedding_coverage (job : Service_state.job) =
       (summary.embedded_chunks, summary.total_chunks)
   | _ -> (0, 0)
 
-let fail_running_sync_unlocked t (job : Service_state.job) ~code ~message ~covered
+let fail_running_sync t (job : Service_state.job) ~code ~message ~covered
     ~total =
   t.worker.bypass_quiet <- false;
   let details =
@@ -1375,33 +1357,35 @@ let fail_running_sync_unlocked t (job : Service_state.job) ~code ~message ~cover
              })
     | _ -> None
   in
-  let finished =
-    Service_state.fail_job ~finished_at:(Time_util.now_unix ())
-      ~generation:job.generation
-      ~summary:
-        (Some (sync_summary_of_job job ~covered ~total ~generation:job.generation))
-      ~error:{ code = Error.code_to_string code; message; details }
-      ~operational job
-    |> require_transition
-  in
   t.worker.bypass_quiet <- false;
-  match load_state () with
+  match
+    Job_store.transact t.jobs (fun state ->
+        match state.sync.active with
+        | Some active
+          when active.id = job.id && active.state = Service_state.Running ->
+            let finished =
+              Service_state.fail_job ~finished_at:(Time_util.now_unix ())
+                ~generation:active.generation
+                ~summary:
+                  (Some
+                     (sync_summary_of_job active ~covered ~total
+                        ~generation:active.generation))
+                ~error:{ code = Error.code_to_string code; message; details }
+                ~operational active
+              |> require_transition
+            in
+            Ok
+              (Job_store.Replace
+                 (finish_job state Service_state.Sync finished, true))
+        | _ -> Ok (Job_store.Unchanged false))
+  with
+  | Ok _ -> ()
   | Error error -> log_persistence_error error
-  | Ok state ->
-      let state = finish_job state Service_state.Sync finished in
-      (match save_state state with
-      | Ok () -> ()
-      | Error error -> log_persistence_error error)
-
-let fail_running_sync t (job : Service_state.job) ~code ~message ~covered ~total =
-  with_jobs t (fun () ->
-      fail_running_sync_unlocked t job ~code ~message ~covered ~total)
 
 let fail_active_sync_embedding t ~message =
-  with_jobs t (fun () ->
-      match load_state () with
-      | Error error -> log_persistence_error error
-      | Ok state -> (match state.sync.active with
+  match Job_store.read t.jobs with
+  | Error error -> log_persistence_error error
+  | Ok state -> (match state.sync.active with
       | Some job when job.state = Service_state.Running ->
           let coverage =
             match Corpus_store.embedding_coverage t.conn with
@@ -1410,16 +1394,16 @@ let fail_active_sync_embedding t ~message =
           in
           (match coverage with
           | Ok (covered, total) ->
-              fail_running_sync_unlocked t job
+              fail_running_sync t job
                 ~code:Error.Embedding_provider_unavailable ~message ~covered
                 ~total
           | Error coverage_error ->
               t.worker.last_error <- Some coverage_error;
               Output.Stderr.error coverage_error;
               let covered, total = job_embedding_coverage job in
-              fail_running_sync_unlocked t job ~code:Error.Internal_error
+              fail_running_sync t job ~code:Error.Internal_error
                 ~message:coverage_error ~covered ~total)
-      | _ -> ()))
+      | _ -> ())
 
 let mark_embedding_idle_or_waiting t ~now =
   match
@@ -1736,10 +1720,7 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                           (Corpus_store.show_error error, Some (covered, total))
                     | Ok () ->
                         let persisted =
-                          with_jobs t (fun () ->
-                              match load_state () with
-                              | Error error -> Error error.Error.message
-                              | Ok state -> (
+                          Job_store.transact t.jobs (fun state ->
                                   match state.sync.active with
                                   | Some active
                                     when active.id = job.id
@@ -1754,23 +1735,26 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                                           active
                                         |> require_transition
                                       in
-                                      t.worker.bypass_quiet <- false;
-                                      let state =
-                                        finish_job state Service_state.Sync finished
-                                      in
-                                      (match save_state state with
-                                      | Ok () -> Ok ()
-                                      | Error error -> Error error.Error.message)
+                                      Ok
+                                        (Job_store.Replace
+                                           ( finish_job state Service_state.Sync
+                                               finished,
+                                             () ))
                                   | _ ->
                                       Error
-                                        "running Sync changed during embedding publication"))
+                                        (job_state_error
+                                           "running Sync changed during embedding publication"))
                         in
                         (match persisted with
-                        | Ok () -> Sync_completed
-                        | Error message -> Sync_publication_failed (message, Some (covered, total)))))))
+                        | Ok () ->
+                            t.worker.bypass_quiet <- false;
+                            Sync_completed
+                        | Error error ->
+                            Sync_publication_failed
+                              (error.Error.message, Some (covered, total)))))))
 
-let active_running_sync id =
-  match load_state () with
+let active_running_sync t id =
+  match Job_store.read t.jobs with
   | Error error ->
       log_persistence_error error;
       None
@@ -1783,7 +1767,7 @@ let continue_running_sync t (job : Service_state.job) =
   t.worker.bypass_quiet <- true;
   match process_embeddings_step t ~bypass_quiet:true with
   | Error message -> (
-      match active_running_sync job.id with
+      match active_running_sync t job.id with
       | None -> ()
       | Some active ->
           let covered, total = job_embedding_coverage active in
@@ -1793,7 +1777,7 @@ let continue_running_sync t (job : Service_state.job) =
       (* Embedding calls may take long enough for new filesystem events to
          arrive. Recheck and publish watcher work before proving completion. *)
       if maybe_coalesce_watch t then
-        match active_running_sync job.id with
+        match active_running_sync t job.id with
         | None -> ()
         | Some active -> (
             match complete_sync_if_embedding_ready t active with
@@ -1820,19 +1804,20 @@ let continue_running_sync t (job : Service_state.job) =
 
 let run_sync_job t (job : Service_state.job) =
   let started =
-    with_jobs t (fun () ->
+    Job_store.transact t.jobs (fun state ->
         let ( let* ) = Result.bind in
-        let* state = load_state () in
-        let* job =
-          transition
-            (Service_state.start_job ~started_at:(Time_util.now_unix ()) job)
-        in
-        let state =
-          update_slot state Service_state.Sync (fun slot ->
-              { slot with active = Some job })
-        in
-        let* () = save_state state in
-        Ok job)
+        match state.sync.active with
+        | Some active when active.id = job.id ->
+            let* job =
+              transition
+                (Service_state.start_job ~started_at:(Time_util.now_unix ()) active)
+            in
+            let state =
+              update_slot state Service_state.Sync (fun slot ->
+                  { slot with active = Some job })
+            in
+            Ok (Job_store.Replace (state, job))
+        | _ -> Error (job_state_error "accepted Sync changed before start"))
   in
   match started with
   | Error error -> log_persistence_error error
@@ -1847,13 +1832,9 @@ let run_sync_job t (job : Service_state.job) =
           ~operational:None job
         |> require_transition
       in
-      with_jobs t (fun () ->
-          match load_state () with
-          | Error error -> log_persistence_error error
-          | Ok state -> (
-              match save_state (finish_job state Service_state.Sync job) with
-              | Ok () -> ()
-              | Error error -> log_persistence_error error))
+      (match persist_finished_job t Service_state.Sync job with
+      | Ok _ -> ()
+      | Error error -> log_persistence_error error)
   | Ok summary ->
       let sync_summary =
         Service_state.Sync_summary
@@ -1873,20 +1854,24 @@ let run_sync_job t (job : Service_state.job) =
         |> require_transition
       in
       (match
-         with_jobs t (fun () ->
-             let ( let* ) = Result.bind in
-             let* state = load_state () in
-             let state =
-               update_slot state Service_state.Sync (fun slot ->
-                   { slot with active = Some job })
-             in
-             save_state state)
+         Job_store.transact t.jobs (fun state ->
+             match state.sync.active with
+             | Some active
+               when active.id = job.id && active.state = Service_state.Running ->
+                 Ok
+                   (Job_store.Replace
+                      ( { state with sync = { state.sync with active = Some job } },
+                        () ))
+             | _ ->
+                 Error
+                   (job_state_error
+                      "running Sync changed before structural checkpoint"))
        with
       | Error error -> log_persistence_error error
       | Ok () ->
       match process_embeddings_step t ~bypass_quiet:true with
       | Error message -> (
-          match active_running_sync job.id with
+          match active_running_sync t job.id with
           | None -> ()
           | Some active ->
               let covered, total = job_embedding_coverage active in
@@ -1894,7 +1879,7 @@ let run_sync_job t (job : Service_state.job) =
                 ~covered ~total)
       | Ok () ->
           if maybe_coalesce_watch t then
-            match active_running_sync job.id with
+            match active_running_sync t job.id with
             | None -> ()
             | Some active -> (
                 match complete_sync_if_embedding_ready t active with
@@ -1932,17 +1917,26 @@ let run_sync_job t (job : Service_state.job) =
                              ~default:"embedding provider is unavailable")
                         ~covered ~total
                     else
-                      with_jobs t (fun () ->
-                          match load_state () with
-                          | Error error -> log_persistence_error error
-                          | Ok state ->
-                              let state =
-                                update_slot state Service_state.Sync (fun slot ->
-                                    { slot with active = Some active })
-                              in
-                              match save_state state with
-                              | Ok () -> ()
-                              | Error error -> log_persistence_error error))))
+                      (match
+                         Job_store.transact t.jobs (fun state ->
+                             match state.sync.active with
+                             | Some current
+                               when current.id = active.id
+                                    && current.state = Service_state.Running ->
+                                 Ok
+                                   (Job_store.Replace
+                                      ( { state with
+                                          sync =
+                                            { state.sync with active = Some active };
+                                        },
+                                        () ))
+                             | _ ->
+                                 Error
+                                   (job_state_error
+                                      "running Sync changed before coverage checkpoint"))
+                       with
+                      | Ok () -> ()
+                      | Error error -> log_persistence_error error))))
 
 let rebuild_schema_in_place t =
   match
@@ -1959,23 +1953,20 @@ let rebuild_schema_in_place t =
 type rebuild_outcome = Rebuild_completed | Rebuild_not_completed
 
 let persist_rebuild_mutation_started t id =
-  with_jobs t (fun () ->
-      let ( let* ) = Result.bind in
-      let* state = load_state () in
+  Job_store.transact t.jobs (fun state ->
       match state.rebuild.active with
       | Some job when job.id = id && job.state = Service_state.Running ->
           let marked =
             Service_state.with_rebuild_mutation_started job
             |> require_transition
           in
-          save_state
-            {
-              state with
-              rebuild = { state.rebuild with active = Some marked };
-            }
+          let state =
+            { state with rebuild = { state.rebuild with active = Some marked } }
+          in
+          Ok (Job_store.Replace (state, ()))
       | _ ->
           Error
-            (persistence_error "save"
+            (job_state_error
                "running Rebuild changed before database mutation"))
 
 let persist_rebuild_required_marker t =
@@ -1998,19 +1989,20 @@ let persist_rebuild_required_marker t =
 let run_rebuild_job t (job : Service_state.job) =
   let resumed_may_have_mutated = Service_state.rebuild_mutation_started job in
   let started =
-    with_jobs t (fun () ->
+    Job_store.transact t.jobs (fun state ->
         let ( let* ) = Result.bind in
-        let* state = load_state () in
-        let* job =
-          transition
-            (Service_state.start_job ~started_at:(Time_util.now_unix ()) job)
-        in
-        let state =
-          update_slot state Service_state.Rebuild (fun slot ->
-              { slot with active = Some job })
-        in
-        let* () = save_state state in
-        Ok job)
+        match state.rebuild.active with
+        | Some active when active.id = job.id ->
+            let* job =
+              transition
+                (Service_state.start_job ~started_at:(Time_util.now_unix ()) active)
+            in
+            let state =
+              update_slot state Service_state.Rebuild (fun slot ->
+                  { slot with active = Some job })
+            in
+            Ok (Job_store.Replace (state, job))
+        | _ -> Error (job_state_error "accepted Rebuild changed before start"))
   in
   match started with
   | Error error ->
@@ -2107,13 +2099,9 @@ let run_rebuild_job t (job : Service_state.job) =
           ~operational:None job
         |> require_transition
       in
-      with_jobs t (fun () ->
-          match load_state () with
-          | Error error -> log_persistence_error error
-          | Ok state -> (
-              match save_state (finish_job state Service_state.Rebuild job) with
-              | Ok () -> ()
-              | Error error -> log_persistence_error error));
+      (match persist_finished_job t Service_state.Rebuild job with
+      | Ok _ -> ()
+      | Error error -> log_persistence_error error);
       Rebuild_not_completed)
   | Ok summary ->
       t.rebuild_required_reason <- None;
@@ -2137,13 +2125,9 @@ let run_rebuild_job t (job : Service_state.job) =
               ~operational:None job
             |> require_transition
           in
-          with_jobs t (fun () ->
-              match load_state () with
-              | Error error -> log_persistence_error error
-              | Ok state -> (
-                  match save_state (finish_job state Service_state.Rebuild job) with
-                  | Ok () -> ()
-                  | Error error -> log_persistence_error error));
+          (match persist_finished_job t Service_state.Rebuild job with
+          | Ok _ -> ()
+          | Error error -> log_persistence_error error);
           Rebuild_not_completed)
       | Ok items ->
           let rebuild_summary =
@@ -2162,23 +2146,22 @@ let run_rebuild_job t (job : Service_state.job) =
               ~generation:summary.generation ~summary:rebuild_summary job
             |> require_transition
           in
-          with_jobs t (fun () ->
-              match load_state () with
-              | Error error ->
-                  log_persistence_error error;
-                  Rebuild_not_completed
-              | Ok state -> (
-                  match save_state (finish_job state Service_state.Rebuild job) with
-                  | Ok () -> Rebuild_completed
-                  | Error error ->
-                      t.ready <- false;
-                      log_persistence_error error;
-                      Rebuild_not_completed)))
+          (match persist_finished_job t Service_state.Rebuild job with
+          | Ok true -> Rebuild_completed
+          | Ok false ->
+              t.ready <- false;
+              Output.Stderr.error
+                "running Rebuild changed before completion was persisted";
+              Rebuild_not_completed
+          | Error error ->
+              t.ready <- false;
+              log_persistence_error error;
+              Rebuild_not_completed))
 
 
 let run_maintenance_once t =
   let selected =
-    with_jobs t (fun () -> Result.map Service_state.next_job (load_state ()))
+    Result.map Service_state.next_job (Job_store.read t.jobs)
   in
   match selected with
   | Error error -> log_persistence_error error
@@ -2199,7 +2182,7 @@ let run_maintenance_once t =
 let interrupt t = Db.Connection.interrupt t.conn
 
 let next_job t =
-  match load_state () with
+  match Job_store.read t.jobs with
   | Ok state -> Service_state.next_job state
   | Error error -> failwith error.Error.message
 
@@ -2865,7 +2848,7 @@ let set_ready_after_startup_resume t =
   then t.ready <- true
 
 let resume_pending_jobs t =
-  match load_state () with
+  match Job_store.read t.jobs with
   | Error error -> log_persistence_error error
   | Ok state ->
       match Service_state.next_job state with
@@ -2890,7 +2873,7 @@ let resume_pending_jobs t =
           | Completed | Failed -> ())
 
 let resume_pending_rebuild t =
-  match load_state () with
+  match Job_store.read t.jobs with
   | Error error -> log_persistence_error error
   | Ok state -> (
       match Service_state.next_job state with

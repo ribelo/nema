@@ -573,6 +573,67 @@ let test_service_state_typed_transitions () =
   | Error _ -> ()
   | Ok _ -> Alcotest.fail "completed job restarted"
 
+let test_job_store_transaction_validation () =
+  let state_home = Filename.temp_file "nema-job-store" "" in
+  Sys.remove state_home;
+  Unix.mkdir state_home 0o755;
+  Unix.putenv "XDG_STATE_HOME" state_home;
+  (match Paths.ensure_state_dir () with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message);
+  (match Service_state.save Service_state.empty with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message);
+  let store = Nema__Job_store.create () in
+  let accepted =
+    Service_state.accepted_job ~kind:Service_state.Sync ~id:"transactional-sync"
+      ~accepted_at:1.
+  in
+  (match
+     Nema__Job_store.transact store (fun state ->
+         Ok
+           (Nema__Job_store.Replace
+              ( { state with
+                  sync = { state.sync with active = Some accepted };
+                },
+                () )))
+   with
+  | Ok () -> ()
+  | Error error -> Alcotest.fail error.Error.message);
+  let running kind id =
+    let accepted = Service_state.accepted_job ~kind ~id ~accepted_at:2. in
+    match Service_state.start_job ~started_at:3. accepted with
+    | Ok job -> job
+    | Error message -> Alcotest.fail message
+  in
+  let invalid =
+    {
+      Service_state.empty with
+      sync =
+        {
+          Service_state.empty.sync with
+          active = Some (running Service_state.Sync "sync-running");
+        };
+      rebuild =
+        {
+          Service_state.empty.rebuild with
+          active = Some (running Service_state.Rebuild "rebuild-running");
+        };
+    }
+  in
+  (match
+     Nema__Job_store.transact store (fun _ ->
+         Ok (Nema__Job_store.Replace (invalid, ())))
+   with
+  | Error _ -> ()
+  | Ok () -> Alcotest.fail "invalid transaction was durably published");
+  match Nema__Job_store.read store with
+  | Error error -> Alcotest.fail error.Error.message
+  | Ok state ->
+      Alcotest.(check bool) "last valid state remains" true
+        (Option.map (fun (job : Service_state.job) -> job.id) state.sync.active
+        = Some "transactional-sync")
+
 let test_time_util_strict_rfc3339 () =
   let parse text =
     match Time_util.of_rfc3339 text with
@@ -1916,6 +1977,8 @@ let () =
             test_service_state_rejects_impossible_jobs;
           Alcotest.test_case "typed job transitions" `Quick
             test_service_state_typed_transitions;
+          Alcotest.test_case "transaction validation" `Quick
+            test_job_store_transaction_validation;
           Alcotest.test_case "identity matches" `Quick
             test_service_state_identity_matches;
           Alcotest.test_case "ready health identity" `Quick

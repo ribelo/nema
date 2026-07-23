@@ -71,6 +71,8 @@ LadybugDB (fixed schema)
   |
   +--> HTTP Service (search / graph / cypher / note show / jobs / health)
   +--> Thin CLI HTTP client
+
+HTTP Service --> Job_store (serialized durable Sync/Rebuild transitions)
 ```
 
 ## Data flow
