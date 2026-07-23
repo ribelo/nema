@@ -372,7 +372,7 @@ let parse_cmd =
             Output.Stderr.error (Format.asprintf "%a" Parse_error.pp error);
             Output.Exit.code Usage_error
         | Ok document ->
-            render ~json ~pretty (Json_view.of_document document);
+            render ~json ~pretty (Ast_json.of_document document);
             0)
   in
   let term = Term.(const run $ json $ pretty $ file) in

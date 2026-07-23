@@ -1581,7 +1581,7 @@ let test_parse_json_preserves_large_numbers () =
   match Parser.parse source with
   | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
   | Ok document ->
-      let json = Json_view.of_document document in
+      let json = Ast_json.of_document document in
       let encoded = Output.Json.to_string json in
       (match Output.Json.parse encoded with
       | Error error -> Alcotest.fail ("parse JSON is invalid: " ^ error)
