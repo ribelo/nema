@@ -1,5 +1,10 @@
 let digest parts =
-  parts |> String.concat "\x1f" |> Digest.string |> Digest.to_hex
+  let payload =
+    parts
+    |> List.map (fun part -> string_of_int (String.length part) ^ ":" ^ part)
+    |> String.concat ""
+  in
+  Digest.string payload |> Digest.to_hex
 
 let content_hash source = Digest.string source |> Digest.to_hex
 

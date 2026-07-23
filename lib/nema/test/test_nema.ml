@@ -588,6 +588,17 @@ let test_embedding_key_includes_payload_version () =
   Alcotest.(check bool) "stable" true (String.equal key1 key3);
   Alcotest.(check bool) "version changes key" true (not (String.equal key1 key2))
 
+let test_ids_length_prefix_external_parts () =
+  let separator = "\x1f" in
+  let left =
+    Ids.block ~document_path:("a" ^ separator ^ "b") ~block_id:"c"
+  in
+  let right =
+    Ids.block ~document_path:"a" ~block_id:("b" ^ separator ^ "c")
+  in
+  Alcotest.(check bool)
+    "separator placement cannot collide" true (not (String.equal left right))
+
 let test_filter_path_under () =
   let filter =
     Filter.parse
@@ -1640,6 +1651,8 @@ let () =
             test_embedding_key_includes_payload_version;
           Alcotest.test_case "search payload version constant" `Quick
             test_search_payload_version_constant;
+          Alcotest.test_case "length prefixes external parts" `Quick
+            test_ids_length_prefix_external_parts;
         ] );
       ( "service_state",
         [
