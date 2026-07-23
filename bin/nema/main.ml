@@ -204,8 +204,8 @@ let wait_for_ready_instance ~base_url ~expected_pid =
                         let active_rebuild =
                           match state.rebuild.active with
                           | Some job ->
-                              job.state = Service_state.Accepted
-                              || job.state = Service_state.Running
+                              Service_state.state job = Service_state.Accepted
+                              || Service_state.state job = Service_state.Running
                           | None -> false
                         in
                         (match health_rebuild_required health.body with

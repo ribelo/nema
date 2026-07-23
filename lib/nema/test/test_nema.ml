@@ -241,19 +241,21 @@ let test_service_state_next_job_order () =
   in
   (match select (Some sync_running) (Some rebuild_accepted) with
   | Some (Service_state.Sync, selected) ->
-      Alcotest.(check string) "running wins" "sr" selected.id
+      Alcotest.(check string) "running wins" "sr" (Service_state.id selected)
   | _ -> Alcotest.fail "expected running Sync");
   let sync_early = job Service_state.Sync Service_state.Accepted "se" 1. in
   let rebuild_late = job Service_state.Rebuild Service_state.Accepted "rl" 2. in
   (match select (Some sync_early) (Some rebuild_late) with
   | Some (Service_state.Sync, selected) ->
-      Alcotest.(check string) "earliest accepted wins" "se" selected.id
+      Alcotest.(check string) "earliest accepted wins" "se"
+        (Service_state.id selected)
   | _ -> Alcotest.fail "expected earliest Sync");
   let sync_tied = job Service_state.Sync Service_state.Accepted "st" 3. in
   let rebuild_tied = job Service_state.Rebuild Service_state.Accepted "rt" 3. in
   match select (Some sync_tied) (Some rebuild_tied) with
   | Some (Service_state.Rebuild, selected) ->
-      Alcotest.(check string) "rebuild wins tie" "rt" selected.id
+      Alcotest.(check string) "rebuild wins tie" "rt"
+        (Service_state.id selected)
   | _ -> Alcotest.fail "expected tied Rebuild"
 
 let test_service_state_save_load_roundtrip () =
@@ -326,10 +328,12 @@ let test_service_state_save_load_roundtrip () =
       | None -> Alcotest.fail "missing instance");
       match loaded.sync.history with
       | [ job ] ->
-          Alcotest.(check string) "job id" "s-old" job.id;
+          Alcotest.(check string) "job id" "s-old" (Service_state.id job);
           Alcotest.(check bool)
             "completed" true
-            (match job.state with Service_state.Completed -> true | _ -> false)
+            (match Service_state.state job with
+            | Service_state.Completed -> true
+            | _ -> false)
       | _ -> Alcotest.fail "history");
   match Service_state.to_json state with
   | Output.Json.Object fields ->
@@ -568,7 +572,7 @@ let test_service_state_typed_transitions () =
     | Error message -> Alcotest.fail message
   in
   Alcotest.(check bool) "completed" true
-    (completed.state = Service_state.Completed);
+    (Service_state.state completed = Service_state.Completed);
   match Service_state.start_job ~started_at:5. completed with
   | Error _ -> ()
   | Ok _ -> Alcotest.fail "completed job restarted"
@@ -618,7 +622,7 @@ let test_job_store_transaction_validation () =
   | Error error -> Alcotest.fail error.Error.message
   | Ok (Some job) ->
       Alcotest.(check bool) "last valid state remains" true
-        (job.state = Service_state.Accepted);
+        (Service_state.state job = Service_state.Accepted);
       (match
          Nema__Job_store.start store ~kind:Service_state.Sync
            ~id:"transactional-sync" ~started_at:3.
@@ -632,7 +636,7 @@ let test_job_store_transaction_validation () =
        with
       | Ok completed ->
           Alcotest.(check bool) "typed transaction completes" true
-            (completed.state = Service_state.Completed)
+            (Service_state.state completed = Service_state.Completed)
       | Error error -> Alcotest.fail error.Error.message)
   | Ok None -> Alcotest.fail "accepted job disappeared"
 
@@ -693,7 +697,8 @@ let test_service_state_history_trim () =
   let jobs = List.init 150 make in
   let trimmed = Service_state.trim_history jobs in
   Alcotest.(check int) "trimmed length" 100 (List.length trimmed);
-  Alcotest.(check string) "keeps newest first" "0" (List.hd trimmed).id
+  Alcotest.(check string) "keeps newest first" "0"
+    (Service_state.id (List.hd trimmed))
 
 let test_search_payload_version_constant () =
   Alcotest.(check string)

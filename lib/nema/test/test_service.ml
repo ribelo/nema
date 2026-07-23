@@ -1126,7 +1126,7 @@ let test_service_startup_and_sync () =
       | Ok job ->
           Alcotest.(check bool)
             "accepted" true
-            (match job.Service_state.state with
+            (match Service_state.state job with
             | Service_state.Accepted | Running | Completed -> true
             | Failed -> false));
       Service.run_maintenance_once service;
@@ -1195,12 +1195,12 @@ let test_job_does_not_start_when_running_state_cannot_persist () =
       in
       with_unwritable_state_dir (fun () -> Service.run_maintenance_once service);
       match
-        Service.job_status service ~kind:Service_state.Sync ~id:accepted.id
+        Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id accepted)
       with
       | Error error -> Alcotest.fail error.Error.message
       | Ok job ->
           Alcotest.(check bool)
-            "still accepted" true (job.state = Service_state.Accepted))
+            "still accepted" true (Service_state.state job = Service_state.Accepted))
 
 let test_job_does_not_complete_when_terminal_state_cannot_persist () =
   with_ready_service ~vault_contents:[] (fun service _vault ->
@@ -1224,13 +1224,13 @@ let test_job_does_not_complete_when_terminal_state_cannot_persist () =
           Unix.chmod (Filename.dirname (Paths.service_state_path ())) 0o700)
         (fun () -> Service.run_maintenance_once service);
       match
-        Service.job_status service ~kind:Service_state.Rebuild ~id:accepted.id
+        Service.job_status service ~kind:Service_state.Rebuild ~id:(Service_state.id accepted)
       with
       | Error error -> Alcotest.fail error.Error.message
       | Ok job ->
           Alcotest.(check bool)
             "persisted state remains running" true
-            (job.state = Service_state.Running);
+            (Service_state.state job = Service_state.Running);
           Alcotest.(check bool) "not falsely ready" false (Service.ready service))
 
 let test_document_delete_on_missing_file () =
@@ -2049,7 +2049,7 @@ let test_sync_job_summary_fields () =
           Service.run_maintenance_once service;
           let status, body =
             call_handler service ~method_:"GET"
-              ~path:("/sync/" ^ job.id) ()
+              ~path:("/sync/" ^ (Service_state.id job)) ()
           in
           Alcotest.(check int) "status http" 200 status;
           match parse_json_body body with
@@ -2133,15 +2133,15 @@ let test_rebuild_omits_malformed_documents () =
               Service.run_maintenance_once service;
               match
                 Service.job_status service ~kind:Service_state.Rebuild
-                  ~id:job.Service_state.id
+                  ~id:(Service_state.id job)
               with
               | Error e -> Alcotest.fail e.Error.message
               | Ok j -> (
-                  match j.state with
+                  match Service_state.state j with
                   | Service_state.Completed -> j
                   | Failed ->
                       Alcotest.fail
-                        (match j.error with
+                        (match Service_state.error j with
                         | Some err -> err.message
                         | None -> "rebuild failed")
                   | Accepted | Running -> pump (n - 1)))
@@ -2219,18 +2219,18 @@ let test_rebuild_fails_when_vault_unavailable_preserves_corpus () =
               Service.run_maintenance_once service;
               match
                 Service.job_status service ~kind:Service_state.Rebuild
-                  ~id:job.Service_state.id
+                  ~id:(Service_state.id job)
               with
               | Error e -> Alcotest.fail e.Error.message
               | Ok j -> (
-                  match j.state with
+                  match Service_state.state j with
                   | Service_state.Failed -> j
                   | Completed ->
                       Alcotest.fail "rebuild should fail without vault"
                   | Accepted | Running -> pump (n - 1)))
           in
           let finished = pump 20 in
-          (match finished.error with
+          (match Service_state.error finished with
           | None -> Alcotest.fail "missing error"
           | Some err ->
               Alcotest.(check bool)
@@ -2239,7 +2239,7 @@ let test_rebuild_fails_when_vault_unavailable_preserves_corpus () =
                 "error message" true (String.length err.message > 0);
               let status, body =
                 call_handler service ~method_:"GET"
-                  ~path:("/rebuild/" ^ job.id) ()
+                  ~path:("/rebuild/" ^ (Service_state.id job)) ()
               in
               Alcotest.(check int) "failed status http" 200 status;
               match parse_json_body body with
@@ -2445,14 +2445,14 @@ let test_empty_vault_sync_completes_without_provider () =
       | Ok job ->
           Service.run_maintenance_once service;
           match
-            Service.job_status service ~kind:Service_state.Sync ~id:job.id
+            Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id job)
           with
           | Error e -> Alcotest.fail e.Error.message
           | Ok finished ->
               Alcotest.(check bool)
                 "completed" true
-                (finished.Service_state.state = Service_state.Completed);
-              match finished.summary with
+                (Service_state.state finished = Service_state.Completed);
+              match Service_state.summary finished with
               | Some (Service_state.Sync_summary s) ->
                   Alcotest.(check int) "no chunks" 0 s.total_chunks;
                   Alcotest.(check int) "none embedded" 0 s.embedded_chunks
@@ -2469,13 +2469,13 @@ let test_startup_rebuild_resume_leaves_sync_for_maintenance () =
           Alcotest.(check bool)
             "structurally ready" true (Service.ready service);
           match
-            Service.job_status service ~kind:Service_state.Sync ~id:job.id
+            Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id job)
           with
           | Error error -> Alcotest.fail error.Error.message
           | Ok pending ->
               Alcotest.(check bool)
                 "sync remains accepted" true
-                (pending.state = Service_state.Accepted))
+                (Service_state.state pending = Service_state.Accepted))
 
 let test_sync_fails_when_embedding_provider_unavailable () =
   with_ready_service
@@ -2487,14 +2487,14 @@ let test_sync_fails_when_embedding_provider_unavailable () =
       | Ok job ->
           Service.run_maintenance_once service;
           match
-            Service.job_status service ~kind:Service_state.Sync ~id:job.id
+            Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id job)
           with
           | Error e -> Alcotest.fail e.Error.message
           | Ok finished ->
               Alcotest.(check bool)
                 "failed" true
-                (finished.Service_state.state = Service_state.Failed);
-              (match finished.error with
+                (Service_state.state finished = Service_state.Failed);
+              (match Service_state.error finished with
               | None -> Alcotest.fail "expected error"
               | Some err ->
                   Alcotest.(check string)
@@ -2577,39 +2577,39 @@ let test_resume_preserves_sync_waiter_during_rebuild () =
       in
       Alcotest.(check bool)
         "both accepted before resume" true
-        (rebuild.Service_state.state = Service_state.Accepted
-        && sync.Service_state.state = Service_state.Accepted);
+        (Service_state.state rebuild = Service_state.Accepted
+        && Service_state.state sync = Service_state.Accepted);
       (* Simulate restart: rebuild resumes first and finishes; sync waiter must
          keep the same accepted id until later maintenance starts it. *)
       Service.set_ready service false;
       Service.resume_pending_jobs service;
       (match
-         Service.job_status service ~kind:Service_state.Rebuild ~id:rebuild.id
+         Service.job_status service ~kind:Service_state.Rebuild ~id:(Service_state.id rebuild)
        with
       | Error e -> Alcotest.fail e.Error.message
       | Ok j ->
-          Alcotest.(check string) "same rebuild id" rebuild.id j.id;
+          Alcotest.(check string) "same rebuild id" (Service_state.id rebuild) (Service_state.id j);
           Alcotest.(check bool)
             "rebuild settled" true
-            (j.state = Service_state.Completed || j.state = Service_state.Failed));
-      (match Service.job_status service ~kind:Service_state.Sync ~id:sync.id with
+            (Service_state.state j = Service_state.Completed || Service_state.state j = Service_state.Failed));
+      (match Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id sync) with
       | Error e -> Alcotest.fail e.Error.message
       | Ok j ->
-          Alcotest.(check string) "same sync id" sync.id j.id;
+          Alcotest.(check string) "same sync id" (Service_state.id sync) (Service_state.id j);
           Alcotest.(check bool)
             "sync still accepted after rebuild resume" true
-            (j.state = Service_state.Accepted));
+            (Service_state.state j = Service_state.Accepted));
       let rec start_sync n =
         Service.run_maintenance_once service;
-        match Service.job_status service ~kind:Service_state.Sync ~id:sync.id with
+        match Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id sync) with
         | Error e -> Alcotest.fail e.Error.message
-        | Ok j when j.state = Service_state.Accepted && n > 0 -> start_sync (n - 1)
+        | Ok j when Service_state.state j = Service_state.Accepted && n > 0 -> start_sync (n - 1)
         | Ok j -> j
       in
       let j = start_sync 10 in
-      Alcotest.(check string) "sync id preserved" sync.id j.id;
+      Alcotest.(check string) "sync id preserved" (Service_state.id sync) (Service_state.id j);
       Alcotest.(check bool)
-        "sync started or finished" true (j.state <> Service_state.Accepted))
+        "sync started or finished" true (Service_state.state j <> Service_state.Accepted))
 
 let pending_job ~kind ~state ~id ~accepted_at =
   let accepted = Service_state.accepted_job ~kind ~id ~accepted_at in
@@ -2696,21 +2696,21 @@ let test_resume_running_sync_before_accepted_rebuild () =
       Service.resume_pending_jobs service;
       let rebuild_after =
         match
-          Service.job_status service ~kind:Service_state.Rebuild ~id:rebuild.id
+          Service.job_status service ~kind:Service_state.Rebuild ~id:(Service_state.id rebuild)
         with
         | Ok job -> job
         | Error error -> Alcotest.fail error.Error.message
       in
       Alcotest.(check bool)
         "accepted rebuild still waits" true
-        (rebuild_after.state = Service_state.Accepted);
+        (Service_state.state rebuild_after = Service_state.Accepted);
       let sync_after =
-        match Service.job_status service ~kind:Service_state.Sync ~id:sync.id with
+        match Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id sync) with
         | Ok job -> job
         | Error error -> Alcotest.fail error.Error.message
       in
       Alcotest.(check bool)
-        "running sync resumed" true (sync_after.state <> Service_state.Running))
+        "running sync resumed" true (Service_state.state sync_after <> Service_state.Running))
 
 let test_running_sync_reconciles_watch_before_completion () =
   with_ready_service ~vault_contents:[] (fun service vault ->
@@ -2733,11 +2733,11 @@ let test_running_sync_reconciles_watch_before_completion () =
       Service.observe_watch_event service
         { Watcher.vault_path = Some "during.md"; kind = Watcher.Created };
       Service.run_maintenance_once service;
-      (match Service.job_status service ~kind:Service_state.Sync ~id:sync.id with
+      (match Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id sync) with
       | Ok job ->
           Alcotest.(check bool)
             "pending manifest blocks completion" true
-            (job.state = Service_state.Running)
+            (Service_state.state job = Service_state.Running)
       | Error error -> Alcotest.fail error.Error.message);
       Unix.sleepf 0.6;
       Alcotest.(check bool)
@@ -2759,12 +2759,12 @@ let test_running_sync_reconciles_watch_before_completion () =
             | Some (Output.Json.String "during.md") -> true
             | _ -> false)
       | _ -> Alcotest.fail "expected note object");
-      match Service.job_status service ~kind:Service_state.Sync ~id:sync.id with
+      match Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id sync) with
       | Error error -> Alcotest.fail error.Error.message
       | Ok job ->
           Alcotest.(check bool)
             "did not complete pre-watch generation" true
-            (job.state <> Service_state.Completed))
+            (Service_state.state job <> Service_state.Completed))
 
 let test_resume_pending_sync_job () =
   with_ready_service
@@ -2776,7 +2776,7 @@ let test_resume_pending_sync_job () =
       | Ok job ->
           Alcotest.(check bool)
             "accepted" true
-            (job.Service_state.state = Service_state.Accepted);
+            (Service_state.state job = Service_state.Accepted);
           (* Simulate restart before the accepted Sync runs. *)
           Service.set_ready service false;
           Service.resume_pending_jobs service;
@@ -2784,19 +2784,19 @@ let test_resume_pending_sync_job () =
             Service.run_maintenance_once service;
             match
               Service.job_status service ~kind:Service_state.Sync
-                ~id:job.Service_state.id
+                ~id:(Service_state.id job)
             with
             | Error e -> Alcotest.fail e.Error.message
             | Ok j -> (
-                match j.state with
+                match Service_state.state j with
                 | Service_state.Accepted when n > 0 -> pump (n - 1)
                 | _ -> j)
           in
           let finished = pump 20 in
-          Alcotest.(check string) "same id" job.id finished.id;
+          Alcotest.(check string) "same id" (Service_state.id job) (Service_state.id finished);
           Alcotest.(check bool)
             "left accepted" true
-            (finished.state <> Service_state.Accepted);
+            (Service_state.state finished <> Service_state.Accepted);
           Alcotest.(check bool) "ready" true (Service.ready service);
           (* Structural resume indexed the new file. *)
           let status, body =
@@ -2837,21 +2837,21 @@ let test_resume_pending_rebuild_job () =
               Service.run_maintenance_once service;
               match
                 Service.job_status service ~kind:Service_state.Rebuild
-                  ~id:job.Service_state.id
+                  ~id:(Service_state.id job)
               with
               | Error e -> Alcotest.fail e.Error.message
               | Ok j -> (
-                  match j.state with
+                  match Service_state.state j with
                   | Service_state.Completed -> j
                   | Failed ->
                       Alcotest.fail
-                        (match j.error with
+                        (match Service_state.error j with
                         | Some err -> err.message
                         | None -> "rebuild failed")
                   | Accepted | Running -> pump (n - 1)))
           in
           let finished = pump 40 in
-          Alcotest.(check string) "same id" job.id finished.id;
+          Alcotest.(check string) "same id" (Service_state.id job) (Service_state.id finished);
           Alcotest.(check bool) "ready" true (Service.ready service))
 
 let test_resume_running_rebuild_preserves_started_at () =
@@ -2884,7 +2884,7 @@ let test_resume_running_rebuild_preserves_started_at () =
                   "health available before resumed planning" 200 health_status;
                 let job_status, _ =
                   call_handler service ~method_:"GET"
-                    ~path:("/rebuild/" ^ job.id) ()
+                    ~path:("/rebuild/" ^ (Service_state.id job)) ()
                 in
                 Alcotest.(check int)
                   "job status available before resumed planning" 200 job_status);
@@ -2893,19 +2893,22 @@ let test_resume_running_rebuild_preserves_started_at () =
       Service.set_ready service false;
       Service.resume_pending_rebuild service;
       match
-        Service.job_status service ~kind:Service_state.Rebuild ~id:job.id
+        Service.job_status service ~kind:Service_state.Rebuild ~id:(Service_state.id job)
       with
       | Error error -> Alcotest.fail error.Error.message
       | Ok resumed ->
           Alcotest.(check bool) "HTTP probed" true !probed_http;
           Alcotest.(check (option (float 0.001)))
-            "original started_at" (Some started_at) resumed.started_at;
+            "original started_at" (Some started_at)
+            (Service_state.started_at resumed);
           Alcotest.(check bool)
             "marked resume completed" true
-            (resumed.state = Service_state.Completed);
+            (Service_state.state resumed = Service_state.Completed);
           Alcotest.(check (option string))
             "terminal output clears marker" None
-            (Option.map (fun error -> error.Service_state.code) resumed.error))
+            (Option.map
+               (fun error -> error.Service_state.code)
+               (Service_state.error resumed)))
 
 let check_failed_resumed_rebuild_recovery ~marked ~expect_rebuild_required =
   with_ready_service ~vault_contents:[ ("a.md", "# A\n\nresume_failure\n") ]
@@ -2937,14 +2940,14 @@ let check_failed_resumed_rebuild_recovery ~marked ~expect_rebuild_required =
       Service.set_ready service false;
       Service.resume_pending_rebuild service;
       (match
-         Service.job_status service ~kind:Service_state.Rebuild ~id:job.id
+         Service.job_status service ~kind:Service_state.Rebuild ~id:(Service_state.id job)
        with
       | Error error -> Alcotest.fail error.Error.message
       | Ok failed ->
           Alcotest.(check bool)
             "resumed rebuild failed" true
-            (failed.state = Service_state.Failed);
-          (match failed.error with
+            (Service_state.state failed = Service_state.Failed);
+          (match Service_state.error failed with
           | Some error ->
               Alcotest.(check string)
                 "terminal error replaces mutation marker" "internal_error"
@@ -3695,12 +3698,11 @@ let test_sync_honors_embedding_retry_delay () =
               in
               let persisted = load_test_state () in
               (match persisted.sync.active with
-              | Some
-                  {
-                    error = None;
-                    operational = Some (Service_state.Sync_retry retry);
-                    _;
-                  } ->
+              | Some job -> (
+                  match
+                    (Service_state.error job, Service_state.operational job)
+                  with
+                  | None, Some (Service_state.Sync_retry retry) ->
                   Alcotest.(check int)
                     "retry attempt persisted" 1 retry.attempts_in_cycle;
                   Alcotest.(check string)
@@ -3711,7 +3713,8 @@ let test_sync_honors_embedding_retry_delay () =
                     (Option.map Time_util.to_rfc3339 retry.retry_after_until);
                   Alcotest.(check bool)
                     "quiet bypass persisted" true retry.bypass_quiet
-              | _ -> Alcotest.fail "running Sync retry was not persisted");
+                  | _ -> Alcotest.fail "running Sync retry was not persisted")
+              | None -> Alcotest.fail "running Sync retry was not persisted");
               let restarted =
                 create_service ~config:cfg ~conn ~embedding_compatible:true
                   ~instance_id:"sync-fail-restarted"
@@ -3749,13 +3752,13 @@ let test_sync_honors_embedding_retry_delay () =
               Service.process_embeddings_once service ~bypass_quiet:true;
               Service.process_embeddings_once service ~bypass_quiet:true;
               match
-                Service.job_status service ~kind:Service_state.Sync ~id:job.id
+                Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id job)
               with
               | Error e -> Alcotest.fail e.Error.message
               | Ok running ->
                   Alcotest.(check bool)
                     "sync remains running during Retry-After" true
-                    (running.Service_state.state = Service_state.Running);
+                    (Service_state.state running = Service_state.Running);
                   match Service.health service with
                   | Error message -> Alcotest.fail message
                   | Ok h ->
@@ -3825,13 +3828,13 @@ let test_repeated_retry_after_attempts_are_bounded () =
               done;
               Alcotest.(check int) "four provider responses" 4 !calls;
               match
-                Service.job_status service ~kind:Service_state.Sync ~id:job.id
+                Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id job)
               with
               | Error error -> Alcotest.fail error.Error.message
               | Ok running ->
                   Alcotest.(check bool)
                     "Retry-After keeps Sync running" true
-                    (running.state = Service_state.Running);
+                    (Service_state.state running = Service_state.Running);
                   (match Service_state.sync_retry running with
                   | Some retry ->
                       Alcotest.(check string)
@@ -4021,14 +4024,17 @@ let test_automatic_retry_success_clears_failed_sync_cooldown () =
           Service.process_embeddings_once service ~bypass_quiet:false;
           let persisted = load_test_state () in
           (match persisted.sync.history with
-          | { error = Some error; _ } :: _ -> (
-              match error.details with
-              | Output.Json.Object fields ->
-                  Alcotest.(check (list string))
-                    "successful automatic retry clears cooldown fields"
-                    [ "covered_chunks"; "total_chunks" ]
-                    (List.map fst fields |> List.sort String.compare)
-              | _ -> Alcotest.fail "failed Sync details must be an object")
+          | job :: _ -> (
+              match Service_state.error job with
+              | Some error -> (
+                  match error.details with
+                  | Output.Json.Object fields ->
+                      Alcotest.(check (list string))
+                        "successful automatic retry clears cooldown fields"
+                        [ "covered_chunks"; "total_chunks" ]
+                        (List.map fst fields |> List.sort String.compare)
+                  | _ -> Alcotest.fail "failed Sync details must be an object")
+              | None -> Alcotest.fail "failed Sync history has no error")
           | _ -> Alcotest.fail "missing failed Sync history");
           let restarted =
             create_service ~config:cfg ~conn ~embedding_compatible:true
@@ -4190,7 +4196,7 @@ let test_no_pending_embeddings_clear_retry_without_provider () =
               Alcotest.(check string) "provider remains unavailable" "unavailable"
                 (Health.embedding_status_to_string health.embedding_status));
           match (load_test_state ()).sync.active with
-          | Some { error = None; _ } -> ()
+          | Some job when Option.is_none (Service_state.error job) -> ()
           | _ -> Alcotest.fail "persisted retry details were not cleared"))
 
 let test_property_wikilink_reference_resolves () =
@@ -5507,15 +5513,15 @@ let test_job_history_newest_first () =
                 Service.run_maintenance_once service;
                 match
                   Service.job_status service ~kind:Service_state.Rebuild
-                    ~id:job.id
+                    ~id:(Service_state.id job)
                 with
                 | Error e -> Alcotest.fail e.Error.message
                 | Ok j -> (
-                    match j.state with
-                    | Service_state.Completed -> job.id
+                    match Service_state.state j with
+                    | Service_state.Completed -> (Service_state.id job)
                     | Failed ->
                         Alcotest.fail
-                          (match j.error with
+                          (match Service_state.error j with
                           | Some err -> err.message
                           | None -> "failed")
                     | Accepted | Running -> pump (n - 1)))
@@ -5529,8 +5535,9 @@ let test_job_history_newest_first () =
       | Ok state -> (
           match state.rebuild.history with
           | first :: second :: _ ->
-              Alcotest.(check string) "newest first" id2 first.id;
-              Alcotest.(check string) "second" id1 second.id
+              Alcotest.(check string) "newest first" id2
+                (Service_state.id first);
+              Alcotest.(check string) "second" id1 (Service_state.id second)
           | _ -> Alcotest.fail "expected at least two history entries"))
 
 let test_unknown_route_and_no_cancel () =
@@ -5642,16 +5649,16 @@ let test_cross_kind_job_waits_while_other_runs () =
           | Error e -> Alcotest.fail e.Error.message
           | Ok sync ->
               Alcotest.(check bool)
-                "different ids" true (rebuild.id <> sync.id);
+                "different ids" true (Service_state.id rebuild <> (Service_state.id sync));
               (* Before maintenance, both should be accepted. *)
               (match
-                 Service.job_status service ~kind:Service_state.Sync ~id:sync.id
+                 Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id sync)
                with
               | Error e -> Alcotest.fail e.Error.message
               | Ok j ->
                   Alcotest.(check bool)
                     "sync still accepted" true
-                    (match j.state with
+                    (match Service_state.state j with
                     | Service_state.Accepted -> true
                     | _ -> false));
               (* Drive rebuild to completion; sync must not finish first. *)
@@ -5661,34 +5668,34 @@ let test_cross_kind_job_waits_while_other_runs () =
                   Service.run_maintenance_once service;
                   match
                     Service.job_status service ~kind:Service_state.Rebuild
-                      ~id:rebuild.id
+                      ~id:(Service_state.id rebuild)
                   with
                   | Error e -> Alcotest.fail e.Error.message
                   | Ok j -> (
-                      match j.state with
+                      match Service_state.state j with
                       | Service_state.Completed -> ()
                       | Failed ->
                           Alcotest.fail
-                            (match j.error with
+                            (match Service_state.error j with
                             | Some err -> err.message
                             | None -> "rebuild failed")
                       | Accepted | Running -> (
                           (* While rebuild active, sync should remain accepted. *)
                           (match
                              Service.job_status service ~kind:Service_state.Sync
-                               ~id:sync.id
+                               ~id:(Service_state.id sync)
                            with
                           | Error e -> Alcotest.fail e.Error.message
                           | Ok sj ->
                               Alcotest.(check bool)
                                 "sync waits" true
-                                (match sj.state with
+                                (match Service_state.state sj with
                                 | Service_state.Accepted -> true
                                 | Service_state.Running
-                                  when j.state = Service_state.Running ->
+                                  when Service_state.state j = Service_state.Running ->
                                     false
                                 | Service_state.Completed
-                                  when j.state <> Service_state.Completed ->
+                                  when Service_state.state j <> Service_state.Completed ->
                                     false
                                 | _ -> true));
                           pump_rebuild (n - 1))))
@@ -5701,23 +5708,23 @@ let test_cross_kind_job_waits_while_other_runs () =
                   Service.run_maintenance_once service;
                   match
                     Service.job_status service ~kind:Service_state.Sync
-                      ~id:sync.id
+                      ~id:(Service_state.id sync)
                   with
                   | Error e -> Alcotest.fail e.Error.message
                   | Ok j -> (
-                      match j.state with
+                      match Service_state.state j with
                       | Service_state.Accepted -> pump_sync (n - 1)
                       | Running | Completed | Failed -> ()))
               in
               pump_sync 20;
               match
-                Service.job_status service ~kind:Service_state.Sync ~id:sync.id
+                Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id sync)
               with
               | Error e -> Alcotest.fail e.Error.message
               | Ok j ->
                   Alcotest.(check bool)
                     "sync advanced" true
-                    (match j.state with
+                    (match Service_state.state j with
                     | Service_state.Accepted -> false
                     | _ -> true)))
 
@@ -6403,7 +6410,7 @@ let test_accepted_rebuild_serves_previous_generation () =
           Alcotest.(check int) "health available" 200 status;
           let status, body =
             call_handler service ~method_:"GET"
-              ~path:("/rebuild/" ^ job.id) ()
+              ~path:("/rebuild/" ^ (Service_state.id job)) ()
           in
           Alcotest.(check int) "rebuild status available" 200 status;
           (match parse_json_body body with
@@ -6411,7 +6418,7 @@ let test_accepted_rebuild_serves_previous_generation () =
               Alcotest.(check bool)
                 "status id" true
                 (match List.assoc_opt "id" fields with
-                | Some (Output.Json.String id) -> id = job.id
+                | Some (Output.Json.String id) -> id = (Service_state.id job)
                 | _ -> false)
           | _ -> Alcotest.fail "status object");
           (* Finish rebuild so later tests against this fixture are clean. *)
@@ -6421,15 +6428,15 @@ let test_accepted_rebuild_serves_previous_generation () =
               Service.run_maintenance_once service;
               match
                 Service.job_status service ~kind:Service_state.Rebuild
-                  ~id:job.id
+                  ~id:(Service_state.id job)
               with
               | Error e -> Alcotest.fail e.Error.message
               | Ok j -> (
-                  match j.state with
+                  match Service_state.state j with
                   | Service_state.Completed -> ()
                   | Failed ->
                       Alcotest.fail
-                        (match j.error with
+                        (match Service_state.error j with
                         | Some err -> err.message
                         | None -> "rebuild failed")
                   | Accepted | Running -> pump (n - 1)))
@@ -6583,10 +6590,9 @@ let test_background_sync_wakes_without_polling () =
           in
           let completed () =
             match
-              Service.job_status service ~kind:Service_state.Sync ~id:job.id
+              Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id job)
             with
-            | Ok { state = Service_state.Completed; _ } -> true
-            | Ok _ -> false
+            | Ok job -> Service_state.state job = Service_state.Completed
             | Error error -> Alcotest.fail error.Error.message
           in
           Alcotest.(check bool)
@@ -6597,7 +6603,7 @@ let test_background_sync_wakes_without_polling () =
             (List.exists
                (fun (name, attrs) ->
                  name = "nema.maintenance.job"
-                 && List.assoc_opt "job_id" attrs = Some job.id
+                 && List.assoc_opt "job_id" attrs = Some (Service_state.id job)
                  && List.assoc_opt "kind" attrs = Some "sync")
                !observations)))
 
@@ -7266,21 +7272,21 @@ let test_rebuild_job_summary_fields () =
               Service.run_maintenance_once service;
               match
                 Service.job_status service ~kind:Service_state.Rebuild
-                  ~id:job.Service_state.id
+                  ~id:(Service_state.id job)
               with
               | Error e -> Alcotest.fail e.Error.message
               | Ok j -> (
-                  match j.state with
+                  match Service_state.state j with
                   | Service_state.Completed -> j
                   | Failed ->
                       Alcotest.fail
-                        (match j.error with
+                        (match Service_state.error j with
                         | Some err -> err.message
                         | None -> "rebuild failed")
                   | Accepted | Running -> pump (n - 1)))
           in
           let finished = pump 40 in
-          (match finished.summary with
+          (match Service_state.summary finished with
           | Some
               (Service_state.Rebuild_summary
                  {
@@ -7298,7 +7304,7 @@ let test_rebuild_job_summary_fields () =
           | None -> Alcotest.fail "missing summary");
           let status, body =
             call_handler service ~method_:"GET"
-              ~path:("/rebuild/" ^ job.id) ()
+              ~path:("/rebuild/" ^ (Service_state.id job)) ()
           in
           Alcotest.(check int) "status http" 200 status;
           match parse_json_body body with
@@ -7945,7 +7951,7 @@ let test_vault_unavailable_blocks_queries () =
         | Error error -> Alcotest.fail error.Error.message
       in
       Service.run_maintenance_once service;
-      (match Service.job_status service ~kind:Service_state.Sync ~id:job.id with
+      (match Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id job) with
       | Ok _ -> ()
       | Error error -> Alcotest.fail error.Error.message);
       let health =
@@ -9168,12 +9174,12 @@ let test_stale_document_recovers_with_same_valid_hash () =
               else (
                 Service.run_maintenance_once service;
                 match
-                  Service.job_status service ~kind:Service_state.Sync ~id:job.id
+                  Service.job_status service ~kind:Service_state.Sync ~id:(Service_state.id job)
                 with
                 | Error error -> Alcotest.fail error.Error.message
                 | Ok terminal
-                  when terminal.state = Service_state.Completed
-                       || terminal.state = Service_state.Failed ->
+                  when Service_state.state terminal = Service_state.Completed
+                       || Service_state.state terminal = Service_state.Failed ->
                     terminal
                 | Ok _ ->
                     Unix.sleepf 0.55;
@@ -9195,7 +9201,7 @@ let test_stale_document_recovers_with_same_valid_hash () =
       write_file path valid;
       let recovered = sync () in
       check_counts "full recovered" ~current:1 ~stale:0;
-      (match recovered.summary with
+      (match Service_state.summary recovered with
       | Some (Service_state.Sync_summary summary) ->
           Alcotest.(check int)
             "recovery counted as update" 1 summary.documents_updated
@@ -9769,15 +9775,15 @@ let test_schema_mismatch_rebuild_resets_meta () =
                       Service.run_maintenance_once service;
                       match
                         Service.job_status service ~kind:Service_state.Rebuild
-                          ~id:job.Service_state.id
+                          ~id:(Service_state.id job)
                       with
                       | Error e -> Alcotest.fail e.Error.message
                       | Ok job -> (
-                          match job.state with
+                          match Service_state.state job with
                           | Service_state.Completed -> ()
                           | Failed ->
                               Alcotest.fail
-                                (match job.error with
+                                (match Service_state.error job with
                                 | Some err -> err.message
                                 | None -> "rebuild failed")
                           | Accepted | Running -> pump (n - 1)))
@@ -9854,11 +9860,11 @@ let test_rebuild_coalesce_and_search () =
           match Service.job_status service ~kind:Service_state.Rebuild ~id:first_id with
           | Error e -> Alcotest.fail e.Error.message
           | Ok job -> (
-              match job.Service_state.state with
+              match Service_state.state job with
               | Service_state.Completed -> ()
               | Failed ->
                   Alcotest.fail
-                    (match job.error with
+                    (match Service_state.error job with
                     | Some err -> err.message
                     | None -> "rebuild failed")
               | Accepted | Running -> pump (n - 1)))

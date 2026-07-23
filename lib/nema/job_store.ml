@@ -58,14 +58,15 @@ let finish (state : Service_state.t) kind job =
 
 let active (state : Service_state.t) ~kind ~id =
   match (slot state kind).active with
-  | Some job when String.equal job.id id -> Ok job
+  | Some job when String.equal (Service_state.id job) id -> Ok job
   | _ -> Error (mutation_error ("active job changed: " ^ id))
 
 let accept t ~kind ~id ~accepted_at =
   transact t (fun state ->
       match (slot state kind).active with
       | Some job
-        when job.state = Service_state.Accepted || job.state = Running ->
+        when Service_state.state job = Service_state.Accepted
+             || Service_state.state job = Running ->
           Ok (Unchanged (job, false))
       | _ ->
           let job = Service_state.accepted_job ~kind ~id ~accepted_at in
@@ -103,7 +104,7 @@ let checkpoint_with t ~kind ~id make_checkpoint =
 let checkpoint_running_sync_with t make_checkpoint =
   transact t (fun state ->
       match state.sync.active with
-      | Some job when job.state = Service_state.Running ->
+      | Some job when Service_state.state job = Service_state.Running ->
           let ( let* ) = Result.bind in
           let* generation, summary =
             Result.map_error mutation_error (make_checkpoint job)
@@ -117,15 +118,18 @@ let checkpoint_running_sync_with t make_checkpoint =
 let set_sync_retry t ~retry =
   transact t (fun state ->
       match state.sync.active with
-      | Some job when job.state = Service_state.Running ->
+      | Some job when Service_state.state job = Service_state.Running ->
           let ( let* ) = Result.bind in
           let* job = transition (Service_state.with_sync_retry job retry) in
           Ok (Replace (replace_active state Service_state.Sync job, true))
       | _ -> (
           match state.sync.history with
-          | ({ state = Service_state.Failed; error = Some prior; _ } as job)
-            :: rest
-            when prior.code = "embedding_provider_unavailable" ->
+          | job :: rest
+            when Service_state.state job = Service_state.Failed
+                 && (match Service_state.error job with
+                    | Some prior ->
+                        prior.code = "embedding_provider_unavailable"
+                    | None -> false) ->
               let ( let* ) = Result.bind in
               let* job = transition (Service_state.with_sync_retry job retry) in
               let state =
@@ -138,15 +142,16 @@ let clear_sync_retry t =
   transact t (fun state ->
       match state.sync.active with
       | Some job
-        when job.state = Service_state.Running
+        when Service_state.state job = Service_state.Running
              && Option.is_some (Service_state.sync_retry job) ->
           let ( let* ) = Result.bind in
           let* job = transition (Service_state.without_operational job) in
           Ok (Replace (replace_active state Service_state.Sync job, true))
       | _ -> (
           match state.sync.history with
-          | ({ state = Service_state.Failed; _ } as job) :: rest
-            when Option.is_some (Service_state.sync_retry job) ->
+          | job :: rest
+            when Service_state.state job = Service_state.Failed
+                 && Option.is_some (Service_state.sync_retry job) ->
               let ( let* ) = Result.bind in
               let* job = transition (Service_state.without_operational job) in
               let state =

@@ -261,7 +261,7 @@ let health value =
 let job kind value =
   let* parsed = Service_state.job_of_json value in
   let actual =
-    match parsed.Service_state.kind with Sync -> "sync" | Rebuild -> "rebuild"
+    match Service_state.kind parsed with Sync -> "sync" | Rebuild -> "rebuild"
   in
   if actual = kind then Ok ()
   else Error ("job kind must be " ^ kind)

@@ -40,18 +40,18 @@ type sync_retry = {
 
 type operational = Sync_retry of sync_retry | Rebuild_mutation_started
 
-type job = private {
-  kind : job_kind;
-  id : string;
-  state : job_state;
-  accepted_at : float;
-  started_at : float option;
-  finished_at : float option;
-  generation : int64 option;
-  summary : summary option;
-  error : job_error option;
-  operational : operational option;
-}
+type job
+
+val kind : job -> job_kind
+val id : job -> string
+val accepted_at : job -> float
+val state : job -> job_state
+val started_at : job -> float option
+val finished_at : job -> float option
+val generation : job -> int64 option
+val summary : job -> summary option
+val error : job -> job_error option
+val operational : job -> operational option
 
 type instance = {
   id : string;

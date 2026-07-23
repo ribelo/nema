@@ -40,18 +40,88 @@ type sync_retry = {
 
 type operational = Sync_retry of sync_retry | Rebuild_mutation_started
 
+type running = {
+  started_at : float;
+  generation : int64 option;
+  summary : summary option;
+  operational : operational option;
+}
+
+type completed = {
+  started_at : float;
+  finished_at : float;
+  generation : int64;
+  summary : summary;
+}
+
+type failed = {
+  started_at : float;
+  finished_at : float;
+  generation : int64 option;
+  summary : summary option;
+  error : job_error;
+  operational : operational option;
+}
+
+type phase =
+  | Accepted_phase
+  | Running_phase of running
+  | Completed_phase of completed
+  | Failed_phase of failed
+
 type job = {
   kind : job_kind;
   id : string;
-  state : job_state;
   accepted_at : float;
-  started_at : float option;
-  finished_at : float option;
-  generation : int64 option;
-  summary : summary option;
-  error : job_error option;
-  operational : operational option;
+  phase : phase;
 }
+
+let kind job = job.kind
+let id job = job.id
+let accepted_at job = job.accepted_at
+
+let state job =
+  match job.phase with
+  | Accepted_phase -> Accepted
+  | Running_phase _ -> Running
+  | Completed_phase _ -> Completed
+  | Failed_phase _ -> Failed
+
+let started_at job =
+  match job.phase with
+  | Accepted_phase -> None
+  | Running_phase running -> Some running.started_at
+  | Completed_phase completed -> Some completed.started_at
+  | Failed_phase failed -> Some failed.started_at
+
+let finished_at job =
+  match job.phase with
+  | Accepted_phase | Running_phase _ -> None
+  | Completed_phase completed -> Some completed.finished_at
+  | Failed_phase failed -> Some failed.finished_at
+
+let generation job =
+  match job.phase with
+  | Accepted_phase -> None
+  | Running_phase running -> running.generation
+  | Completed_phase completed -> Some completed.generation
+  | Failed_phase failed -> failed.generation
+
+let summary job =
+  match job.phase with
+  | Accepted_phase -> None
+  | Running_phase running -> running.summary
+  | Completed_phase completed -> Some completed.summary
+  | Failed_phase failed -> failed.summary
+
+let error job =
+  match job.phase with Failed_phase failed -> Some failed.error | _ -> None
+
+let operational job =
+  match job.phase with
+  | Running_phase running -> running.operational
+  | Failed_phase failed -> failed.operational
+  | Accepted_phase | Completed_phase _ -> None
 
 type instance = {
   id : string;
@@ -83,22 +153,22 @@ let empty =
     rebuild = empty_slot;
   }
 
-let next_job state =
+let next_job service_state =
   let candidates =
     [
-      Option.map (fun job -> (Rebuild, job)) state.rebuild.active;
-      Option.map (fun job -> (Sync, job)) state.sync.active;
+      Option.map (fun job -> (Rebuild, job)) service_state.rebuild.active;
+      Option.map (fun job -> (Sync, job)) service_state.sync.active;
     ]
     |> List.filter_map Fun.id
   in
   match
-    List.find_opt (fun (_, job) -> job.state = Running) candidates
+    List.find_opt (fun (_, job) -> state job = Running) candidates
   with
   | Some _ as running -> running
   | None ->
       let accepted =
         candidates
-        |> List.filter (fun (_, job) -> job.state = Accepted)
+        |> List.filter (fun (_, job) -> state job = Accepted)
         |> List.sort (fun (k1, j1) (k2, j2) ->
                match Float.compare j1.accepted_at j2.accepted_at with
                | 0 -> (
@@ -197,37 +267,37 @@ let job_to_json (job : job) =
     [
       ("kind", Output.Json.String (kind_to_string job.kind));
       ("id", Output.Json.String job.id);
-      ("state", Output.Json.String (state_to_string job.state));
+      ("state", Output.Json.String (state_to_string (state job)));
       ("accepted_at", Output.Json.String (Time_util.to_rfc3339 job.accepted_at));
     ]
   in
   let fields =
-    match job.started_at with
+    match started_at job with
     | None -> fields
     | Some t -> fields @ [ ("started_at", Output.Json.String (Time_util.to_rfc3339 t)) ]
   in
   let fields =
-    match job.finished_at with
+    match finished_at job with
     | None -> fields
     | Some t -> fields @ [ ("finished_at", Output.Json.String (Time_util.to_rfc3339 t)) ]
   in
   let fields =
-    match job.generation with
+    match generation job with
     | None -> fields
     | Some g -> fields @ [ ("generation", json_int64 g) ]
   in
   let fields =
-    match job.summary with
+    match summary job with
     | None -> fields
     | Some summary -> fields @ [ ("summary", summary_to_json summary) ]
   in
   let fields =
-    match job.error with
+    match error job with
     | None -> fields
     | Some error -> fields @ [ ("error", job_error_to_json error) ]
   in
   let fields =
-    match job.operational with
+    match operational job with
     | None -> fields
     | Some operational ->
         fields @ [ ("operational", operational_to_json operational) ]
@@ -463,6 +533,40 @@ let parse_summary kind = function
         | Sync -> parse_sync_summary obj
         | Rebuild -> parse_rebuild_summary obj)
 
+let phase_of_fields ~state:job_state ~started_at ~finished_at ~generation
+    ~summary ~error ~operational =
+  match
+    ( job_state,
+      started_at,
+      finished_at,
+      generation,
+      summary,
+      error,
+      operational )
+  with
+  | Accepted, None, None, None, None, None, None -> Ok Accepted_phase
+  | Running, Some started_at, None, generation, summary, None, operational ->
+      Ok (Running_phase { started_at; generation; summary; operational })
+  | Completed, Some started_at, Some finished_at, Some generation, Some summary,
+    None, None ->
+      Ok (Completed_phase { started_at; finished_at; generation; summary })
+  | Failed, Some started_at, Some finished_at, generation, summary, Some error,
+    operational ->
+      Ok
+        (Failed_phase
+           { started_at; finished_at; generation; summary; error; operational })
+  | Accepted, _, _, _, _, _, _ ->
+      Error "accepted job contains fields that apply only after work starts"
+  | Running, None, _, _, _, _, _ -> Error "running job requires started_at"
+  | Running, _, Some _, _, _, _, _ ->
+      Error "running job must not contain finished_at"
+  | Running, _, _, _, _, Some _, _ ->
+      Error "running job must not contain error"
+  | Completed, _, _, _, _, _, _ ->
+      Error "completed job requires started_at, finished_at, generation, and summary only"
+  | Failed, _, _, _, _, _, _ ->
+      Error "failed job requires started_at, finished_at, and error"
+
 let parse_job = function
   | Output.Json.Object _ as obj ->
       let ( let* ) = Result.bind in
@@ -505,19 +609,11 @@ let parse_job = function
       let* summary = parse_summary kind (find_field "summary" obj) in
       let* error = parse_job_error (find_field "error" obj) in
       let* operational = parse_operational (find_field "operational" obj) in
-      Ok
-        {
-          kind;
-          id;
-          state;
-          accepted_at;
-          started_at;
-          finished_at;
-          generation;
-          summary;
-          error;
-          operational;
-        }
+      let* phase =
+        phase_of_fields ~state ~started_at ~finished_at ~generation ~summary
+          ~error ~operational
+      in
+      Ok { kind; id; accepted_at; phase }
   | _ -> Error "job must be an object"
 
 let parse_job_list = function
@@ -631,11 +727,11 @@ let validate_sync_retry retry =
   | Some _ -> Error "retry_after_until must equal not_before"
 
 let sync_retry (job : job) =
-  match job.operational with Some (Sync_retry retry) -> Some retry | _ -> None
+  match operational job with Some (Sync_retry retry) -> Some retry | _ -> None
 
 let rebuild_mutation_started (job : job) =
-  match (job.kind, job.state, job.operational) with
-  | Rebuild, Running, Some Rebuild_mutation_started -> true
+  match (job.kind, job.phase) with
+  | Rebuild, Running_phase { operational = Some Rebuild_mutation_started; _ } -> true
   | _ -> false
 
 let validate_failed_sync_provider_error (error : job_error) =
@@ -655,15 +751,15 @@ let validate_job (job : job) =
   let ( let* ) = Result.bind in
   let* () = if job.id = "" then Error "job id must not be empty" else Ok () in
   let* () =
-    match job.generation with
+    match generation job with
     | Some generation -> require_nonnegative_int64 "job generation" generation
     | None -> Ok ()
   in
   let* () =
-    match job.summary with Some summary -> validate_summary summary | None -> Ok ()
+    match summary job with Some summary -> validate_summary summary | None -> Ok ()
   in
   let* () =
-    match (job.generation, job.summary) with
+    match (generation job, summary job) with
     | Some generation, Some (Sync_summary summary)
       when generation <> summary.generation ->
         Error "Sync job generation does not match summary generation"
@@ -672,136 +768,149 @@ let validate_job (job : job) =
         Error "Rebuild job generation does not match summary generation"
     | _ -> Ok ()
   in
-  match job.state with
-  | Accepted ->
-      if
-        Option.is_some job.started_at
-        || Option.is_some job.finished_at
-        || Option.is_some job.generation
-        || Option.is_some job.summary
-        || Option.is_some job.error
-        || Option.is_some job.operational
-      then Error "accepted job contains fields that apply only after work starts"
-      else Ok ()
-  | Running ->
-      if Option.is_none job.started_at then Error "running job requires started_at"
-      else if Option.is_some job.finished_at then
-        Error "running job must not contain finished_at"
-      else if Option.is_some job.error then Error "running job must not contain error"
-      else
-        (match (job.kind, job.operational) with
-        | Sync, Some (Sync_retry retry) -> validate_sync_retry retry
-        | Rebuild, Some Rebuild_mutation_started -> Ok ()
-        | Sync, Some Rebuild_mutation_started ->
-            Error "running Sync contains Rebuild operational state"
-        | Rebuild, Some (Sync_retry _) ->
-            Error "running Rebuild contains Sync operational state"
-        | _, None -> Ok ())
-  | Completed ->
-      if Option.is_none job.started_at || Option.is_none job.finished_at then
-        Error "completed job requires started_at and finished_at"
-      else if Option.is_none job.generation || Option.is_none job.summary then
-        Error "completed job requires generation and summary"
-      else if Option.is_some job.error then Error "completed job must not contain error"
-      else if Option.is_some job.operational then
-        Error "completed job must not contain operational state"
-      else Ok ()
-  | Failed ->
-      if Option.is_none job.started_at || Option.is_none job.finished_at then
-        Error "failed job requires started_at and finished_at"
-      else if Option.is_none job.error then Error "failed job requires error"
-      else
-        (match (job.kind, job.error, job.operational) with
-        | Sync, Some error, Some (Sync_retry retry)
-          when error.code = "embedding_provider_unavailable" ->
-            let* () = validate_failed_sync_provider_error error in
-            validate_sync_retry retry
-        | Sync, Some error, None when error.code = "embedding_provider_unavailable" ->
-            validate_failed_sync_provider_error error
-        | Sync, _, Some Rebuild_mutation_started
-        | Rebuild, _, Some _ ->
-            Error "failed job contains incompatible operational state"
-        | Sync, _, Some (Sync_retry _) ->
-            Error "Sync retry requires an embedding provider failure"
-        | _, _, None -> Ok ())
+  match job.phase with
+  | Accepted_phase | Completed_phase _ -> Ok ()
+  | Running_phase { operational; _ } -> (
+      match (job.kind, operational) with
+      | Sync, Some (Sync_retry retry) -> validate_sync_retry retry
+      | Rebuild, Some Rebuild_mutation_started -> Ok ()
+      | Sync, Some Rebuild_mutation_started ->
+          Error "running Sync contains Rebuild operational state"
+      | Rebuild, Some (Sync_retry _) ->
+          Error "running Rebuild contains Sync operational state"
+      | _, None -> Ok ())
+  | Failed_phase failed -> (
+      match (job.kind, failed.operational) with
+      | Sync, Some (Sync_retry retry)
+        when failed.error.code = "embedding_provider_unavailable" ->
+          let* () = validate_failed_sync_provider_error failed.error in
+          validate_sync_retry retry
+      | Sync, None when failed.error.code = "embedding_provider_unavailable" ->
+          validate_failed_sync_provider_error failed.error
+      | Sync, Some Rebuild_mutation_started | Rebuild, Some _ ->
+          Error "failed job contains incompatible operational state"
+      | Sync, Some (Sync_retry _) ->
+          Error "Sync retry requires an embedding provider failure"
+      | _, None -> Ok ())
 
 let accepted_job ~kind ~id ~accepted_at =
-  {
-    kind;
-    id;
-    state = Accepted;
-    accepted_at;
-    started_at = None;
-    finished_at = None;
-    generation = None;
-    summary = None;
-    error = None;
-    operational = None;
-  }
+  { kind; id; accepted_at; phase = Accepted_phase }
 
 let validate_transition job =
   match validate_job job with Ok () -> Ok job | Error _ as error -> error
 
 let with_sync_retry job retry =
-  validate_transition { job with operational = Some (Sync_retry retry) }
+  match job.phase with
+  | Running_phase running ->
+      validate_transition
+        {
+          job with
+          phase =
+            Running_phase
+              { running with operational = Some (Sync_retry retry) };
+        }
+  | Failed_phase failed ->
+      validate_transition
+        {
+          job with
+          phase =
+            Failed_phase { failed with operational = Some (Sync_retry retry) };
+        }
+  | Accepted_phase | Completed_phase _ ->
+      Error "Sync retry requires a running or failed job"
 
 let without_operational job =
-  validate_transition { job with operational = None }
+  match job.phase with
+  | Running_phase running ->
+      validate_transition
+        { job with phase = Running_phase { running with operational = None } }
+  | Failed_phase failed ->
+      validate_transition
+        { job with phase = Failed_phase { failed with operational = None } }
+  | Accepted_phase | Completed_phase _ -> Ok job
 
 let with_rebuild_mutation_started job =
-  validate_transition { job with operational = Some Rebuild_mutation_started }
+  match job.phase with
+  | Running_phase running ->
+      validate_transition
+        {
+          job with
+          phase =
+            Running_phase
+              { running with operational = Some Rebuild_mutation_started };
+        }
+  | Accepted_phase | Completed_phase _ | Failed_phase _ ->
+      Error "Rebuild mutation marker requires a running job"
 
 let start_job ~started_at job =
-  match job.state with
-  | Accepted | Running ->
+  match job.phase with
+  | Accepted_phase ->
       validate_transition
         {
           job with
-          state = Running;
-          started_at =
-            (match job.started_at with Some _ as value -> value | None -> Some started_at);
+          phase =
+            Running_phase
+              {
+                started_at;
+                generation = None;
+                summary = None;
+                operational = None;
+              };
         }
-  | Completed | Failed -> Error "terminal job cannot transition to running"
+  | Running_phase _ -> Ok job
+  | Completed_phase _ | Failed_phase _ ->
+      Error "terminal job cannot transition to running"
 
 let checkpoint_job ~generation ~summary job =
-  match job.state with
-  | Running ->
+  match job.phase with
+  | Running_phase running ->
       validate_transition
-        { job with generation = Some generation; summary = Some summary }
-  | Accepted -> Error "accepted job cannot checkpoint before it starts"
-  | Completed | Failed -> Error "terminal job cannot be checkpointed"
+        {
+          job with
+          phase =
+            Running_phase
+              { running with generation = Some generation; summary = Some summary };
+        }
+  | Accepted_phase -> Error "accepted job cannot checkpoint before it starts"
+  | Completed_phase _ | Failed_phase _ -> Error "terminal job cannot be checkpointed"
 
 let complete_job ~finished_at ~generation ~summary job =
-  match job.state with
-  | Running ->
+  match job.phase with
+  | Running_phase running ->
       validate_transition
         {
           job with
-          state = Completed;
-          finished_at = Some finished_at;
-          generation = Some generation;
-          summary = Some summary;
-          error = None;
-          operational = None;
+          phase =
+            Completed_phase
+              {
+                started_at = running.started_at;
+                finished_at;
+                generation;
+                summary;
+              };
         }
-  | Accepted -> Error "accepted job cannot complete before it starts"
-  | Completed | Failed -> Error "terminal job cannot complete again"
+  | Accepted_phase -> Error "accepted job cannot complete before it starts"
+  | Completed_phase _ | Failed_phase _ -> Error "terminal job cannot complete again"
 
 let fail_job ~finished_at ~generation ~summary ~error ~operational job =
-  match job.state with
-  | Running ->
+  match job.phase with
+  | Running_phase running ->
       validate_transition
         {
           job with
-          state = Failed;
-          finished_at = Some finished_at;
-          generation;
-          summary;
-          error = Some error;
-          operational;
+          phase =
+            Failed_phase
+              {
+                started_at = running.started_at;
+                finished_at;
+                generation;
+                summary;
+                error;
+                operational;
+              };
         }
-  | Accepted -> Error "accepted job cannot fail before it starts"
-  | Completed | Failed -> Error "terminal job cannot fail again"
+  | Accepted_phase -> Error "accepted job cannot fail before it starts"
+  | Completed_phase _ | Failed_phase _ -> Error "terminal job cannot fail again"
 
 let job_of_json json =
   let ( let* ) = Result.bind in
@@ -817,7 +926,7 @@ let validate_slot kind (slot : operation_slot) =
         (Printf.sprintf "%s slot contains %s job"
            (kind_to_string kind) (kind_to_string job.kind))
     else
-      match (kind, job.summary) with
+      match (kind, summary job) with
       | Sync, Some (Rebuild_summary _) -> Error "Sync job has Rebuild summary"
       | Rebuild, Some (Sync_summary _) -> Error "Rebuild job has Sync summary"
       | _ -> validate_job job
@@ -827,7 +936,7 @@ let validate_slot kind (slot : operation_slot) =
     | None -> Ok ()
     | Some job ->
         let* () = validate_kind job in
-        (match job.state with
+        (match state job with
         | Accepted | Running -> Ok ()
         | Completed | Failed -> Error "active job must be accepted or running")
   in
@@ -838,22 +947,22 @@ let validate_slot kind (slot : operation_slot) =
       | [] -> Ok ()
       | job :: rest ->
           let* () = validate_kind job in
-          (match job.state with
+          (match state job with
           | Completed | Failed -> validate_history rest
           | Accepted | Running -> Error "job history contains non-terminal job")
     in
     validate_history slot.history
 
-let validate_state state =
+let validate_state service_state =
   let ( let* ) = Result.bind in
   let* () =
-    if state.schema_version = schema_version then Ok ()
+    if service_state.schema_version = schema_version then Ok ()
     else
       Error
         (Printf.sprintf "service-state schema_version must be %d" schema_version)
   in
   let* () =
-    match state.instance with
+    match service_state.instance with
     | None -> Ok ()
     | Some instance ->
         if instance.id = "" then Error "instance id must not be empty"
@@ -863,11 +972,12 @@ let validate_state state =
           validate_base_url instance.base_url
         else Ok ()
   in
-  let* () = validate_slot Sync state.sync in
-  let* () = validate_slot Rebuild state.rebuild in
+  let* () = validate_slot Sync service_state.sync in
+  let* () = validate_slot Rebuild service_state.rebuild in
   let* () =
-    match (state.sync.active, state.rebuild.active) with
-    | Some sync, Some rebuild when sync.state = Running && rebuild.state = Running ->
+    match (service_state.sync.active, service_state.rebuild.active) with
+    | Some sync, Some rebuild
+      when state sync = Running && state rebuild = Running ->
         Error "service-state contains more than one running maintenance job"
     | _ -> Ok ()
   in
@@ -880,7 +990,7 @@ let validate_state state =
         if List.mem job.id seen then Error ("duplicate job id: " ^ job.id)
         else duplicate_id (job.id :: seen) rest
   in
-  duplicate_id [] (jobs state.sync @ jobs state.rebuild)
+  duplicate_id [] (jobs service_state.sync @ jobs service_state.rebuild)
 
 let of_json = function
   | Output.Json.Object _ as obj ->
