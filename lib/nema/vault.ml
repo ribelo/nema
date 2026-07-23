@@ -297,7 +297,7 @@ let walk vault =
   walk_with_directories vault
     ~on_directory:(fun ~vault_path:_ ~absolute_path:_ ~real_path:_ -> true)
 
-let read_file vault ~vault_path =
+let read_file_now vault ~vault_path =
   match normalize_vault_path vault_path with
   | Error message -> Error (Invalid_path message)
   | Ok vault_path ->
@@ -331,3 +331,7 @@ let read_file vault ~vault_path =
       | Unix.Unix_error (error, operation, argument) ->
           Error (Io_error (Os_error.message error ~operation ~argument))
       | Sys_error message -> Error (Io_error message))
+
+let read_file vault ~vault_path =
+  Eta.Effect.sync_result (fun () -> read_file_now vault ~vault_path)
+  |> Eta.Effect.named "nema.vault.read_file"

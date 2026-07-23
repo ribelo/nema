@@ -56,6 +56,8 @@ let graph_tagged conn ~tag = run_eta_effect (Graph_query.tagged conn ~tag)
 let graph_orphans conn = run_eta_effect (Graph_query.orphans conn)
 let graph_neighborhood conn ~document_path ~depth =
   run_eta_effect (Graph_query.neighborhood conn ~document_path ~depth)
+let vault_read_file vault ~vault_path =
+  run_eta_effect (Vault.read_file vault ~vault_path)
 
 let publish_embeddings conn ~embedding_config ~items =
   match Nema__Corpus_store.read_meta conn with
@@ -8008,7 +8010,7 @@ let test_vault_file_symlink_excluded () =
             "file symlink reason" true
             (String.length reason > 0)
       | _ -> Alcotest.fail "expected one file-symlink diagnostic"));
-  match Vault.read_file v ~vault_path:"alias.md" with
+  match vault_read_file v ~vault_path:"alias.md" with
   | Error (Vault.Symlink_excluded { path = "alias.md"; _ }) -> ()
   | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok _ -> Alcotest.fail "direct vault read followed a file symlink"

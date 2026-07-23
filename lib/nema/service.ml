@@ -610,8 +610,8 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
                  always content-hashes eligible files even when mtime is unchanged
                  (rcn-hash). Watcher path manifests use [plan_paths] instead. *)
               match
-                t.runtime.planner.run (fun () ->
-                    Vault.read_file vault ~vault_path:file.vault_path)
+                t.runtime.effects.run_io
+                  (Vault.read_file vault ~vault_path:file.vault_path)
               with
               | Error error ->
                   incr failed;
@@ -948,8 +948,8 @@ let plan_paths t (paths : (string * bool) list) =
                     (vault_path, Int64.of_float (st.Unix.st_mtime *. 1000.))
                     :: !mtimes;
                   match
-                    t.runtime.planner.run (fun () ->
-                        Vault.read_file vault ~vault_path)
+                    t.runtime.effects.run_io
+                      (Vault.read_file vault ~vault_path)
                   with
                   | Error error ->
                       incr failed;

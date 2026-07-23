@@ -23,5 +23,5 @@ val walk_with_directories :
     (vault_path:string -> absolute_path:string -> real_path:string -> bool) ->
   (file list * error list, error) result
 val walk : t -> (file list * error list, error) result
-val read_file : t -> vault_path:string -> (string, error) result
+val read_file : t -> vault_path:string -> (string, error) Eta.Effect.t
 val normalize_vault_path : string -> (string, string) result
