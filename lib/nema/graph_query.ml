@@ -16,6 +16,48 @@ let db operation = function
   | Ok value -> Ok value
   | Error cause -> Error (Db_error { operation; cause })
 
+type resolution_target =
+  | Unresolved
+  | Document of string
+  | Section of { document_path : string; section_id : string }
+  | Block of { document_path : string; block_id : string }
+
+let resolution_target (doc_path : Db.Value.t) (section_id : Db.Value.t)
+    (section_doc : Db.Value.t) (block_id : Db.Value.t) (block_doc : Db.Value.t) =
+  match (doc_path, section_id, section_doc, block_id, block_doc) with
+  | Null, Null, Null, Null, Null -> Ok Unresolved
+  | String path, Null, Null, Null, Null -> Ok (Document path)
+  | Null, String section_id, String document_path, Null, Null ->
+      Ok (Section { document_path; section_id })
+  | Null, Null, Null, String block_id, String document_path ->
+      Ok (Block { document_path; block_id })
+  | _ ->
+      Error
+        (Db_error
+           {
+             operation = "graph links";
+             cause =
+               Eta_ladybug.Invalid_value
+                 "reference has an invalid or multiple resolution target";
+           })
+
+let target_to_json = function
+  | Unresolved -> Output.Json.Null
+  | Document path ->
+      Output.Json.Object [ ("document_path", Output.Json.String path) ]
+  | Section { document_path; section_id } ->
+      Output.Json.Object
+        [
+          ("document_path", Output.Json.String document_path);
+          ("section_id", Output.Json.String section_id);
+        ]
+  | Block { document_path; block_id } ->
+      Output.Json.Object
+        [
+          ("document_path", Output.Json.String document_path);
+          ("block_id", Output.Json.String block_id);
+        ]
+
 let links conn ~document_path =
   let cypher =
     "MATCH (d:Document {path: $path})-[:HasReference]->(r:Reference)\n\
@@ -43,40 +85,29 @@ let links conn ~document_path =
   match Db.Connection.query conn q |> db "graph links" with
   | Error _ as error -> error
   | Ok rows ->
-      Ok
-        (List.map
-           (fun
-             ( (reference_id, kind, raw_target),
-               ((doc_path, section_id, section_doc), (block_id, block_doc)) )
-           ->
-             let target =
-               match (doc_path, section_id, section_doc, block_id, block_doc) with
-               | Db.Value.String path, _, _, _, _ ->
-                   Output.Json.Object
-                     [ ("document_path", Output.Json.String path) ]
-               | _, Db.Value.String sid, Db.Value.String path, _, _ ->
-                   Output.Json.Object
-                     [
-                       ("document_path", Output.Json.String path);
-                       ("section_id", Output.Json.String sid);
-                     ]
-               | _, _, _, Db.Value.String bid, Db.Value.String path ->
-                   Output.Json.Object
-                     [
-                       ("document_path", Output.Json.String path);
-                       ("block_id", Output.Json.String bid);
-                     ]
-               | _ -> Output.Json.Null
-             in
-             Output.Json.Object
-               [
-                 ("reference_id", Output.Json.String reference_id);
-                 ("kind", Output.Json.String kind);
-                 ("raw_target", Output.Json.String raw_target);
-                 ("resolved", Output.Json.Bool (target <> Output.Json.Null));
-                 ("target", target);
-               ])
-           rows)
+      let rec encode acc = function
+        | [] -> Ok (List.rev acc)
+        | ( (reference_id, kind, raw_target),
+            ((doc_path, section_id, section_doc), (block_id, block_doc)) )
+          :: rest -> (
+            match
+              resolution_target doc_path section_id section_doc block_id block_doc
+            with
+            | Error _ as error -> error
+            | Ok target ->
+                let json =
+                  Output.Json.Object
+                    [
+                      ("reference_id", Output.Json.String reference_id);
+                      ("kind", Output.Json.String kind);
+                      ("raw_target", Output.Json.String raw_target);
+                      ("resolved", Output.Json.Bool (target <> Unresolved));
+                      ("target", target_to_json target);
+                    ]
+                in
+                encode (json :: acc) rest)
+      in
+      encode [] rows
 
 let backlinks conn ~document_path =
   (* UNION rather than EXISTS-OR: Ladybug drops some ResolvesToBlock rows from

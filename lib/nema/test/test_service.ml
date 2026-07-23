@@ -659,6 +659,35 @@ let test_graph_and_note_after_index () =
           Alcotest.(check bool) "neighborhood seed" true has_seed;
           Alcotest.(check bool) "neighborhood spoke" true has_spoke)
 
+let test_graph_links_reject_multiple_resolution_targets () =
+  with_db (fun conn embedding ->
+      let upsert path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok document -> (
+            match
+              Indexer.upsert_document conn ~embedding_config:embedding
+                ~now:(Time_util.now_unix ()) document
+            with
+            | Error error -> Alcotest.fail (Indexer.show_error error)
+            | Ok () -> ())
+      in
+      upsert "hub.md" "# Hub\n\n[[spoke]]\n";
+      upsert "spoke.md" "# Spoke\n";
+      (match Indexer.resolve_all_references conn with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      (match
+         Db.Connection.exec conn
+           "MATCH (r:Reference {document_path: 'hub.md'}), (s:Section {document_path: 'spoke.md'}) CREATE (r)-[:ResolvesToSection]->(s)"
+       with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok () -> ());
+      match Graph_query.links conn ~document_path:"hub.md" with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail "multiple resolution targets looked valid")
+
 let body_of_string text =
   let bytes = Bytes.of_string text in
   let once = ref true in
@@ -9915,6 +9944,8 @@ let () =
             test_filter_vector_precondition_errors;
           Alcotest.test_case "graph and note" `Quick
             test_graph_and_note_after_index;
+          Alcotest.test_case "graph rejects multiple resolution targets" `Quick
+            test_graph_links_reject_multiple_resolution_targets;
           Alcotest.test_case "stale in default search" `Quick
             test_stale_included_in_default_search;
           Alcotest.test_case "two chunks per document" `Quick
