@@ -1872,6 +1872,28 @@ let test_frontmatter_decodes_mapping_keys () =
   | Error _ -> ()
   | Ok _ -> Alcotest.fail "invalid mapping-key escape was accepted"
 
+let test_frontmatter_rejects_duplicate_mapping_keys () =
+  let cases =
+    [
+      ("block mapping", "---\nname: first\nname: second\n---\n");
+      ("decoded block key", "---\nname: first\n\"name\": second\n---\n");
+      ("nested mapping", "---\nouter:\n  name: first\n  name: second\n---\n");
+      ("flow mapping", "---\nvalue: {name: first, \"name\": second}\n---\n");
+      ( "list-item mapping",
+        "---\nitems:\n  - name: first\n    name: second\n---\n" );
+    ]
+  in
+  List.iter
+    (fun (name, source) ->
+      match Parser.parse source with
+      | Error error ->
+          Alcotest.(check string)
+            (name ^ " diagnostic")
+            "frontmatter mapping key \"name\" is duplicated"
+            (Parse_error.message error)
+      | Ok _ -> Alcotest.fail (name ^ " duplicate was accepted"))
+    cases
+
 let test_parse_json_preserves_large_numbers () =
   let source =
     "---\nlarge_integer: 123456789012345678901234567890\nlarge_exponent: 1e1000\n---\n"
@@ -2229,6 +2251,8 @@ let () =
             test_frontmatter_structure_scanner;
           Alcotest.test_case "frontmatter mapping keys" `Quick
             test_frontmatter_decodes_mapping_keys;
+          Alcotest.test_case "frontmatter duplicate mapping keys" `Quick
+            test_frontmatter_rejects_duplicate_mapping_keys;
           Alcotest.test_case "JSON preserves large numbers" `Quick
             test_parse_json_preserves_large_numbers;
           Alcotest.test_case "ordered list marker is bounded" `Quick

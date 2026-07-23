@@ -13,6 +13,7 @@ let error_at ~start_offset ~line_start ~line_length message =
   Error (Parse_error.make ~position ~message)
 
 let trim = String.trim
+module Key_set = Set.Make (String)
 
 let is_number text =
   Result.is_ok (Output.Json.Number.canonical text)
@@ -418,7 +419,7 @@ and parse_list_items ~start_offset ~value_position raw = function
 and parse_flow_object ~start_offset ~value_position raw text =
   let inner = String.sub text 1 (String.length text - 2) in
   let fields = if trim inner = "" then [] else split_top_level_commas inner in
-	let rec loop acc = function
+	let rec loop seen acc = function
 		  | [] -> Ok (yaml value_position (Ast.Yaml_object (List.rev acc)))
 	  | field :: rest -> (
 	      match find_flow_object_colon field with
@@ -434,6 +435,10 @@ and parse_flow_object ~start_offset ~value_position raw text =
                       if key = "" || unsafe_flow_key key_text then
                         error ~start_offset raw
                           "frontmatter flow object key is malformed"
+                      else if Key_set.mem key seen then
+                        error ~start_offset raw
+                          (Printf.sprintf
+                             "frontmatter mapping key %S is duplicated" key)
                       else
                         let value_text =
                           String.sub field (index + 1)
@@ -441,9 +446,11 @@ and parse_flow_object ~start_offset ~value_position raw text =
                         in
                         Result.bind
                           (parse_value ~start_offset ~value_position raw value_text)
-                          (fun value -> loop ((key, value) :: acc) rest)))))
+                          (fun value ->
+                            loop (Key_set.add key seen) ((key, value) :: acc)
+                              rest)))))
   in
-  loop [] fields
+	loop Key_set.empty [] fields
 
 and parse_value ~start_offset ~value_position raw text =
   let text = strip_inline_comment text in
@@ -549,6 +556,9 @@ let rows_of_raw raw =
   loop 0 []
 
 let rec parse_object ~start_offset raw indent rows =
+  parse_object_with_keys ~start_offset raw indent Key_set.empty rows
+
+and parse_object_with_keys ~start_offset raw indent keys rows =
   match rows with
   | row :: _ when row.indent < indent -> Ok ([], rows)
   | row :: _ when row.indent > indent ->
@@ -572,6 +582,10 @@ let rec parse_object ~start_offset raw indent rows =
                 (fun key ->
                   if key = "" || unsafe_flow_key key_text then
                     error_row ~start_offset row "frontmatter key is malformed"
+                  else if Key_set.mem key keys then
+                    error_row ~start_offset row
+                      (Printf.sprintf
+                         "frontmatter mapping key %S is duplicated" key)
                   else
                     Result.bind
                       (reject_yaml_feature_row ~start_offset row value_text)
@@ -605,7 +619,8 @@ let rec parse_object ~start_offset raw indent rows =
                             |> Result.map (fun value -> (value, rest))
                         in
                         Result.bind value_result (fun (value, rest) ->
-                            parse_object ~start_offset raw indent rest
+                            parse_object_with_keys ~start_offset raw indent
+                              (Key_set.add key keys) rest
                             |> Result.map (fun (fields, rest) ->
                                    ((key, value) :: fields, rest)))))))
 
@@ -689,7 +704,8 @@ and parse_list ~start_offset raw indent rows =
                             Result.bind value_result (fun (value, rest) ->
                                 match rest with
                                 | next :: _ when next.indent > indent ->
-                                    parse_object ~start_offset raw next.indent rest
+                                    parse_object_with_keys ~start_offset raw
+                                      next.indent (Key_set.singleton key) rest
                                     |> Result.map (fun (fields, rest) ->
                                            ( yaml (row_position ~start_offset row)
                                                (Ast.Yaml_object

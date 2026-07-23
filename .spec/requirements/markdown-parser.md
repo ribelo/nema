@@ -31,3 +31,4 @@ defines a Nema-specific Markdown dialect.
 - The parser shall accept a frontmatter YAML subset of scalars, ISO dates, lists, and nested objects that round-trips through JSON. ^prsr-oh54
 - Frontmatter flow commas, mapping colons, comments, quotes, and collection balance shall be classified by one structural scan so the same bytes cannot receive conflicting quote or nesting interpretations. ^prsr-yscn
 - Quoted frontmatter mapping keys in block mappings, flow objects, and list-item mappings shall use the same validated YAML escape decoding as quoted scalar values; invalid escapes shall fail parsing rather than enter the property model with altered spelling. ^prsr-ykey
+- Frontmatter block mappings, flow mappings, nested mappings, and list-item mappings shall reject duplicate keys after quoted-key decoding rather than retain multiple values for one property name. ^prsr-ydup
