@@ -744,7 +744,8 @@ let start_watcher t =
           t.watcher_status <- Health.Watcher_healthy;
           t.watcher_last_error <- None);
         Ok ()
-      with Unix.Unix_error (_, _, message) ->
+      with Unix.Unix_error (error, operation, argument) ->
+        let message = Os_error.message error ~operation ~argument in
         t.watcher_status <- Health.Watcher_degraded;
         t.watcher_last_error <- Some ("inotify unavailable: " ^ message);
         Error ("inotify unavailable: " ^ message))
@@ -859,8 +860,10 @@ let plan_paths t (paths : (string * bool) list) =
               let stat =
                 t.runtime.planner.run (fun () ->
                     try Ok (Unix.lstat absolute)
-                    with Unix.Unix_error (error, _, message) ->
-                      Error (error, message))
+                    with Unix.Unix_error (error, operation, argument) ->
+                      Error
+                        ( error,
+                          Os_error.message error ~operation ~argument ))
               in
               match stat with
               | Error ((Unix.ENOENT | Unix.ENOTDIR), _) ->

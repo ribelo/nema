@@ -29,7 +29,8 @@ let mtime_ms path =
 
 let realpath path =
   try Ok (Unix.realpath path)
-  with Unix.Unix_error (_, _, message) -> Error message
+  with Unix.Unix_error (error, operation, argument) ->
+    Error (Os_error.message error ~operation ~argument)
 
 let starts_with ~prefix value =
   let plen = String.length prefix in
@@ -65,8 +66,8 @@ let walk_with_directories ?absolute_path ?(vault_path = "") vault ~on_directory 
         then Ok ()
         else
         match Unix.opendir absolute with
-        | exception Unix.Unix_error (_, _, message) ->
-            Error (Io_error (absolute ^ ": " ^ message))
+        | exception Unix.Unix_error (error, operation, argument) ->
+            Error (Io_error (Os_error.message error ~operation ~argument))
         | dir ->
             Fun.protect
               ~finally:(fun () -> Unix.closedir dir)
@@ -80,16 +81,22 @@ let walk_with_directories ?absolute_path ?(vault_path = "") vault ~on_directory 
                       let child_abs = Filename.concat absolute name in
                       let child_vault = join_vault vault_prefix name in
                       match Unix.lstat child_abs with
-                      | exception Unix.Unix_error (_, _, message) ->
-                          Error (Io_error (child_abs ^ ": " ^ message))
+                      | exception Unix.Unix_error (error, operation, argument) ->
+                          Error
+                            (Io_error
+                               (Os_error.message error ~operation ~argument))
                       | { Unix.st_kind = S_LNK; _ } -> (
                           match Unix.stat child_abs with
-                          | exception Unix.Unix_error (_, _, message) ->
+                          | exception
+                              Unix.Unix_error (error, operation, argument) ->
                               diagnostics :=
                                 Symlink_excluded
                                   {
                                     path = child_vault;
-                                    reason = "unresolvable symlink: " ^ message;
+                                    reason =
+                                      "unresolvable symlink: "
+                                      ^ Os_error.message error ~operation
+                                          ~argument;
                                   }
                                 :: !diagnostics;
                               loop ()
@@ -173,8 +180,11 @@ let walk_with_directories ?absolute_path ?(vault_path = "") vault ~on_directory 
                                 | Ok () -> loop ()))
                       | { Unix.st_kind = S_REG; _ } when is_markdown name -> (
                           match mtime_ms child_abs with
-                          | exception Unix.Unix_error (_, _, message) ->
-                              Error (Io_error (child_abs ^ ": " ^ message))
+                          | exception
+                              Unix.Unix_error (error, operation, argument) ->
+                              Error
+                                (Io_error
+                                   (Os_error.message error ~operation ~argument))
                           | mtime_ms ->
                               files :=
                                 {
@@ -194,20 +204,27 @@ let walk_with_directories ?absolute_path ?(vault_path = "") vault ~on_directory 
           Some (root_real, root_real)
         else
           match Unix.lstat absolute with
-          | exception Unix.Unix_error (_, _, message) ->
+          | exception Unix.Unix_error (error, operation, argument) ->
               diagnostics :=
                 Symlink_excluded
-                  { path = vault_path; reason = "unresolvable path: " ^ message }
+                  {
+                    path = vault_path;
+                    reason =
+                      "unresolvable path: "
+                      ^ Os_error.message error ~operation ~argument;
+                  }
                 :: !diagnostics;
               None
           | { Unix.st_kind = S_LNK; _ } -> (
               match Unix.stat absolute with
-              | exception Unix.Unix_error (_, _, message) ->
+              | exception Unix.Unix_error (error, operation, argument) ->
                   diagnostics :=
                     Symlink_excluded
                       {
                         path = vault_path;
-                        reason = "unresolvable symlink: " ^ message;
+                        reason =
+                          "unresolvable symlink: "
+                          ^ Os_error.message error ~operation ~argument;
                       }
                     :: !diagnostics;
                   None
@@ -313,8 +330,9 @@ let read_file vault ~vault_path =
           Error
             (Symlink_excluded
                { path = vault_path; reason = "file symlinks are not indexed" })
-      | Unix.Unix_error (_, _, message) | Sys_error message ->
-          Error (Io_error message))
+      | Unix.Unix_error (error, operation, argument) ->
+          Error (Io_error (Os_error.message error ~operation ~argument))
+      | Sys_error message -> Error (Io_error message))
 
 let content_hash_file ~absolute_path =
   try

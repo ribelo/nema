@@ -3,6 +3,14 @@ open Nema
 
 [@@@alert "-unsafe_multidomain"]
 
+let unix_error_message error operation argument =
+  let cause = Unix.error_message error in
+  match (operation, argument) with
+  | "", "" -> cause
+  | operation, "" -> operation ^ ": " ^ cause
+  | "", argument -> argument ^ ": " ^ cause
+  | operation, argument -> operation ^ " " ^ argument ^ ": " ^ cause
+
 let exit_infos =
   let open Cmd.Exit in
   [
@@ -765,8 +773,9 @@ let stop_cmd =
                     try
                       Unix.kill health.pid Sys.sigterm;
                       0
-                    with Unix.Unix_error (_, _, message) ->
-                      Output.Stderr.error message;
+                    with Unix.Unix_error (error, operation, argument) ->
+                      Output.Stderr.error
+                        (unix_error_message error operation argument);
                       70)
                 | Ok _ ->
                     Output.Stderr.error
@@ -807,7 +816,8 @@ let restart_cmd =
               (
                 match
                   try Ok (Unix.kill health.pid Sys.sigterm) with
-                  | Unix.Unix_error (_, _, message) -> Error message
+                  | Unix.Unix_error (error, operation, argument) ->
+                      Error (unix_error_message error operation argument)
                 with
                 | Error message -> Error (Readiness_unavailable message)
                 | Ok () -> (

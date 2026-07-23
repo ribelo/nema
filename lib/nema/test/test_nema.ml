@@ -1455,6 +1455,20 @@ let test_error_contract () =
   | Error message -> Alcotest.fail message
   | Ok decoded -> Alcotest.(check string) "message" "incomplete" decoded.message
 
+let test_vault_errors_include_os_cause () =
+  let missing = Filename.temp_file "nema-missing-vault" "" in
+  Sys.remove missing;
+  match Vault.walk (Vault.make missing) with
+  | Ok _ -> Alcotest.fail "missing Vault unexpectedly walked"
+  | Error error ->
+      let message = Vault.show_error error in
+      Alcotest.(check bool)
+        "operation is reported" true
+        (String.starts_with ~prefix:"realpath " message);
+      Alcotest.(check bool)
+        "OS cause is reported" true
+        (String.ends_with ~suffix:(Unix.error_message Unix.ENOENT) message)
+
 let test_error_exit_and_http_matrix () =
   let cases =
     [
@@ -2042,6 +2056,8 @@ let () =
       ( "error",
         [
           Alcotest.test_case "contract" `Quick test_error_contract;
+          Alcotest.test_case "filesystem diagnostics include OS cause" `Quick
+            test_vault_errors_include_os_cause;
           Alcotest.test_case "exit and http matrix" `Quick
             test_error_exit_and_http_matrix;
           Alcotest.test_case "HTTP response contract" `Quick

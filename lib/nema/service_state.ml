@@ -1063,13 +1063,20 @@ let save state =
            (fun () -> Unix.fsync dir_fd);
          Ok ()
       with
-      | Sys_error message | Unix.Unix_error (_, _, message) ->
+      | Sys_error message ->
           (try Unix.unlink temp
            with exn ->
              Output.Stderr.error
                ("removing failed service-state temp file failed: "
               ^ Printexc.to_string exn));
-          Error message))
+          Error message
+      | Unix.Unix_error (error, operation, argument) ->
+          (try Unix.unlink temp
+           with exn ->
+             Output.Stderr.error
+               ("removing failed service-state temp file failed: "
+              ^ Printexc.to_string exn));
+          Error (Os_error.message error ~operation ~argument)))
 
 let trim_history history = history |> fun xs ->
   let rec take n = function

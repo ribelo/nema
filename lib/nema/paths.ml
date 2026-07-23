@@ -28,7 +28,8 @@ let rec mkdir_p path =
     | { Unix.st_kind = Unix.S_DIR; _ } -> Ok ()
     | _ -> Error (Printf.sprintf "%s exists but is not a directory" path)
     | exception Unix.Unix_error (Unix.ENOENT, _, _) -> Error "missing"
-    | exception Unix.Unix_error (_, _, message) -> Error message
+    | exception Unix.Unix_error (error, operation, argument) ->
+        Error (Os_error.message error ~operation ~argument)
   in
   if path = "" || path = Filename.dir_sep then Ok ()
   else if Sys.file_exists path then existing_directory path
@@ -41,7 +42,8 @@ let rec mkdir_p path =
           Ok ()
         with
         | Unix.Unix_error (Unix.EEXIST, _, _) -> existing_directory path
-        | Unix.Unix_error (_, _, message) -> Error message
+        | Unix.Unix_error (error, operation, argument) ->
+            Error (Os_error.message error ~operation ~argument)
         | Sys_error message -> Error message)
 
 let ensure_state_dir () = mkdir_p (state_dir ())
@@ -68,7 +70,8 @@ let try_acquire_db_lock () =
         with Unix.Unix_error ((Unix.EAGAIN | Unix.EACCES), _, _) ->
           Unix.close fd;
           Error "another Nema service already owns this database"
-      with Unix.Unix_error (_, _, message) -> Error message)
+      with Unix.Unix_error (error, operation, argument) ->
+        Error (Os_error.message error ~operation ~argument))
 
 let release_db_lock fd =
   (try Unix.lockf fd Unix.F_ULOCK 0

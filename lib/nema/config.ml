@@ -430,13 +430,20 @@ let init ~absolute_vault_path =
                Output.Stderr.error
                  ("removing unpublished config failed: " ^ Printexc.to_string exn));
             already_initialized ()
-        | Sys_error message | Unix.Unix_error (_, _, message) ->
+        | Sys_error message ->
             (try Unix.unlink temp
              with exn ->
                Output.Stderr.error
                  ("removing failed config temp file failed: "
                 ^ Printexc.to_string exn));
-            Error (Io_error message)))
+            Error (Io_error message)
+        | Unix.Unix_error (error, operation, argument) ->
+            (try Unix.unlink temp
+             with exn ->
+               Output.Stderr.error
+                 ("removing failed config temp file failed: "
+                ^ Printexc.to_string exn));
+            Error (Io_error (Os_error.message error ~operation ~argument))))
 
 let base_url config =
   let host =
