@@ -1455,6 +1455,38 @@ let test_frontmatter_flow_plain_scalars_allow_apostrophes () =
         ("valid flow plain scalar rejected: "
        ^ Format.asprintf "%a" Parse_error.pp error)
 
+let test_parse_json_preserves_large_numbers () =
+  let source =
+    "---\nlarge_integer: 123456789012345678901234567890\nlarge_exponent: 1e1000\n---\n"
+  in
+  match Parser.parse source with
+  | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+  | Ok document ->
+      let json = Json_view.of_document document in
+      let encoded = Output.Json.to_string json in
+      (match Output.Json.parse encoded with
+      | Error error -> Alcotest.fail ("parse JSON is invalid: " ^ error)
+      | Ok _ -> ());
+      match json with
+      | Output.Json.Object fields -> (
+          match List.assoc_opt "frontmatter" fields with
+          | Some (Output.Json.Object frontmatter) -> (
+              match List.assoc_opt "fields" frontmatter with
+              | Some (Output.Json.Object yaml) ->
+                  Alcotest.(check bool)
+                    "large integer remains an exact JSON number" true
+                    (List.assoc_opt "large_integer" yaml
+                    = Some
+                        (Output.Json.Number
+                           "123456789012345678901234567890"));
+                  Alcotest.(check bool)
+                    "large exponent remains a finite JSON lexeme" true
+                    (List.assoc_opt "large_exponent" yaml
+                    = Some (Output.Json.Number "1e1000"))
+              | _ -> Alcotest.fail "missing frontmatter fields")
+          | _ -> Alcotest.fail "missing frontmatter object")
+      | _ -> Alcotest.fail "parse view must be an object"
+
 let test_project_title_and_chunks () =
   let source = "---\ntitle: Hello\n---\n\n# Heading\n\nBody text.\n" in
   let embedding_config =
@@ -1637,6 +1669,8 @@ let () =
         [
           Alcotest.test_case "flow plain scalar apostrophes" `Quick
             test_frontmatter_flow_plain_scalars_allow_apostrophes;
+          Alcotest.test_case "JSON preserves large numbers" `Quick
+            test_parse_json_preserves_large_numbers;
           Alcotest.test_case "emit roundtrip" `Quick
             test_parse_emit_parse_roundtrip;
         ] );

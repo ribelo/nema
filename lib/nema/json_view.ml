@@ -19,30 +19,11 @@ let bool_option = function
 let rec yaml = function
   | Ast.Yaml_null -> Json.Null
   | Yaml_bool value -> Bool value
-  | Yaml_number value -> number value
+  | Yaml_number value -> Number value
   | Yaml_date value -> String value
   | Yaml_string value -> String value
   | Yaml_list values -> List (List.map yaml values)
   | Yaml_object fields -> Object (List.map (fun (key, value) -> (key, yaml value)) fields)
-
-and number value =
-  let has_float_marker =
-    String.exists (function '.' | 'e' | 'E' -> true | _ -> false) value
-  in
-  if has_float_marker then
-    match float_of_string_opt value with
-    | Some number -> Json.Float number
-    | None -> (
-        match int_of_string_opt value with
-        | Some number -> Int number
-        | None -> String value)
-  else
-    match int_of_string_opt value with
-    | Some number -> Int number
-    | None -> (
-        match float_of_string_opt value with
-        | Some number -> Float number
-        | None -> String value)
 
 let of_frontmatter (frontmatter : Ast.frontmatter) =
   Json.Object
