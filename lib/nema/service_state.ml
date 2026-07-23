@@ -461,6 +461,24 @@ let parse_slot = function
       Ok { active; history }
   | _ -> Error "operation slot must be an object"
 
+let validate_base_url base_url =
+  let parse_port prefix =
+    if not (String.starts_with ~prefix base_url) then None
+    else
+      let text =
+        String.sub base_url (String.length prefix)
+          (String.length base_url - String.length prefix)
+      in
+      match int_of_string_opt text with
+      | Some port when port >= 1 && port <= 65535 -> Some ()
+      | _ -> None
+  in
+  match (parse_port "http://127.0.0.1:", parse_port "http://[::1]:") with
+  | Some (), _ | _, Some () -> Ok ()
+  | _ ->
+      Error
+        "instance base_url must be an HTTP URL on loopback with an explicit port"
+
 let parse_instance = function
   | None | Some Output.Json.Null -> Ok None
   | Some (Output.Json.Object _ as obj) ->
@@ -472,6 +490,7 @@ let parse_instance = function
       let* id = require_string obj "id" in
       let* pid = require_int obj "pid" in
       let* base_url = require_string obj "base_url" in
+      let* () = validate_base_url base_url in
       let* started_at_text = require_string obj "started_at" in
       let* started_at = Time_util.of_rfc3339 started_at_text in
       Ok (Some { id; pid; base_url; started_at })
@@ -728,6 +747,8 @@ let validate_state state =
         if instance.id = "" then Error "instance id must not be empty"
         else if instance.pid <= 0 then Error "instance pid must be positive"
         else if instance.base_url = "" then Error "instance base_url must not be empty"
+        else if Result.is_error (validate_base_url instance.base_url) then
+          validate_base_url instance.base_url
         else Ok ()
   in
   let* () = validate_slot Sync state.sync in

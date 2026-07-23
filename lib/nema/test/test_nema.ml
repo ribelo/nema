@@ -345,6 +345,8 @@ let test_service_state_rejects_invalid_json_shape () =
     {|{"schema_version":1,"schema_version":1,"instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|};
   reject "wrong integer type"
     {|{"schema_version":"1","instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|};
+	  reject "non-loopback service URL"
+	    {|{"schema_version":1,"instance":{"id":"evil","pid":1,"base_url":"http://example.com:80","started_at":"2024-01-01T00:00:00Z"},"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|};
   Sys.remove path
 
 let test_service_state_rejects_impossible_jobs () =
