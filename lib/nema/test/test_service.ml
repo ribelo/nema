@@ -6494,6 +6494,14 @@ let test_watch_coalesce_waits_quiet_period () =
 let test_background_sync_wakes_without_polling () =
   Unix.putenv "OPENROUTER_API_KEY" "";
   with_ready_service ~vault_contents:[] (fun service _vault ->
+      let observations = ref [] in
+      Service.set_work_observer service
+        {
+          Service.run =
+            (fun ~name ~attrs f ->
+              observations := (name, attrs) :: !observations;
+              f ());
+        };
       with_background service (fun mono_clock ->
           let job =
             match Service.accept_sync service with
@@ -6510,7 +6518,15 @@ let test_background_sync_wakes_without_polling () =
           in
           Alcotest.(check bool)
             "accepted Sync wakes maintenance" true
-            (await_until mono_clock 40 completed)))
+            (await_until mono_clock 40 completed);
+          Alcotest.(check bool)
+            "job span identifies operation" true
+            (List.exists
+               (fun (name, attrs) ->
+                 name = "nema.maintenance.job"
+                 && List.assoc_opt "job_id" attrs = Some job.id
+                 && List.assoc_opt "kind" attrs = Some "sync")
+               !observations)))
 
 let test_background_quiescence_has_no_periodic_work () =
   Unix.putenv "OPENROUTER_API_KEY" "";

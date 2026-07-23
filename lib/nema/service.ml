@@ -2392,12 +2392,37 @@ let run_due_background_work t ~initial =
   if watch_due then (
     did_work := true;
     ignore
-      (observe_work t ~name:"nema.maintenance.watcher" [] (fun () ->
+      (observe_work t ~name:"nema.maintenance.watcher"
+         [
+           ( "pending_paths",
+             string_of_int (Hashtbl.length t.pending_watch_paths) );
+           ("overflow", string_of_bool t.pending_watch_overflow);
+           ("status", t.watcher_status);
+         ]
+         (fun () ->
            maybe_coalesce_watch t)));
   if job_due then (
     did_work := true;
     let selected = next_job t in
-    observe_work t ~name:"nema.maintenance.job" [] (fun () ->
+    let attrs =
+      match selected with
+      | None -> [ ("initial", string_of_bool initial) ]
+      | Some (kind, job) ->
+          [
+            ( "kind",
+              match kind with Service_state.Sync -> "sync" | Rebuild -> "rebuild" );
+            ("job_id", job.id);
+            ( "state",
+              match job.state with
+              | Service_state.Accepted -> "accepted"
+              | Running -> "running"
+              | Completed -> "completed"
+              | Failed -> "failed" );
+            ( "generation",
+              Option.fold ~none:"none" ~some:Int64.to_string job.generation );
+          ]
+    in
+    observe_work t ~name:"nema.maintenance.job" attrs (fun () ->
         run_maintenance_once t);
     (match (selected, next_job t) with
     | ( Some (_, { Service_state.id = before_id; state = Accepted; _ }),
@@ -2409,7 +2434,13 @@ let run_due_background_work t ~initial =
   if no_job && (embedding_due || t.embedding_dirty) then (
     did_work := true;
     match
-      observe_work t ~name:"nema.maintenance.embeddings" [] (fun () ->
+      observe_work t ~name:"nema.maintenance.embeddings"
+        [
+          ("attempts", string_of_int t.embedding_attempts);
+          ("worker_state", Health.worker_state_to_string t.worker.state);
+          ("dirty", string_of_bool t.embedding_dirty);
+        ]
+        (fun () ->
           process_embeddings_step t ~bypass_quiet:false)
     with
     | Ok () ->
