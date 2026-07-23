@@ -1634,6 +1634,34 @@ let test_frontmatter_structure_scanner () =
   | Error _ -> ()
   | Ok _ -> Alcotest.fail "unbalanced flow delimiters were accepted"
 
+let test_frontmatter_decodes_mapping_keys () =
+  let source =
+    "---\n\"line\\nkey\": block\n'single''quote': single\nflow: {\"tab\\tkey\": flow}\nitems:\n  - \"snowman\\u2603\": list\n---\n"
+  in
+  let fields =
+    match Parser.parse source with
+    | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+    | Ok { Ast.frontmatter = Some frontmatter; _ } -> frontmatter.fields
+    | Ok _ -> Alcotest.fail "missing frontmatter"
+  in
+  Alcotest.(check bool) "double-quoted block key" true
+    (List.mem_assoc "line\nkey" fields);
+  Alcotest.(check bool) "single-quoted block key" true
+    (List.mem_assoc "single'quote" fields);
+  (match List.assoc_opt "flow" fields with
+  | Some { Ast.value = Ast.Yaml_object flow; _ } ->
+      Alcotest.(check bool) "double-quoted flow key" true
+        (List.mem_assoc "tab\tkey" flow)
+  | _ -> Alcotest.fail "missing flow object");
+  (match List.assoc_opt "items" fields with
+  | Some { Ast.value = Ast.Yaml_list [ { value = Yaml_object item; _ } ]; _ } ->
+      Alcotest.(check bool) "unicode list mapping key" true
+        (List.mem_assoc "snowman☃" item)
+  | _ -> Alcotest.fail "missing list mapping");
+  match Parser.parse "---\n\"bad\\q\": value\n---\n" with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "invalid mapping-key escape was accepted"
+
 let test_parse_json_preserves_large_numbers () =
   let source =
     "---\nlarge_integer: 123456789012345678901234567890\nlarge_exponent: 1e1000\n---\n"
@@ -1949,6 +1977,8 @@ let () =
             test_frontmatter_flow_plain_scalars_allow_apostrophes;
           Alcotest.test_case "frontmatter structure scanner" `Quick
             test_frontmatter_structure_scanner;
+          Alcotest.test_case "frontmatter mapping keys" `Quick
+            test_frontmatter_decodes_mapping_keys;
           Alcotest.test_case "JSON preserves large numbers" `Quick
             test_parse_json_preserves_large_numbers;
           Alcotest.test_case "ordered list marker is bounded" `Quick
