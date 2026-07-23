@@ -1759,6 +1759,30 @@ let test_project_title_precedence () =
   check "fm.md" "---\ntitle: From Frontmatter\n---\n# From H1\n\nbody\n"
     "From Frontmatter"
 
+let test_project_collects_nested_tags_and_block_ids () =
+  let source =
+    "# Root #root-tag ^root-block\n\n> Quoted #quote-tag ^quote-block\n\n- Item #item-tag\n"
+  in
+  let embedding_config =
+    Embedding_config.openrouter ~model:"test" ~dimensions:8
+  in
+  match Project.of_source ~path:"nested.md" ~source ~embedding_config with
+  | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+  | Ok document ->
+      let tags = List.map (fun (tag : Project.tag) -> tag.display) document.tags in
+      List.iter
+        (fun tag ->
+          Alcotest.(check bool) ("tag " ^ tag) true (List.mem tag tags))
+        [ "root-tag"; "quote-tag"; "item-tag" ];
+      let block_ids =
+        List.map (fun (block : Project.block) -> block.block_id) document.blocks
+      in
+      List.iter
+        (fun block_id ->
+          Alcotest.(check bool)
+            ("block " ^ block_id) true (List.mem block_id block_ids))
+        [ "root-block"; "quote-block" ]
+
 let test_opaque_raw_source_matches_source_range () =
   let source =
     String.concat ""
@@ -1982,6 +2006,8 @@ let () =
             test_project_title_and_chunks;
           Alcotest.test_case "title precedence" `Quick
             test_project_title_precedence;
+          Alcotest.test_case "collect nested tags and block ids" `Quick
+            test_project_collects_nested_tags_and_block_ids;
           Alcotest.test_case "opaque raw source is exact source slice" `Quick
             test_opaque_raw_source_matches_source_range;
         ] );

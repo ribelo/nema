@@ -73,6 +73,87 @@ type t = {
   search_chunks : search_chunk list;
 }
 
+let inline_text inlines =
+  let buffer = Buffer.create 64 in
+  let rec inline ({ Ast.value; _ } : Ast.inline) =
+    match value with
+    | Text text | Code_span text | Autolink text | Html_inline text | Math_span text ->
+        Buffer.add_string buffer text
+    | Emphasis children | Strong children | Strikethrough children
+    | Highlight children ->
+        List.iter inline children
+    | Markdown_link { label; _ } | Image { alt = label; _ } ->
+        List.iter inline label
+    | Soft_break | Hard_break -> Buffer.add_char buffer '\n'
+    | Wikilink link | Embed link -> (
+        match link.alias with
+        | Some alias -> List.iter inline alias
+        | None -> Buffer.add_string buffer link.target)
+    | Tag tag -> Buffer.add_string buffer ("#" ^ tag)
+    | Block_id id -> Buffer.add_string buffer ("^" ^ id)
+    | Footnote_ref label -> Buffer.add_string buffer label
+  in
+  List.iter inline inlines;
+  Buffer.contents buffer
+
+type ast_collection = {
+  tags : string list;
+  block_ids : (string * Position.t) list;
+}
+
+let empty_collection = { tags = []; block_ids = [] }
+
+let rec collect_inline acc ({ Ast.value; _ } : Ast.inline) =
+  match value with
+  | Wikilink link | Embed link -> (
+      match link.alias with
+      | None -> acc
+      | Some alias -> List.fold_left collect_inline acc alias)
+  | Tag tag -> { acc with tags = tag :: acc.tags }
+  | Markdown_link { label = children; _ } ->
+      List.fold_left collect_inline acc children
+  | Emphasis children | Strong children | Strikethrough children
+  | Highlight children
+  | Image { alt = children; _ } ->
+      List.fold_left collect_inline acc children
+  | _ -> acc
+
+and collect_list_item acc (item : Ast.list_item) =
+  let acc = List.fold_left collect_inline acc item.content in
+  let acc =
+    match item.block_id with
+    | None -> acc
+    | Some id -> { acc with block_ids = (id, item.position) :: acc.block_ids }
+  in
+  let acc = List.fold_left collect_list_item acc item.children in
+  List.fold_left collect_block acc item.blocks
+
+and collect_block acc (item : Ast.block) =
+  let acc =
+    match item.value with
+    | Heading { content; _ } | Paragraph content ->
+        List.fold_left collect_inline acc content
+    | Footnote_def { contents; _ } -> List.fold_left collect_block acc contents
+    | Callout { title; contents; _ } ->
+        let acc = List.fold_left collect_inline acc title in
+        List.fold_left collect_block acc contents
+    | Block_quote contents -> List.fold_left collect_block acc contents
+    | List items -> List.fold_left collect_list_item acc items
+    | Table rows ->
+        List.fold_left
+          (fun acc -> function
+            | Ast.Header cells | Data cells ->
+                List.fold_left (List.fold_left collect_inline) acc cells
+            | Separator _ -> acc)
+          acc rows
+    | _ -> acc
+  in
+  match item.block_id with
+  | None -> acc
+  | Some id -> { acc with block_ids = (id, item.position) :: acc.block_ids }
+
+let collect_blocks blocks = List.fold_left collect_block empty_collection blocks
+
 let substring source start stop =
   String.sub source start (max 0 (stop - start))
 
@@ -85,7 +166,7 @@ let first_h1_title blocks =
     | (block : Ast.block) :: rest -> (
         match block.value with
         | Heading { level = 1; content } ->
-            Some (Indexer_ast_collect.inline_text content)
+            Some (inline_text content)
         | Block_quote contents | Callout { contents; _ } -> (
             match loop contents with
             | Some _ as title -> title
@@ -165,7 +246,7 @@ let tags_of_document (document : Ast.document) =
     match document.frontmatter with None -> [] | Some fm -> fm.fields
   in
   tags_of_parts frontmatter_fields
-    (Indexer_ast_collect.blocks document.blocks).tags
+    (collect_blocks document.blocks).tags
 
 let tags_of_source source =
   match Parser.parse source with
@@ -186,7 +267,7 @@ let rec section_seeds_from_blocks blocks =
           [
             {
               level;
-              heading = Indexer_ast_collect.inline_text content;
+              heading = inline_text content;
               byte_start = Position.start_offset block.position;
             };
           ]
@@ -267,7 +348,7 @@ let build_sections ~path ~source ~body_start blocks =
       { section with content_hash = Ids.content_hash section.text })
     sections
 
-let build_blocks ~path ~source (collected : Indexer_ast_collect.t) =
+let build_blocks ~path ~source (collected : ast_collection) =
   collected.block_ids
   |> List.rev
   |> List.map (fun (block_id, position) ->
@@ -295,7 +376,7 @@ let fragment_of_link (link : Ast.wikilink) =
 
 let display_of_link (link : Ast.wikilink) =
   match link.alias with
-  | Some alias -> Some (Indexer_ast_collect.inline_text alias)
+  | Some alias -> Some (inline_text alias)
   | None -> None
 
 let make_reference ~path ~origin ~kind ~byte_start ~byte_end ~link
@@ -611,7 +692,7 @@ let of_source ~path ~source ~embedding_config =
       let title =
         title_of ~path ~frontmatter:document.frontmatter ~blocks:document.blocks
       in
-      let collected = Indexer_ast_collect.blocks document.blocks in
+      let collected = collect_blocks document.blocks in
       let sections =
         build_sections ~path ~source ~body_start:document.body_start
           document.blocks
