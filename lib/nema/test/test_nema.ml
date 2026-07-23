@@ -892,6 +892,37 @@ let test_filter_property_and_reference () =
   | Ok _ -> Alcotest.fail "unexpected reference filter"
   | Error e -> Alcotest.fail e
 
+let test_filter_dates_use_gregorian_validation () =
+  let parse value =
+    Filter.parse
+      (Some
+         (Output.Json.Object
+            [
+              ( "property",
+                Output.Json.Object
+                  [
+                    ("origin", Output.Json.String "frontmatter");
+                    ("path", Output.Json.String "/due");
+                    ("op", Output.Json.String "eq");
+                    ("value_type", Output.Json.String "date");
+                    ("value", Output.Json.String value);
+                  ] );
+            ]))
+  in
+  List.iter
+    (fun value ->
+      match parse value with
+      | Ok (Some _) -> ()
+      | Ok None -> Alcotest.fail (value ^ " produced no filter")
+      | Error message -> Alcotest.fail (value ^ " rejected: " ^ message))
+    [ "2024-02-29"; "9999-12-31" ];
+  List.iter
+    (fun value ->
+      match parse value with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail (value ^ " is not a valid Gregorian date"))
+    [ "0000-01-01"; "2023-02-29"; "2024-04-31" ]
+
 let test_filter_property_json_pointer_validation () =
   let property pointer =
     Filter.parse
@@ -2128,6 +2159,8 @@ let () =
             test_filter_rejects_empty_all;
           Alcotest.test_case "property and reference" `Quick
             test_filter_property_and_reference;
+          Alcotest.test_case "Gregorian date validation" `Quick
+            test_filter_dates_use_gregorian_validation;
           Alcotest.test_case "property JSON pointer validation" `Quick
             test_filter_property_json_pointer_validation;
           Alcotest.test_case "path under" `Quick test_filter_path_under;

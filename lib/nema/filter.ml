@@ -121,31 +121,9 @@ let validate_eq_value value_type value =
   | Number, Output.Json.Number value ->
       Result.map (fun _ -> ()) (Output.Json.Number.canonical value)
   | Date, Output.Json.String text ->
-      if Frontmatter.is_iso_date text then
-        (* Reject impossible calendar dates by round-tripping through Unix. *)
-        (try
-           Scanf.sscanf text "%4d-%2d-%2d" (fun y m d ->
-               if m < 1 || m > 12 || d < 1 || d > 31 then
-                 Error "date value must be a valid Gregorian YYYY-MM-DD"
-               else
-                 let tm =
-                   {
-                     Unix.tm_sec = 0;
-                     tm_min = 0;
-                     tm_hour = 12;
-                     tm_mday = d;
-                     tm_mon = m - 1;
-                     tm_year = y - 1900;
-                     tm_wday = 0;
-                     tm_yday = 0;
-                     tm_isdst = false;
-                   }
-                 in
-                 let _, norm = Unix.mktime tm in
-                 if norm.tm_mday = d && norm.tm_mon = m - 1 && norm.tm_year = y - 1900
-                 then Ok ()
-                 else Error "date value must be a valid Gregorian YYYY-MM-DD")
-         with _ -> Error "date value must be a valid Gregorian YYYY-MM-DD")
+      if Frontmatter.is_valid_iso_date text then Ok ()
+      else if Frontmatter.is_iso_date text then
+        Error "date value must be a valid Gregorian YYYY-MM-DD"
       else Error "date value must be YYYY-MM-DD"
   | Number, _ -> Error "number value must be a finite JSON number"
   | Null, _ -> Error "null value must be JSON null"

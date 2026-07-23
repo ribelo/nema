@@ -13,6 +13,10 @@ val is_iso_date : string -> bool
 (** [is_iso_date text] is whether [text] is an ISO [YYYY-MM-DD] date, which a
     bare YAML scalar would be parsed as. *)
 
+val is_valid_iso_date : string -> bool
+(** [is_valid_iso_date text] additionally requires a real Gregorian calendar
+    date with a positive year. *)
+
 val parse :
   source:string ->
   start_offset:int ->
