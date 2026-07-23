@@ -157,7 +157,7 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     buffering_startup_events = false;
     tag_catalog = Tag_catalog.empty ();
     resolve_index =
-      Result.map_error Indexer.show_error (Indexer.load_resolve_index conn);
+      Result.map_error Corpus_store.show_error (Corpus_store.load_resolve_index conn);
   }
 
 let set_http_client t client = t.http_client <- Some client
@@ -643,9 +643,9 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
         diagnostics;
       match
         if ignore_existing then Ok []
-        else Gate.with_read t.gate (fun () -> Indexer.read_document_hashes t.conn)
+        else Gate.with_read t.gate (fun () -> Corpus_store.read_document_hashes t.conn)
       with
-      | Error error -> Error (Indexer.show_error error)
+      | Error error -> Error (Corpus_store.show_error error)
       | Ok existing ->
           let existing_tbl = Hashtbl.create (List.length existing) in
           List.iter
@@ -751,28 +751,28 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
   let changes =
     List.filter_map
       (function
-        | Upsert document -> Some (Indexer.Upsert document)
-        | Mark_stale (path, _) -> Some (Indexer.Mark_stale path)
-        | Delete path -> Some (Indexer.Delete path)
+        | Upsert document -> Some (Corpus_store.Upsert document)
+        | Mark_stale (path, _) -> Some (Corpus_store.Mark_stale path)
+        | Delete path -> Some (Corpus_store.Delete path)
         | Unindexed _ | Clear_error _ -> None)
       plan.changes
   in
   match
-    Indexer.publish_structural t.conn ~embedding_config:t.embedding_config ~now
+    Corpus_store.publish_structural t.conn ~embedding_config:t.embedding_config ~now
       ~changes ~tag_displays:tags.displays
       ~force_generation_bump:plan.force_generation_bump
   with
   | Error
-      (Indexer.Db_error
+      (Corpus_store.Db_error
         ({ operation = "commit/checkpoint published transaction"; cause } as
          publication_error)) ->
-      let message = Indexer.show_error (Indexer.Db_error publication_error) in
+      let message = Corpus_store.show_error (Corpus_store.Db_error publication_error) in
       t.ready <- false;
       t.corpus_last_error <- Some message;
       Output.Stderr.error message;
       Error (Eta_ladybug.show_error cause)
-  | Error (Indexer.Db_error { cause; _ }) -> Error (Eta_ladybug.show_error cause)
-  | Error error -> Error (Indexer.show_error error)
+  | Error (Corpus_store.Db_error { cause; _ }) -> Error (Eta_ladybug.show_error cause)
+  | Error error -> Error (Corpus_store.show_error error)
   | Ok (generation, resolve_index) ->
       t.tag_catalog <- tags.catalog;
       t.resolve_index <- Ok resolve_index;
@@ -823,7 +823,7 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
         signal_background t);
       Ok
         {
-          Indexer.documents_added = plan.added;
+          Corpus_store.documents_added = plan.added;
           documents_updated = plan.updated;
           documents_deleted = plan.deleted;
           documents_failed = plan.failed;
@@ -934,9 +934,9 @@ let plan_paths t (paths : (string * bool) list) =
   (* Content-hash only the named vault paths; detect deletes when missing. *)
   let vault = Vault.make t.config.vault in
   match
-    Gate.with_read t.gate (fun () -> Indexer.read_document_hashes t.conn)
+    Gate.with_read t.gate (fun () -> Corpus_store.read_document_hashes t.conn)
   with
-  | Error error -> Error (Indexer.show_error error)
+  | Error error -> Error (Corpus_store.show_error error)
   | Ok existing ->
       let existing_tbl = Hashtbl.create (List.length existing) in
       List.iter
@@ -1070,7 +1070,7 @@ let plan_paths t (paths : (string * bool) list) =
           mtimes = !mtimes;
         }
 
-let merge_running_sync_reconcile t (summary : Indexer.structural_summary) =
+let merge_running_sync_reconcile t (summary : Corpus_store.structural_summary) =
   with_jobs t (fun () ->
       match load_state () with
       | Error error -> log_persistence_error error
@@ -1254,8 +1254,8 @@ let rec flush_startup_watch_manifest t attempts =
     else Ok ())
 
 let bootstrap_tag_catalog t =
-  match Indexer.read_document_sources t.conn with
-  | Error error -> Error (Indexer.show_error error)
+  match Corpus_store.read_document_sources t.conn with
+  | Error error -> Error (Corpus_store.show_error error)
   | Ok documents ->
       let catalog = Tag_catalog.empty () in
       let rec add = function
@@ -1408,9 +1408,9 @@ let fail_active_sync_embedding t ~message =
       | Ok state -> (match state.sync.active with
       | Some job when job.state = Service_state.Running ->
           let coverage =
-            match Indexer.embedding_coverage t.conn with
+            match Corpus_store.embedding_coverage t.conn with
             | Ok value -> Ok value
-            | Error error -> Error (Indexer.show_error error)
+            | Error error -> Error (Corpus_store.show_error error)
           in
           (match coverage with
           | Ok (covered, total) ->
@@ -1427,11 +1427,11 @@ let fail_active_sync_embedding t ~message =
 
 let mark_embedding_idle_or_waiting t ~now =
   match
-    Indexer.queued_embedding_demand t.conn
+    Corpus_store.queued_embedding_demand t.conn
       ~quiet_period_seconds:t.config.embedding.quiet_period_seconds ~now
   with
   | Error error ->
-      let message = Indexer.show_error error in
+      let message = Corpus_store.show_error error in
       t.worker.last_error <- Some message;
       t.worker.state <- Health.Backoff;
       ignore (set_worker_delay t 1.);
@@ -1460,25 +1460,25 @@ let mark_embedding_idle_or_waiting t ~now =
             if not t.embedding_compatible then Ok ()
             else
               match
-                Indexer.verify_embedding_ready t.conn
+                Corpus_store.verify_embedding_ready t.conn
                   ~expected_config_hash:t.embedding_config.hash
               with
               | Error verification_error -> (
                   match
-                    Indexer.set_embedding_publication t.conn Indexer.Incomplete
+                    Corpus_store.set_embedding_publication t.conn Corpus_store.Incomplete
                   with
-                  | Ok () -> Error (Indexer.show_error verification_error)
+                  | Ok () -> Error (Corpus_store.show_error verification_error)
                   | Error publication_error ->
                       Error
-                        (Indexer.show_error verification_error ^ "; "
-                       ^ Indexer.show_error publication_error))
+                        (Corpus_store.show_error verification_error ^ "; "
+                       ^ Corpus_store.show_error publication_error))
               | Ok generation -> (
                   match
-                    Indexer.set_embedding_publication t.conn
-                      (Indexer.Ready generation)
+                    Corpus_store.set_embedding_publication t.conn
+                      (Corpus_store.Ready generation)
                   with
                   | Ok () -> Ok ()
-                  | Error error -> Error (Indexer.show_error error)))
+                  | Error error -> Error (Corpus_store.show_error error)))
       in
       (match readiness with
       | Ok () -> (
@@ -1491,7 +1491,7 @@ let mark_embedding_idle_or_waiting t ~now =
 
 let materialize_cached_embeddings t =
   Gate.with_write t.gate (fun () ->
-      Indexer.materialize_cached_embeddings t.conn)
+      Corpus_store.materialize_cached_embeddings t.conn)
 
 let restore_intrinsic_worker_availability t =
   match api_key (), t.http_client, t.effect_runner with
@@ -1517,29 +1517,29 @@ let rec process_embeddings_step_raw t ~bypass_quiet =
   else
     match materialize_cached_embeddings t with
     | Error error ->
-        let message = Indexer.show_error error in
+        let message = Corpus_store.show_error error in
         t.worker.last_error <- Some message;
         Error message
     | Ok _ ->
         let explicit_bypass = bypass_quiet || t.worker.bypass_quiet in
         let now = Time_util.now_unix () in
         (match
-           Indexer.pending_embeddings t.conn
+           Corpus_store.pending_embeddings t.conn
              ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
              ~bypass_quiet:explicit_bypass ~now
          with
         | Error error ->
-            let message = Indexer.show_error error in
+            let message = Corpus_store.show_error error in
             t.worker.last_error <- Some message;
             Error message
         | Ok [] -> (
             match
-              Indexer.queued_embedding_demand t.conn
+              Corpus_store.queued_embedding_demand t.conn
                 ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
                 ~now
             with
             | Error error ->
-                let message = Indexer.show_error error in
+                let message = Corpus_store.show_error error in
                 t.worker.last_error <- Some message;
                 Error message
             | Ok (0, 0, _) ->
@@ -1606,7 +1606,7 @@ and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
         let texts = List.map (fun (_, _, text) -> text) batch in
         (* embd-l7v4: capture Corpus generation before the provider call so a
            superseded generation cannot publish this prepared embedding set. *)
-        let generation_at_prepare = Indexer.read_generation t.conn in
+        let generation_at_prepare = Corpus_store.read_generation t.conn in
         t.worker.state <- Health.Running;
         let effect = Query_embed.embed_many ~http ~api_key t.embedding_config texts in
         match runner effect with
@@ -1650,18 +1650,18 @@ and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
                      match generation_at_prepare with
                      | Error error -> Error error
                      | Ok generation_at_prepare ->
-                         Indexer.publish_embedding_batch t.conn
+                         Corpus_store.publish_embedding_batch t.conn
                            ~embedding_config:t.embedding_config
                            ~generation_at_prepare ~items)
                with
               | Error error ->
-                  let message = Indexer.show_error error in
+                  let message = Corpus_store.show_error error in
                   t.worker.state <- Health.Backoff;
                   t.worker.last_error <- Some message;
                   ignore (set_worker_delay t 1.);
                   t.embedding_dirty <- false;
                   Error message
-              | Ok (Indexer.Published | Indexer.Superseded) ->
+              | Ok (Corpus_store.Published | Corpus_store.Superseded) ->
                   t.worker.last_error <- None;
                   clear_worker_deadline t;
                   t.embedding_attempts <- 0;
@@ -1708,8 +1708,8 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
         Sync_embedding_incompatible
           "embedding configuration is incompatible; run `nema rebuild`"
       else
-        match Indexer.read_meta t.conn with
-        | Error error -> Sync_publication_failed (Indexer.show_error error, None)
+        match Corpus_store.read_meta t.conn with
+        | Error error -> Sync_publication_failed (Corpus_store.show_error error, None)
         | Ok meta
           when not
                  (String.equal meta.embedding_config_hash
@@ -1717,27 +1717,27 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
             Sync_embedding_incompatible
               "embedding configuration is incompatible; run `nema rebuild`"
         | Ok _ -> (
-            match Indexer.embedding_coverage t.conn with
+            match Corpus_store.embedding_coverage t.conn with
             | Error error ->
-                Sync_publication_failed (Indexer.show_error error, None)
+                Sync_publication_failed (Corpus_store.show_error error, None)
             | Ok (covered, total) when covered <> total ->
                 Sync_embedding_incomplete (covered, total)
             | Ok (covered, total) -> (
                 match
-                  Indexer.verify_embedding_ready t.conn
+                  Corpus_store.verify_embedding_ready t.conn
                     ~expected_config_hash:t.embedding_config.hash
                 with
                 | Error error ->
                     Sync_publication_failed
-                      (Indexer.show_error error, Some (covered, total))
+                      (Corpus_store.show_error error, Some (covered, total))
                 | Ok generation -> (
                     match
-                      Indexer.set_embedding_publication t.conn
-                        (Indexer.Ready generation)
+                      Corpus_store.set_embedding_publication t.conn
+                        (Corpus_store.Ready generation)
                     with
                     | Error error ->
                         Sync_publication_failed
-                          (Indexer.show_error error, Some (covered, total))
+                          (Corpus_store.show_error error, Some (covered, total))
                     | Ok () ->
                         let persisted =
                           with_jobs t (fun () ->
@@ -2151,12 +2151,12 @@ let run_rebuild_job t (job : Service_state.job) =
       t.rebuild_required_reason <- None;
       t.ready <- true;
       (match
-         Indexer.pending_embeddings t.conn
+         Corpus_store.pending_embeddings t.conn
            ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
            ~bypass_quiet:true ~now:(Time_util.now_unix ())
        with
       | Error error ->
-          let message = Indexer.show_error error in
+          let message = Corpus_store.show_error error in
           let recovery_marker_persisted = invalidate_after_mutation message in
           t.corpus_last_error <- Some message;
           if not recovery_marker_persisted then Rebuild_not_completed
@@ -2462,11 +2462,11 @@ let with_query_read_response t f =
 
 let embedding_snapshot t =
   let ( let* ) = Result.bind in
-  let* covered, total = Indexer.embedding_coverage t.conn in
-  let* meta = Indexer.read_meta t.conn in
+  let* covered, total = Corpus_store.embedding_coverage t.conn in
+  let* meta = Corpus_store.read_meta t.conn in
   let embedding_ready =
     match meta.embedding with
-    | Indexer.Ready generation ->
+    | Corpus_store.Ready generation ->
         Int64.equal generation meta.corpus_generation
     | Incomplete -> false
   in
@@ -2479,7 +2479,7 @@ let search_embedding_snapshot t ~needs_vector =
     match embedding_snapshot t with
     | Ok snapshot -> Ok snapshot
     | Error error ->
-        let message = Indexer.show_error error in
+        let message = Corpus_store.show_error error in
         t.worker.last_error <- Some message;
         Output.Stderr.error message;
         Error (Error.make ~code:Error.Internal_error ~message ())

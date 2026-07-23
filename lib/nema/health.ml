@@ -112,7 +112,7 @@ let observe conn =
         None
   in
   let generation =
-    keep "observe generation" Indexer.show_error (Indexer.read_generation conn)
+    keep "observe generation" Corpus_store.show_error (Corpus_store.read_generation conn)
   in
   let current_documents =
     keep "observe current Documents" Fun.id
@@ -123,8 +123,8 @@ let observe conn =
       (observed_document_count conn "stale")
   in
   let embedding_coverage =
-    keep "observe embedding coverage" Indexer.show_error
-      (Indexer.embedding_coverage conn)
+    keep "observe embedding coverage" Corpus_store.show_error
+      (Corpus_store.embedding_coverage conn)
   in
   ( { generation; current_documents; stale_documents; embedding_coverage },
     List.rev !errors )
@@ -318,19 +318,19 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
   | Ok current_rows, Ok stale_rows -> (
       match (current_rows, stale_rows) with
       | [ current ], [ stale ] -> (
-          match Indexer.read_meta conn with
-          | Error error -> Error (Indexer.show_error error)
+          match Corpus_store.read_meta conn with
+          | Error error -> Error (Corpus_store.show_error error)
           | Ok meta ->
               let generation = meta.corpus_generation in
               let embedding_ready =
                 match meta.embedding with
-                | Indexer.Ready embedding_generation ->
+                | Corpus_store.Ready embedding_generation ->
                     Int64.equal embedding_generation generation
                 | Incomplete -> false
               in
               (
-              match Indexer.embedding_coverage conn with
-              | Error error -> Error (Indexer.show_error error)
+              match Corpus_store.embedding_coverage conn with
+              | Error error -> Error (Corpus_store.show_error error)
               | Ok (covered, total) ->
               let queue_size = total - covered in
               let reconciliation_errors =

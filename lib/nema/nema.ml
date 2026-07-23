@@ -17,7 +17,6 @@ module Note = Note
 module Db = Db
 module Project = Project
 module Property = Property
-module Indexer = Indexer
 module Query_embed = Query_embed
 module Search = Search
 module Graph_query = Graph_query

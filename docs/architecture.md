@@ -62,7 +62,7 @@ Vault Markdown
 Parser + Frontmatter + Project
   |
   v
-Indexer (structural graph + BM25 SearchChunks)
+Corpus_store (atomic structural graph + BM25 SearchChunk publication)
   |
   +--> Embedding worker (optional, complete-or-unavailable)
   |

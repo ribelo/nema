@@ -17,7 +17,7 @@ module has a paired implementation and interface (e.g. `parser.ml` /
 Core areas in `lib/nema/`:
 
 - **Parse/project**: `Parser`, `Ast`, `Frontmatter`, `Project`, `Vault`
-- **Index**: `Schema`, `Indexer`, `Db`, `Embedding`/`Query_embed`
+- **Index**: `Schema`, `Corpus_store`, `Db`, `Embedding`/`Query_embed`
 - **Query**: `Search`, `Filter`, `Graph_query`, `Cypher`, `Note`
 - **Service**: `Service`, `Gate`, `Health`, `Watcher`/`Inotify`, `Config`,
   `Service_state`
