@@ -240,68 +240,82 @@ let orphans conn =
                [ ("document_path", Output.Json.String document_path) ])
            rows)
 
+let max_neighborhood_depth = 10
+
+let neighborhood_edges conn frontier =
+  let params =
+    [
+      Db.Param.list "frontier"
+        (List.map (fun path -> Db.Value.String path) frontier);
+    ]
+  in
+  let q =
+    Db.Query.raw
+      ~cypher:
+        "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document)\n\
+         WHERE r.kind IN ['link','embed'] AND src.path <> td.path\n\
+           AND (src.path IN $frontier OR td.path IN $frontier)\n\
+         RETURN DISTINCT src.path AS src, td.path AS dst\n\
+         UNION\n\
+         MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section)\n\
+         WHERE r.kind IN ['link','embed'] AND src.path <> ts.document_path\n\
+           AND (src.path IN $frontier OR ts.document_path IN $frontier)\n\
+         RETURN DISTINCT src.path AS src, ts.document_path AS dst\n\
+         UNION\n\
+         MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block)\n\
+         WHERE r.kind IN ['link','embed'] AND src.path <> tb.document_path\n\
+           AND (src.path IN $frontier OR tb.document_path IN $frontier)\n\
+         RETURN DISTINCT src.path AS src, tb.document_path AS dst"
+      ~params ~decode:Db.Decode.(tuple2 (string "src") (string "dst")) ()
+  in
+  Db.Connection.query conn q |> db "graph neighborhood frontier"
+
 let neighborhood conn ~document_path ~depth =
   if depth <= 0 then
     Error
       (Api
          (Error.make ~code:Invalid_request
             ~message:"depth must be a positive integer" ()))
+  else if depth > max_neighborhood_depth then
+    Error
+      (Api
+         (Error.make ~code:Invalid_request
+            ~message:
+              (Printf.sprintf "depth must not exceed %d" max_neighborhood_depth)
+            ()))
   else
-    (* Simple BFS in OCaml for correctness with undirected collapse. *)
-    let edge_q =
-      Db.Query.raw
-        ~cypher:
-          "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document)\n\
-           WHERE r.kind IN ['link','embed'] AND src.path <> td.path\n\
-           RETURN DISTINCT src.path AS src, td.path AS dst\n\
-           UNION\n\
-           MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section)\n\
-           WHERE r.kind IN ['link','embed'] AND src.path <> ts.document_path\n\
-           RETURN DISTINCT src.path AS src, ts.document_path AS dst\n\
-           UNION\n\
-           MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block)\n\
-           WHERE r.kind IN ['link','embed'] AND src.path <> tb.document_path\n\
-           RETURN DISTINCT src.path AS src, tb.document_path AS dst"
-        ~decode:Db.Decode.(tuple2 (string "src") (string "dst"))
-        ()
-    in
-    match Db.Connection.query conn edge_q |> db "graph neighborhood edges" with
-    | Error _ as error -> error
-    | Ok edges ->
-        let adj = Hashtbl.create 64 in
-        let add a b =
-          if a <> b then
-            let prev = Option.value (Hashtbl.find_opt adj a) ~default:[] in
-            if List.mem b prev then () else Hashtbl.replace adj a (b :: prev)
-        in
-        List.iter
-          (fun (src, dst) ->
-            add src dst;
-            add dst src)
-          edges;
-        let dist = Hashtbl.create 64 in
-        let queue = Queue.create () in
-        Hashtbl.replace dist document_path 0;
-        Queue.add document_path queue;
-        while not (Queue.is_empty queue) do
-          let node = Queue.take queue in
-          let d = Hashtbl.find dist node in
-          if d < depth then
+    let dist = Hashtbl.create 64 in
+    Hashtbl.add dist document_path 0;
+    let rec expand distance frontier =
+      if distance >= depth || frontier = [] then Ok ()
+      else
+        match neighborhood_edges conn frontier with
+        | Error _ as error -> error
+        | Ok edges ->
+            let frontier_set = Hashtbl.create (List.length frontier) in
+            List.iter (fun path -> Hashtbl.add frontier_set path ()) frontier;
+            let next = ref [] in
+            let discover path =
+              if not (Hashtbl.mem dist path) then (
+                Hashtbl.add dist path (distance + 1);
+                next := path :: !next)
+            in
             List.iter
-              (fun next ->
-                if not (Hashtbl.mem dist next) then (
-                  Hashtbl.replace dist next (d + 1);
-                  Queue.add next queue))
-              (Option.value (Hashtbl.find_opt adj node) ~default:[])
-        done;
+              (fun (src, dst) ->
+                if Hashtbl.mem frontier_set src then discover dst;
+                if Hashtbl.mem frontier_set dst then discover src)
+              edges;
+            expand (distance + 1) !next
+    in
+    match expand 0 [ document_path ] with
+    | Error _ as error -> error
+    | Ok () ->
         let rows =
-          Hashtbl.fold
-            (fun path distance acc -> (path, distance) :: acc)
-            dist []
+          Hashtbl.fold (fun path distance acc -> (path, distance) :: acc) dist []
           |> List.sort (fun (p1, d1) (p2, d2) ->
                  match Int.compare d1 d2 with
                  | 0 -> String.compare p1 p2
-                 | c -> c)
+                 | order -> order)
         in
         Ok
           (List.map

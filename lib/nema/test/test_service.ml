@@ -7445,7 +7445,13 @@ let test_graph_neighborhood_http () =
           ~body:{|{"ref":"hub.md","depth":1}|} ()
       in
       Alcotest.(check int) "neighborhood" 200 status;
-      match parse_json_body body with
+      let nodes = parse_json_body body in
+      let too_deep, _ =
+        call_handler service ~method_:"POST" ~path:"/graph/neighborhood"
+          ~body:{|{"ref":"hub.md","depth":11}|} ()
+      in
+      Alcotest.(check int) "bounded depth" 400 too_deep;
+      match nodes with
       | Output.Json.List nodes ->
           let paths =
             List.filter_map
