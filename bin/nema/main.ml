@@ -64,6 +64,8 @@ let friendly_http_error (error : Eta_http.Error.t) =
   | Response_header_count_exceeded _ | Header_invalid _ ->
       "service request failed"
 
+let max_response_body_bytes = 64 * 1024 * 1024
+
 let http_request ?body ?(max_time = 30.) ~method_ url =
   try
     Eio_main.run @@ fun env ->
@@ -72,7 +74,7 @@ let http_request ?body ?(max_time = 30.) ~method_ url =
     Eio.Time.with_timeout_exn clock max_time @@ fun () ->
     let client =
       Eta_http_eio.Client.make_h1_direct ~sw ~net:(Eio.Stdenv.net env)
-        ~max_response_body_bytes:max_int ()
+        ~max_response_body_bytes ()
     in
     let headers, request_body =
       match body with
@@ -88,7 +90,8 @@ let http_request ?body ?(max_time = 30.) ~method_ url =
     let effect =
       Eta_http.Client.request client request
       |> Eta.Effect.bind (fun (response : Eta_http.Response.t) ->
-             Eta_http.Body.Stream.read_all ~max_bytes:max_int response.body
+             Eta_http.Body.Stream.read_all ~max_bytes:max_response_body_bytes
+               response.body
              |> Eta.Effect.map (fun body ->
                     (response.status, Bytes.to_string body)))
     in
