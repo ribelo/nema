@@ -48,6 +48,14 @@ let run_eta_effect : type a error.
       | None -> failwith "I/O effect failed")
 
 let show_note conn ~ref = run_eta_effect (Note.show conn ~ref)
+let graph_links conn ~document_path =
+  run_eta_effect (Graph_query.links conn ~document_path)
+let graph_backlinks conn ~document_path =
+  run_eta_effect (Graph_query.backlinks conn ~document_path)
+let graph_tagged conn ~tag = run_eta_effect (Graph_query.tagged conn ~tag)
+let graph_orphans conn = run_eta_effect (Graph_query.orphans conn)
+let graph_neighborhood conn ~document_path ~depth =
+  run_eta_effect (Graph_query.neighborhood conn ~document_path ~depth)
 
 let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
     ~embedding_compatible ~provider_available ~covered ~total ~worker_state
@@ -176,6 +184,39 @@ let test_search_defers_database_read_until_run () =
           Alcotest.(check string) "late search hit" "late-search.md"
             hit.Search.document_path
       | Ok [] -> Alcotest.fail "expected late search hit")
+
+let test_graph_query_defers_database_read_until_run () =
+  with_db (fun conn embedding ->
+      let effect = Graph_query.tagged conn ~tag:"late-graph" in
+      let document =
+        match
+          Project.of_source ~path:"late-graph.md"
+            ~source:"# Late graph\n\n#late-graph\n"
+            ~embedding_config:embedding
+        with
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok document -> document
+      in
+      (match
+         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) document
+       with
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+      | Ok () -> ());
+      match run_eta_effect effect with
+      | Error error -> Alcotest.fail (Graph_query.show_error error)
+      | Ok [] -> Alcotest.fail "expected late tagged document"
+      | Ok rows ->
+          Alcotest.(check bool)
+            "late graph row" true
+            (List.exists
+               (function
+                 | Output.Json.Object fields ->
+                     List.assoc_opt "document_path" fields
+                     = Some (Output.Json.String "late-graph.md")
+                 | _ -> false)
+               rows))
 
 let test_search_rejects_corrupt_hydration_row () =
   with_db (fun conn embedding ->
@@ -746,16 +787,16 @@ let test_graph_and_note_after_index () =
       (match show_note conn ~ref:"hub.md" with
       | Error e -> Alcotest.fail (Note.show_error e)
       | Ok note -> Alcotest.(check string) "path" "hub.md" note.path);
-      (match Graph_query.links conn ~document_path:"hub.md" with
+      (match graph_links conn ~document_path:"hub.md" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows -> Alcotest.(check bool) "has links" true (rows <> []));
-      (match Graph_query.backlinks conn ~document_path:"spoke.md" with
+      (match graph_backlinks conn ~document_path:"spoke.md" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows -> Alcotest.(check bool) "has backlinks" true (rows <> []));
-      (match Graph_query.tagged conn ~tag:"alpha" with
+      (match graph_tagged conn ~tag:"alpha" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows -> Alcotest.(check bool) "tagged" true (rows <> []));
-      (match Graph_query.orphans conn with
+      (match graph_orphans conn with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           let paths =
@@ -769,7 +810,7 @@ let test_graph_and_note_after_index () =
               rows
           in
           Alcotest.(check bool) "island orphan" true (List.mem "island.md" paths));
-      match Graph_query.neighborhood conn ~document_path:"hub.md" ~depth:1 with
+      match graph_neighborhood conn ~document_path:"hub.md" ~depth:1 with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           let has_seed =
@@ -830,7 +871,7 @@ let test_graph_links_reject_multiple_resolution_targets () =
        with
       | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
       | Ok () -> ());
-      match Graph_query.links conn ~document_path:"hub.md" with
+      match graph_links conn ~document_path:"hub.md" with
       | Error _ -> ()
       | Ok _ -> Alcotest.fail "multiple resolution targets looked valid")
 
@@ -1601,7 +1642,7 @@ let test_block_fragment_resolution () =
       (match Nema__Corpus_store.resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
-      match Graph_query.links conn ~document_path:"source.md" with
+      match graph_links conn ~document_path:"source.md" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           let resolved_block =
@@ -1653,7 +1694,7 @@ let test_external_url_not_document_reference () =
       (match Nema__Corpus_store.resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
-      match Graph_query.links conn ~document_path:"ext.md" with
+      match graph_links conn ~document_path:"ext.md" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           List.iter
@@ -2486,7 +2527,7 @@ let test_graph_links_sorted_by_raw_target () =
       (match Nema__Corpus_store.resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
-      match Graph_query.links conn ~document_path:"hub.md" with
+      match graph_links conn ~document_path:"hub.md" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           let targets =
@@ -2596,7 +2637,7 @@ let test_neighborhood_shortest_hop_unique () =
       (match Nema__Corpus_store.resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
-      match Graph_query.neighborhood conn ~document_path:"seed.md" ~depth:2 with
+      match graph_neighborhood conn ~document_path:"seed.md" ~depth:2 with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           let pairs =
@@ -3661,7 +3702,7 @@ let test_local_markdown_link_resolves () =
                   | _ -> Alcotest.fail "heading link unresolved")
               | other -> Alcotest.fail ("unexpected raw_target: " ^ other))
             rows;
-          match Graph_query.links conn ~document_path:"dir/source.md" with
+          match graph_links conn ~document_path:"dir/source.md" with
           | Error e -> Alcotest.fail (Graph_query.show_error e)
           | Ok links ->
               let resolved =
@@ -5042,7 +5083,7 @@ let test_neighborhood_sorted_by_distance_then_path () =
       (match Nema__Corpus_store.resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
-      match Graph_query.neighborhood conn ~document_path:"hub.md" ~depth:1 with
+      match graph_neighborhood conn ~document_path:"hub.md" ~depth:1 with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           let pairs =
@@ -5080,7 +5121,7 @@ let test_orphans_sorted_ascending () =
       upsert "zulu.md" "# Zulu\n\nalone\n";
       upsert "alpha.md" "# Alpha\n\nalone\n";
       upsert "mike.md" "# Mike\n\nalone\n";
-      match Graph_query.orphans conn with
+      match graph_orphans conn with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           let paths =
@@ -7103,7 +7144,7 @@ let test_backlinks_include_section_and_block_targets () =
       (match Nema__Corpus_store.resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
-      (match Graph_query.backlinks conn ~document_path:"target.md" with
+      (match graph_backlinks conn ~document_path:"target.md" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           let sources =
@@ -7121,7 +7162,7 @@ let test_backlinks_include_section_and_block_targets () =
             "all three backlinks"
             [ "from_block.md"; "from_doc.md"; "from_sec.md" ]
             sources);
-      match Graph_query.neighborhood conn ~document_path:"target.md" ~depth:1 with
+      match graph_neighborhood conn ~document_path:"target.md" ~depth:1 with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           let paths =
@@ -7209,11 +7250,11 @@ let test_self_link_still_orphan_and_filterable () =
       (match Nema__Corpus_store.resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
-      (match Graph_query.links conn ~document_path:"hub.md" with
+      (match graph_links conn ~document_path:"hub.md" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           Alcotest.(check bool) "hub has outgoing link" true (rows <> []));
-      (match Graph_query.orphans conn with
+      (match graph_orphans conn with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           let paths =
@@ -8610,7 +8651,7 @@ let test_embed_kind_resolution () =
       (match Nema__Corpus_store.resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
-      match Graph_query.links conn ~document_path:"source.md" with
+      match graph_links conn ~document_path:"source.md" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           let has_embed =
@@ -8724,7 +8765,7 @@ let test_tag_casefold_and_tagged_query () =
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> ());
           (* Case-insensitive tag lookup via Graph_query.tagged. *)
-          match Graph_query.tagged conn ~tag:"projectalpha" with
+          match graph_tagged conn ~tag:"projectalpha" with
           | Error e -> Alcotest.fail (Graph_query.show_error e)
           | Ok rows ->
               let has =
@@ -8738,7 +8779,7 @@ let test_tag_casefold_and_tagged_query () =
                   rows
               in
               Alcotest.(check bool) "tagged casefold" true has;
-              (match Graph_query.tagged conn ~tag:"STRASSE" with
+              (match graph_tagged conn ~tag:"STRASSE" with
               | Error e -> Alcotest.fail (Graph_query.show_error e)
               | Ok rows ->
                   Alcotest.(check bool)
@@ -8906,7 +8947,7 @@ let test_heading_fragment_resolution () =
       (match Nema__Corpus_store.resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
-      match Graph_query.links conn ~document_path:"source.md" with
+      match graph_links conn ~document_path:"source.md" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows ->
           let resolved_section =
@@ -10141,6 +10182,8 @@ let () =
             test_note_show_defers_database_read_until_run;
           Alcotest.test_case "search DB reads are a lazy Eta effect" `Quick
             test_search_defers_database_read_until_run;
+          Alcotest.test_case "graph DB reads are a lazy Eta effect" `Quick
+            test_graph_query_defers_database_read_until_run;
           Alcotest.test_case "rejects corrupt hydration row" `Quick
             test_search_rejects_corrupt_hydration_row;
           Alcotest.test_case "embedding verify incomplete" `Quick

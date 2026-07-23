@@ -65,6 +65,7 @@ query partial, incompatible, or superseded embedding sets.
 - Graph neighborhood shall traverse resolved link and embed References as undirected Document-to-Document edges and shall collapse Section and Block targets to their parent Document. ^grph-nbr1
 - A neighborhood result shall include the seed at distance zero and each reachable Document once at its shortest-hop distance through the requested depth, ignoring unresolved References and self-links. ^grph-nbr2
 - Graph neighborhood shall query only edges incident to the current breadth-first frontier rather than materializing every resolved edge in the Corpus. ^grph-bnd1
+- Each graph query shall construct a lazy typed Eta effect for its bounded LadybugDB reads; graph rows shall not be fetched while the operation is being assembled. ^grph-eff1
 - The system shall never call an LLM and shall return retrieval results and graph data only. ^srch-gjo7
 - The system shall not implement Obsidian's native search query language. ^srch-yvco
 - BM25 results shall sort by descending `score`, vector results by ascending cosine `distance`, and hybrid results by descending RRF `score`; each tie shall break by ascending `search_chunk_id`. ^srch-ord1

@@ -58,7 +58,7 @@ let target_to_json = function
           ("block_id", Output.Json.String block_id);
         ]
 
-let links conn ~document_path =
+let links_now conn ~document_path =
   let cypher =
     "MATCH (d:Document {path: $path})-[:HasReference]->(r:Reference)\n\
      WHERE r.kind IN ['link','embed']\n\
@@ -109,7 +109,7 @@ let links conn ~document_path =
       in
       encode [] rows
 
-let backlinks conn ~document_path =
+let backlinks_now conn ~document_path =
   (* UNION rather than EXISTS-OR: Ladybug drops some ResolvesToBlock rows from
      EXISTS shapes even when direct MATCH finds them. *)
   let cypher =
@@ -156,7 +156,7 @@ let validate_tag tag =
       (Error.make ~code:Invalid_request ~message:"invalid tag value" ())
   else Ok ()
 
-let tagged conn ~tag =
+let tagged_now conn ~tag =
   match validate_tag tag with
   | Error error -> Error (Api error)
   | Ok () ->
@@ -190,7 +190,7 @@ let tagged conn ~tag =
                  ])
              rows)
 
-let orphans conn =
+let orphans_now conn =
   (* Ladybug mishandles relationship-type unions + coalesce inside EXISTS, so
      expand ResolvesTo* separately and compare endpoint paths directly. *)
   let cypher =
@@ -270,7 +270,7 @@ let neighborhood_edges conn frontier =
   in
   Db.Connection.query conn q |> db "graph neighborhood frontier"
 
-let neighborhood conn ~document_path ~depth =
+let neighborhood_now conn ~document_path ~depth =
   if depth <= 0 then
     Error
       (Api
@@ -326,3 +326,24 @@ let neighborhood conn ~document_path ~depth =
                    ("distance", Output.Json.Int distance);
                  ])
              rows)
+
+let links conn ~document_path =
+  Eta.Effect.sync_result (fun () -> links_now conn ~document_path)
+  |> Eta.Effect.named "nema.graph.links"
+
+let backlinks conn ~document_path =
+  Eta.Effect.sync_result (fun () -> backlinks_now conn ~document_path)
+  |> Eta.Effect.named "nema.graph.backlinks"
+
+let tagged conn ~tag =
+  Eta.Effect.sync_result (fun () -> tagged_now conn ~tag)
+  |> Eta.Effect.named "nema.graph.tagged"
+
+let orphans conn =
+  Eta.Effect.sync_result (fun () -> orphans_now conn)
+  |> Eta.Effect.named "nema.graph.orphans"
+
+let neighborhood conn ~document_path ~depth =
+  Eta.Effect.sync_result (fun () ->
+      neighborhood_now conn ~document_path ~depth)
+  |> Eta.Effect.named "nema.graph.neighborhood"

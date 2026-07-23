@@ -2595,14 +2595,17 @@ let handler t request =
                                     let result =
                                       match op with
                                       | "/graph/links" ->
-                                          Graph_query.links t.conn
-                                            ~document_path:record.path
+                                          t.runtime.effects.run_io
+                                            (Graph_query.links t.conn
+                                               ~document_path:record.path)
                                       | "/graph/backlinks" ->
-                                          Graph_query.backlinks t.conn
-                                            ~document_path:record.path
+                                          t.runtime.effects.run_io
+                                            (Graph_query.backlinks t.conn
+                                               ~document_path:record.path)
                                       | _ ->
-                                          Graph_query.neighborhood t.conn
-                                            ~document_path:record.path ~depth
+                                          t.runtime.effects.run_io
+                                            (Graph_query.neighborhood t.conn
+                                               ~document_path:record.path ~depth)
                                     in
                                     match result with
                                     | Error (Graph_query.Api e) -> error_response e
@@ -2626,7 +2629,10 @@ let handler t request =
                     | Error e -> error_response e
                     | Ok () ->
                         with_query_read_response t (fun () ->
-                            match Graph_query.tagged t.conn ~tag with
+                            match
+                              t.runtime.effects.run_io
+                                (Graph_query.tagged t.conn ~tag)
+                            with
                             | Error (Graph_query.Api e) -> error_response e
                             | Error e ->
                                 error_response
@@ -2645,7 +2651,9 @@ let handler t request =
                 | Error e -> error_response e
                 | Ok () ->
                     with_query_read_response t (fun () ->
-                        match Graph_query.orphans t.conn with
+                        match
+                          t.runtime.effects.run_io (Graph_query.orphans t.conn)
+                        with
                         | Error (Graph_query.Api e) -> error_response e
                         | Error e ->
                             error_response
