@@ -1186,6 +1186,16 @@ let test_config_init_absolute_only () =
       | Error e -> Alcotest.fail (Config.show_error e)
       | Ok cfg -> Alcotest.(check string) "vault" vault cfg.vault)
 
+let test_state_dir_rejects_regular_file_parent () =
+  let state_home = Filename.temp_file "nema-state-file" "" in
+  Unix.putenv "XDG_STATE_HOME" state_home;
+  match Paths.ensure_state_dir () with
+  | Error message ->
+      Alcotest.(check string)
+        "actionable path error"
+        (state_home ^ " exists but is not a directory") message
+  | Ok () -> Alcotest.fail "regular file accepted as state directory parent"
+
 let test_config_default_toml_roundtrip () =
   let root = Filename.temp_file "nema-vault" "" in
   Sys.remove root;
@@ -1710,6 +1720,8 @@ let () =
             test_config_accepts_loopback_bind_addresses;
           Alcotest.test_case "init absolute only" `Quick
             test_config_init_absolute_only;
+          Alcotest.test_case "state dir rejects file parent" `Quick
+            test_state_dir_rejects_regular_file_parent;
           Alcotest.test_case "rejects invalid embedding" `Quick
             test_config_rejects_invalid_embedding;
         ] );

@@ -23,7 +23,15 @@ let daemon_log_path () = Filename.concat (state_dir ()) "daemon.log"
 let lock_path () = Filename.concat (state_dir ()) "db.lock"
 
 let rec mkdir_p path =
-  if path = "" || path = Filename.dir_sep || Sys.file_exists path then Ok ()
+  let existing_directory path =
+    match Unix.stat path with
+    | { Unix.st_kind = Unix.S_DIR; _ } -> Ok ()
+    | _ -> Error (Printf.sprintf "%s exists but is not a directory" path)
+    | exception Unix.Unix_error (Unix.ENOENT, _, _) -> Error "missing"
+    | exception Unix.Unix_error (_, _, message) -> Error message
+  in
+  if path = "" || path = Filename.dir_sep then Ok ()
+  else if Sys.file_exists path then existing_directory path
   else
     match mkdir_p (Filename.dirname path) with
     | Error _ as error -> error
@@ -32,7 +40,7 @@ let rec mkdir_p path =
           Unix.mkdir path 0o755;
           Ok ()
         with
-        | Unix.Unix_error (Unix.EEXIST, _, _) -> Ok ()
+        | Unix.Unix_error (Unix.EEXIST, _, _) -> existing_directory path
         | Unix.Unix_error (_, _, message) -> Error message
         | Sys_error message -> Error message)
 
