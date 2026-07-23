@@ -909,7 +909,7 @@ let test_rebuild_rejects_unexpected_physical_state () =
       | Error error -> Alcotest.fail (Db.show_error error)
       | Ok () -> Alcotest.fail "generic schema migration accepted an unknown table")
 
-let test_partial_rebuild_reopens_for_recovery () =
+let test_partial_rebuild_requires_recreate () =
   let state = temp_dir "nema-state-partial-rebuild" in
   Unix.putenv "XDG_STATE_HOME" state;
   let embedding =
@@ -941,16 +941,12 @@ let test_partial_rebuild_reopens_for_recovery () =
           Alcotest.(check bool)
             "rebuild required" true (Option.is_some rebuild_required);
           match Db.rebuild_schema_in_place conn ~embedding_config:embedding with
-          | Error e -> Alcotest.fail (Db.show_error e)
-          | Ok () ->
-              let q =
-                Db.Query.raw ~cypher:"MATCH (m:Meta) RETURN count(m) AS count"
-                  ~decode:Db.Decode.(int "count") ()
-              in
-              (match Db.Connection.query conn q with
-              | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
-              | Ok [ 1L ] -> ()
-              | Ok _ -> Alcotest.fail "expected one recovered Meta row"))
+          | Error (Db.Rebuild_required message) ->
+              Alcotest.(check bool)
+                "partial state is not migrated" true
+                (String.ends_with ~suffix:"recreate it" message)
+          | Error error -> Alcotest.fail (Db.show_error error)
+          | Ok () -> Alcotest.fail "partial schema was migrated in place")
 
 let test_search_snapshot_db_failure_is_internal () =
   with_db (fun conn embedding ->
@@ -9196,12 +9192,12 @@ let test_hybrid_fuses_before_cap_and_top () =
           (match third.score with
           | None -> Alcotest.fail "hybrid hit must have an RRF score"
           | Some score ->
-              (* The lexical hit is rank 4 in raw BM25 and rank 7 in raw
+              (* The lexical hit is rank 4 in raw BM25 and rank 8 in raw
                  vector order. These uncapped ranks prove fusion happened
                  before the per-Document cap. *)
               Alcotest.(check (float 1e-12))
                 "RRF uses uncapped branch ranks"
-                ((1. /. 64.) +. (1. /. 67.))
+                ((1. /. 64.) +. (1. /. 68.))
                 score);
           Alcotest.(check bool)
             "vector-only evidence falls below top" false
@@ -10053,8 +10049,8 @@ let () =
             test_rebuild_schema_changes_vector_dimensions;
           Alcotest.test_case "rebuild rejects unexpected physical state" `Quick
             test_rebuild_rejects_unexpected_physical_state;
-          Alcotest.test_case "partial rebuild reopens for recovery" `Quick
-            test_partial_rebuild_reopens_for_recovery;
+          Alcotest.test_case "partial rebuild requires recreate" `Quick
+            test_partial_rebuild_requires_recreate;
           Alcotest.test_case "http handler surface" `Quick
             test_http_handler_surface;
           Alcotest.test_case "rebuild coalesce and search" `Quick
