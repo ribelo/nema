@@ -16,11 +16,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1784581351,
-        "narHash": "sha256-V//IQ7wRgjVPXRn8SmSXGSwBAQuDotd5YBAXEmLzK3Q=",
+        "lastModified": 1784809110,
+        "narHash": "sha256-3Rx6aH3KIvz/07itX0TCW1JEwwGufRqPxllWTeau/u4=",
         "owner": "ribelo",
         "repo": "eta",
-        "rev": "52e9aa3e9cad08d39ee40fb6f37bd83b081a8be7",
+        "rev": "b775ce1a0f067054c9b4b419697e6c3ccb847104",
         "type": "github"
       },
       "original": {

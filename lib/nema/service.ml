@@ -6,7 +6,7 @@ type worker_snapshot = {
 }
 
 type effect_runner = {
-  run : 'a. ('a, string) Eta.Effect.t -> ('a, string) result;
+  run : 'a. ('a, Query_embed.error) Eta.Effect.t -> ('a, Query_embed.error) result;
   run_cypher : 'a. ('a, Cypher.error) Eta.Effect.t -> ('a, Cypher.error) result;
 }
 
@@ -46,6 +46,7 @@ type t = {
   wake : Eio.Condition.t;
   mutable wake_generation : int;
   mutable embedding_attempts : int;
+  retry_random : Eta.Capabilities.random;
   mutable embedding_dirty : bool;
   mutable worker_deadline_mono : float option;
   file_mtimes : (string, int64) Hashtbl.t;
@@ -165,6 +166,7 @@ let create ~config ~conn ~embedding_compatible ?rebuild_required ~instance_id ~b
     wake = Eio.Condition.create ();
     wake_generation = 0;
     embedding_attempts = attempts;
+    retry_random = Eta.Capabilities.random_default ();
     embedding_dirty = true;
     worker_deadline_mono =
       Option.bind next_batch_at (fun timestamp ->
@@ -1654,26 +1656,24 @@ and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
            superseded generation cannot publish this prepared embedding set. *)
         let generation_at_prepare = Indexer.read_generation t.conn in
         t.worker.state <- Health.Running;
-        let effect =
-          Query_embed.embed_many ~http ~api_key t.embedding_config texts
-          |> Eta.Effect.map_error (function
-               | Query_embed.Embedding_error message -> message)
-        in
+        let effect = Query_embed.embed_many ~http ~api_key t.embedding_config texts in
         match runner effect with
-          | Error message ->
+          | Error error ->
+              let message = Query_embed.message error in
+              let retry_after_s = Query_embed.retry_after_s error in
               t.embedding_attempts <- t.embedding_attempts + 1;
               t.worker.last_error <- Some message;
               Output.Stderr.error message;
               t.worker.state <- Health.Backoff;
               let delay, attempts' =
-                Embedding_retry.next_delay ~attempts:t.embedding_attempts message
-                  ~jitter:(Random.float 1.)
+                Embedding_retry.next_delay ~attempts:t.embedding_attempts
+                  ~random:t.retry_random ~retry_after_s
               in
               t.embedding_attempts <- attempts';
               let retry_deadline = set_worker_delay t delay in
               t.embedding_dirty <- false;
               let retry_after_until =
-                match Embedding_retry.parse_retry_after message with
+                match retry_after_s with
                 | Some seconds when seconds > 0. -> Some retry_deadline
                 | _ -> None
               in
@@ -2603,9 +2603,6 @@ let search_handler t mode body =
                                   let effect =
                                     Query_embed.embed ~http ~api_key
                                       t.embedding_config query
-                                    |> Eta.Effect.map_error (function
-                                         | Query_embed.Embedding_error message ->
-                                             message)
                                   in
                                   match run effect with
                                   | Ok vector -> (Some vector, true)

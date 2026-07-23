@@ -1,6 +1,10 @@
-type error = Embedding_error of string
+type error = Embedding_error of { message : string; retry_after_s : float option }
 
+val make_error : ?retry_after_s:float -> string -> error
+val message : error -> string
+val retry_after_s : error -> float option
 val pp_error : Format.formatter -> error -> unit
+val error_of_ai_error : Eta_ai.ai_error -> error
 
 (** Reject wrong item counts, dimensions, or non-finite values. *)
 val validate_batch_vectors :

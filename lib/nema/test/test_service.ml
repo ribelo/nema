@@ -3468,7 +3468,10 @@ let test_sync_honors_embedding_retry_delay () =
               Service.set_effect_runner service
                 {
                   Service.run =
-                    (fun _effect -> Error "retry-after: 60 provider down");
+                    (fun _effect ->
+                      Error
+                        (Query_embed.make_error ~retry_after_s:60.
+                           "provider down"));
                   run_cypher = (fun _effect -> failwith "unused Cypher runner");
                 };
               Eio_main.run @@ fun env ->
@@ -3617,8 +3620,8 @@ let test_repeated_retry_after_attempts_are_bounded () =
                     (fun _effect ->
                       incr calls;
                       Error
-                        (Printf.sprintf "Retry-After: 0.001 provider failure %d"
-                           !calls));
+                        (Query_embed.make_error ~retry_after_s:0.001
+                           (Printf.sprintf "provider failure %d" !calls)));
                   run_cypher = (fun _effect -> failwith "unused Cypher runner");
                 };
               Eio_main.run @@ fun env ->
@@ -3654,7 +3657,7 @@ let test_repeated_retry_after_attempts_are_bounded () =
                   | Some error -> (
                       Alcotest.(check string)
                         "newest error persisted"
-                        "Retry-After: 0.001 provider failure 4" error.message;
+                        "provider failure 4" error.message;
                       match error.details with
                       | Output.Json.Object details ->
                           Alcotest.(check bool)
@@ -3741,7 +3744,10 @@ let test_restart_restores_failed_sync_cooldown () =
           Service.set_effect_runner service
             {
               Service.run =
-                (fun _effect -> Error "Retry-After: 120 newest automatic failure");
+                (fun _effect ->
+                  Error
+                    (Query_embed.make_error ~retry_after_s:120.
+                       "newest automatic failure"));
               run_cypher = (fun _effect -> failwith "unused Cypher runner");
             };
           Eio_main.run @@ fun env ->
@@ -3766,7 +3772,7 @@ let test_restart_restores_failed_sync_cooldown () =
           in
           Alcotest.(check string)
             "new automatic error persisted"
-            "Retry-After: 120 newest automatic failure" refreshed_message;
+            "newest automatic failure" refreshed_message;
           Alcotest.(check bool)
             "automatic cooldown refreshed" true
             (refreshed_deadline <> not_before_text);
@@ -3862,7 +3868,10 @@ let test_automatic_retry_success_clears_failed_sync_cooldown () =
           Service.set_effect_runner service
             {
               Service.run =
-                (fun _effect -> Error "provider must not be called after cache hit");
+                (fun _effect ->
+                  Error
+                    (Query_embed.make_error
+                       "provider must not be called after cache hit"));
               run_cypher = (fun _effect -> failwith "unused Cypher runner");
             };
           Eio_main.run @@ fun env ->
@@ -4610,7 +4619,9 @@ let test_worker_waiting_during_quiet_period () =
               Service.set_effect_runner service
                 {
                   Service.run =
-                    (fun _effect -> Error "provider must not be called");
+                    (fun _effect ->
+                      Error
+                        (Query_embed.make_error "provider must not be called"));
                   run_cypher = (fun _effect -> failwith "unused Cypher runner");
                 };
               Eio_main.run @@ fun env ->

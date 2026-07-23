@@ -1334,34 +1334,44 @@ let test_candidate_depth_bounds () =
   | Ok _ -> Alcotest.fail "overflow top should fail"
 
 let test_embedding_retry_policy () =
-  (match Embedding_retry.parse_retry_after "provider said Retry-After: 12" with
-  | Some n -> Alcotest.(check (float 1e-6)) "retry-after" 12. n
-  | None -> Alcotest.fail "expected retry-after");
-  (match Embedding_retry.parse_retry_after "plain failure" with
-  | None -> ()
-  | Some _ -> Alcotest.fail "unexpected retry-after");
-  let d1, a1 =
-    Embedding_retry.next_delay ~attempts:1 "fail" ~jitter:0.0
+  let random = Eta.Capabilities.random_of_seed 42 in
+  let provider_error =
+    Eta_ai.Provider_error
+      {
+        provider = "openrouter";
+        status = Some 429;
+        code = Some "rate_limit";
+        message = "slow down";
+        raw = None;
+        retry_after_s = Some 45;
+      }
+    |> Query_embed.error_of_ai_error
   in
-  Alcotest.(check (float 1e-6)) "first delay base" 1. d1;
+  Alcotest.(check (option (float 0.)))
+    "structured Retry-After survives provider projection" (Some 45.)
+    (Query_embed.retry_after_s provider_error);
+  let d1, a1 =
+    Embedding_retry.next_delay ~random ~attempts:1 ~retry_after_s:None
+  in
+  Alcotest.(check bool) "first jittered delay" true (d1 >= 1. && d1 <= 2.);
   Alcotest.(check int) "attempts stay" 1 a1;
   let d2, a2 =
-    Embedding_retry.next_delay ~attempts:2 "fail" ~jitter:0.0
+    Embedding_retry.next_delay ~random ~attempts:2 ~retry_after_s:None
   in
-  Alcotest.(check (float 1e-6)) "second delay" 2. d2;
+  Alcotest.(check bool) "second jittered delay" true (d2 >= 2. && d2 <= 4.);
   Alcotest.(check int) "attempts2" 2 a2;
   let d3, a3 =
-    Embedding_retry.next_delay ~attempts:3 "fail" ~jitter:0.0
+    Embedding_retry.next_delay ~random ~attempts:3 ~retry_after_s:None
   in
   Alcotest.(check (float 1e-6)) "third becomes cooldown" 300. d3;
   Alcotest.(check int) "reset attempts" 0 a3;
   let d_ra, a_ra =
-    Embedding_retry.next_delay ~attempts:3 "Retry-After: 45" ~jitter:0.0
+    Embedding_retry.next_delay ~random ~attempts:3 ~retry_after_s:(Some 45.)
   in
   Alcotest.(check (float 1e-6)) "honor retry-after" 45. d_ra;
   Alcotest.(check int) "keep attempts with retry-after" 3 a_ra;
   let _, a_ra4 =
-    Embedding_retry.next_delay ~attempts:4 "Retry-After: 45" ~jitter:0.0
+    Embedding_retry.next_delay ~random ~attempts:4 ~retry_after_s:(Some 45.)
   in
   Alcotest.(check int) "saturate retry-after attempts" 3 a_ra4
 
@@ -1370,14 +1380,17 @@ let test_embedding_batch_validation () =
     Query_embed.validate_batch_vectors ~dimensions:2 ~expected_count:2
       [ [ 0.1; 0.2 ]; [ 0.3; 0.4 ] ]
   in
-  (match ok with Ok _ -> () | Error (Query_embed.Embedding_error m) -> Alcotest.fail m);
+  (match ok with
+  | Ok _ -> ()
+  | Error error -> Alcotest.fail (Query_embed.message error));
   let wrong_count =
     Query_embed.validate_batch_vectors ~dimensions:2 ~expected_count:2
       [ [ 0.1; 0.2 ] ]
   in
   (match wrong_count with
-  | Error (Query_embed.Embedding_error m) ->
-      Alcotest.(check bool) "count" true (String.length m > 0)
+  | Error error ->
+      Alcotest.(check bool)
+        "count" true (String.length (Query_embed.message error) > 0)
   | Ok _ -> Alcotest.fail "expected count error");
   let wrong_dims =
     Query_embed.validate_batch_vectors ~dimensions:2 ~expected_count:1
@@ -1399,7 +1412,7 @@ let test_embedding_batch_validation () =
      Query_embed.validate_batch_items ~dimensions:2 ~expected_count:2
        [ (Some 1, second); (Some 0, first) ]
    with
-  | Error (Query_embed.Embedding_error message) -> Alcotest.fail message
+  | Error error -> Alcotest.fail (Query_embed.message error)
   | Ok vectors ->
       Alcotest.(check (list (list (float 0.))))
         "provider indices restore request order" [ first; second ] vectors);

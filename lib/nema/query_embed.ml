@@ -1,23 +1,32 @@
-type error = Embedding_error of string
+type error = Embedding_error of { message : string; retry_after_s : float option }
 
-let pp_error ppf (Embedding_error message) = Format.pp_print_string ppf message
+let make_error ?retry_after_s message = Embedding_error { message; retry_after_s }
+let message (Embedding_error error) = error.message
+let retry_after_s (Embedding_error error) = error.retry_after_s
+let pp_error ppf error = Format.pp_print_string ppf (message error)
+
+let error_of_ai_error error =
+  let failure = Eta_ai.project_ai_error error in
+  make_error
+    ?retry_after_s:(Option.map float_of_int failure.retry_after_s)
+    (Embedding.error_to_string error)
 
 (** Pure validation of provider batch vectors against request shape. *)
 let validate_batch_vectors ~dimensions ~expected_count vectors =
   if List.length vectors <> expected_count then
     Error
-      (Embedding_error "embedding provider returned wrong item count")
+      (make_error "embedding provider returned wrong item count")
   else
     let rec loop acc = function
       | [] -> Ok (List.rev acc)
       | vector :: rest ->
           if List.length vector <> dimensions then
             Error
-              (Embedding_error
+              (make_error
                  "embedding provider returned wrong dimensions")
           else if not (List.for_all Float.is_finite vector) then
             Error
-              (Embedding_error
+              (make_error
                  "embedding provider returned non-finite values")
           else loop (vector :: acc) rest
     in
@@ -25,7 +34,7 @@ let validate_batch_vectors ~dimensions ~expected_count vectors =
 
 let validate_batch_items ~dimensions ~expected_count items =
   if List.length items <> expected_count then
-    Error (Embedding_error "embedding provider returned wrong item count")
+    Error (make_error "embedding provider returned wrong item count")
   else
     let ordered = Array.make expected_count None in
     let rec place = function
@@ -37,21 +46,21 @@ let validate_batch_items ~dimensions ~expected_count items =
               match ordered.(index) with
               | None ->
                   Error
-                    (Embedding_error
+                    (make_error
                        "embedding provider omitted a requested item")
               | Some vector -> collect (index + 1) (vector :: acc)
           in
           collect 0 []
       | (None, _) :: _ ->
           Error
-            (Embedding_error "embedding provider returned an item without an index")
+            (make_error "embedding provider returned an item without an index")
       | (Some index, _) :: _ when index < 0 || index >= expected_count ->
           Error
-            (Embedding_error
+            (make_error
                "embedding provider returned an out-of-range item index")
       | (Some index, _) :: _ when Option.is_some ordered.(index) ->
           Error
-            (Embedding_error "embedding provider returned a duplicate item index")
+            (make_error "embedding provider returned a duplicate item index")
       | (Some index, vector) :: rest ->
           ordered.(index) <- Some vector;
           place rest
@@ -66,10 +75,10 @@ let items_of_response (response : Eta_ai.Embedding.response) =
         | Eta_ai.Embedding.Float vector ->
             loop ((embedding.index, vector) :: acc) rest
         | Eta_ai.Embedding.Base64 _ ->
-            Error (Embedding_error "embedding provider returned base64 vector"))
+            Error (make_error "embedding provider returned base64 vector"))
   in
   match response.embeddings with
-  | [] -> Error (Embedding_error "embedding provider returned no vectors")
+  | [] -> Error (make_error "embedding provider returned no vectors")
   | items -> loop [] items
 
 let vector_of_response ~dimensions response =
@@ -79,16 +88,15 @@ let vector_of_response ~dimensions response =
       match validate_batch_items ~dimensions ~expected_count:1 items with
       | Ok [ vector ] -> Ok (Array.of_list vector)
       | Ok _ ->
-          Error (Embedding_error "embedding provider returned multiple vectors")
+          Error (make_error "embedding provider returned multiple vectors")
       | Error _ as error -> error)
 
 let run_request ~http ~api_key ?routing request =
   Eta_ai_openrouter.embeddings http ~api_key ?routing request
-  |> Eta.Effect.map_error (fun error ->
-         Embedding_error (Embedding.error_to_string error))
+  |> Eta.Effect.map_error error_of_ai_error
   |> Eta.Effect.timeout_as (Eta.Duration.seconds 30)
        ~on_timeout:
-         (Embedding_error "embedding provider timed out after 30 seconds")
+         (make_error "embedding provider timed out after 30 seconds")
 
 let embed ~http ~api_key ?routing (config : Embedding_config.t) query =
   let request =

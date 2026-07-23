@@ -267,7 +267,7 @@ let with_lexical_preference lexical effect =
       (* Prefer the clear mutating-keyword diagnostic when the engine rejects
          with an opaque driver error. *)
       effect
-      |> Eta.Effect.catch (fun error ->
+      |> Eta.Effect.bind_error (fun error ->
              match error with
              | Api api when api.code = Error.Cypher_timeout ->
                  Eta.Effect.fail error
@@ -286,7 +286,7 @@ let execute_read_only_transaction conn ~cypher ~params ~lexical ~prepare_error =
   | Ok () ->
       with_lexical_preference lexical
         (execute_rows conn ~cypher ~params ~lexical)
-      |> Eta.Effect.catch (fun error ->
+      |> Eta.Effect.bind_error (fun error ->
              rollback conn;
              match error with
              | Db_error _ ->
