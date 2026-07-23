@@ -21,6 +21,7 @@ let config_init ~absolute_vault_path =
   run_eta_effect (Config.init ~absolute_vault_path)
 let vault_read_file vault ~vault_path =
   run_eta_effect (Vault.read_file vault ~vault_path)
+let vault_walk vault = run_eta_effect (Vault.walk vault)
 
 let test_filter_path_and_tag () =
   let json =
@@ -1517,7 +1518,7 @@ let test_error_contract () =
 let test_vault_errors_include_os_cause () =
   let missing = Filename.temp_file "nema-missing-vault" "" in
   Sys.remove missing;
-  match Vault.walk (Vault.make missing) with
+  match vault_walk (Vault.make missing) with
   | Ok _ -> Alcotest.fail "missing Vault unexpectedly walked"
   | Error error ->
       let message = Vault.show_error error in
@@ -1553,6 +1554,21 @@ let test_vault_read_defers_io_until_run () =
   match run_eta_effect effect with
   | Error error -> Alcotest.fail (Vault.show_error error)
   | Ok source -> Alcotest.(check string) "late source" "late body" source
+
+let test_vault_walk_defers_io_until_run () =
+  let root = Filename.temp_file "nema-vault-walk-effect" "" in
+  Sys.remove root;
+  let effect = Vault.walk (Vault.make root) in
+  Unix.mkdir root 0o755;
+  Out_channel.with_open_bin (Filename.concat root "late.md") (fun channel ->
+      output_string channel "# Late\n");
+  match run_eta_effect effect with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok ([ file ], []) ->
+      Alcotest.(check string) "late enumerated path" "late.md" file.vault_path
+  | Ok (files, diagnostics) ->
+      Alcotest.failf "expected one clean Vault file, got %d files and %d diagnostics"
+        (List.length files) (List.length diagnostics)
 
 let test_error_exit_and_http_matrix () =
   let cases =
@@ -2151,6 +2167,8 @@ let () =
             test_vault_read_rejects_malformed_utf8;
           Alcotest.test_case "Vault read is a lazy Eta effect" `Quick
             test_vault_read_defers_io_until_run;
+          Alcotest.test_case "Vault walk is a lazy Eta effect" `Quick
+            test_vault_walk_defers_io_until_run;
           Alcotest.test_case "exit and http matrix" `Quick
             test_error_exit_and_http_matrix;
           Alcotest.test_case "HTTP response contract" `Quick

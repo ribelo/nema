@@ -293,9 +293,13 @@ let walk_with_directories ?absolute_path ?(vault_path = "") vault ~on_directory 
           in
           Ok (files, List.rev !diagnostics)
 
-let walk vault =
+let walk_now vault =
   walk_with_directories vault
     ~on_directory:(fun ~vault_path:_ ~absolute_path:_ ~real_path:_ -> true)
+
+let walk vault =
+  Eta.Effect.sync_result (fun () -> walk_now vault)
+  |> Eta.Effect.named "nema.vault.walk"
 
 let read_file_now vault ~vault_path =
   match normalize_vault_path vault_path with
@@ -335,3 +339,11 @@ let read_file_now vault ~vault_path =
 let read_file vault ~vault_path =
   Eta.Effect.sync_result (fun () -> read_file_now vault ~vault_path)
   |> Eta.Effect.named "nema.vault.read_file"
+
+let read_files vault files =
+  Eta.Effect.sync (fun () ->
+      List.map
+        (fun file ->
+          (file, read_file_now vault ~vault_path:file.vault_path))
+        files)
+  |> Eta.Effect.named "nema.vault.read_files"

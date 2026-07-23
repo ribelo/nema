@@ -573,7 +573,7 @@ let stage_tags ?base t changes =
 
 let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
   let vault = Vault.make t.config.vault in
-  match t.runtime.planner.run (fun () -> Vault.walk vault) with
+  match t.runtime.effects.run_io (Vault.walk vault) with
   | Error error ->
       let message = Vault.show_error error in
       mark_vault_unavailable t message;
@@ -603,16 +603,19 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
           let failed = ref 0 in
           let sections = ref 0 in
           let chunks = ref 0 in
+          let readings =
+            match t.runtime.effects.run_io (Vault.read_files vault files) with
+            | Ok readings -> readings
+            | Error error ->
+                List.map (fun file -> (file, Error error)) files
+          in
           List.iter
-            (fun (file : Vault.file) ->
+            (fun ((file : Vault.file), read_result) ->
               Hashtbl.replace seen file.vault_path ();
               (* Full Vault enumeration (startup, Sync, and overflow recovery)
                  always content-hashes eligible files even when mtime is unchanged
                  (rcn-hash). Watcher path manifests use [plan_paths] instead. *)
-              match
-                t.runtime.effects.run_io
-                  (Vault.read_file vault ~vault_path:file.vault_path)
-              with
+              match read_result with
               | Error error ->
                   incr failed;
                   let message = Vault.show_error error in
@@ -660,7 +663,7 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
                         match previous with
                         | None -> incr added
                         | Some _ -> incr updated))
-            files;
+            readings;
           Hashtbl.iter
             (fun path _ ->
               if not (Hashtbl.mem seen path) then

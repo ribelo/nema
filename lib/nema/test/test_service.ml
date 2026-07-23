@@ -58,6 +58,7 @@ let graph_neighborhood conn ~document_path ~depth =
   run_eta_effect (Graph_query.neighborhood conn ~document_path ~depth)
 let vault_read_file vault ~vault_path =
   run_eta_effect (Vault.read_file vault ~vault_path)
+let vault_walk vault = run_eta_effect (Vault.walk vault)
 
 let publish_embeddings conn ~embedding_config ~items =
   match Nema__Corpus_store.read_meta conn with
@@ -1329,17 +1330,18 @@ let test_job_does_not_start_when_running_state_cannot_persist () =
 let test_job_does_not_complete_when_terminal_state_cannot_persist () =
   let made_unwritable = ref false in
   let armed = ref false in
-  let planner : Service.planner_runner =
+  let effects : Service.effect_runner =
     {
-      run =
-        (fun f ->
+      run = run_eta_effect;
+      run_io =
+        (fun effect ->
           if !armed && not !made_unwritable then (
             made_unwritable := true;
             Unix.chmod (Filename.dirname (Paths.service_state_path ())) 0o500);
-          f ());
+          run_eta_effect effect);
     }
   in
-  with_ready_service ~planner ~vault_contents:[] (fun service _vault ->
+  with_ready_service ~effects ~vault_contents:[] (fun service _vault ->
       let accepted =
         match Service.accept_rebuild service with
         | Ok job -> job
@@ -3772,7 +3774,7 @@ let test_sync_honors_embedding_retry_delay () =
                       Error
                         (Query_embed.make_error ~retry_after_s:60.
                            "provider down"));
-                  run_io = (fun _effect -> failwith "unused Cypher runner");
+                  run_io = run_eta_effect;
                 }
               in
               let embedding_provider =
@@ -3912,7 +3914,7 @@ let test_repeated_retry_after_attempts_are_bounded () =
                       Error
                         (Query_embed.make_error ~retry_after_s:0.001
                            (Printf.sprintf "provider failure %d" !calls)));
-                  run_io = (fun _effect -> failwith "unused Cypher runner");
+                  run_io = run_eta_effect;
                 }
               in
               let embedding_provider =
@@ -4015,7 +4017,7 @@ let test_restart_restores_failed_sync_cooldown () =
                   Error
                     (Query_embed.make_error ~retry_after_s:120.
                        "newest automatic failure"));
-              run_io = (fun _effect -> failwith "unused Cypher runner");
+              run_io = run_eta_effect;
             }
           in
           let embedding_provider =
@@ -4140,7 +4142,7 @@ let test_automatic_retry_success_clears_failed_sync_cooldown () =
                   Error
                     (Query_embed.make_error
                        "provider must not be called after cache hit"));
-              run_io = (fun _effect -> failwith "unused Cypher runner");
+              run_io = run_eta_effect;
             }
           in
           let embedding_provider =
@@ -4992,7 +4994,7 @@ let test_worker_waiting_during_quiet_period () =
                     (fun _effect ->
                       Error
                         (Query_embed.make_error "provider must not be called"));
-                  run_io = (fun _effect -> failwith "unused Cypher runner");
+                  run_io = run_eta_effect;
                 }
               in
               let embedding_provider =
@@ -7984,7 +7986,7 @@ let test_vault_disjoint_symlink_indexed () =
   write_file (Filename.concat external_dir "linked.md") "# Linked\n\nlinked token\n";
   Unix.symlink external_dir (Filename.concat vault "ext");
   let v = Vault.make vault in
-  match Vault.walk v with
+  match vault_walk v with
   | Error e -> Alcotest.fail (Vault.show_error e)
   | Ok (files, diagnostics) ->
       Alcotest.(check int) "no diagnostics" 0 (List.length diagnostics);
@@ -7999,7 +8001,7 @@ let test_vault_file_symlink_excluded () =
   write_file (Filename.concat vault "ok.md") "# Ok\n\nok\n";
   Unix.symlink outside (Filename.concat vault "alias.md");
   let v = Vault.make vault in
-  (match Vault.walk v with
+  (match vault_walk v with
   | Error e -> Alcotest.fail (Vault.show_error e)
   | Ok (files, diagnostics) ->
       let paths = List.map (fun f -> f.Vault.vault_path) files in
@@ -8021,7 +8023,7 @@ let test_vault_internal_symlink_excluded () =
   write_file (Filename.concat vault "notes/a.md") "# A\n\na\n";
   Unix.symlink (Filename.concat vault "notes") (Filename.concat vault "dup");
   let v = Vault.make vault in
-  match Vault.walk v with
+  match vault_walk v with
   | Error e -> Alcotest.fail (Vault.show_error e)
   | Ok (files, diagnostics) ->
       let paths = List.map (fun f -> f.Vault.vault_path) files in
