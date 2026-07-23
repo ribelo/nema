@@ -2600,19 +2600,18 @@ let test_resume_preserves_sync_waiter_during_rebuild () =
         "sync started or finished" true (j.state <> Service_state.Accepted))
 
 let pending_job ~kind ~state ~id ~accepted_at =
-  {
-    Service_state.kind;
-    id;
-    state;
-    accepted_at;
-    started_at =
-      (match state with Service_state.Running -> Some accepted_at | _ -> None);
-    finished_at = None;
-    generation = None;
-    summary = None;
-    error = None;
-    operational = None;
-  }
+  let accepted = Service_state.accepted_job ~kind ~id ~accepted_at in
+  match state with
+  | Service_state.Accepted -> accepted
+  | Running -> (
+      match Service_state.start_job ~started_at:accepted_at accepted with
+      | Ok job -> job
+      | Error message -> Alcotest.fail message)
+  | Completed | Failed -> Alcotest.fail "pending fixture must be active"
+
+let transitioned = function
+  | Ok job -> job
+  | Error message -> Alcotest.fail message
 
 let save_test_state state =
   match Service_state.save state with
@@ -2625,17 +2624,19 @@ let load_test_state () =
   | Error message -> Alcotest.fail message
 
 let failed_sync_retry ~id ~not_before ~attempts ~covered ~total =
-  {
-    Service_state.kind = Service_state.Sync;
-    id;
-    state = Service_state.Failed;
-    accepted_at = not_before -. 10.;
-    started_at = Some (not_before -. 9.);
-    finished_at = Some (not_before -. 8.);
-    generation = None;
-    summary = None;
-    error =
-      Some
+  let accepted =
+    Service_state.accepted_job ~kind:Service_state.Sync ~id
+      ~accepted_at:(not_before -. 10.)
+  in
+  let running =
+    match Service_state.start_job ~started_at:(not_before -. 9.) accepted with
+    | Ok job -> job
+    | Error message -> Alcotest.fail message
+  in
+  match
+    Service_state.fail_job ~finished_at:(not_before -. 8.) ~generation:None
+      ~summary:None
+      ~error:
         {
           code = "embedding_provider_unavailable";
           message = "provider down";
@@ -2645,18 +2646,21 @@ let failed_sync_retry ~id ~not_before ~attempts ~covered ~total =
                 ("covered_chunks", Output.Json.Int covered);
                 ("total_chunks", Output.Json.Int total);
               ];
-        };
-    operational =
-      Some
-        (Service_state.Sync_retry
-           {
-             attempts_in_cycle = attempts;
-             not_before;
-             retry_after_until = None;
-             bypass_quiet = false;
-             message = "provider down";
-           });
-  }
+        }
+      ~operational:
+        (Some
+           (Service_state.Sync_retry
+              {
+                attempts_in_cycle = attempts;
+                not_before;
+                retry_after_until = None;
+                bypass_quiet = false;
+                message = "provider down";
+              }))
+      running
+  with
+  | Ok job -> job
+  | Error message -> Alcotest.fail message
 
 let test_resume_running_sync_before_accepted_rebuild () =
   with_ready_service ~vault_contents:[] (fun service _vault ->
@@ -2846,6 +2850,7 @@ let test_resume_running_rebuild_preserves_started_at () =
         pending_job ~kind:Service_state.Rebuild ~state:Service_state.Running
           ~id:"running-rebuild-started-at" ~accepted_at:started_at
         |> Service_state.with_rebuild_mutation_started
+        |> transitioned
       in
       let persisted = load_test_state () in
       save_test_state
@@ -2904,7 +2909,8 @@ let check_failed_resumed_rebuild_recovery ~marked ~expect_rebuild_required =
           ~accepted_at:(Time_util.now_unix ())
       in
       let job =
-        if marked then Service_state.with_rebuild_mutation_started unmarked_job
+        if marked then
+          Service_state.with_rebuild_mutation_started unmarked_job |> transitioned
         else unmarked_job
       in
       let persisted = load_test_state () in
@@ -4126,27 +4132,24 @@ let test_no_pending_embeddings_clear_retry_without_provider () =
       | Ok () -> ());
       let not_before = Time_util.now_unix () +. 300. in
       let running =
-        {
-          Service_state.kind = Service_state.Sync;
-          id = "no-pending-retry";
-          state = Service_state.Running;
-          accepted_at = not_before -. 10.;
-          started_at = Some (not_before -. 9.);
-          finished_at = None;
-          generation = None;
-          summary = None;
-          error = None;
-          operational =
-            Some
-              (Service_state.Sync_retry
-                 {
-                   attempts_in_cycle = 1;
-                   not_before;
-                   retry_after_until = None;
-                   bypass_quiet = true;
-                   message = "provider cooldown";
-                 });
-        }
+        let accepted =
+          Service_state.accepted_job ~kind:Service_state.Sync
+            ~id:"no-pending-retry" ~accepted_at:(not_before -. 10.)
+        in
+        let running =
+          match Service_state.start_job ~started_at:(not_before -. 9.) accepted with
+          | Ok job -> job
+          | Error message -> Alcotest.fail message
+        in
+        Service_state.with_sync_retry running
+          {
+            attempts_in_cycle = 1;
+            not_before;
+            retry_after_until = None;
+            bypass_quiet = true;
+            message = "provider cooldown";
+          }
+        |> transitioned
       in
       save_test_state
         {

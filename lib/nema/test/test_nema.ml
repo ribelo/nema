@@ -218,18 +218,14 @@ let test_health_matches_ready_instance () =
 
 let test_service_state_next_job_order () =
   let job kind state id accepted_at =
-    {
-      Service_state.kind;
-      id;
-      state;
-      accepted_at;
-      started_at = None;
-      finished_at = None;
-      generation = None;
-      summary = None;
-      error = None;
-      operational = None;
-    }
+    let accepted = Service_state.accepted_job ~kind ~id ~accepted_at in
+    match state with
+    | Service_state.Accepted -> accepted
+    | Running -> (
+        match Service_state.start_job ~started_at:(accepted_at +. 1.) accepted with
+        | Ok job -> job
+        | Error message -> Alcotest.fail message)
+    | Completed | Failed -> Alcotest.fail "unsupported next-job fixture state"
   in
   let select sync rebuild =
     Service_state.next_job
@@ -266,6 +262,31 @@ let test_service_state_save_load_roundtrip () =
   Unix.mkdir state_home 0o755;
   Unix.putenv "XDG_STATE_HOME" state_home;
   let now = 1_700_000_000. in
+  let summary =
+    Service_state.Sync_summary
+      {
+        generation = 3L;
+        documents_added = 1;
+        documents_updated = 0;
+        documents_deleted = 0;
+        documents_failed = 0;
+        embedded_chunks = 0;
+        total_chunks = 1;
+      }
+  in
+  let completed =
+    let accepted =
+      Service_state.accepted_job ~kind:Service_state.Sync ~id:"s-old"
+        ~accepted_at:now
+    in
+    match
+      Result.bind (Service_state.start_job ~started_at:now accepted) (fun running ->
+          Service_state.complete_job ~finished_at:(now +. 1.) ~generation:3L
+            ~summary running)
+    with
+    | Ok job -> job
+    | Error message -> Alcotest.fail message
+  in
   let state =
     {
       Service_state.empty with
@@ -280,32 +301,7 @@ let test_service_state_save_load_roundtrip () =
       sync =
         {
           active = None;
-          history =
-            [
-              {
-                Service_state.kind = Service_state.Sync;
-                id = "s-old";
-                state = Service_state.Completed;
-                accepted_at = now;
-                started_at = Some now;
-                finished_at = Some (now +. 1.);
-                generation = Some 3L;
-                summary =
-                  Some
-                    (Service_state.Sync_summary
-                       {
-                         generation = 3L;
-                         documents_added = 1;
-                         documents_updated = 0;
-                         documents_deleted = 0;
-                         documents_failed = 0;
-                         embedded_chunks = 0;
-                         total_chunks = 1;
-                       });
-                error = None;
-                operational = None;
-              };
-            ];
+          history = [ completed ];
         };
     }
   in
@@ -374,41 +370,38 @@ let test_service_state_rejects_invalid_json_shape () =
   Sys.remove path
 
 let test_service_state_rejects_impossible_jobs () =
+  let set_field name value = function
+    | Output.Json.Object fields ->
+        Output.Json.Object ((name, value) :: List.remove_assoc name fields)
+    | _ -> assert false
+  in
+  let expect_job_error label job =
+    expect_service_state_error label (Service_state.job_of_json job)
+  in
   let running kind id =
-    {
-      Service_state.kind;
-      id;
-      state = Service_state.Running;
-      accepted_at = 1.;
-      started_at = Some 2.;
-      finished_at = None;
-      generation = None;
-      summary = None;
-      error = None;
-      operational = None;
-    }
+    let accepted = Service_state.accepted_job ~kind ~id ~accepted_at:1. in
+    match Service_state.start_job ~started_at:2. accepted with
+    | Ok job -> job
+    | Error message -> Alcotest.fail message
   in
   let sync = running Service_state.Sync "sync-running" in
   let rebuild = running Service_state.Rebuild "rebuild-running" in
   let malformed_retry =
-    {
-      sync with
-      error =
-        Some
-          {
-            code = "embedding_provider_unavailable";
-            message = "retry later";
-            details = Output.Json.Object [];
-          };
-    }
+    Service_state.job_to_json sync
+    |> set_field "error"
+         (Output.Json.Object
+            [
+              ("code", Output.Json.String "embedding_provider_unavailable");
+              ("message", Output.Json.String "retry later");
+              ("details", Output.Json.Object []);
+            ])
   in
-  expect_service_state_error "malformed running Sync retry details"
-    (Service_state.save
-       {
-         Service_state.empty with
-         sync = { Service_state.empty.sync with active = Some malformed_retry };
-       });
-  let marked_rebuild = Service_state.with_rebuild_mutation_started rebuild in
+  expect_job_error "malformed running Sync retry details" malformed_retry;
+  let marked_rebuild =
+    match Service_state.with_rebuild_mutation_started rebuild with
+    | Ok job -> job
+    | Error message -> Alcotest.fail message
+  in
   (match Service_state.job_of_json (Service_state.job_to_json marked_rebuild) with
   | Ok restored ->
       Alcotest.(check bool)
@@ -416,25 +409,17 @@ let test_service_state_rejects_impossible_jobs () =
         (Service_state.rebuild_mutation_started restored)
   | Error message -> Alcotest.fail message);
   let malformed_marker =
-    {
-      marked_rebuild with
-      error =
-        Some
-          {
-            code = "rebuild_in_progress";
-            message = "rebuild database mutation has started";
-            details =
-              Output.Json.Object [ ("phase", Output.Json.String "planning") ];
-          };
-    }
+    Service_state.job_to_json marked_rebuild
+    |> set_field "error"
+         (Output.Json.Object
+            [
+              ("code", Output.Json.String "rebuild_in_progress");
+              ("message", Output.Json.String "mutation started");
+              ( "details",
+                Output.Json.Object [ ("phase", Output.Json.String "planning") ] );
+            ])
   in
-  expect_service_state_error "malformed running Rebuild mutation marker"
-    (Service_state.save
-       {
-         Service_state.empty with
-         rebuild =
-           { Service_state.empty.rebuild with active = Some malformed_marker };
-       });
+  expect_job_error "malformed running Rebuild mutation marker" malformed_marker;
   expect_service_state_error "two running jobs"
     (Service_state.save
        {
@@ -449,43 +434,11 @@ let test_service_state_rejects_impossible_jobs () =
          sync = { Service_state.empty.sync with active = Some rebuild };
        });
   let incomplete =
-    {
-      sync with
-      state = Service_state.Completed;
-      finished_at = Some 3.;
-    }
+    Service_state.job_to_json sync
+    |> set_field "state" (Output.Json.String "completed")
+    |> set_field "finished_at" (Output.Json.String (Time_util.to_rfc3339 3.))
   in
-  expect_service_state_error "completed job without summary"
-    (Service_state.save
-       {
-         Service_state.empty with
-         sync = { Service_state.empty.sync with history = [ incomplete ] };
-       });
-  let negative_summary =
-    Service_state.Sync_summary
-      {
-        generation = 1L;
-        documents_added = -1;
-        documents_updated = 0;
-        documents_deleted = 0;
-        documents_failed = 0;
-        embedded_chunks = 0;
-        total_chunks = 0;
-      }
-  in
-  let invalid_count =
-    {
-      incomplete with
-      generation = Some 1L;
-      summary = Some negative_summary;
-    }
-  in
-  expect_service_state_error "negative summary count"
-    (Service_state.save
-       {
-         Service_state.empty with
-         sync = { Service_state.empty.sync with history = [ invalid_count ] };
-       });
+  expect_job_error "completed job without summary" incomplete;
   let valid_summary =
     Service_state.Sync_summary
       {
@@ -498,7 +451,30 @@ let test_service_state_rejects_impossible_jobs () =
         total_chunks = 0;
       }
   in
-  let valid_completed = { invalid_count with summary = Some valid_summary } in
+  let valid_completed =
+    match
+      Service_state.complete_job ~finished_at:3. ~generation:1L
+        ~summary:valid_summary sync
+    with
+    | Ok job -> job
+    | Error message -> Alcotest.fail message
+  in
+  let negative_summary =
+    match Service_state.job_to_json valid_completed with
+    | Output.Json.Object fields ->
+        let summary =
+          match List.assoc "summary" fields with
+          | Output.Json.Object summary_fields ->
+              Output.Json.Object
+                (("documents_added", Output.Json.Int (-1))
+                :: List.remove_assoc "documents_added" summary_fields)
+          | _ -> assert false
+        in
+        Output.Json.Object
+          (("summary", summary) :: List.remove_assoc "summary" fields)
+    | _ -> assert false
+  in
+  expect_job_error "negative summary count" negative_summary;
   expect_service_state_error "duplicate job id"
     (Service_state.save
        {
@@ -509,14 +485,93 @@ let test_service_state_rejects_impossible_jobs () =
              history = [ valid_completed; valid_completed ];
            };
        });
-  let mismatched_generation = { valid_completed with generation = Some 2L } in
-  expect_service_state_error "mismatched generation"
-    (Service_state.save
+  let mismatched_generation =
+    Service_state.job_to_json valid_completed
+    |> set_field "generation" (Output.Json.Int 2)
+  in
+  expect_job_error "mismatched generation" mismatched_generation
+
+let test_service_state_typed_transitions () =
+  let accepted =
+    Service_state.accepted_job ~kind:Service_state.Sync ~id:"sync-transition"
+      ~accepted_at:1.
+  in
+  (match Service_state.complete_job ~finished_at:2. ~generation:1L
+           ~summary:
+             (Service_state.Sync_summary
+                {
+                  generation = 1L;
+                  documents_added = 0;
+                  documents_updated = 0;
+                  documents_deleted = 0;
+                  documents_failed = 0;
+                  embedded_chunks = 0;
+                  total_chunks = 0;
+                })
+           accepted
+   with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "accepted job completed without starting");
+  (match
+     Service_state.fail_job ~finished_at:2. ~generation:None ~summary:None
+       ~error:{ code = "internal_error"; message = "failed"; details = Output.Json.Null }
+       ~operational:None accepted
+   with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "accepted job failed without starting");
+  let running =
+    match Service_state.start_job ~started_at:2. accepted with
+    | Ok job -> job
+    | Error message -> Alcotest.fail message
+  in
+  (match
+     Service_state.with_sync_retry accepted
        {
-         Service_state.empty with
-         sync =
-           { Service_state.empty.sync with history = [ mismatched_generation ] };
-       })
+         attempts_in_cycle = 1;
+         not_before = 3.;
+         retry_after_until = None;
+         bypass_quiet = false;
+         message = "wait";
+       }
+   with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "accepted job acquired running retry state");
+  (match Service_state.with_rebuild_mutation_started running with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "Sync acquired Rebuild mutation state");
+  let summary =
+    Service_state.Sync_summary
+      {
+        generation = 3L;
+        documents_added = 1;
+        documents_updated = 0;
+        documents_deleted = 0;
+        documents_failed = 0;
+        embedded_chunks = 2;
+        total_chunks = 2;
+      }
+  in
+  let checkpointed =
+    match Service_state.checkpoint_job ~generation:3L ~summary running with
+    | Ok job -> job
+    | Error message -> Alcotest.fail message
+  in
+  (match Service_state.checkpoint_job ~generation:4L ~summary running with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "generation-summary disagreement was accepted");
+  let completed =
+    match
+      Service_state.complete_job ~finished_at:4. ~generation:3L ~summary
+        checkpointed
+    with
+    | Ok job -> job
+    | Error message -> Alcotest.fail message
+  in
+  Alcotest.(check bool) "completed" true
+    (completed.state = Service_state.Completed);
+  match Service_state.start_job ~started_at:5. completed with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "completed job restarted"
 
 let test_time_util_strict_rfc3339 () =
   let parse text =
@@ -569,18 +624,8 @@ let test_time_util_strict_rfc3339 () =
 let test_service_state_history_trim () =
   Alcotest.(check int) "history limit" 100 Service_state.history_limit;
   let make i =
-    {
-      Service_state.kind = Service_state.Sync;
-      id = string_of_int i;
-      state = Service_state.Completed;
-      accepted_at = float_of_int i;
-      started_at = None;
-      finished_at = None;
-      generation = None;
-      summary = None;
-      error = None;
-      operational = None;
-    }
+    Service_state.accepted_job ~kind:Service_state.Sync ~id:(string_of_int i)
+      ~accepted_at:(float_of_int i)
   in
   let jobs = List.init 150 make in
   let trimmed = Service_state.trim_history jobs in
@@ -1153,30 +1198,30 @@ let test_service_state_instance_shape () =
     }
   in
   (* Round-trip through save/load requires XDG paths; check job_to_json shape. *)
+  let summary =
+    Service_state.Sync_summary
+      {
+        generation = 2L;
+        documents_added = 1;
+        documents_updated = 0;
+        documents_deleted = 0;
+        documents_failed = 0;
+        embedded_chunks = 0;
+        total_chunks = 1;
+      }
+  in
   let job =
-    {
-      Service_state.kind = Service_state.Sync;
-      id = "s1";
-      state = Service_state.Completed;
-      accepted_at = now;
-      started_at = Some now;
-      finished_at = Some (now +. 1.);
-      generation = Some 2L;
-      summary =
-        Some
-          (Service_state.Sync_summary
-             {
-               generation = 2L;
-               documents_added = 1;
-               documents_updated = 0;
-               documents_deleted = 0;
-               documents_failed = 0;
-               embedded_chunks = 0;
-               total_chunks = 1;
-             });
-      error = None;
-      operational = None;
-    }
+    let accepted =
+      Service_state.accepted_job ~kind:Service_state.Sync ~id:"s1"
+        ~accepted_at:now
+    in
+    match
+      Result.bind (Service_state.start_job ~started_at:now accepted) (fun running ->
+          Service_state.complete_job ~finished_at:(now +. 1.) ~generation:2L
+            ~summary running)
+    with
+    | Ok job -> job
+    | Error message -> Alcotest.fail message
   in
   match Service_state.job_to_json job with
   | Output.Json.Object fields ->
@@ -1803,6 +1848,8 @@ let () =
             test_service_state_rejects_invalid_json_shape;
           Alcotest.test_case "rejects impossible jobs" `Quick
             test_service_state_rejects_impossible_jobs;
+          Alcotest.test_case "typed job transitions" `Quick
+            test_service_state_typed_transitions;
           Alcotest.test_case "identity matches" `Quick
             test_service_state_identity_matches;
           Alcotest.test_case "ready health identity" `Quick

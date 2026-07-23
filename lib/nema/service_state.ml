@@ -630,14 +630,8 @@ let validate_sync_retry retry =
   | Some deadline when deadline = retry.not_before -> Ok ()
   | Some _ -> Error "retry_after_until must equal not_before"
 
-let with_sync_retry job retry = { job with operational = Some (Sync_retry retry) }
-let without_operational job = { job with operational = None }
-
 let sync_retry (job : job) =
   match job.operational with Some (Sync_retry retry) -> Some retry | _ -> None
-
-let with_rebuild_mutation_started job =
-  { job with operational = Some Rebuild_mutation_started }
 
 let rebuild_mutation_started (job : job) =
   match (job.kind, job.state, job.operational) with
@@ -730,6 +724,84 @@ let validate_job (job : job) =
         | Sync, _, Some (Sync_retry _) ->
             Error "Sync retry requires an embedding provider failure"
         | _, _, None -> Ok ())
+
+let accepted_job ~kind ~id ~accepted_at =
+  {
+    kind;
+    id;
+    state = Accepted;
+    accepted_at;
+    started_at = None;
+    finished_at = None;
+    generation = None;
+    summary = None;
+    error = None;
+    operational = None;
+  }
+
+let validate_transition job =
+  match validate_job job with Ok () -> Ok job | Error _ as error -> error
+
+let with_sync_retry job retry =
+  validate_transition { job with operational = Some (Sync_retry retry) }
+
+let without_operational job =
+  validate_transition { job with operational = None }
+
+let with_rebuild_mutation_started job =
+  validate_transition { job with operational = Some Rebuild_mutation_started }
+
+let start_job ~started_at job =
+  match job.state with
+  | Accepted | Running ->
+      validate_transition
+        {
+          job with
+          state = Running;
+          started_at =
+            (match job.started_at with Some _ as value -> value | None -> Some started_at);
+        }
+  | Completed | Failed -> Error "terminal job cannot transition to running"
+
+let checkpoint_job ~generation ~summary job =
+  match job.state with
+  | Running ->
+      validate_transition
+        { job with generation = Some generation; summary = Some summary }
+  | Accepted -> Error "accepted job cannot checkpoint before it starts"
+  | Completed | Failed -> Error "terminal job cannot be checkpointed"
+
+let complete_job ~finished_at ~generation ~summary job =
+  match job.state with
+  | Running ->
+      validate_transition
+        {
+          job with
+          state = Completed;
+          finished_at = Some finished_at;
+          generation = Some generation;
+          summary = Some summary;
+          error = None;
+          operational = None;
+        }
+  | Accepted -> Error "accepted job cannot complete before it starts"
+  | Completed | Failed -> Error "terminal job cannot complete again"
+
+let fail_job ~finished_at ~generation ~summary ~error ~operational job =
+  match job.state with
+  | Running ->
+      validate_transition
+        {
+          job with
+          state = Failed;
+          finished_at = Some finished_at;
+          generation;
+          summary;
+          error = Some error;
+          operational;
+        }
+  | Accepted -> Error "accepted job cannot fail before it starts"
+  | Completed | Failed -> Error "terminal job cannot fail again"
 
 let job_of_json json =
   let ( let* ) = Result.bind in

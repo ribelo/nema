@@ -91,6 +91,7 @@ successfully indexed representation to be deleted.
 - Every job-summary count shall be a non-negative integer, and a failed job may expose its last complete partial summary together with the common error object. ^jobs-sum1
 - The service shall persist a job's accepted state before returning HTTP `202`, its running state before beginning work, and its terminal state before exposing that state through status. ^jobs-dur1
 - Every service-state job transition shall hold the Service job mutex across load, validation, mutation, and durable replacement so concurrent HTTP acceptance and maintenance publication cannot lose one another's updates. ^jobs-txn1
+- Service job lifecycle mutations shall use validated transition constructors; they shall reject completion or failure before running, restart or repeat termination of terminal jobs, and generation-summary disagreement before persistence. ^jobs-typ1
 - When a job terminates, the service shall move it from active to newest-first history and persist both changes in the same atomic service-state replacement. ^jobs-hist
 - A Sync or Rebuild job state shall be exactly `accepted`, `running`, `completed`, or `failed`. ^jobs-sta1
 - If `GET /sync/{id}` or `GET /rebuild/{id}` addresses an unknown or expired id, then the service shall return HTTP `404`. ^jobs-404x

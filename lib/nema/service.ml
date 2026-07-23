@@ -443,6 +443,12 @@ let load_state () =
 let save_state state =
   Result.map_error (persistence_error "save") (Service_state.save state)
 
+let transition result = Result.map_error (persistence_error "transition") result
+
+let require_transition = function
+  | Ok job -> job
+  | Error message -> invalid_arg ("invalid service job transition: " ^ message)
+
 let log_persistence_error error = Output.Stderr.error error.Error.message
 
 let save_retry_error t ~message ?retry_after_until () =
@@ -474,7 +480,10 @@ let save_retry_error t ~message ?retry_after_until () =
               sync =
                 {
                   state.sync with
-                  active = Some (Service_state.with_sync_retry job retry);
+                  active =
+                    Some
+                      (Service_state.with_sync_retry job retry
+                      |> require_transition);
                 };
             }
       | _ -> (
@@ -488,7 +497,10 @@ let save_retry_error t ~message ?retry_after_until () =
                   sync =
                     {
                       state.sync with
-                      history = Service_state.with_sync_retry job retry :: rest;
+                      history =
+                        (Service_state.with_sync_retry job retry
+                        |> require_transition)
+                        :: rest;
                     };
                 }
           | _ -> Ok ()))
@@ -507,7 +519,10 @@ let clear_retry_error t =
               sync =
                 {
                   state.sync with
-                  active = Some (Service_state.without_operational job);
+                  active =
+                    Some
+                      (Service_state.without_operational job
+                      |> require_transition);
                 };
             }
       | _ -> (
@@ -520,7 +535,10 @@ let clear_retry_error t =
                   sync =
                     {
                       state.sync with
-                      history = Service_state.without_operational job :: rest;
+                      history =
+                        (Service_state.without_operational job
+                        |> require_transition)
+                        :: rest;
                     };
                 }
           | _ -> Ok ()))
@@ -547,22 +565,13 @@ let accept_job t kind =
           Ok job
       | _ ->
           let job =
-            {
-              Service_state.kind;
-              id =
-                Ids.job
-                  ~kind:
-                    (match kind with Sync -> Ids.Sync | Rebuild -> Ids.Rebuild)
-                  ();
-              state = Service_state.Accepted;
-              accepted_at = Time_util.now_unix ();
-              started_at = None;
-              finished_at = None;
-              generation = None;
-              summary = None;
-              error = None;
-              operational = None;
-            }
+            Service_state.accepted_job ~kind
+              ~id:
+                (Ids.job
+                   ~kind:
+                     (match kind with Sync -> Ids.Sync | Rebuild -> Ids.Rebuild)
+                   ())
+              ~accepted_at:(Time_util.now_unix ())
           in
           let state =
             update_slot state kind (fun slot -> { slot with active = Some job })
@@ -1090,26 +1099,22 @@ let merge_running_sync_reconcile t (summary : Corpus_store.structural_summary) =
                   total_chunks = 0;
                 }
           in
+          let merged_summary =
+            Service_state.Sync_summary
+              {
+                prior with
+                generation = summary.generation;
+                documents_added = prior.documents_added + summary.documents_added;
+                documents_updated =
+                  prior.documents_updated + summary.documents_updated;
+                documents_deleted = prior.documents_deleted + summary.documents_deleted;
+                documents_failed = prior.documents_failed + summary.documents_failed;
+              }
+          in
           let job =
-            {
-              job with
-              generation = Some summary.generation;
-              summary =
-                Some
-                  (Service_state.Sync_summary
-                     {
-                       prior with
-                       generation = summary.generation;
-                       documents_added =
-                         prior.documents_added + summary.documents_added;
-                       documents_updated =
-                         prior.documents_updated + summary.documents_updated;
-                       documents_deleted =
-                         prior.documents_deleted + summary.documents_deleted;
-                       documents_failed =
-                         prior.documents_failed + summary.documents_failed;
-                     });
-            }
+            Service_state.checkpoint_job ~generation:summary.generation
+              ~summary:merged_summary job
+            |> require_transition
           in
           (match save_state { state with sync = { state.sync with active = Some job } } with
           | Ok () -> ()
@@ -1372,21 +1377,13 @@ let fail_running_sync_unlocked t (job : Service_state.job) ~code ~message ~cover
     | _ -> None
   in
   let finished =
-    {
-      job with
-      state = Service_state.Failed;
-      finished_at = Some (Time_util.now_unix ());
-      summary =
-        Some (sync_summary_of_job job ~covered ~total ~generation:job.generation);
-      error =
-        Some
-          {
-            code = Error.code_to_string code;
-            message;
-            details;
-          };
-      operational;
-    }
+    Service_state.fail_job ~finished_at:(Time_util.now_unix ())
+      ~generation:job.generation
+      ~summary:
+        (Some (sync_summary_of_job job ~covered ~total ~generation:job.generation))
+      ~error:{ code = Error.code_to_string code; message; details }
+      ~operational job
+    |> require_transition
   in
   t.worker.bypass_quiet <- false;
   match load_state () with
@@ -1749,19 +1746,14 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                                     when active.id = job.id
                                          && active.state = Service_state.Running ->
                                       let finished =
-                                        {
-                                          active with
-                                          state = Service_state.Completed;
-                                          finished_at = Some (Time_util.now_unix ());
-                                          generation = Some generation;
-                                          summary =
-                                            Some
-                                              (sync_summary_of_job active ~covered
-                                                 ~total
-                                                 ~generation:(Some generation));
-                                          error = None;
-                                          operational = None;
-                                        }
+                                        Service_state.complete_job
+                                          ~finished_at:(Time_util.now_unix ())
+                                          ~generation
+                                          ~summary:
+                                            (sync_summary_of_job active ~covered ~total
+                                               ~generation:(Some generation))
+                                          active
+                                        |> require_transition
                                       in
                                       t.worker.bypass_quiet <- false;
                                       let state =
@@ -1832,15 +1824,9 @@ let run_sync_job t (job : Service_state.job) =
     with_jobs t (fun () ->
         let ( let* ) = Result.bind in
         let* state = load_state () in
-        let job =
-          {
-            job with
-            state = Service_state.Running;
-            started_at =
-              (match job.started_at with
-              | Some _ as started_at -> started_at
-              | None -> Some (Time_util.now_unix ()));
-          }
+        let* job =
+          transition
+            (Service_state.start_job ~started_at:(Time_util.now_unix ()) job)
         in
         let state =
           update_slot state Service_state.Sync (fun slot ->
@@ -1856,19 +1842,11 @@ let run_sync_job t (job : Service_state.job) =
       (match structural_reconcile t ~force_reparse:false () with
   | Error message ->
       let job =
-        {
-          job with
-          state = Service_state.Failed;
-          finished_at = Some (Time_util.now_unix ());
-          error =
-            Some
-              {
-                code = "internal_error";
-                message;
-                details = Output.Json.Null;
-              };
-          operational = None;
-        }
+        Service_state.fail_job ~finished_at:(Time_util.now_unix ())
+          ~generation:job.generation ~summary:job.summary
+          ~error:{ code = "internal_error"; message; details = Output.Json.Null }
+          ~operational:None job
+        |> require_transition
       in
       with_jobs t (fun () ->
           match load_state () with
@@ -1891,11 +1869,9 @@ let run_sync_job t (job : Service_state.job) =
           }
       in
       let job =
-        {
-          job with
-          generation = Some summary.generation;
-          summary = Some sync_summary;
-        }
+        Service_state.checkpoint_job ~generation:summary.generation
+          ~summary:sync_summary job
+        |> require_transition
       in
       (match
          with_jobs t (fun () ->
@@ -1937,13 +1913,17 @@ let run_sync_job t (job : Service_state.job) =
                       ~message ~covered ~total
                 | Sync_embedding_incomplete (covered, total) ->
                     let active =
-                      {
-                        active with
-                        summary =
-                          Some
-                            (sync_summary_of_job active ~covered ~total
-                               ~generation:active.generation);
-                      }
+                      match active.generation with
+                      | None ->
+                          invalid_arg
+                            "running Sync lost its structural generation checkpoint"
+                      | Some generation ->
+                          Service_state.checkpoint_job ~generation
+                            ~summary:
+                              (sync_summary_of_job active ~covered ~total
+                                 ~generation:active.generation)
+                            active
+                          |> require_transition
                     in
                     if t.worker.state = Health.Unavailable then
                       fail_running_sync t active
@@ -1985,7 +1965,10 @@ let persist_rebuild_mutation_started t id =
       let* state = load_state () in
       match state.rebuild.active with
       | Some job when job.id = id && job.state = Service_state.Running ->
-          let marked = Service_state.with_rebuild_mutation_started job in
+          let marked =
+            Service_state.with_rebuild_mutation_started job
+            |> require_transition
+          in
           save_state
             {
               state with
@@ -2019,15 +2002,9 @@ let run_rebuild_job t (job : Service_state.job) =
     with_jobs t (fun () ->
         let ( let* ) = Result.bind in
         let* state = load_state () in
-        let job =
-          {
-            job with
-            state = Service_state.Running;
-            started_at =
-              (match job.started_at with
-              | Some _ as started_at -> started_at
-              | None -> Some (Time_util.now_unix ()));
-          }
+        let* job =
+          transition
+            (Service_state.start_job ~started_at:(Time_util.now_unix ()) job)
         in
         let state =
           update_slot state Service_state.Rebuild (fun slot ->
@@ -2125,19 +2102,11 @@ let run_rebuild_job t (job : Service_state.job) =
       if not recovery_marker_persisted then Rebuild_not_completed
       else (
       let job =
-        {
-          job with
-          state = Service_state.Failed;
-          finished_at = Some (Time_util.now_unix ());
-          error =
-            Some
-              {
-                code = "internal_error";
-                message;
-                details = Output.Json.Null;
-              };
-          operational = None;
-        }
+        Service_state.fail_job ~finished_at:(Time_util.now_unix ())
+          ~generation:job.generation ~summary:job.summary
+          ~error:{ code = "internal_error"; message; details = Output.Json.Null }
+          ~operational:None job
+        |> require_transition
       in
       with_jobs t (fun () ->
           match load_state () with
@@ -2162,20 +2131,12 @@ let run_rebuild_job t (job : Service_state.job) =
           if not recovery_marker_persisted then Rebuild_not_completed
           else (
           let job =
-            {
-              job with
-              state = Service_state.Failed;
-              finished_at = Some (Time_util.now_unix ());
-              generation = Some summary.generation;
-              error =
-                Some
-                  {
-                    code = "internal_error";
-                    message;
-                    details = Output.Json.Null;
-                  };
-              operational = None;
-            }
+            Service_state.fail_job ~finished_at:(Time_util.now_unix ())
+              ~generation:(Some summary.generation) ~summary:job.summary
+              ~error:
+                { code = "internal_error"; message; details = Output.Json.Null }
+              ~operational:None job
+            |> require_transition
           in
           with_jobs t (fun () ->
               match load_state () with
@@ -2186,26 +2147,21 @@ let run_rebuild_job t (job : Service_state.job) =
                   | Error error -> log_persistence_error error));
           Rebuild_not_completed)
       | Ok items ->
+          let rebuild_summary =
+            Service_state.Rebuild_summary
+              {
+                generation = summary.generation;
+                documents_indexed = summary.documents_indexed;
+                documents_failed = summary.documents_failed;
+                sections_indexed = summary.sections_indexed;
+                search_chunks_indexed = summary.search_chunks_indexed;
+                embedding_queue_size = List.length items;
+              }
+          in
           let job =
-            {
-              job with
-              state = Service_state.Completed;
-              finished_at = Some (Time_util.now_unix ());
-              generation = Some summary.generation;
-              summary =
-                Some
-                  (Service_state.Rebuild_summary
-                     {
-                       generation = summary.generation;
-                       documents_indexed = summary.documents_indexed;
-                       documents_failed = summary.documents_failed;
-                       sections_indexed = summary.sections_indexed;
-                       search_chunks_indexed = summary.search_chunks_indexed;
-                       embedding_queue_size = List.length items;
-                     });
-              error = None;
-              operational = None;
-            }
+            Service_state.complete_job ~finished_at:(Time_util.now_unix ())
+              ~generation:summary.generation ~summary:rebuild_summary job
+            |> require_transition
           in
           with_jobs t (fun () ->
               match load_state () with

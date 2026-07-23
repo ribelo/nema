@@ -40,7 +40,7 @@ type sync_retry = {
 
 type operational = Sync_retry of sync_retry | Rebuild_mutation_started
 
-type job = {
+type job = private {
   kind : job_kind;
   id : string;
   state : job_state;
@@ -72,6 +72,29 @@ type t = {
   rebuild : operation_slot;
 }
 
+val accepted_job : kind:job_kind -> id:string -> accepted_at:float -> job
+
+val start_job : started_at:float -> job -> (job, string) result
+
+val checkpoint_job :
+  generation:int64 -> summary:summary -> job -> (job, string) result
+
+val complete_job :
+  finished_at:float ->
+  generation:int64 ->
+  summary:summary ->
+  job ->
+  (job, string) result
+
+val fail_job :
+  finished_at:float ->
+  generation:int64 option ->
+  summary:summary option ->
+  error:job_error ->
+  operational:operational option ->
+  job ->
+  (job, string) result
+
 val schema_version : int
 val history_limit : int
 val empty : t
@@ -80,13 +103,13 @@ val save : t -> (unit, string) result
 val to_json : t -> Output.Json.t
 val job_to_json : job -> Output.Json.t
 val job_of_json : Output.Json.t -> (job, string) result
-val with_rebuild_mutation_started : job -> job
+val with_rebuild_mutation_started : job -> (job, string) result
 val rebuild_mutation_started : job -> bool
 (** The durable in-place mutation marker carried only by a running Rebuild.
     Terminal jobs never retain this operational marker. *)
 val find_job : t -> kind:job_kind -> id:string -> job option
-val with_sync_retry : job -> sync_retry -> job
-val without_operational : job -> job
+val with_sync_retry : job -> sync_retry -> (job, string) result
+val without_operational : job -> (job, string) result
 val sync_retry : job -> sync_retry option
 val active_job : t -> kind:job_kind -> job option
 val next_job : t -> (job_kind * job) option
