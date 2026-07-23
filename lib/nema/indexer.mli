@@ -49,6 +49,7 @@ val upsert_document :
 val mark_stale : Db.Connection.t -> path:string -> (unit, error) result
 
 val resolve_all_references : Db.Connection.t -> (unit, error) result
+val load_resolve_index : Db.Connection.t -> (Resolve.index, error) result
 
 val bump_generation :
   Db.Connection.t -> from_generation:int64 -> (int64, error) result

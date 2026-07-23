@@ -144,51 +144,52 @@ let validate_ref ref =
          ~message:"note ref must not be an absolute filesystem path" ())
   else Ok ()
 
-let show conn ~ref =
+let show_with_index conn ~index ~ref =
   match validate_ref ref with
   | Error error -> Error (Api error)
-  | Ok () ->
-    match load_index conn with
-    | Error _ as error -> error
-    | Ok index -> (
-        match Resolve.resolve_ref index ref with
-        | Error `Not_found ->
-            Error
-              (Api
-                 (Error.make ~code:Not_found
-                    ~message:("note not found: " ^ ref) ()))
-        | Error `Ambiguous ->
-            Error
-              (Api
-                 (Error.make ~code:Ambiguous_reference
-                    ~message:("ambiguous note ref: " ^ ref) ()))
-        | Ok path -> (
-            let q =
-              Db.Query.raw
-                ~cypher:
-                  "MATCH (d:Document {path: $path}) RETURN d.source AS source, d.frontmatter AS frontmatter"
-                ~params:[ Db.Param.string "path" path ]
-                ~decode:Db.Decode.(tuple2 (string "source") (value "frontmatter"))
-                ()
-            in
-            match Db.Connection.query conn q |> db "note show" with
-            | Error _ as error -> error
-            | Ok [] ->
-                Error
-                  (Api
-                     (Error.make ~code:Not_found
-                        ~message:("note not found: " ^ ref) ()))
-            | Ok [ (source, frontmatter_value) ] ->
-                let ( let* ) = Result.bind in
-                let* frontmatter, body =
-                  validated_parts ~path ~source ~frontmatter_value
-                in
-                Ok { path; frontmatter; body }
-            | Ok _ ->
-                Error
-                  (Api
-                     (Error.make ~code:Internal_error
-                        ~message:"multiple documents for path" ()))))
+  | Ok () -> (
+      match Resolve.resolve_ref index ref with
+      | Error `Not_found ->
+          Error
+            (Api
+               (Error.make ~code:Not_found ~message:("note not found: " ^ ref) ()))
+      | Error `Ambiguous ->
+          Error
+            (Api
+               (Error.make ~code:Ambiguous_reference
+                  ~message:("ambiguous note ref: " ^ ref) ()))
+      | Ok path ->
+          let q =
+            Db.Query.raw
+              ~cypher:
+                "MATCH (d:Document {path: $path}) RETURN d.source AS source, d.frontmatter AS frontmatter"
+              ~params:[ Db.Param.string "path" path ]
+              ~decode:Db.Decode.(tuple2 (string "source") (value "frontmatter"))
+              ()
+          in
+          match Db.Connection.query conn q |> db "note show" with
+          | Error _ as error -> error
+          | Ok [] ->
+              Error
+                (Api
+                   (Error.make ~code:Not_found
+                      ~message:("note not found: " ^ ref) ()))
+          | Ok [ (source, frontmatter_value) ] ->
+              let ( let* ) = Result.bind in
+              let* frontmatter, body =
+                validated_parts ~path ~source ~frontmatter_value
+              in
+              Ok { path; frontmatter; body }
+          | Ok _ ->
+              Error
+                (Api
+                   (Error.make ~code:Internal_error
+                      ~message:"multiple documents for path" ())))
+
+let show conn ~ref =
+  match load_index conn with
+  | Error _ as error -> error
+  | Ok index -> show_with_index conn ~index ~ref
 
 let show_to_json record =
   Output.Json.Object

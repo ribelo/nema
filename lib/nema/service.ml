@@ -60,6 +60,7 @@ type t = {
   mutable monotonic_clock_set : bool;
   mutable buffering_startup_events : bool;
   mutable tag_catalog : Tag_catalog.t;
+  mutable resolve_index : (Resolve.index, string) result;
 }
 
 let worker_availability ~embedding_compatible =
@@ -159,6 +160,8 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     monotonic_clock_set = false;
     buffering_startup_events = false;
     tag_catalog = Tag_catalog.empty ();
+    resolve_index =
+      Result.map_error Indexer.show_error (Indexer.load_resolve_index conn);
   }
 
 let set_http_client t client = t.http_client <- Some client
@@ -241,6 +244,11 @@ let note_internal_error_response t error =
   t.corpus_last_error <- Some message;
   Output.Stderr.error message;
   error_response (Error.make ~code:Error.Internal_error ~message ())
+
+let show_note t ~ref =
+  match t.resolve_index with
+  | Error message -> Error (Note.Invalid_data message)
+  | Ok index -> Note.show_with_index t.conn ~index ~ref
 
 let parse_json_body request =
   Eta_http.Server.Body.read_all (Eta_http.Server.Request.body request)
@@ -792,17 +800,24 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
                               | Unindexed _ | Clear_error _ -> false)
                             plan.changes
                         in
-                        if not corpus_changed then Ok generation
-                        else
-                          match
+                        let generation =
+                          if not corpus_changed then Ok generation
+                          else
                             Indexer.bump_generation conn
                               ~from_generation:generation
-                          with
-                          | Error error ->
-                              Error
-                                (Eta_ladybug.Invalid_value
-                                   (Indexer.show_error error))
-                          | Ok generation -> Ok generation))))
+                        in
+                        (match generation with
+                        | Error error ->
+                            Error
+                              (Eta_ladybug.Invalid_value
+                                 (Indexer.show_error error))
+                        | Ok generation -> (
+                            match Indexer.load_resolve_index conn with
+                            | Error error ->
+                                Error
+                                  (Eta_ladybug.Invalid_value
+                                     (Indexer.show_error error))
+                            | Ok index -> Ok (generation, index)))))))
   with
   | Error
       (Indexer.Db_error
@@ -815,8 +830,9 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
       Error (Eta_ladybug.show_error cause)
   | Error (Indexer.Db_error { cause; _ }) -> Error (Eta_ladybug.show_error cause)
   | Error error -> Error (Indexer.show_error error)
-  | Ok generation ->
+  | Ok (generation, resolve_index) ->
       t.tag_catalog <- tags.catalog;
+      t.resolve_index <- Ok resolve_index;
       if plan.authoritative then (
         Hashtbl.clear t.unindexed;
         Hashtbl.clear t.reconciliation_errors);
@@ -2783,7 +2799,7 @@ let handler t request =
                     | Error e -> error_response e
                     | Ok () ->
                         with_query_read_response t (fun () ->
-                            match Note.show t.conn ~ref:ref_ with
+                            match show_note t ~ref:ref_ with
                             | Error (Note.Api e) -> error_response e
                             | Error e -> note_internal_error_response t e
                             | Ok record ->
@@ -2830,7 +2846,7 @@ let handler t request =
                         | Error e -> error_response e
                         | Ok () ->
                             with_query_read_response t (fun () ->
-                                match Note.show t.conn ~ref:ref_ with
+                                match show_note t ~ref:ref_ with
                                 | Error (Note.Api e) -> error_response e
                                 | Error e -> note_internal_error_response t e
                                 | Ok record -> (
