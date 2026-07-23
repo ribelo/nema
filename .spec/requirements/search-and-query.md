@@ -72,6 +72,7 @@ query partial, incompatible, or superseded embedding sets.
 - Hybrid search shall assign one-based ranks within each branch, add `1 / (60 + rank)` for each SearchChunk occurrence, fuse the BM25 and vector candidates, and then return at most the highest `top` fused SearchChunks subject to the per-Document cap. ^srch-rrf1
 - Direct BM25 and vector retrieval and each hybrid branch shall use `requested_depth = max(100, 5 * top)` and `candidate_depth = min(eligible SearchChunks, requested_depth)`. ^srch-u10w
 - BM25 retrieval shall apply filter eligibility and candidate depth inside LadybugDB so the Service never materializes the unbounded FTS result set in OCaml. ^srch-bnd1
+- Search execution shall construct one lazy typed Eta effect covering filter eligibility, candidate retrieval, and hit hydration; no LadybugDB query shall run while that effect is being assembled. ^srch-eff1
 - Candidate-depth arithmetic shall be checked, and an unrepresentable `5 * top` shall produce `invalid_request`. ^srch-7rzx
 - The candidate-depth formula shall be internal and non-configurable, and the system shall not iteratively deepen a search after applying the per-Document cap. ^srch-rmf0
 - After candidate ranking, each direct search mode shall apply its stable order, the two-SearchChunks-per-Document cap, and then response `top`; hybrid shall apply RRF union before the same order, cap, and `top` sequence. ^srch-tek4

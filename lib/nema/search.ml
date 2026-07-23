@@ -622,7 +622,7 @@ let embedding_error ?provider_failure ~code ~message ~covered ~total ~worker_sta
   in
   Error (Api (Error.make ~code ~message ~details ()))
 
-let search conn ~plan ~query ~top ~filter =
+let search_now conn ~plan ~query ~top ~filter =
   let vector = function
     | Vector_ready { vector; _ } -> Ok vector
     | Vector_incompatible ->
@@ -692,6 +692,10 @@ let search conn ~plan ~query ~top ~filter =
       finalize conn ~top ranked
         ~score_of:(fun score -> Some score)
         ~distance_of:(fun _ -> None)
+
+let search conn ~plan ~query ~top ~filter =
+  Eta.Effect.sync_result (fun () -> search_now conn ~plan ~query ~top ~filter)
+  |> Eta.Effect.named "nema.search.execute"
 
 let hit_to_json hit =
   let ranking =

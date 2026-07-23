@@ -84,7 +84,7 @@ let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
     | Search.Vector -> Search.Vector_plan input
     | Search.Hybrid -> Search.Hybrid_plan input
   in
-  Search.search conn ~plan ~query ~top ~filter
+  run_eta_effect (Search.search conn ~plan ~query ~top ~filter)
 
 let test_index_and_bm25 () =
   with_db (fun conn embedding ->
@@ -147,6 +147,35 @@ let test_note_show_defers_database_read_until_run () =
       match run_eta_effect effect with
       | Error error -> Alcotest.fail (Note.show_error error)
       | Ok note -> Alcotest.(check string) "late note" "late.md" note.path)
+
+let test_search_defers_database_read_until_run () =
+  with_db (fun conn embedding ->
+      let effect =
+        Search.search conn ~plan:Search.Bm25_plan ~query:"late_search_token"
+          ~top:5 ~filter:None
+      in
+      let document =
+        match
+          Project.of_source ~path:"late-search.md"
+            ~source:"# Late search\n\nlate_search_token\n"
+            ~embedding_config:embedding
+        with
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok document -> document
+      in
+      (match
+         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) document
+       with
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+      | Ok () -> ());
+      match run_eta_effect effect with
+      | Error error -> Alcotest.fail (Search.show_error error)
+      | Ok (hit :: _) ->
+          Alcotest.(check string) "late search hit" "late-search.md"
+            hit.Search.document_path
+      | Ok [] -> Alcotest.fail "expected late search hit")
 
 let test_search_rejects_corrupt_hydration_row () =
   with_db (fun conn embedding ->
@@ -407,12 +436,13 @@ let test_filter_vector_precondition_errors () =
         { message = "provider throttled"; retry_after_s = Some 12.5 }
       in
       match
-        Search.search conn
+        run_eta_effect
+          (Search.search conn
           ~plan:
             (Search.Vector_plan
                (Search.Vector_provider_unavailable
                   (diagnostics, Some failure)))
-          ~query:"q" ~top:5 ~filter:None
+          ~query:"q" ~top:5 ~filter:None)
       with
       | Error (Search.Api error) -> (
           match error.details with
@@ -10109,6 +10139,8 @@ let () =
           Alcotest.test_case "index and bm25" `Quick test_index_and_bm25;
           Alcotest.test_case "note DB read is a lazy Eta effect" `Quick
             test_note_show_defers_database_read_until_run;
+          Alcotest.test_case "search DB reads are a lazy Eta effect" `Quick
+            test_search_defers_database_read_until_run;
           Alcotest.test_case "rejects corrupt hydration row" `Quick
             test_search_rejects_corrupt_hydration_row;
           Alcotest.test_case "embedding verify incomplete" `Quick

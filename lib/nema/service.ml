@@ -2423,7 +2423,8 @@ let search_handler t mode body =
                                   | Search.Hybrid -> Search.Hybrid_plan input
                                 in
                                 match
-                                  Search.search t.conn ~plan ~query ~top ~filter
+                                  t.runtime.effects.run_io
+                                    (Search.search t.conn ~plan ~query ~top ~filter)
                                 with
                                 | Error (Search.Api error) -> error_response error
                                 | Error error ->

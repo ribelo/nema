@@ -60,7 +60,7 @@ val search :
   query:string ->
   top:int ->
   filter:Filter.t option ->
-  (hit list, error) result
+  (hit list, error) Eta.Effect.t
 
 val hit_to_json : hit -> Output.Json.t
 
