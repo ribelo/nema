@@ -949,7 +949,7 @@ let report_watcher_diagnostics t watcher =
   match Watcher.take_diagnostics watcher with
   | [] -> false
   | diagnostics ->
-      List.iter (fun message -> prerr_endline ("nema: " ^ message)) diagnostics;
+      List.iter Output.Stderr.error diagnostics;
       t.watcher_status <- "degraded";
       t.watcher_last_error <- Some (List.hd (List.rev diagnostics));
       true
