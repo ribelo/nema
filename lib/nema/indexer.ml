@@ -4,6 +4,7 @@ type error =
       cause : Eta_ladybug.error;
     }
   | File_error of string
+  | Corrupt_state of string
   | Parse_error of {
       path : string;
       cause : Parse_error.t;
@@ -25,6 +26,7 @@ let pp_error ppf = function
   | Db_error { operation; cause } ->
       Format.fprintf ppf "%s: %a" operation Eta_ladybug.pp_error cause
   | File_error message -> Format.pp_print_string ppf message
+  | Corrupt_state message -> Format.pp_print_string ppf message
   | Parse_error { path; cause } ->
       Format.fprintf ppf "%s: %a" path Parse_error.pp cause
 
@@ -128,17 +130,29 @@ let lookup_cached_vector conn ~embedding_key =
   match query conn ~operation:"lookup embedding cache" q with
   | Error _ as error -> error
   | Ok [] -> Ok None
-  | Ok (value :: _) -> (
+  | Ok [ value ] -> (
       match value with
       | Db.Value.List values ->
           let rec loop acc = function
             | [] -> Ok (Some (List.rev acc))
             | Db.Value.Float f :: rest -> loop (f :: acc) rest
             | Db.Value.Int i :: rest -> loop (Int64.to_float i :: acc) rest
-            | _ -> Ok None
+            | _ ->
+                Error
+                  (Corrupt_state
+                     (Printf.sprintf
+                        "EmbeddingCache %s contains a non-numeric vector" embedding_key))
           in
           loop [] values
-      | _ -> Ok None)
+      | _ ->
+          Error
+            (Corrupt_state
+               (Printf.sprintf "EmbeddingCache %s has a non-list vector"
+                  embedding_key)))
+  | Ok _ ->
+      Error
+        (Corrupt_state
+           (Printf.sprintf "EmbeddingCache %s returned duplicate rows" embedding_key))
 
 let create_search_chunk conn ~now ~previous_key ~previous_changed_at
     ~(chunk : Project.search_chunk) =
@@ -411,16 +425,35 @@ let reconcile_tag_displays conn displays =
             "MATCH (t:Tag {key: $key}) SET t.display = $display")
     (Ok ()) displays
 
-let aliases_from_property_value = function
+let aliases_from_property_value ~path = function
   | Db.Value.String text -> (
       match Output.Json.parse text with
-      | Ok (Output.Json.String alias) -> [ alias ]
+      | Ok (Output.Json.String alias) -> Ok [ alias ]
       | Ok (Output.Json.List values) ->
-          List.filter_map
-            (function Output.Json.String alias -> Some alias | _ -> None)
-            values
-      | _ -> [])
-  | _ -> []
+          let rec strings acc = function
+            | [] -> Ok (List.rev acc)
+            | Output.Json.String alias :: rest -> strings (alias :: acc) rest
+            | _ ->
+                Error
+                  (Corrupt_state
+                     (Printf.sprintf
+                        "Document %s contains a non-string aliases value" path))
+          in
+          strings [] values
+      | Ok _ ->
+          Error
+            (Corrupt_state
+               (Printf.sprintf "Document %s contains an invalid aliases value" path))
+      | Error message ->
+          Error
+            (Corrupt_state
+               (Printf.sprintf "Document %s contains malformed aliases JSON: %s"
+                  path message)))
+  | Db.Value.Null -> Ok []
+  | _ ->
+      Error
+        (Corrupt_state
+           (Printf.sprintf "Document %s contains a non-string aliases row" path))
 
 let load_resolve_index conn =
   let q =
@@ -441,21 +474,25 @@ RETURN d.path AS path, d.title AS title, collect(p.value) AS alias_values"
   match query conn ~operation:"load resolve index" q with
   | Error _ as error -> error
   | Ok rows ->
-      let documents =
-        List.map
-          (fun (path, title, alias_values) ->
-            let aliases =
-              match alias_values with
-              | Db.Value.List values ->
-                  values
-                  |> List.concat_map aliases_from_property_value
-                  |> List.sort_uniq String.compare
-              | other -> aliases_from_property_value other
-            in
-            ({ path; title; aliases } : Resolve.document))
-          rows
+      let ( let* ) = Result.bind in
+      let rec decode_aliases path acc = function
+        | [] -> Ok (List.sort_uniq String.compare acc)
+        | value :: rest ->
+            let* aliases = aliases_from_property_value ~path value in
+            decode_aliases path (List.rev_append aliases acc) rest
       in
-      Ok (Resolve.build documents)
+      let rec decode_documents acc = function
+        | [] -> Ok (Resolve.build (List.rev acc))
+        | (path, title, alias_values) :: rest ->
+            let values =
+              match alias_values with Db.Value.List values -> values | value -> [ value ]
+            in
+            let* aliases = decode_aliases path [] values in
+            decode_documents
+              (({ path; title; aliases } : Resolve.document) :: acc)
+              rest
+      in
+      decode_documents [] rows
 
 let clear_resolutions conn =
   exec conn ~operation:"clear resolutions"

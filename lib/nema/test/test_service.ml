@@ -8313,6 +8313,34 @@ let test_note_ref_does_not_guess_invalid_path_basename () =
           | Error error -> Alcotest.fail (Note.show_error error)
           | Ok _ -> Alcotest.fail "invalid persisted Document path was exposed"))
 
+let test_corrupt_alias_json_rejected () =
+  with_db (fun conn embedding ->
+      let project path source =
+        match Project.of_source ~path ~source ~embedding_config:embedding with
+        | Ok document -> document
+        | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+      in
+      let upsert document =
+        Indexer.upsert_document conn ~embedding_config:embedding
+          ~now:(Time_util.now_unix ()) document
+      in
+      (match upsert (project "aliased.md" "---\naliases: [valid]\n---\n# A\n") with
+      | Ok () -> ()
+      | Error error -> Alcotest.fail (Indexer.show_error error));
+      (match
+         Db.Connection.exec conn
+           "MATCH (p:Property {document_path: 'aliased.md'}) WHERE p.path STARTS WITH '/aliases' SET p.value = 'not-json'"
+       with
+      | Ok () -> ()
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error));
+      match Indexer.resolve_all_references conn with
+      | Error (Indexer.Corrupt_state message) ->
+          Alcotest.(check bool)
+            "identifies malformed aliases" true
+            (String.starts_with ~prefix:"Document aliased.md" message)
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> Alcotest.fail "malformed derived aliases were silently ignored")
+
 let test_embedding_cache_reuse_on_reindex () =
   with_db (fun conn embedding ->
       let source = "# CacheReuse\n\nstable embedding text.\n" in
@@ -10014,6 +10042,8 @@ let () =
             test_note_ref_does_not_guess_invalid_path_basename;
           Alcotest.test_case "cypher document node export" `Quick
             test_cypher_returns_document_node;
+          Alcotest.test_case "rejects corrupt alias JSON" `Quick
+            test_corrupt_alias_json_rejected;
           Alcotest.test_case "embedding cache reuse on reindex" `Quick
             test_embedding_cache_reuse_on_reindex;
           Alcotest.test_case "embedding cache and superseded" `Quick

@@ -4,6 +4,7 @@ type error =
       cause : Eta_ladybug.error;
     }
   | File_error of string
+  | Corrupt_state of string
   | Parse_error of {
       path : string;
       cause : Parse_error.t;
