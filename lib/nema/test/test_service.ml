@@ -7662,7 +7662,7 @@ let test_vault_file_symlink_excluded () =
   write_file (Filename.concat vault "ok.md") "# Ok\n\nok\n";
   Unix.symlink outside (Filename.concat vault "alias.md");
   let v = Vault.make vault in
-  match Vault.walk v with
+  (match Vault.walk v with
   | Error e -> Alcotest.fail (Vault.show_error e)
   | Ok (files, diagnostics) ->
       let paths = List.map (fun f -> f.Vault.vault_path) files in
@@ -7672,7 +7672,11 @@ let test_vault_file_symlink_excluded () =
           Alcotest.(check bool)
             "file symlink reason" true
             (String.length reason > 0)
-      | _ -> Alcotest.fail "expected one file-symlink diagnostic")
+      | _ -> Alcotest.fail "expected one file-symlink diagnostic"));
+  match Vault.read_file v ~vault_path:"alias.md" with
+  | Error (Vault.Symlink_excluded { path = "alias.md"; _ }) -> ()
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok _ -> Alcotest.fail "direct vault read followed a file symlink"
 
 let test_vault_internal_symlink_excluded () =
   let vault = temp_dir "nema-vault-internal-symlink" in

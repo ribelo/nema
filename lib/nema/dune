@@ -3,7 +3,7 @@
  (public_name nema)
  (foreign_stubs
   (language c)
-  (names inotify_stubs))
+  (names inotify_stubs vault_stubs))
  (libraries
   unix
   threads

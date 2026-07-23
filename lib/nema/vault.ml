@@ -46,6 +46,9 @@ let under_root ~root candidate =
 let join_vault parent name =
   if parent = "" then name else parent ^ "/" ^ name
 
+external open_readonly_nofollow : string -> Unix.file_descr
+  = "nema_open_readonly_nofollow"
+
 let walk vault =
   match realpath vault.root with
   | Error message -> Error (Io_error message)
@@ -195,7 +198,16 @@ let read_file vault ~vault_path =
   | Ok vault_path ->
       let absolute = Filename.concat vault.root vault_path in
       (try
-         let source = In_channel.with_open_bin absolute In_channel.input_all in
+         let fd = open_readonly_nofollow absolute in
+         let source =
+           let channel = Unix.in_channel_of_descr fd in
+           Fun.protect
+             ~finally:(fun () -> close_in_noerr channel)
+             (fun () ->
+               match Unix.fstat fd with
+               | { Unix.st_kind = Unix.S_REG; _ } -> In_channel.input_all channel
+               | _ -> raise (Sys_error (absolute ^ ": not a regular file")))
+         in
          let valid = ref true in
          (try
             Uutf.String.fold_utf_8
@@ -208,7 +220,13 @@ let read_file vault ~vault_path =
            Error
              (Io_error (vault_path ^ ": file is not valid UTF-8"))
          else Ok source
-       with Sys_error message -> Error (Io_error message))
+       with
+      | Unix.Unix_error (Unix.ELOOP, _, _) ->
+          Error
+            (Symlink_excluded
+               { path = vault_path; reason = "file symlinks are not indexed" })
+      | Unix.Unix_error (_, _, message) | Sys_error message ->
+          Error (Io_error message))
 
 let content_hash_file ~absolute_path =
   try
