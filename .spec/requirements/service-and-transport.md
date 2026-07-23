@@ -28,6 +28,7 @@ The service binds loopback as a transport choice, not a security control.
 - The service shall not expose a Unix-domain socket or an MCP interface. ^svc-1ead
 - The CLI and AI agents shall obtain index data only as HTTP clients of the service, and no client shall open the database directly. ^svc-nxi7
 - When `nema serve` runs, the service shall run in the foreground and log to stderr. ^svc-7h0k
+- The foreground Service shall be constructed with its Eta maintenance observer already installed; watcher, inotify, job, and embedding work shall run inside named spans carrying applicable job identity, generation, worker state, pending-path counts, overflow state, and operation status rather than empty attributes. ^svc-otel
 - When `nema daemon` runs, the service shall start as a self-managed background process and persist its PID, unique instance id, base URL, and state location for later management. ^svc-ddft
 - When `nema daemon` succeeds, the service shall be identity-verified and structurally ready without requiring complete embedding coverage. ^svc-5fot
 - While starting a daemon, the parent shall wait until the directly spawned child becomes identity-verified and structurally ready, that exact child exits, or the identity-verified child reports that a Rebuild is required; it shall not report an arbitrary timeout or signal a process identified only by stale registry state, and in the Rebuild-required case it shall leave the Service running so `nema rebuild` can be submitted. ^svc-dwait

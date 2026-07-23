@@ -442,10 +442,7 @@ let run_service () =
                   Output.Stderr.error ("service-state persistence failed: " ^ message);
                   Output.Exit.code Internal_error
               | Ok persisted_state ->
-              let service =
-                Service.create ~config ~conn ~embedding_compatible ~persisted_state
-                  ?rebuild_required ~instance_id ~base_url ()
-              in
+              let service_ref = ref None in
               let exit_code =
                 try
                   Eio_main.run (fun env ->
@@ -453,17 +450,10 @@ let run_service () =
                           let net = Eio.Stdenv.net env in
                           let clock = Eio.Stdenv.clock env in
                           let mono_clock = Eio.Stdenv.mono_clock env in
-                          Service.set_monotonic_clock service mono_clock;
                           let client =
                             Eta_http_eio.Client.make_h1 ~sw ~net ()
                           in
-                          Service.set_http_client service client;
                           let domain_mgr = Eio.Stdenv.domain_mgr env in
-                          Service.set_planner_runner service
-                            {
-                              Service.run =
-                                (fun f -> Eio.Domain_manager.run domain_mgr f);
-                            };
                           let runtime =
                             Eta_eio.Runtime.create ~sw ~clock ()
                           in
@@ -473,6 +463,39 @@ let run_service () =
                           let maintenance_runtime =
                             Eta_eio.Runtime.create ~sw ~clock ()
                           in
+                          let work_observer : Service.work_observer =
+                            {
+                              run =
+                                (fun ~name ~attrs f ->
+                                  let effect =
+                                    Eta.Effect.sync f
+                                    |> Eta.Effect.annotate_all attrs
+                                    |> Eta.Effect.named name
+                                  in
+                                  match Eta.Runtime.run maintenance_runtime effect with
+                                  | Eta.Exit.Ok value -> value
+                                  | Eta.Exit.Error cause ->
+                                      raise
+                                        (Eta.Cause.squash
+                                           (fun _ ->
+                                             Failure
+                                               ("maintenance span failed: " ^ name))
+                                           cause));
+                            }
+                          in
+                          let service =
+                            Service.create ~config ~conn ~embedding_compatible
+                              ~persisted_state ?rebuild_required ~instance_id ~base_url
+                              ~work_observer ()
+                          in
+                          service_ref := Some service;
+                          Service.set_monotonic_clock service mono_clock;
+                          Service.set_http_client service client;
+                          Service.set_planner_runner service
+                            {
+                              Service.run =
+                                (fun f -> Eio.Domain_manager.run domain_mgr f);
+                            };
                           let run_effect effect =
                             match Eta.Runtime.run runtime effect with
                             | Eta.Exit.Ok value -> Ok value
@@ -493,25 +516,6 @@ let run_service () =
                             {
                               Service.run = run_effect;
                               run_cypher;
-                            };
-                          Service.set_work_observer service
-                            {
-                              Service.run =
-                                (fun ~name ~attrs f ->
-                                  let effect =
-                                    Eta.Effect.sync f
-                                    |> Eta.Effect.annotate_all attrs
-                                    |> Eta.Effect.named name
-                                  in
-                                  match Eta.Runtime.run maintenance_runtime effect with
-                                  | Eta.Exit.Ok value -> value
-                                  | Eta.Exit.Error cause ->
-                                      raise
-                                        (Eta.Cause.squash
-                                           (fun _ ->
-                                             Failure
-                                               ("maintenance span failed: " ^ name))
-                                           cause));
                             };
                               let addr =
                                 match String.lowercase_ascii config.bind.host with
@@ -587,7 +591,7 @@ let run_service () =
                   Output.Stderr.error ("service failed: " ^ Printexc.to_string exn);
                   70
               in
-              Service.close service;
+              Option.iter Service.close !service_ref;
               Db.close_connection conn;
               Unix.close lock_fd;
               exit_code)))

@@ -19,6 +19,7 @@ val create :
   ?rebuild_required:string ->
   instance_id:string ->
   base_url:string ->
+  work_observer:work_observer ->
   unit ->
   t
 
@@ -29,7 +30,6 @@ val close : t -> unit
 val set_http_client : t -> Eta_http.Client.t -> unit
 val set_effect_runner : t -> effect_runner -> unit
 val set_planner_runner : t -> planner_runner -> unit
-val set_work_observer : t -> work_observer -> unit
 val set_monotonic_clock : t -> _ Eio.Time.Mono.t -> unit
 val ready : t -> bool
 val instance_id : t -> string

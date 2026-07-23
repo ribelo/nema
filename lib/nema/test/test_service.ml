@@ -848,16 +848,20 @@ let make_config ?(host = "127.0.0.1") ?(port = 6362)
   | Error error -> Alcotest.fail (Config.show_error error)
 
 let create_service ~config ~conn ~embedding_compatible ?rebuild_required
-    ~instance_id ~base_url () =
+    ?work_observer ~instance_id ~base_url () =
   let persisted_state =
     match Service_state.load () with
     | Ok state -> state
     | Error message -> Alcotest.fail ("service-state load: " ^ message)
   in
+  let work_observer : Service.work_observer =
+    Option.value work_observer
+      ~default:{ Service.run = (fun ~name:_ ~attrs:_ f -> f ()) }
+  in
   Service.create ~config ~conn ~embedding_compatible ~persisted_state
-    ?rebuild_required ~instance_id ~base_url ()
+    ?rebuild_required ~instance_id ~base_url ~work_observer ()
 
-let with_ready_service ?(startup = true) ~vault_contents f =
+let with_ready_service ?(startup = true) ?work_observer ~vault_contents f =
   (* [f] receives [service] and absolute [vault] path. *)
   let vault = temp_dir "nema-vault" in
   let state = temp_dir "nema-state" in
@@ -890,7 +894,8 @@ let with_ready_service ?(startup = true) ~vault_contents f =
       | Ok conn ->
           let service =
             create_service ~config:cfg ~conn ~embedding_compatible:true
-              ~instance_id:"test-instance" ~base_url:"http://127.0.0.1:0" ()
+              ?work_observer ~instance_id:"test-instance"
+              ~base_url:"http://127.0.0.1:0" ()
           in
           Fun.protect
             ~finally:(fun () ->
@@ -6549,17 +6554,27 @@ let test_watch_coalesce_waits_quiet_period () =
           | _ -> Alcotest.fail "missing body")
       | _ -> Alcotest.fail "note object")
 
+let recording_observer observations : Service.work_observer =
+  {
+    run =
+      (fun ~name ~attrs f ->
+        observations := (name, attrs) :: !observations;
+        f ());
+  }
+
+let counting_observer work : Service.work_observer =
+  {
+    run =
+      (fun ~name:_ ~attrs:_ f ->
+        incr work;
+        f ());
+  }
+
 let test_background_sync_wakes_without_polling () =
   Unix.putenv "OPENROUTER_API_KEY" "";
-  with_ready_service ~vault_contents:[] (fun service _vault ->
-      let observations = ref [] in
-      Service.set_work_observer service
-        {
-          Service.run =
-            (fun ~name ~attrs f ->
-              observations := (name, attrs) :: !observations;
-              f ());
-        };
+  let observations = ref [] in
+  with_ready_service ~work_observer:(recording_observer observations)
+    ~vault_contents:[] (fun service _vault ->
       with_background service (fun mono_clock ->
           let job =
             match Service.accept_sync service with
@@ -6588,15 +6603,9 @@ let test_background_sync_wakes_without_polling () =
 
 let test_background_quiescence_has_no_periodic_work () =
   Unix.putenv "OPENROUTER_API_KEY" "";
-  with_ready_service ~vault_contents:[] (fun service _vault ->
-      let work = ref 0 in
-      Service.set_work_observer service
-        {
-          Service.run =
-            (fun ~name:_ ~attrs:_ f ->
-              incr work;
-              f ());
-        };
+  let work = ref 0 in
+  with_ready_service ~work_observer:(counting_observer work) ~vault_contents:[]
+    (fun service _vault ->
       with_background service (fun mono_clock ->
           Alcotest.(check bool)
             "initial classification completed" true
@@ -6608,7 +6617,8 @@ let test_background_quiescence_has_no_periodic_work () =
 
 let test_background_watcher_wakes_without_polling () =
   Unix.putenv "OPENROUTER_API_KEY" "";
-  with_ready_service
+  let observations = ref [] in
+  with_ready_service ~work_observer:(recording_observer observations)
     ~vault_contents:[ ("before.md", "# Before\n\nbefore_background_watch\n") ]
     (fun service vault ->
       with_background service (fun mono_clock ->
@@ -6621,7 +6631,16 @@ let test_background_watcher_wakes_without_polling () =
           in
           Alcotest.(check bool)
             "inotify wakes maintenance after debounce" true
-            (await_until mono_clock 60 indexed)))
+            (await_until mono_clock 60 indexed);
+          Alcotest.(check bool)
+            "inotify span has operational context" true
+            (List.exists
+               (fun (name, attrs) ->
+                 name = "nema.maintenance.inotify"
+                 && Option.is_some (List.assoc_opt "pending_paths_before" attrs)
+                 && Option.is_some (List.assoc_opt "overflow_before" attrs)
+                 && Option.is_some (List.assoc_opt "status" attrs))
+               !observations)))
 
 let test_background_exits_on_job_persistence_failure () =
   Unix.putenv "OPENROUTER_API_KEY" "";
@@ -6670,16 +6689,10 @@ let set_running_sync_for_background id =
 
 let test_background_running_sync_waits_for_watcher_deadline () =
   Unix.putenv "OPENROUTER_API_KEY" "";
-  with_ready_service ~vault_contents:[] (fun service vault ->
+  let work = ref 0 in
+  with_ready_service ~work_observer:(counting_observer work) ~vault_contents:[]
+    (fun service vault ->
       set_running_sync_for_background "background-running-sync-dirty";
-      let work = ref 0 in
-      Service.set_work_observer service
-        {
-          Service.run =
-            (fun ~name:_ ~attrs:_ f ->
-              incr work;
-              f ());
-        };
       write_file (Filename.concat vault "during.md")
         "# During\n\nbackground_running_sync_dirty\n";
       Service.observe_watch_event service
@@ -6697,15 +6710,9 @@ let test_background_running_sync_waits_for_watcher_deadline () =
 
 let test_background_running_sync_uses_watcher_without_worker_deadline () =
   Unix.putenv "OPENROUTER_API_KEY" "";
-  with_ready_service ~vault_contents:[] (fun service vault ->
-      let work = ref 0 in
-      Service.set_work_observer service
-        {
-          Service.run =
-            (fun ~name:_ ~attrs:_ f ->
-              incr work;
-              f ());
-        };
+  let work = ref 0 in
+  with_ready_service ~work_observer:(counting_observer work) ~vault_contents:[]
+    (fun service vault ->
       with_background service (fun mono_clock ->
           Alcotest.(check bool)
             "initial embedding demand settles" true

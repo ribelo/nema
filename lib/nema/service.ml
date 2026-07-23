@@ -40,7 +40,7 @@ type t = {
   mutable http_client : Eta_http.Client.t option;
   mutable effect_runner : effect_runner option;
   mutable planner_runner : planner_runner;
-  mutable work_observer : work_observer;
+  work_observer : work_observer;
   gate : Gate.t;
   jobs_mutex : Eio.Mutex.t;
   wake : Eio.Condition.t;
@@ -84,7 +84,7 @@ let retry_of_state (state : Service_state.t) =
       | [] | _ :: _ -> None)
 
 let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_required
-    ~instance_id ~base_url () =
+    ~instance_id ~base_url ~work_observer () =
   let worker_state, worker_error = worker_availability ~embedding_compatible in
   let persisted_retry = retry_of_state persisted_state in
   let now = Time_util.now_unix () in
@@ -136,7 +136,7 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     http_client = None;
     effect_runner = None;
     planner_runner = { run = (fun f -> f ()) };
-    work_observer = { run = (fun ~name:_ ~attrs:_ f -> f ()) };
+    work_observer;
     gate = Gate.create ();
     jobs_mutex = Eio.Mutex.create ();
     wake = Eio.Condition.create ();
@@ -173,7 +173,6 @@ let with_jobs t f =
 
 let set_effect_runner t runner = t.effect_runner <- Some runner
 let set_planner_runner t runner = t.planner_runner <- runner
-let set_work_observer t observer = t.work_observer <- observer
 
 let worker_next_batch_at t =
   Option.map Time_util.to_rfc3339 t.worker.next_batch_at
@@ -2375,8 +2374,14 @@ let run_background t ~mono_clock ~stop =
         | Signal | Deadline -> loop ~initial:false
         | Watcher ->
             ignore
-              (observe_work t ~name:"nema.maintenance.inotify" [] (fun () ->
-                   drain_watcher t));
+              (observe_work t ~name:"nema.maintenance.inotify"
+                 [
+                   ( "pending_paths_before",
+                     string_of_int (Hashtbl.length t.pending_watch_paths) );
+                   ("overflow_before", string_of_bool t.pending_watch_overflow);
+                   ("status", Health.watcher_status_to_string t.watcher_status);
+                 ]
+                 (fun () -> drain_watcher t));
             loop ~initial:false
   in
   try loop ~initial:true
