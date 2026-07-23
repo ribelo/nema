@@ -2577,9 +2577,9 @@ let search_handler t mode body =
                              ~details
                              ())
                       else
-                        let query_vec, provider_available =
+                        let query_vec, provider_failure =
                           match mode with
-                          | Search.Bm25 -> (None, true)
+                          | Search.Bm25 -> (None, None)
                           | Search.Vector | Search.Hybrid -> (
                               match api_key (), t.http_client, t.effect_runner with
                               | Some api_key, Some http, Some { run } -> (
@@ -2588,9 +2588,24 @@ let search_handler t mode body =
                                       t.embedding_config query
                                   in
                                   match run effect with
-                                  | Ok vector -> (Some vector, true)
-                                  | Error _ -> (None, false))
-                              | _ -> (None, false))
+                                  | Ok vector -> (Some vector, None)
+                                  | Error error ->
+                                      ( None,
+                                        Some
+                                          {
+                                            Search.message =
+                                              Query_embed.message error;
+                                            retry_after_s =
+                                              Query_embed.retry_after_s error;
+                                          } ))
+                              | _ ->
+                                  ( None,
+                                    Some
+                                      {
+                                        Search.message =
+                                          "query embedding runtime is unavailable";
+                                        retry_after_s = None;
+                                      } ))
                         in
                         (* srch-pvpo: the provider call occurs outside the gate.
                            Re-read all state under one read lease immediately
@@ -2623,8 +2638,9 @@ let search_handler t mode body =
                                 let input =
                                   if not embedding_compatible then
                                     Search.Vector_incompatible
-                                  else if not provider_available then
-                                    Search.Vector_provider_unavailable diagnostics
+                                  else if Option.is_some provider_failure then
+                                    Search.Vector_provider_unavailable
+                                      (diagnostics, provider_failure)
                                   else if
                                     (not embedding_ready) || covered <> total
                                   then Search.Vector_incomplete diagnostics
@@ -2634,7 +2650,7 @@ let search_handler t mode body =
                                         Search.Vector_ready { vector; total }
                                     | None ->
                                         Search.Vector_provider_unavailable
-                                          diagnostics
+                                          (diagnostics, provider_failure)
                                 in
                                 let plan =
                                   match mode with

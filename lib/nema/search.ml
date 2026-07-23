@@ -22,10 +22,15 @@ type embedding_diagnostics = {
   next_batch_at : string option;
 }
 
+type provider_failure = {
+  message : string;
+  retry_after_s : float option;
+}
+
 type vector_input =
   | Vector_ready of { vector : float array; total : int }
   | Vector_incompatible
-  | Vector_provider_unavailable of embedding_diagnostics
+  | Vector_provider_unavailable of embedding_diagnostics * provider_failure option
   | Vector_incomplete of embedding_diagnostics
 
 type plan = Bm25_plan | Vector_plan of vector_input | Hybrid_plan of vector_input
@@ -584,7 +589,8 @@ let finalize conn ~top ranked ~score_of ~distance_of =
       in
       loop [] (Hashtbl.create 16) hydrated
 
-let embedding_error ~code ~message ~covered ~total ~worker_state ~next_batch_at =
+let embedding_error ?provider_failure ~code ~message ~covered ~total ~worker_state
+    ~next_batch_at () =
   let worker_state =
     match worker_state with
     | Worker_idle -> "idle"
@@ -600,10 +606,19 @@ let embedding_error ~code ~message ~covered ~total ~worker_state ~next_batch_at 
          ("total_chunks", Output.Json.Int total);
          ("worker_state", Output.Json.String worker_state);
        ]
+      @ (match next_batch_at with
+        | None -> []
+        | Some value -> [ ("next_batch_at", Output.Json.String value) ])
       @
-      match next_batch_at with
+      match provider_failure with
       | None -> []
-      | Some value -> [ ("next_batch_at", Output.Json.String value) ])
+      | Some failure ->
+          [ ("provider_message", Output.Json.String failure.message) ]
+          @
+          match failure.retry_after_s with
+          | None -> []
+          | Some seconds ->
+              [ ("retry_after_seconds", Output.Json.Float seconds) ])
   in
   Error (Api (Error.make ~code ~message ~details ()))
 
@@ -617,18 +632,19 @@ let search conn ~plan ~query ~top ~filter =
                 ~message:
                   "embedding configuration is incompatible with indexed vectors; run `nema rebuild`"
                 ()))
-    | Vector_provider_unavailable diagnostics ->
+    | Vector_provider_unavailable (diagnostics, failure) ->
         embedding_error ~code:Error.Embedding_provider_unavailable
           ~message:"embedding provider is unavailable"
+          ?provider_failure:failure
           ~covered:diagnostics.covered ~total:diagnostics.total
           ~worker_state:diagnostics.worker_state
-          ~next_batch_at:diagnostics.next_batch_at
+          ~next_batch_at:diagnostics.next_batch_at ()
     | Vector_incomplete diagnostics ->
         embedding_error ~code:Error.Embedding_incomplete
           ~message:"embedding coverage is incomplete"
           ~covered:diagnostics.covered ~total:diagnostics.total
           ~worker_state:diagnostics.worker_state
-          ~next_batch_at:diagnostics.next_batch_at
+          ~next_batch_at:diagnostics.next_batch_at ()
   in
   let ( let* ) = Result.bind in
   let* eligible_ids =
@@ -646,8 +662,8 @@ let search conn ~plan ~query ~top ~filter =
         | Hybrid_plan (Vector_ready { total; _ }) ->
             Ok total
         | Vector_plan Vector_incompatible | Hybrid_plan Vector_incompatible -> Ok 0
-        | Vector_plan (Vector_provider_unavailable diagnostics)
-        | Hybrid_plan (Vector_provider_unavailable diagnostics)
+        | Vector_plan (Vector_provider_unavailable (diagnostics, _))
+        | Hybrid_plan (Vector_provider_unavailable (diagnostics, _))
         | Vector_plan (Vector_incomplete diagnostics)
         | Hybrid_plan (Vector_incomplete diagnostics) ->
             Ok diagnostics.total)

@@ -54,13 +54,13 @@ let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
   let input =
     if not embedding_compatible then Search.Vector_incompatible
     else if not provider_available then
-      Search.Vector_provider_unavailable diagnostics
+      Search.Vector_provider_unavailable (diagnostics, None)
     else if (not embedding_ready) || covered <> total then
       Search.Vector_incomplete diagnostics
     else
       match query_vec with
       | Some vector -> Search.Vector_ready { vector; total }
-      | None -> Search.Vector_provider_unavailable diagnostics
+      | None -> Search.Vector_provider_unavailable (diagnostics, None)
   in
   let plan =
     match mode with
@@ -338,7 +338,7 @@ let test_filter_vector_precondition_errors () =
           ~provider_available:false ~covered:0 ~total:2 ~worker_state:"idle"
           ~next_batch_at:None
       in
-      match provider with
+      (match provider with
       | Error (Search.Api err) ->
           Alcotest.(check string)
             "provider wins" "embedding_provider_unavailable"
@@ -355,7 +355,42 @@ let test_filter_vector_precondition_errors () =
                 | _ -> false)
           | _ -> Alcotest.fail "expected provider details")
       | Error e -> Alcotest.fail (Search.show_error e)
-      | Ok _ -> Alcotest.fail "expected embedding_provider_unavailable")
+      | Ok _ -> Alcotest.fail "expected embedding_provider_unavailable");
+      let diagnostics : Search.embedding_diagnostics =
+        {
+          covered = 0;
+          total = 2;
+          worker_state = Search.Worker_idle;
+          next_batch_at = None;
+        }
+      in
+      let failure : Search.provider_failure =
+        { message = "provider throttled"; retry_after_s = Some 12.5 }
+      in
+      match
+        Search.search conn
+          ~plan:
+            (Search.Vector_plan
+               (Search.Vector_provider_unavailable
+                  (diagnostics, Some failure)))
+          ~query:"q" ~top:5 ~filter:None
+      with
+      | Error (Search.Api error) -> (
+          match error.details with
+          | Output.Json.Object fields ->
+              Alcotest.(check (option string))
+                "provider message preserved" (Some "provider throttled")
+                (match List.assoc_opt "provider_message" fields with
+                | Some (Output.Json.String message) -> Some message
+                | _ -> None);
+              Alcotest.(check (option (float 0.)))
+                "retry delay preserved" (Some 12.5)
+                (match List.assoc_opt "retry_after_seconds" fields with
+                | Some (Output.Json.Float seconds) -> Some seconds
+                | _ -> None)
+          | _ -> Alcotest.fail "expected provider failure details")
+      | Error error -> Alcotest.fail (Search.show_error error)
+      | Ok _ -> Alcotest.fail "expected structured provider failure")
 
 let test_rrf_and_candidate_depth () =
   let freshness =

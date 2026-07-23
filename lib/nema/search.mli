@@ -22,10 +22,15 @@ type embedding_diagnostics = {
   next_batch_at : string option;
 }
 
+type provider_failure = {
+  message : string;
+  retry_after_s : float option;
+}
+
 type vector_input =
   | Vector_ready of { vector : float array; total : int }
   | Vector_incompatible
-  | Vector_provider_unavailable of embedding_diagnostics
+  | Vector_provider_unavailable of embedding_diagnostics * provider_failure option
   | Vector_incomplete of embedding_diagnostics
 
 type plan = Bm25_plan | Vector_plan of vector_input | Hybrid_plan of vector_input

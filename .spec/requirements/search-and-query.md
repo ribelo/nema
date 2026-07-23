@@ -104,3 +104,4 @@ query partial, incompatible, or superseded embedding sets.
 - Whenever health reports `ready=false` because the Vault is unavailable, every query endpoint shall return `service_unavailable`. ^srch-vunv
 - Vector and hybrid precondition error selection shall not depend on the implementation's check order. ^srch-1lyr
 - When `embedding_provider_unavailable` takes precedence while embedding coverage is also incomplete, its error details shall contain covered and total SearchChunk counts. ^srch-jndl
+- When query-vector generation fails with provider metadata, the `embedding_provider_unavailable` details shall preserve the provider message and `retry_after_seconds` when supplied rather than collapsing the failure to an availability Boolean. ^srch-perr
