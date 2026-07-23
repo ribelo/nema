@@ -2778,6 +2778,16 @@ let transitioned = function
   | Ok job -> job
   | Error message -> Alcotest.fail message
 
+let valid_test_state = function
+  | Ok state -> state
+  | Error message -> Alcotest.fail message
+
+let install_test_active state kind job =
+  Service_state.install_active ~kind ~job state |> valid_test_state
+
+let install_test_history state kind history =
+  Service_state.with_history ~kind history state |> valid_test_state
+
 let save_test_state state =
   match Service_state.save state with
   | Ok () -> ()
@@ -2839,11 +2849,9 @@ let test_resume_running_sync_before_accepted_rebuild () =
   in
   with_ready_service ~vault_contents:[]
     ~restart_state:(fun persisted ->
-      {
-          persisted with
-          sync = { persisted.sync with active = Some sync };
-          rebuild = { persisted.rebuild with active = Some rebuild };
-      })
+      persisted
+      |> fun state -> install_test_active state Service_state.Sync sync
+      |> fun state -> install_test_active state Service_state.Rebuild rebuild)
     (fun service _vault ->
       Service.resume_pending_jobs service;
       let rebuild_after =
@@ -2871,10 +2879,7 @@ let test_running_sync_reconciles_watch_before_completion () =
   in
   with_ready_service ~vault_contents:[]
     ~restart_state:(fun persisted ->
-      {
-          persisted with
-          sync = { persisted.sync with active = Some sync };
-      })
+      install_test_active persisted Service_state.Sync sync)
     (fun service vault ->
       (match Service.startup_reconcile service with
       | Ok () -> ()
@@ -3043,10 +3048,7 @@ let test_resume_running_rebuild_preserves_started_at () =
   job_ref := Some job;
   with_ready_service ~planner
     ~restart_state:(fun persisted ->
-      {
-        persisted with
-        rebuild = { persisted.rebuild with active = Some job };
-      })
+      install_test_active persisted Service_state.Rebuild job)
     ~vault_contents:[ ("a.md", "# A\n\nresume_started_at\n") ]
     (fun service _vault ->
       service_ref := Some service;
@@ -3082,10 +3084,7 @@ let check_failed_resumed_rebuild_recovery ~marked ~expect_rebuild_required =
   in
   with_ready_service
     ~restart_state:(fun persisted ->
-      {
-        persisted with
-        rebuild = { persisted.rebuild with active = Some job };
-      })
+      install_test_active persisted Service_state.Rebuild job)
     ~vault_contents:[ ("a.md", "# A\n\nresume_failure\n") ]
     (fun service vault ->
       let baseline =
@@ -4028,10 +4027,7 @@ let test_restart_restores_failed_sync_cooldown () =
           ~covered:0 ~total:1
       in
       save_test_state
-        {
-          Service_state.empty with
-          sync = { Service_state.empty.sync with history = [ failed ] };
-        };
+        (install_test_history Service_state.empty Service_state.Sync [ failed ]);
       let cfg =
         make_config vault
       in
@@ -4153,10 +4149,7 @@ let test_automatic_retry_success_clears_failed_sync_cooldown () =
           ~total:(List.length chunks)
       in
       save_test_state
-        {
-          Service_state.empty with
-          sync = { Service_state.empty.sync with history = [ failed ] };
-        };
+        (install_test_history Service_state.empty Service_state.Sync [ failed ]);
       let cfg =
         make_config vault
       in
@@ -4236,10 +4229,7 @@ let test_persisted_retry_does_not_override_missing_api_key () =
           ~total:1
       in
       save_test_state
-        {
-          Service_state.empty with
-          sync = { Service_state.empty.sync with history = [ failed ] };
-        };
+        (install_test_history Service_state.empty Service_state.Sync [ failed ]);
       let cfg =
         make_config vault
       in
@@ -4374,10 +4364,7 @@ let test_no_pending_embeddings_clear_retry_without_provider () =
         |> transitioned
       in
       save_test_state
-        {
-          Service_state.empty with
-          sync = { Service_state.empty.sync with active = Some running };
-        };
+        (install_test_active Service_state.empty Service_state.Sync running);
       let cfg =
         make_config vault
       in
@@ -6940,8 +6927,7 @@ let set_running_sync_for_background id =
       ~accepted_at:now
   in
   let persisted = load_test_state () in
-  save_test_state
-    { persisted with sync = { persisted.sync with active = Some sync } }
+  save_test_state (install_test_active persisted Service_state.Sync sync)
 
 let test_background_running_sync_waits_for_watcher_deadline () =
   Unix.putenv "OPENROUTER_API_KEY" "";

@@ -236,6 +236,15 @@ let test_health_decodes_instance_status () =
   | Error _ -> ()
   | Ok _ -> Alcotest.fail "malformed readiness must fail decoding")
 
+let valid_service_state = function
+  | Ok state -> state
+  | Error message -> Alcotest.fail message
+
+let install_active state kind = function
+  | None -> state
+  | Some job ->
+      Service_state.install_active ~kind ~job state |> valid_service_state
+
 let test_service_state_next_job_order () =
   let job kind state id accepted_at =
     let accepted = Service_state.accepted_job ~kind ~id ~accepted_at in
@@ -248,12 +257,10 @@ let test_service_state_next_job_order () =
     | Completed | Failed -> Alcotest.fail "unsupported next-job fixture state"
   in
   let select sync rebuild =
-    Service_state.next_job
-      {
-        Service_state.empty with
-        sync = { Service_state.empty.sync with active = sync };
-        rebuild = { Service_state.empty.rebuild with active = rebuild };
-      }
+    Service_state.empty
+    |> fun state -> install_active state Service_state.Sync sync
+    |> fun state -> install_active state Service_state.Rebuild rebuild
+    |> Service_state.next_job
   in
   let sync_running = job Service_state.Sync Service_state.Running "sr" 20. in
   let rebuild_accepted =
@@ -310,22 +317,18 @@ let test_service_state_save_load_roundtrip () =
     | Error message -> Alcotest.fail message
   in
   let state =
-    {
-      Service_state.empty with
-      instance =
-        Some
-          {
-            id = "inst-1";
-            pid = 4242;
-            base_url = "http://127.0.0.1:6362";
-            started_at = now;
-          };
-      sync =
-        {
-          active = None;
-          history = [ completed ];
-        };
-    }
+    Service_state.empty
+    |> Service_state.with_instance
+         (Some
+            {
+              id = "inst-1";
+              pid = 4242;
+              base_url = "http://127.0.0.1:6362";
+              started_at = now;
+            })
+    |> valid_service_state
+    |> Service_state.with_history ~kind:Service_state.Sync [ completed ]
+    |> valid_service_state
   in
   (match Service_state.save state with
   | Error e -> Alcotest.fail e
@@ -444,19 +447,17 @@ let test_service_state_rejects_impossible_jobs () =
             ])
   in
   expect_job_error "malformed running Rebuild mutation marker" malformed_marker;
+  let sync_state =
+    Service_state.install_active ~kind:Service_state.Sync ~job:sync
+      Service_state.empty
+    |> valid_service_state
+  in
   expect_service_state_error "two running jobs"
-    (Service_state.save
-       {
-         Service_state.empty with
-         sync = { Service_state.empty.sync with active = Some sync };
-         rebuild = { Service_state.empty.rebuild with active = Some rebuild };
-       });
+    (Service_state.install_active ~kind:Service_state.Rebuild ~job:rebuild
+       sync_state);
   expect_service_state_error "wrong slot kind"
-    (Service_state.save
-       {
-         Service_state.empty with
-         sync = { Service_state.empty.sync with active = Some rebuild };
-       });
+    (Service_state.install_active ~kind:Service_state.Sync ~job:rebuild
+       Service_state.empty);
   let incomplete =
     Service_state.job_to_json sync
     |> set_field "state" (Output.Json.String "completed")
@@ -500,15 +501,8 @@ let test_service_state_rejects_impossible_jobs () =
   in
   expect_job_error "negative summary count" negative_summary;
   expect_service_state_error "duplicate job id"
-    (Service_state.save
-       {
-         Service_state.empty with
-         sync =
-           {
-             Service_state.empty.sync with
-             history = [ valid_completed; valid_completed ];
-           };
-       });
+    (Service_state.with_history ~kind:Service_state.Sync
+       [ valid_completed; valid_completed ] Service_state.empty);
   let mismatched_generation =
     Service_state.job_to_json valid_completed
     |> set_field "generation" (Output.Json.Int 2)
@@ -1406,17 +1400,16 @@ let test_config_rejects_invalid_embedding () =
 let test_service_state_instance_shape () =
   let now = 1_700_000_000. in
   let state =
-    {
-      Service_state.empty with
-      instance =
-        Some
-          {
-            id = "abc";
-            pid = 123;
-            base_url = "http://127.0.0.1:6362";
-            started_at = now;
-          };
-    }
+    Service_state.with_instance
+      (Some
+         {
+           id = "abc";
+           pid = 123;
+           base_url = "http://127.0.0.1:6362";
+           started_at = now;
+         })
+      Service_state.empty
+    |> valid_service_state
   in
   (* Round-trip through save/load requires XDG paths; check job_to_json shape. *)
   let summary =

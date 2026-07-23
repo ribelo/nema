@@ -1086,6 +1086,58 @@ let trim_history history = history |> fun xs ->
   in
   take history_limit xs
 
+let slot (state : t) = function Sync -> state.sync | Rebuild -> state.rebuild
+
+let replace_slot (state : t) kind (slot : operation_slot) =
+  match kind with
+  | Sync -> { state with sync = slot }
+  | Rebuild -> { state with rebuild = slot }
+
+let checked (state : t) = Result.map (fun () -> state) (validate_state state)
+
+let with_instance instance (state : t) = checked { state with instance }
+
+let install_active ~kind ~(job : job) (state : t) =
+  let current = slot state kind in
+  match current.active with
+  | Some active when not (String.equal active.id job.id) ->
+      Error ("active job changed: " ^ active.id)
+  | None | Some _ ->
+      checked (replace_slot state kind { current with active = Some job })
+
+let finish_active ~kind ~(job : job) (state : t) =
+  let current = slot state kind in
+  match current.active with
+  | Some active when String.equal active.id job.id ->
+      checked
+        (replace_slot state kind
+           { active = None; history = trim_history (job :: current.history) })
+  | Some active -> Error ("active job changed: " ^ active.id)
+  | None -> Error ("active job disappeared: " ^ job.id)
+
+let replace_job ~kind ~(job : job) (state : t) =
+  let current = slot state kind in
+  match current.active with
+  | Some active when String.equal active.id job.id ->
+      checked (replace_slot state kind { current with active = Some job })
+  | _ ->
+      let found = ref false in
+      let history =
+        List.map
+          (fun (existing : job) ->
+            if String.equal existing.id job.id then (
+              found := true;
+              job)
+            else existing)
+          current.history
+      in
+      if !found then checked (replace_slot state kind { current with history })
+      else Error ("job disappeared: " ^ job.id)
+
+let with_history ~kind (history : job list) (state : t) =
+  let current = slot state kind in
+  checked (replace_slot state kind { current with history })
+
 let find_job state ~kind ~id =
   let slot = match kind with Sync -> state.sync | Rebuild -> state.rebuild in
   match slot.active with

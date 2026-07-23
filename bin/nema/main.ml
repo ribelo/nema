@@ -439,18 +439,16 @@ let parse_cmd =
 let persist_instance ~instance_id ~base_url =
   let ( let* ) = Result.bind in
   let* state = load_service_state () in
-  let state =
-    {
-      state with
-      instance =
-        Some
-          {
-            id = instance_id;
-            pid = Unix.getpid ();
-            base_url;
-            started_at = Time_util.now_unix ();
-          };
-    }
+  let* state =
+    Service_state.with_instance
+      (Some
+         {
+           id = instance_id;
+           pid = Unix.getpid ();
+           base_url;
+           started_at = Time_util.now_unix ();
+         })
+      state
   in
   let* () = save_service_state state in
   Ok state

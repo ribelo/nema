@@ -60,12 +60,12 @@ type instance = {
   started_at : float;
 }
 
-type operation_slot = {
+type operation_slot = private {
   active : job option;
   history : job list;
 }
 
-type t = {
+type t = private {
   schema_version : int;
   instance : instance option;
   sync : operation_slot;
@@ -116,6 +116,26 @@ val next_job : t -> (job_kind * job) option
 (** Select the previously running job first. When none is running, select the
     earliest accepted job, preferring Rebuild only for equal timestamps. *)
 val trim_history : job list -> job list
+
+val with_instance : instance option -> t -> (t, string) result
+
+val install_active :
+  kind:job_kind -> job:job -> t -> (t, string) result
+(** Install a validated accepted/running job into an empty slot, or replace the
+    same active job after a validated phase transition. *)
+
+val finish_active :
+  kind:job_kind -> job:job -> t -> (t, string) result
+(** Move the named active job into bounded terminal history. *)
+
+val replace_job :
+  kind:job_kind -> job:job -> t -> (t, string) result
+(** Replace the same job in its active slot or history without changing its
+    placement. *)
+
+val with_history :
+  kind:job_kind -> job list -> t -> (t, string) result
+(** Construct validated durable history, primarily for state restoration. *)
 
 (** True when health identity matches the persisted instance registry. *)
 val identity_matches :

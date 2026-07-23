@@ -48,27 +48,11 @@ let mutation_error message =
   Error.make ~code:Error.Internal_error
     ~message:("service-state mutation failed: " ^ message) ()
 
-let transition = Result.map_error mutation_error
+let transition result = Result.map_error mutation_error result
 
 let slot (state : Service_state.t) = function
   | Service_state.Sync -> state.Service_state.sync
   | Rebuild -> state.rebuild
-
-let replace_active (state : Service_state.t) kind job =
-  match kind with
-  | Service_state.Sync ->
-      { state with sync = { state.sync with active = Some job } }
-  | Rebuild ->
-      { state with rebuild = { state.rebuild with active = Some job } }
-
-let finish (state : Service_state.t) kind job =
-  let current = slot state kind in
-  let history = Service_state.trim_history (job :: current.history) in
-  match kind with
-  | Service_state.Sync ->
-      { state with sync = { active = None; history } }
-  | Rebuild ->
-      { state with rebuild = { active = None; history } }
 
 let active (state : Service_state.t) ~kind ~id =
   match (slot state kind).active with
@@ -84,7 +68,9 @@ let accept_now t ~kind ~id ~accepted_at =
           Ok (Unchanged (job, false))
       | _ ->
           let job = Service_state.accepted_job ~kind ~id ~accepted_at in
-          Ok (Replace (replace_active state kind job, (job, true))))
+          Result.map
+            (fun state -> Replace (state, (job, true)))
+            (transition (Service_state.install_active ~kind ~job state)))
 
 let find_job_now t ~kind ~id =
   Result.map
@@ -101,7 +87,8 @@ let start_now t ~kind ~id ~started_at =
       let ( let* ) = Result.bind in
       let* job = active state ~kind ~id in
       let* job = transition (Service_state.start_job ~started_at job) in
-      Ok (Replace (replace_active state kind job, job)))
+      let* state = transition (Service_state.install_active ~kind ~job state) in
+      Ok (Replace (state, job)))
 
 let checkpoint_with_now t ~kind ~id make_checkpoint =
   transact_now t (fun state ->
@@ -113,7 +100,8 @@ let checkpoint_with_now t ~kind ~id make_checkpoint =
       let* job =
         transition (Service_state.checkpoint_job ~generation ~summary job)
       in
-      Ok (Replace (replace_active state kind job, job)))
+      let* state = transition (Service_state.install_active ~kind ~job state) in
+      Ok (Replace (state, job)))
 
 let checkpoint_running_sync_with_now t make_checkpoint =
   transact_now t (fun state ->
@@ -126,7 +114,11 @@ let checkpoint_running_sync_with_now t make_checkpoint =
           let* job =
             transition (Service_state.checkpoint_job ~generation ~summary job)
           in
-          Ok (Replace (replace_active state Service_state.Sync job, true))
+          let* state =
+            transition
+              (Service_state.install_active ~kind:Service_state.Sync ~job state)
+          in
+          Ok (Replace (state, true))
       | _ -> Ok (Unchanged false))
 
 let set_sync_retry_now t ~retry =
@@ -135,10 +127,14 @@ let set_sync_retry_now t ~retry =
       | Some job when Service_state.state job = Service_state.Running ->
           let ( let* ) = Result.bind in
           let* job = transition (Service_state.with_sync_retry job retry) in
-          Ok (Replace (replace_active state Service_state.Sync job, true))
+          let* state =
+            transition
+              (Service_state.install_active ~kind:Service_state.Sync ~job state)
+          in
+          Ok (Replace (state, true))
       | _ -> (
           match state.sync.history with
-          | job :: rest
+          | job :: _rest
             when Service_state.state job = Service_state.Failed
                  && (match Service_state.error job with
                     | Some prior ->
@@ -146,8 +142,9 @@ let set_sync_retry_now t ~retry =
                     | None -> false) ->
               let ( let* ) = Result.bind in
               let* job = transition (Service_state.with_sync_retry job retry) in
-              let state =
-                { state with sync = { state.sync with history = job :: rest } }
+              let* state =
+                transition
+                  (Service_state.replace_job ~kind:Service_state.Sync ~job state)
               in
               Ok (Replace (state, true))
           | _ -> Ok (Unchanged false)))
@@ -160,16 +157,21 @@ let clear_sync_retry_now t =
              && Option.is_some (Service_state.sync_retry job) ->
           let ( let* ) = Result.bind in
           let* job = transition (Service_state.without_operational job) in
-          Ok (Replace (replace_active state Service_state.Sync job, true))
+          let* state =
+            transition
+              (Service_state.install_active ~kind:Service_state.Sync ~job state)
+          in
+          Ok (Replace (state, true))
       | _ -> (
           match state.sync.history with
-          | job :: rest
+          | job :: _rest
             when Service_state.state job = Service_state.Failed
                  && Option.is_some (Service_state.sync_retry job) ->
               let ( let* ) = Result.bind in
               let* job = transition (Service_state.without_operational job) in
-              let state =
-                { state with sync = { state.sync with history = job :: rest } }
+              let* state =
+                transition
+                  (Service_state.replace_job ~kind:Service_state.Sync ~job state)
               in
               Ok (Replace (state, true))
           | _ -> Ok (Unchanged false)))
@@ -181,7 +183,10 @@ let mark_rebuild_mutation_started_now t ~id =
       let* job =
         transition (Service_state.with_rebuild_mutation_started job)
       in
-      Ok (Replace (replace_active state Rebuild job, job)))
+      let* state =
+        transition (Service_state.install_active ~kind:Rebuild ~job state)
+      in
+      Ok (Replace (state, job)))
 
 let complete_now t ~kind ~id ~finished_at ~generation ~summary =
   transact_now t (fun state ->
@@ -192,7 +197,8 @@ let complete_now t ~kind ~id ~finished_at ~generation ~summary =
           (Service_state.complete_job ~finished_at ~generation
              ~summary:(summary job) job)
       in
-      Ok (Replace (finish state kind job, job)))
+      let* state = transition (Service_state.finish_active ~kind ~job state) in
+      Ok (Replace (state, job)))
 
 let fail_now t ~kind ~id ~finished_at ~generation ~summary ~error ~operational =
   transact_now t (fun state ->
@@ -203,7 +209,8 @@ let fail_now t ~kind ~id ~finished_at ~generation ~summary ~error ~operational =
           (Service_state.fail_job ~finished_at ~generation:(generation job)
              ~summary:(summary job) ~error ~operational job)
       in
-      Ok (Replace (finish state kind job, job)))
+      let* state = transition (Service_state.finish_active ~kind ~job state) in
+      Ok (Replace (state, job)))
 
 let effect name operation =
   Eta.Effect.sync_result operation |> Eta.Effect.named ("nema.jobs." ^ name)
