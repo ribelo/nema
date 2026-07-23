@@ -1900,29 +1900,32 @@ let continue_running_sync t (job : Service_state.job) =
                     ~covered ~total)
 
 let run_sync_job t (job : Service_state.job) =
-  match load_state () with
+  let started =
+    with_jobs t (fun () ->
+        let ( let* ) = Result.bind in
+        let* state = load_state () in
+        let job =
+          {
+            job with
+            state = Service_state.Running;
+            started_at =
+              (match job.started_at with
+              | Some _ as started_at -> started_at
+              | None -> Some (Time_util.now_unix ()));
+          }
+        in
+        let state =
+          update_slot state Service_state.Sync (fun slot ->
+              { slot with active = Some job })
+        in
+        let* () = save_state state in
+        Ok job)
+  in
+  match started with
   | Error error -> log_persistence_error error
-  | Ok state ->
-  let job =
-    {
-      job with
-      state = Service_state.Running;
-      started_at =
-        (match job.started_at with
-        | Some _ as started_at -> started_at
-        | None -> Some (Time_util.now_unix ()));
-    }
-  in
-  let state =
-    update_slot state Service_state.Sync (fun slot -> { slot with active = Some job })
-  in
-  t.worker.bypass_quiet <- true;
-  (match save_state state with
-  | Error error ->
-      t.worker.bypass_quiet <- false;
-      log_persistence_error error
-  | Ok () ->
-  match structural_reconcile t ~force_reparse:false () with
+  | Ok job ->
+      t.worker.bypass_quiet <- true;
+      (match structural_reconcile t ~force_reparse:false () with
   | Error message ->
       let job =
         {
@@ -1939,12 +1942,13 @@ let run_sync_job t (job : Service_state.job) =
           operational = None;
         }
       in
-      (match load_state () with
-      | Error error -> log_persistence_error error
-      | Ok state -> (
-          match save_state (finish_job state Service_state.Sync job) with
-          | Ok () -> ()
-          | Error error -> log_persistence_error error))
+      with_jobs t (fun () ->
+          match load_state () with
+          | Error error -> log_persistence_error error
+          | Ok state -> (
+              match save_state (finish_job state Service_state.Sync job) with
+              | Ok () -> ()
+              | Error error -> log_persistence_error error))
   | Ok summary ->
       let sync_summary =
         Service_state.Sync_summary
@@ -1965,16 +1969,18 @@ let run_sync_job t (job : Service_state.job) =
           summary = Some sync_summary;
         }
       in
-      (match load_state () with
+      (match
+         with_jobs t (fun () ->
+             let ( let* ) = Result.bind in
+             let* state = load_state () in
+             let state =
+               update_slot state Service_state.Sync (fun slot ->
+                   { slot with active = Some job })
+             in
+             save_state state)
+       with
       | Error error -> log_persistence_error error
-      | Ok state ->
-          let state =
-            update_slot state Service_state.Sync (fun slot ->
-                { slot with active = Some job })
-          in
-          (match save_state state with
-          | Error error -> log_persistence_error error
-          | Ok () ->
+      | Ok () ->
       match process_embeddings_step t ~bypass_quiet:true with
       | Error message -> (
           match active_running_sync job.id with
@@ -2019,16 +2025,17 @@ let run_sync_job t (job : Service_state.job) =
                              ~default:"embedding provider is unavailable")
                         ~covered ~total
                     else
-                      (match load_state () with
-                      | Error error -> log_persistence_error error
-                      | Ok state ->
-                          let state =
-                            update_slot state Service_state.Sync (fun slot ->
-                                { slot with active = Some active })
-                          in
-                          match save_state state with
-                          | Ok () -> ()
-                          | Error error -> log_persistence_error error)))))
+                      with_jobs t (fun () ->
+                          match load_state () with
+                          | Error error -> log_persistence_error error
+                          | Ok state ->
+                              let state =
+                                update_slot state Service_state.Sync (fun slot ->
+                                    { slot with active = Some active })
+                              in
+                              match save_state state with
+                              | Ok () -> ()
+                              | Error error -> log_persistence_error error))))
 
 let rebuild_schema_in_place t =
   match
@@ -2080,30 +2087,32 @@ let persist_rebuild_required_marker t =
 
 let run_rebuild_job t (job : Service_state.job) =
   let resumed_may_have_mutated = Service_state.rebuild_mutation_started job in
-  match load_state () with
+  let started =
+    with_jobs t (fun () ->
+        let ( let* ) = Result.bind in
+        let* state = load_state () in
+        let job =
+          {
+            job with
+            state = Service_state.Running;
+            started_at =
+              (match job.started_at with
+              | Some _ as started_at -> started_at
+              | None -> Some (Time_util.now_unix ()));
+          }
+        in
+        let state =
+          update_slot state Service_state.Rebuild (fun slot ->
+              { slot with active = Some job })
+        in
+        let* () = save_state state in
+        Ok job)
+  in
+  match started with
   | Error error ->
       log_persistence_error error;
       Rebuild_not_completed
-  | Ok state ->
-  let job =
-    {
-      job with
-      state = Service_state.Running;
-      started_at =
-        (match job.started_at with
-        | Some _ as started_at -> started_at
-        | None -> Some (Time_util.now_unix ()));
-    }
-  in
-  let state =
-    update_slot state Service_state.Rebuild (fun slot ->
-        { slot with active = Some job })
-  in
-  (match save_state state with
-  | Error error ->
-      log_persistence_error error;
-      Rebuild_not_completed
-  | Ok () ->
+  | Ok job ->
   let mutation_began = ref false in
   let plan_and_publish () =
     (* Plan while still serving the previous generation. *)
@@ -2202,12 +2211,13 @@ let run_rebuild_job t (job : Service_state.job) =
           operational = None;
         }
       in
-      (match load_state () with
-      | Error error -> log_persistence_error error
-      | Ok state -> (
-          match save_state (finish_job state Service_state.Rebuild job) with
-          | Ok () -> ()
-          | Error error -> log_persistence_error error));
+      with_jobs t (fun () ->
+          match load_state () with
+          | Error error -> log_persistence_error error
+          | Ok state -> (
+              match save_state (finish_job state Service_state.Rebuild job) with
+              | Ok () -> ()
+              | Error error -> log_persistence_error error));
       Rebuild_not_completed)
   | Ok summary ->
       t.rebuild_required_reason <- None;
@@ -2239,12 +2249,13 @@ let run_rebuild_job t (job : Service_state.job) =
               operational = None;
             }
           in
-          (match load_state () with
-          | Error error -> log_persistence_error error
-          | Ok state -> (
-              match save_state (finish_job state Service_state.Rebuild job) with
-              | Ok () -> ()
-              | Error error -> log_persistence_error error));
+          with_jobs t (fun () ->
+              match load_state () with
+              | Error error -> log_persistence_error error
+              | Ok state -> (
+                  match save_state (finish_job state Service_state.Rebuild job) with
+                  | Ok () -> ()
+                  | Error error -> log_persistence_error error));
           Rebuild_not_completed)
       | Ok items ->
           let job =
@@ -2268,17 +2279,18 @@ let run_rebuild_job t (job : Service_state.job) =
               operational = None;
             }
           in
-          (match load_state () with
-          | Error error ->
-              log_persistence_error error;
-              Rebuild_not_completed
-          | Ok state -> (
-              match save_state (finish_job state Service_state.Rebuild job) with
-              | Ok () -> Rebuild_completed
+          with_jobs t (fun () ->
+              match load_state () with
               | Error error ->
-                  t.ready <- false;
                   log_persistence_error error;
-                  Rebuild_not_completed))))
+                  Rebuild_not_completed
+              | Ok state -> (
+                  match save_state (finish_job state Service_state.Rebuild job) with
+                  | Ok () -> Rebuild_completed
+                  | Error error ->
+                      t.ready <- false;
+                      log_persistence_error error;
+                      Rebuild_not_completed)))
 
 
 let run_maintenance_once t =

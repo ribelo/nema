@@ -90,6 +90,7 @@ successfully indexed representation to be deleted.
 - A terminal Rebuild summary shall contain exactly `generation`, `documents_indexed`, `documents_failed`, `sections_indexed`, `search_chunks_indexed`, and `embedding_queue_size`. ^rbld-sum1
 - Every job-summary count shall be a non-negative integer, and a failed job may expose its last complete partial summary together with the common error object. ^jobs-sum1
 - The service shall persist a job's accepted state before returning HTTP `202`, its running state before beginning work, and its terminal state before exposing that state through status. ^jobs-dur1
+- Every service-state job transition shall hold the Service job mutex across load, validation, mutation, and durable replacement so concurrent HTTP acceptance and maintenance publication cannot lose one another's updates. ^jobs-txn1
 - When a job terminates, the service shall move it from active to newest-first history and persist both changes in the same atomic service-state replacement. ^jobs-hist
 - A Sync or Rebuild job state shall be exactly `accepted`, `running`, `completed`, or `failed`. ^jobs-sta1
 - If `GET /sync/{id}` or `GET /rebuild/{id}` addresses an unknown or expired id, then the service shall return HTTP `404`. ^jobs-404x
