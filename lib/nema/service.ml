@@ -1,6 +1,6 @@
 type worker_snapshot = {
   mutable state : Health.worker_state;
-  mutable next_batch_at : string option;
+  mutable next_batch_at : float option;
   mutable last_error : string option;
   mutable bypass_quiet : bool;
 }
@@ -94,7 +94,7 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
         (worker_state, None, worker_error, false, 0)
     | _, Some retry when retry.not_before > now ->
         ( Health.Backoff,
-          Some (Time_util.to_rfc3339 retry.not_before),
+          Some retry.not_before,
           Some retry.message,
           retry.bypass_quiet,
           retry.attempts_in_cycle )
@@ -144,11 +144,7 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     embedding_attempts = attempts;
     retry_random = Eta.Capabilities.random_default ();
     embedding_dirty = true;
-    worker_deadline_mono =
-      Option.bind next_batch_at (fun timestamp ->
-          match Time_util.of_rfc3339 timestamp with
-          | Ok deadline -> Some deadline
-          | Error _ -> None);
+    worker_deadline_mono = next_batch_at;
     file_mtimes = Hashtbl.create 256;
     rebuild_required_reason = rebuild_required;
     watcher = None;
@@ -178,6 +174,9 @@ let set_effect_runner t runner = t.effect_runner <- Some runner
 let set_planner_runner t runner = t.planner_runner <- runner
 let set_work_observer t observer = t.work_observer <- observer
 
+let worker_next_batch_at t =
+  Option.map Time_util.to_rfc3339 t.worker.next_batch_at
+
 let monotonic_seconds clock =
   Eio.Time.Mono.now clock |> Mtime.to_uint64_ns |> Int64.to_float
   |> fun nanoseconds -> nanoseconds /. 1_000_000_000.
@@ -185,10 +184,9 @@ let monotonic_seconds clock =
 let set_monotonic_clock t clock =
   if not t.monotonic_clock_set then (
     let remaining =
-      Option.bind t.worker.next_batch_at (fun timestamp ->
-          match Time_util.of_rfc3339 timestamp with
-          | Ok deadline -> Some (max 0. (deadline -. Time_util.now_unix ()))
-          | Error _ -> None)
+      Option.map
+        (fun deadline -> max 0. (deadline -. Time_util.now_unix ()))
+        t.worker.next_batch_at
     in
     t.now_mono <- (fun () -> monotonic_seconds clock);
     t.worker_deadline_mono <-
@@ -202,13 +200,13 @@ let clear_worker_deadline t =
   t.worker_deadline_mono <- None
 
 let set_worker_deadline t deadline =
-  t.worker.next_batch_at <- Some (Time_util.to_rfc3339 deadline);
+  t.worker.next_batch_at <- Some deadline;
   let delay = max 0. (deadline -. Time_util.now_unix ()) in
   t.worker_deadline_mono <- Some (t.now_mono () +. delay)
 
 let set_worker_delay t delay =
   let deadline = Time_util.now_unix () +. delay in
-  t.worker.next_batch_at <- Some (Time_util.to_rfc3339 deadline);
+  t.worker.next_batch_at <- Some deadline;
   t.worker_deadline_mono <- Some (t.now_mono () +. delay);
   deadline
 
@@ -395,7 +393,7 @@ let unavailable_health t ?previous ?observation ~check_id reason =
     ~watcher_status:t.watcher_status
     ~watcher_last_event_at:t.watcher_last_event_at
     ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
-    ~next_batch_at:t.worker.next_batch_at
+    ~next_batch_at:(worker_next_batch_at t)
     ~embedding_last_error:t.worker.last_error ~check_id ~reason ()
 
 let health t =
@@ -415,7 +413,7 @@ let health t =
         ~watcher_status:t.watcher_status
         ~watcher_last_event_at:t.watcher_last_event_at
         ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
-        ~next_batch_at:t.worker.next_batch_at
+        ~next_batch_at:(worker_next_batch_at t)
         ~embedding_last_error:t.worker.last_error
         ~embedding_compatible:t.embedding_compatible
         ~unindexed_documents:(Hashtbl.length t.unindexed) ~reconciliation_errors
@@ -452,9 +450,7 @@ let save_retry_error t ~message ?retry_after_until () =
       let* state = load_state () in
       let* not_before =
         match t.worker.next_batch_at with
-        | Some timestamp ->
-            Result.map_error (persistence_error "save")
-              (Time_util.of_rfc3339 timestamp)
+        | Some timestamp -> Ok timestamp
         | None ->
             Error
               (persistence_error "save"
@@ -642,8 +638,7 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
   | Ok (files, diagnostics) ->
       t.vault_unavailable <- false;
       List.iter
-        (fun diagnostic ->
-          prerr_endline ("nema: " ^ Vault.show_error diagnostic))
+        (fun diagnostic -> Output.Stderr.error (Vault.show_error diagnostic))
         diagnostics;
       match
         if ignore_existing then Ok []
@@ -704,7 +699,7 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
                         incr failed;
                         let message = Format.asprintf "%a" Parse_error.pp cause in
                         failures := (file.vault_path, message) :: !failures;
-                        prerr_endline
+                        Output.Stderr.error
                           (Printf.sprintf "nema: parse error %s: %s"
                              file.vault_path message);
                         (match previous with
@@ -1416,19 +1411,16 @@ let fail_running_sync_unlocked t (job : Service_state.job) ~code ~message ~cover
   in
   let operational =
     match (code, t.worker.state, t.worker.next_batch_at) with
-    | Error.Embedding_provider_unavailable, Health.Backoff, Some not_before -> (
-        match Time_util.of_rfc3339 not_before with
-        | Error _ -> None
-        | Ok not_before ->
-            Some
-              (Service_state.Sync_retry
-                 {
-                   attempts_in_cycle = t.embedding_attempts;
-                   not_before;
-                   retry_after_until = None;
-                   bypass_quiet = false;
-                   message;
-                 }))
+    | Error.Embedding_provider_unavailable, Health.Backoff, Some not_before ->
+        Some
+          (Service_state.Sync_retry
+             {
+               attempts_in_cycle = t.embedding_attempts;
+               not_before;
+               retry_after_until = None;
+               bypass_quiet = false;
+               message;
+             })
     | _ -> None
   in
   let finished =
@@ -2633,7 +2625,11 @@ let search_handler t mode body =
                             match t.worker.next_batch_at with
                             | None -> []
                             | Some value ->
-                                [ ("next_batch_at", Output.Json.String value) ])
+                                [
+                                  ( "next_batch_at",
+                                    Output.Json.String
+                                      (Time_util.to_rfc3339 value) );
+                                ])
                         in
                         error_response
                           (Error.make ~code:Error.Embedding_incomplete
@@ -2678,7 +2674,7 @@ let search_handler t mode body =
                                     ~worker_state:
                                       (Health.worker_state_to_string
                                          t.worker.state)
-                                    ~next_batch_at:t.worker.next_batch_at
+                                    ~next_batch_at:(worker_next_batch_at t)
                                 with
                                 | Error (Search.Api error) -> error_response error
                                 | Error error ->
