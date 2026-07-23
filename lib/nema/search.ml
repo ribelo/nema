@@ -364,77 +364,97 @@ let rrf ~bm25 ~vector =
          | 0 -> String.compare id1 id2
          | c -> c)
 
-let hydrate_backlinks conn ~document_path =
-  (* Collect via three direct MATCH branches then aggregate in OCaml. Ladybug
-     drops some ResolvesToBlock rows from EXISTS-OR / relationship-union shapes. *)
+let hydrate_backlinks conn ~document_paths =
   let branch ~cypher =
     let q =
       Db.Query.raw ~cypher
-        ~params:[ Db.Param.string "path" document_path ]
-        ~decode:Db.Decode.(tuple2 (string "path") (string "title"))
+        ~params:
+          [
+            Db.Param.list "paths"
+              (List.map (fun path -> Db.Value.String path) document_paths);
+          ]
+        ~decode:
+          Db.Decode.(tuple2 (string "target_path") (tuple2 (string "path") (string "title")))
         ()
     in
     Db.Connection.query conn q |> db "hydrate backlinks branch"
   in
   let doc_cypher =
     "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document)\n\
-     WHERE td.path = $path AND r.kind IN ['link','embed']\n\
-     RETURN src.path AS path, src.title AS title, r.id AS rid"
+     WHERE td.path IN $paths AND r.kind IN ['link','embed']\n\
+     RETURN td.path AS target_path, src.path AS path, src.title AS title, r.id AS rid"
   in
   let sec_cypher =
     "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section)\n\
-     WHERE ts.document_path = $path AND r.kind IN ['link','embed']\n\
-     RETURN src.path AS path, src.title AS title, r.id AS rid"
+     WHERE ts.document_path IN $paths AND r.kind IN ['link','embed']\n\
+     RETURN ts.document_path AS target_path, src.path AS path, src.title AS title, r.id AS rid"
   in
   let blk_cypher =
     "MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block)\n\
-     WHERE tb.document_path = $path AND r.kind IN ['link','embed']\n\
-     RETURN src.path AS path, src.title AS title, r.id AS rid"
+     WHERE tb.document_path IN $paths AND r.kind IN ['link','embed']\n\
+     RETURN tb.document_path AS target_path, src.path AS path, src.title AS title, r.id AS rid"
   in
-  (* decode drops rid; count occurrences per source by repeating rows. *)
   match
     ( branch ~cypher:doc_cypher,
       branch ~cypher:sec_cypher,
       branch ~cypher:blk_cypher )
   with
-  | Error _ as error, _, _ | _, (Error _ as error), _ | _, _, (Error _ as error)
-    ->
+  | Error _ as error, _, _ | _, (Error _ as error), _ | _, _, (Error _ as error) ->
       error
   | Ok docs, Ok secs, Ok blks ->
-      let counts = Hashtbl.create 16 in
-      let titles = Hashtbl.create 16 in
-      let add (path, title) =
-        Hashtbl.replace titles path title;
-        let n = Option.value (Hashtbl.find_opt counts path) ~default:0 in
-        Hashtbl.replace counts path (n + 1)
+      let by_target = Hashtbl.create (List.length document_paths) in
+      let add (target_path, (source_path, source_title)) =
+        let sources =
+          match Hashtbl.find_opt by_target target_path with
+          | Some sources -> sources
+          | None ->
+              let sources = Hashtbl.create 8 in
+              Hashtbl.add by_target target_path sources;
+              sources
+        in
+        let count =
+          match Hashtbl.find_opt sources source_path with
+          | None -> 0
+          | Some (_, count) -> count
+        in
+        Hashtbl.replace sources source_path (source_title, count + 1)
       in
       List.iter add docs;
       List.iter add secs;
       List.iter add blks;
-      let rows =
-        Hashtbl.fold
-          (fun path n acc ->
-            let title = Hashtbl.find titles path in
-            (path, title, n) :: acc)
-          counts []
-        |> List.sort (fun (p1, t1, n1) (p2, t2, n2) ->
-               match Int.compare n2 n1 with
-               | 0 -> (
-                   match String.compare t1 t2 with
-                   | 0 -> String.compare p1 p2
-                   | c -> c)
-               | c -> c)
-      in
-      let rec take n = function
-        | [] -> []
-        | _ when n <= 0 -> []
-        | (path, title, _) :: rest -> (path, title) :: take (n - 1) rest
-      in
-      Ok (take backlinks_cap rows)
+      let result = Hashtbl.create (List.length document_paths) in
+      List.iter
+        (fun document_path ->
+          let rows =
+            match Hashtbl.find_opt by_target document_path with
+            | None -> []
+            | Some sources ->
+                Hashtbl.fold
+                  (fun path (title, count) acc -> (path, title, count) :: acc)
+                  sources []
+                |> List.sort (fun (p1, t1, n1) (p2, t2, n2) ->
+                       match Int.compare n2 n1 with
+                       | 0 -> (
+                           match String.compare t1 t2 with
+                           | 0 -> String.compare p1 p2
+                           | order -> order)
+                       | order -> order)
+          in
+          let rec take count = function
+            | [] -> []
+            | _ when count <= 0 -> []
+            | (path, title, _) :: rest ->
+                (path, title) :: take (count - 1) rest
+          in
+          Hashtbl.add result document_path (take backlinks_cap rows))
+        document_paths;
+      Ok result
 
-let hydrate_hit conn ~id ~score ~distance =
+let hydrate_hits conn ranked ~score_of ~distance_of =
+  let ids = List.map fst ranked in
   let cypher =
-    "MATCH (c:SearchChunk {id: $id})<-[:HasSearchChunk]-(s:Section)<-[:HasSection]-(d:Document)\n\
+    "MATCH (c:SearchChunk)<-[:HasSearchChunk]-(s:Section)<-[:HasSection]-(d:Document)\n\
+     WHERE c.id IN $ids\n\
      RETURN c.id AS search_chunk_id, s.id AS section_id, d.path AS document_path,\n\
             d.title AS document_title, d.state AS state, s.heading AS heading,\n\
             s.heading_breadcrumb AS heading_breadcrumb, c.byte_start AS byte_start,\n\
@@ -442,7 +462,7 @@ let hydrate_hit conn ~id ~score ~distance =
   in
   let q =
     Db.Query.raw ~cypher
-      ~params:[ Db.Param.string "id" id ]
+      ~params:[ Db.Param.list "ids" (List.map (fun id -> Db.Value.String id) ids) ]
       ~decode:
         Db.Decode.(
           tuple2
@@ -455,73 +475,98 @@ let hydrate_hit conn ~id ~score ~distance =
                   (tuple2 (int "byte_end") (string "text")))))
       ()
   in
-  match Db.Connection.query conn q |> db "hydrate search hit" with
+  match Db.Connection.query conn q |> db "hydrate search hits" with
   | Error _ as error -> error
-  | Ok [] ->
-      Error
-        (Invalid_value
-           (Printf.sprintf "ranked SearchChunk %s is missing during hydration" id))
-  | Ok
-      [
-        ( (search_chunk_id, section_id, document_path),
-          ( (document_title, state, heading),
-            (heading_breadcrumb, byte_start, (byte_end, text)) ) );
-      ] -> (
-      let stale =
-        match state with
-        | "current" -> Ok false
-        | "stale" -> Ok true
-        | state ->
-            Error
-              (Invalid_value
-                 (Printf.sprintf "Document %s has invalid state %S" document_path
-                    state))
-      in
-      match (stale, hydrate_backlinks conn ~document_path) with
-      | Error _ as error, _ -> error
-      | _, (Error _ as error) -> error
-      | Ok stale, Ok backlinks ->
-          Ok
-            {
-              search_chunk_id;
-              section_id;
-              document_path;
-              document_title;
-              stale;
-              heading;
-              heading_breadcrumb;
-              byte_start = Int64.to_int byte_start;
-              byte_end = Int64.to_int byte_end;
-              text;
-              backlinks;
-              score;
-              distance;
-            })
-  | Ok _ -> Error (Invalid_value "search hit hydration returned duplicate rows")
+  | Ok rows ->
+      let by_id = Hashtbl.create (List.length rows) in
+      let invalid = ref None in
+      List.iter
+        (fun (((search_chunk_id, _, _), _) as row) ->
+          if Hashtbl.mem by_id search_chunk_id then
+            invalid := Some "search hit hydration returned duplicate rows"
+          else Hashtbl.add by_id search_chunk_id row)
+        rows;
+      (match !invalid with
+      | Some message -> Error (Invalid_value message)
+      | None ->
+          let document_paths =
+            rows
+            |> List.map (fun ((_, _, document_path), _) -> document_path)
+            |> List.sort_uniq String.compare
+          in
+          match hydrate_backlinks conn ~document_paths with
+          | Error _ as error -> error
+          | Ok backlinks_by_path ->
+              let rec build acc = function
+                | [] -> Ok (List.rev acc)
+                | (id, metric) :: rest -> (
+                    match Hashtbl.find_opt by_id id with
+                    | None ->
+                        Error
+                          (Invalid_value
+                             (Printf.sprintf
+                                "ranked SearchChunk %s is missing during hydration" id))
+                    | Some
+                        ( (search_chunk_id, section_id, document_path),
+                          ( (document_title, state, heading),
+                            (heading_breadcrumb, byte_start, (byte_end, text)) ) ) ->
+                        let stale =
+                          match state with
+                          | "current" -> Ok false
+                          | "stale" -> Ok true
+                          | state ->
+                              Error
+                                (Invalid_value
+                                   (Printf.sprintf
+                                      "Document %s has invalid state %S"
+                                      document_path state))
+                        in
+                        match stale with
+                        | Error _ as error -> error
+                        | Ok stale ->
+                            let backlinks =
+                              match Hashtbl.find_opt backlinks_by_path document_path with
+                              | Some backlinks -> backlinks
+                              | None -> []
+                            in
+                            build
+                              ({
+                                 search_chunk_id;
+                                 section_id;
+                                 document_path;
+                                 document_title;
+                                 stale;
+                                 heading;
+                                 heading_breadcrumb;
+                                 byte_start = Int64.to_int byte_start;
+                                 byte_end = Int64.to_int byte_end;
+                                 text;
+                                 backlinks;
+                                 score = score_of metric;
+                                 distance = distance_of metric;
+                               }
+                              :: acc)
+                              rest)
+              in
+              build [] ranked)
 
 let finalize conn ~top ranked ~score_of ~distance_of =
-  let rec loop acc counts = function
-    | [] -> Ok (List.rev acc)
-    | (id, metric) :: rest ->
-        if List.length acc >= top then Ok (List.rev acc)
-        else
-          match
-            hydrate_hit conn ~id ~score:(score_of metric)
-              ~distance:(distance_of metric)
-          with
-          | Error _ as error -> error
-          | Ok hit ->
-              let count =
-                Option.value
-                  (Hashtbl.find_opt counts hit.document_path)
-                  ~default:0
-              in
-              if count >= 2 then loop acc counts rest
-              else (
-                Hashtbl.replace counts hit.document_path (count + 1);
-                loop (hit :: acc) counts rest)
-  in
-  loop [] (Hashtbl.create 16) ranked
+  match hydrate_hits conn ranked ~score_of ~distance_of with
+  | Error _ as error -> error
+  | Ok hydrated ->
+      let rec loop acc counts = function
+        | [] -> Ok (List.rev acc)
+        | _ when List.length acc >= top -> Ok (List.rev acc)
+        | hit :: rest ->
+            let count =
+              Option.value (Hashtbl.find_opt counts hit.document_path) ~default:0
+            in
+            if count >= 2 then loop acc counts rest
+            else (
+              Hashtbl.replace counts hit.document_path (count + 1);
+              loop (hit :: acc) counts rest)
+      in
+      loop [] (Hashtbl.create 16) hydrated
 
 let embedding_error ~code ~message ~covered ~total ~worker_state ~next_batch_at =
   let details =
