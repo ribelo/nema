@@ -61,6 +61,7 @@ The service binds loopback as a transport choice, not a security control.
 - Library callers shall construct configuration, bind settings, and embedding settings only through the same validating boundaries used by TOML loading; none of those validated types shall expose a public record constructor. ^cfg-type
 - The system shall reject an empty embedding model, non-positive dimensions, or a negative quiet period. ^cfg-val3
 - A configuration error shall name the exact key and expected form, and the system shall not ignore or repair invalid configuration. ^cfg-err1
+- Configuration-file loading and initialization shall construct lazy typed Eta effects; they shall not inspect or modify the filesystem before those effects are interpreted. ^cfg-eff1
 - OpenRouter shall be the only V1 embedding provider and shall not be configurable. ^cfg-prov
 - The system shall not expose embedding batch size, concurrency, retry policy, database paths, watcher tuning, or other settings in V1 configuration. ^cfg-min1
 - The system shall not accept CLI or environment overrides for configuration stored in `config.toml`; `OPENROUTER_API_KEY` shall remain the only environment-provided embedding credential. ^cfg-16zm

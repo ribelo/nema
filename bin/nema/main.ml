@@ -31,6 +31,21 @@ let pretty =
 
 let help_default = Term.(ret (const (`Help (`Pager, None))))
 
+let run_io_effect : type value error.
+    (value, error) Eta.Effect.t -> (value, error) result =
+ fun effect ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let runtime =
+    Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) ()
+  in
+  match Eta.Runtime.run runtime effect with
+  | Eta.Exit.Ok value -> Ok value
+  | Eta.Exit.Error cause -> (
+      match Eta.Exit.to_result (Eta.Exit.Error cause) with
+      | Some result -> result
+      | None -> failwith "configuration I/O effect failed")
+
 let render ~json ~pretty value =
   let mode = Output.Mode.resolve ~json:(Some json) ~pretty:(Some pretty) () in
   match mode with
@@ -360,7 +375,7 @@ let init_path =
 
 let init_cmd =
   let run path =
-    match Config.init ~absolute_vault_path:path with
+    match run_io_effect (Config.init ~absolute_vault_path:path) with
     | Error error ->
         Output.Stderr.error (Config.show_error error);
         Output.Exit.code Usage_error
@@ -423,7 +438,7 @@ let resolve_once resolver =
     if Atomic.compare_and_set resolved false true then Eio.Promise.resolve resolver ()
 
 let run_service () =
-  match Config.load () with
+  match run_io_effect (Config.load ()) with
   | Error error ->
       Output.Stderr.error (Config.show_error error);
       Output.Exit.code Usage_error
@@ -628,7 +643,7 @@ let serve_cmd =
 
 let daemon_cmd =
   let run () =
-    match Config.load () with
+    match run_io_effect (Config.load ()) with
     | Error error ->
         Output.Stderr.error (Config.show_error error);
         Output.Exit.code Usage_error
@@ -829,7 +844,7 @@ let restart_cmd =
                      "refusing to restart process that failed identity verification")))
   in
   let start_and_wait () =
-    match Config.load () with
+    match run_io_effect (Config.load ()) with
     | Error error ->
         Error (Invalid_readiness_state (Config.show_error error))
     | Ok config -> (

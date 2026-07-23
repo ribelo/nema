@@ -370,21 +370,28 @@ let parse_toml ~source text =
           Error (Parse_error { source; line; column; message })
       | `Ok table -> of_table table)
 
-let load_file path =
+let load_file_now path =
   match In_channel.with_open_bin path In_channel.input_all with
   | exception Sys_error message -> Error (Io_error message)
   | text -> parse_toml ~source:path text
 
-let load () =
+let load_file path =
+  Eta.Effect.sync_result (fun () -> load_file_now path)
+  |> Eta.Effect.named "nema.config.load_file"
+
+let load_now () =
   let path = Paths.config_path () in
   if not (Sys.file_exists path) then
     Error
       (Missing_config
          (Printf.sprintf
             "missing config at %s; run `nema init /absolute/vault/path`" path))
-  else load_file path
+  else load_file_now path
 
-let init ~absolute_vault_path =
+let load () =
+  Eta.Effect.sync_result load_now |> Eta.Effect.named "nema.config.load"
+
+let init_now ~absolute_vault_path =
   let path = Paths.config_path () in
   let already_initialized () =
     Error
@@ -444,6 +451,10 @@ let init ~absolute_vault_path =
                  ("removing failed config temp file failed: "
                 ^ Printexc.to_string exn));
             Error (Io_error (Os_error.message error ~operation ~argument))))
+
+let init ~absolute_vault_path =
+  Eta.Effect.sync_result (fun () -> init_now ~absolute_vault_path)
+  |> Eta.Effect.named "nema.config.init"
 
 let base_url config =
   let host =

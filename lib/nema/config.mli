@@ -41,7 +41,7 @@ val make_embedding :
 val default_config_toml : vault:string -> string
 val make : vault:string -> bind:bind -> embedding:embedding -> (t, error) result
 
-val load : unit -> (t, error) result
-val load_file : string -> (t, error) result
-val init : absolute_vault_path:string -> (string, error) result
+val load : unit -> (t, error) Eta.Effect.t
+val load_file : string -> (t, error) Eta.Effect.t
+val init : absolute_vault_path:string -> (string, error) Eta.Effect.t
 val base_url : t -> string

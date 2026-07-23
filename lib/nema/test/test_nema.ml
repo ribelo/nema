@@ -1,5 +1,25 @@
 open Nema
 
+let run_eta_effect : type value error.
+    (value, error) Eta.Effect.t -> (value, error) result =
+ fun effect ->
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let runtime =
+    Eta_eio.Runtime.create ~sw ~clock:(Eio.Stdenv.clock env) ()
+  in
+  match Eta.Runtime.run runtime effect with
+  | Eta.Exit.Ok value -> Ok value
+  | Eta.Exit.Error cause -> (
+      match Eta.Exit.to_result (Eta.Exit.Error cause) with
+      | Some result -> result
+      | None -> failwith "I/O effect failed")
+
+let config_load_file path = run_eta_effect (Config.load_file path)
+let config_load () = run_eta_effect (Config.load ())
+let config_init ~absolute_vault_path =
+  run_eta_effect (Config.init ~absolute_vault_path)
+
 let test_filter_path_and_tag () =
   let json =
     Output.Json.Object
@@ -987,6 +1007,23 @@ let test_json_rejects_invalid_numbers () =
       | Ok _ -> Alcotest.fail ("accepted invalid JSON number: " ^ text))
     [ "NaN"; "Infinity"; "-Infinity"; "+1"; ".5"; "01" ]
 
+let test_config_load_file_defers_io_until_run () =
+  let dir = Filename.temp_file "nema-cfg-effect" "" in
+  Sys.remove dir;
+  Unix.mkdir dir 0o755;
+  let vault = Filename.concat dir "vault" in
+  Unix.mkdir vault 0o755;
+  let path = Filename.concat dir "config.toml" in
+  let effect = Config.load_file path in
+  Alcotest.(check bool) "config absent after effect assembly" false
+    (Sys.file_exists path);
+  Out_channel.with_open_bin path (fun oc ->
+      output_string oc (Printf.sprintf "vault = %S\n" vault));
+  match run_eta_effect effect with
+  | Error error -> Alcotest.fail (Config.show_error error)
+  | Ok config ->
+      Alcotest.(check string) "late config vault" vault config.vault
+
 let test_config_rejects_non_loopback_bind () =
   let dir = Filename.temp_file "nema-cfgb" "" in
   Sys.remove dir;
@@ -998,7 +1035,7 @@ let test_config_rejects_non_loopback_bind () =
       output_string oc
         (Printf.sprintf
            "vault = %S\nbind = \"0.0.0.0:6362\"\n" vault));
-  match Config.load_file path with
+  match config_load_file path with
   | Error (Config.Invalid_value { key = "bind"; _ }) -> ()
   | Error e -> Alcotest.fail (Config.show_error e)
   | Ok _ -> Alcotest.fail "expected non-loopback bind rejected"
@@ -1014,7 +1051,7 @@ let test_config_rejects_malformed_loopback_bind () =
     Out_channel.with_open_bin path (fun oc ->
         output_string oc
           (Printf.sprintf "vault = %S\nbind = %S\n" vault bind));
-    match Config.load_file path with
+    match config_load_file path with
     | Error (Config.Invalid_value { key = "bind"; _ }) -> ()
     | Error e -> Alcotest.fail (Config.show_error e)
     | Ok _ -> Alcotest.fail ("expected malformed bind rejected: " ^ bind)
@@ -1035,7 +1072,7 @@ let test_config_accepts_loopback_bind_addresses () =
     Out_channel.with_open_bin path (fun oc ->
         output_string oc
           (Printf.sprintf "vault = %S\nbind = %S\n" vault bind));
-    match Config.load_file path with
+    match config_load_file path with
     | Error e -> Alcotest.fail (Config.show_error e)
     | Ok config ->
         Alcotest.(check string) "host" expected_host config.bind.host;
@@ -1054,7 +1091,7 @@ let test_config_rejects_unknown_key () =
   Out_channel.with_open_bin path (fun oc ->
       output_string oc
         (Printf.sprintf "vault = %S\nunknown_root = true\n" vault));
-  match Config.load_file path with
+  match config_load_file path with
   | Error (Config.Unknown_key key) ->
       Alcotest.(check string) "key" "unknown_root" key
   | Error e -> Alcotest.fail (Config.show_error e)
@@ -1070,7 +1107,7 @@ let test_config_rejects_duplicate_definitions () =
   let check body expected_key =
     Out_channel.with_open_bin path (fun oc ->
         output_string oc (Printf.sprintf body vault));
-    match Config.load_file path with
+    match config_load_file path with
     | Error error ->
         let message = Config.show_error error in
         Alcotest.(check bool) "names duplicate" true
@@ -1095,7 +1132,7 @@ let test_config_rejects_duplicate_definitions () =
         (Printf.sprintf
            "vault = %S\n[embedding]\nmodel = \"\"\"\ndimensions = 1\n\"\"\"\ndimensions = 8\n"
            vault));
-  match Config.load_file path with
+  match config_load_file path with
   | Ok config ->
       Alcotest.(check int)
         "assignment-looking multiline content is not a definition" 8
@@ -1218,7 +1255,7 @@ let test_config_rejects_invalid_embedding () =
       (Printf.sprintf
          "vault = %S\n[embedding]\nmodel = \"\"\ndimensions = 8\n" vault)
   in
-  (match Config.load_file path with
+  (match config_load_file path with
   | Error (Config.Invalid_value { key = "embedding.model"; _ }) -> ()
   | Error e -> Alcotest.fail (Config.show_error e)
   | Ok _ -> Alcotest.fail "empty model should fail");
@@ -1227,7 +1264,7 @@ let test_config_rejects_invalid_embedding () =
       (Printf.sprintf
          "vault = %S\n[embedding]\ndimensions = 0\n" vault)
   in
-  (match Config.load_file path with
+  (match config_load_file path with
   | Error (Config.Invalid_value { key = "embedding.dimensions"; _ }) -> ()
   | Error e -> Alcotest.fail (Config.show_error e)
   | Ok _ -> Alcotest.fail "non-positive dims should fail");
@@ -1236,7 +1273,7 @@ let test_config_rejects_invalid_embedding () =
       (Printf.sprintf
          "vault = %S\n[embedding]\nquiet_period_seconds = -1\n" vault)
   in
-  (match Config.load_file path with
+  (match config_load_file path with
   | Error
       (Config.Invalid_value { key = "embedding.quiet_period_seconds"; _ }) ->
       ()
@@ -1344,24 +1381,24 @@ let test_config_init_absolute_only () =
   let vault = Filename.temp_file "nema-init-vault" "" in
   Sys.remove vault;
   Unix.mkdir vault 0o755;
-  (match Config.init ~absolute_vault_path:"relative/vault" with
+  (match config_init ~absolute_vault_path:"relative/vault" with
   | Error (Config.Invalid_value { key = "vault"; _ }) -> ()
   | Error e -> Alcotest.fail (Config.show_error e)
   | Ok _ -> Alcotest.fail "relative path should fail");
   let missing = Filename.concat vault "does-not-exist" in
-  (match Config.init ~absolute_vault_path:missing with
+  (match config_init ~absolute_vault_path:missing with
   | Error (Config.Invalid_value { key = "vault"; _ }) -> ()
   | Error e -> Alcotest.fail (Config.show_error e)
   | Ok _ -> Alcotest.fail "missing dir should fail");
-  match Config.init ~absolute_vault_path:vault with
+  match config_init ~absolute_vault_path:vault with
   | Error e -> Alcotest.fail (Config.show_error e)
   | Ok path -> (
       Alcotest.(check bool) "config written" true (Sys.file_exists path);
-      (match Config.init ~absolute_vault_path:vault with
+      (match config_init ~absolute_vault_path:vault with
       | Error (Config.Already_initialized _) -> ()
       | Error e -> Alcotest.fail (Config.show_error e)
       | Ok _ -> Alcotest.fail "second init should fail");
-      match Config.load () with
+      match config_load () with
       | Error e -> Alcotest.fail (Config.show_error e)
       | Ok cfg -> Alcotest.(check string) "vault" vault cfg.vault)
 
@@ -1384,7 +1421,7 @@ let test_config_init_is_atomic_and_exclusive () =
   Sys.remove vault;
   Unix.mkdir vault 0o755;
   let child () =
-    match Config.init ~absolute_vault_path:vault with
+    match config_init ~absolute_vault_path:vault with
     | Ok _ -> exit 0
     | Error (Config.Already_initialized _) -> exit 10
     | Error _ -> exit 20
@@ -1398,7 +1435,7 @@ let test_config_init_is_atomic_and_exclusive () =
   in
   let outcomes = List.sort compare [ code first; code second ] in
   Alcotest.(check (list int)) "one writer wins" [ 0; 10 ] outcomes;
-  match Config.load () with
+  match config_load () with
   | Error error -> Alcotest.fail (Config.show_error error)
   | Ok config -> Alcotest.(check string) "complete config" vault config.vault
 
@@ -1409,7 +1446,7 @@ let test_config_default_toml_roundtrip () =
   let toml = Config.default_config_toml ~vault:root in
   let path = Filename.temp_file "nema-config" ".toml" in
   Out_channel.with_open_bin path (fun oc -> output_string oc toml);
-  match Config.load_file path with
+  match config_load_file path with
   | Error error -> Alcotest.fail (Config.show_error error)
   | Ok config ->
       Alcotest.(check string) "vault" root config.vault;
@@ -2032,6 +2069,8 @@ let () =
         [ Alcotest.test_case "strict RFC 3339" `Quick test_time_util_strict_rfc3339 ] );
       ( "config",
         [
+          Alcotest.test_case "load file is a lazy Eta effect" `Quick
+            test_config_load_file_defers_io_until_run;
           Alcotest.test_case "default toml" `Quick
             test_config_default_toml_roundtrip;
           Alcotest.test_case "rejects unknown key" `Quick
