@@ -220,17 +220,17 @@ let api_key () =
   | None | Some "" -> None
   | Some key -> Some (Eta_ai.api_key key)
 
+let json_headers =
+  match
+    Eta_http.Core.Header.of_list
+      [ ("content-type", "application/json; charset=utf-8") ]
+  with
+  | Ok headers -> headers
+  | Error _ -> failwith "invalid static JSON response header"
+
 let json_response ?(status = 200) json =
   let body = Output.Json.to_string json in
-  let headers =
-    match
-      Eta_http.Core.Header.of_list
-        [ ("content-type", "application/json; charset=utf-8") ]
-    with
-    | Ok headers -> headers
-    | Error _ -> Eta_http.Core.Header.empty
-  in
-  Eta_http.Server.Response.make ~status ~headers
+  Eta_http.Server.Response.make ~status ~headers:json_headers
     ~body:(Eta_http.Server.Response.Body.string body)
     ()
 

@@ -777,6 +777,11 @@ let call_handler service ~method_ ~path ?body () =
   match run_handler (Service.handler service request) with
   | Error message -> Alcotest.fail message
   | Ok response ->
+      Alcotest.(check (option string))
+        "JSON content type"
+        (Some "application/json; charset=utf-8")
+        (Eta_http.Core.Header.get "content-type"
+           (Eta_http.Server.Response.headers response));
       ( Eta_http.Server.Response.status response,
         response_body_string response )
 
