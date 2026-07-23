@@ -219,38 +219,31 @@ let bm25 conn ~query ~top_k ~eligible =
     | Error _ as error -> error
     | Ok None -> Ok []
     | Ok (Some query) ->
+        let where, eligible_params =
+          match eligible with
+          | None -> ("", [])
+          | Some ids ->
+              ( " WHERE node.id IN $eligible",
+                [
+                  Db.Param.list "eligible"
+                    (List.map (fun id -> Db.Value.String id) ids);
+                ] )
+        in
         let cypher =
-          "CALL QUERY_FTS_INDEX('SearchChunk', 'fts_search_chunk_text', $query) RETURN node.id AS id, score ORDER BY score DESC, node.id ASC"
+          "CALL QUERY_FTS_INDEX('SearchChunk', 'fts_search_chunk_text', $query)"
+          ^ where
+          ^ " RETURN node.id AS id, score ORDER BY score DESC, node.id ASC LIMIT $limit"
         in
         let q =
           Db.Query.raw ~cypher
-            ~params:[ Db.Param.string "query" query ]
+            ~params:
+              (Db.Param.string "query" query
+              :: Db.Param.int "limit" (Int64.of_int top_k)
+             :: eligible_params)
             ~decode:Db.Decode.(tuple2 (string "id") (float "score"))
             ()
         in
-        match Db.Connection.query conn q |> db "query SearchChunk BM25" with
-        | Error _ as error -> error
-        | Ok rows ->
-            let eligible_set =
-              match eligible with
-              | None -> None
-              | Some ids ->
-                  let table = Hashtbl.create (List.length ids) in
-                  List.iter (fun id -> Hashtbl.replace table id ()) ids;
-                  Some table
-            in
-            let rows =
-              match eligible_set with
-              | None -> rows
-              | Some table ->
-                  List.filter (fun (id, _) -> Hashtbl.mem table id) rows
-            in
-            let rec take n = function
-              | [] -> []
-              | _ when n <= 0 -> []
-              | x :: xs -> x :: take (n - 1) xs
-            in
-            Ok (take top_k rows)
+        Db.Connection.query conn q |> db "query SearchChunk BM25"
 
 let cosine_distance (a : float array) (b : float list) =
   let n = Array.length a in
