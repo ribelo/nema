@@ -44,6 +44,7 @@ environment, and its absence never prevents structural service startup.
 - The system shall use each SearchChunk's `search-payload-v1` value as `search_text` for both BM25 indexing and document embedding. ^embd-d15m
 - When constructing `search_text`, the system shall clip the Document title and heading breadcrumb independently to at most 1,024 UTF-8 bytes, replacing the end of a clipped value with `…`. ^embd-7hcb
 - The system shall not add Vault path, Properties, aliases, backlinks, or generated prose to `search_text`. ^embd-4rzl
+- Embedding worker health, wall and monotonic deadlines, retry attempts and randomness, quiet-period bypass, and dirty-demand state shall be owned by one abstract worker subsystem rather than independently mutable Service fields. ^embd-own1
 - The system shall include the `search-payload-v1` format version in schema and index compatibility and in each embedding key. ^embd-iej4
 - When a Section's complete retrieval payload would exceed 32,768 bytes, the system shall derive multiple SearchChunks at Markdown block boundaries and shall use UTF-8-safe splitting when one block still exceeds the remaining payload budget. ^embd-5dan
 - The system shall partition a Section into contiguous, non-overlapping SearchChunks so every source byte occurs exactly once, shall produce one empty-text SearchChunk for an empty Section, and shall not truncate Section source content from retrieval. ^embd-kyp7

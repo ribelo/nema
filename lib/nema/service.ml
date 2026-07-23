@@ -1,10 +1,3 @@
-type worker_snapshot = {
-  mutable state : Health.worker_state;
-  mutable next_batch_at : float option;
-  mutable last_error : string option;
-  mutable bypass_quiet : bool;
-}
-
 type effect_runner = {
   run : 'a. ('a, Query_embed.error) Eta.Effect.t -> ('a, Query_embed.error) result;
   run_io : 'a 'error. ('a, 'error) Eta.Effect.t -> ('a, 'error) result;
@@ -64,17 +57,13 @@ type t = {
   mutable watcher_status : Health.watcher_status;
   mutable watcher_last_event_at : string option;
   mutable watcher_last_error : string option;
-  worker : worker_snapshot;
+  worker : Embedding_worker.t;
   runtime : runtime;
   work_observer : work_observer;
   gate : Gate.t;
   jobs : Job_store.t;
   wake : Eio.Condition.t;
   mutable wake_generation : int;
-  mutable embedding_attempts : int;
-  retry_random : Eta.Capabilities.random;
-  mutable embedding_dirty : bool;
-  mutable worker_deadline_mono : float option;
   file_mtimes : (string, int64) Hashtbl.t;
   mutable watcher : Watcher.t option;
   pending_watch_paths : (string, bool) Hashtbl.t;
@@ -154,26 +143,20 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     watcher_last_event_at = None;
     watcher_last_error = None;
     worker =
-      {
-        state = worker_state;
-        next_batch_at;
-        last_error = worker_error;
-        bypass_quiet;
-      };
+      Embedding_worker.create ~state:worker_state ~next_batch_at
+        ~last_error:worker_error ~bypass_quiet ~attempts ~dirty:true
+        ~deadline_mono:
+          (Option.map
+             (fun deadline ->
+               runtime.now_mono () +. max 0. (deadline -. Time_util.now_unix ()))
+             next_batch_at)
+        ~random:(Eta.Capabilities.random_default ());
     runtime;
     work_observer;
     gate = Gate.create ();
     jobs = Job_store.create ();
     wake = Eio.Condition.create ();
     wake_generation = 0;
-    embedding_attempts = attempts;
-    retry_random = Eta.Capabilities.random_default ();
-    embedding_dirty = true;
-    worker_deadline_mono =
-      Option.map
-        (fun deadline ->
-          runtime.now_mono () +. max 0. (deadline -. Time_util.now_unix ()))
-        next_batch_at;
     file_mtimes = Hashtbl.create 256;
     watcher = None;
     pending_watch_paths = Hashtbl.create 64;
@@ -235,21 +218,19 @@ let new_instance_id () = Ids.instance ()
 let run_job_effect t effect = t.runtime.effects.run_io effect
 
 let worker_next_batch_at t =
-  Option.map Time_util.to_rfc3339 t.worker.next_batch_at
+  Option.map Time_util.to_rfc3339 (Embedding_worker.next_batch_at t.worker)
 
-let clear_worker_deadline t =
-  t.worker.next_batch_at <- None;
-  t.worker_deadline_mono <- None
+let clear_worker_deadline t = Embedding_worker.clear_deadline t.worker
 
 let set_worker_deadline t deadline =
-  t.worker.next_batch_at <- Some deadline;
   let delay = max 0. (deadline -. Time_util.now_unix ()) in
-  t.worker_deadline_mono <- Some (t.runtime.now_mono () +. delay)
+  Embedding_worker.set_deadline t.worker ~wall:deadline
+    ~monotonic:(t.runtime.now_mono () +. delay)
 
 let set_worker_delay t delay =
   let deadline = Time_util.now_unix () +. delay in
-  t.worker.next_batch_at <- Some deadline;
-  t.worker_deadline_mono <- Some (t.runtime.now_mono () +. delay);
+  Embedding_worker.set_deadline t.worker ~wall:deadline
+    ~monotonic:(t.runtime.now_mono () +. delay);
   deadline
 
 let signal_background t =
@@ -430,9 +411,9 @@ let unavailable_health t ?previous ?observation ~check_id reason =
     ~unindexed_documents:(Hashtbl.length t.unindexed)
     ~watcher_status:t.watcher_status
     ~watcher_last_event_at:t.watcher_last_event_at
-    ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
+    ~watcher_last_error:t.watcher_last_error ~worker_state:(Embedding_worker.state t.worker)
     ~next_batch_at:(worker_next_batch_at t)
-    ~embedding_last_error:t.worker.last_error ~check_id ~reason ()
+    ~embedding_last_error:(Embedding_worker.last_error t.worker) ~check_id ~reason ()
 
 let health t =
   if rebuilding t then
@@ -450,9 +431,9 @@ let health t =
       Health.collect t.conn ~pid:t.pid ~instance_id:t.instance_id ~ready:(ready t)
         ~watcher_status:t.watcher_status
         ~watcher_last_event_at:t.watcher_last_event_at
-        ~watcher_last_error:t.watcher_last_error ~worker_state:t.worker.state
+        ~watcher_last_error:t.watcher_last_error ~worker_state:(Embedding_worker.state t.worker)
         ~next_batch_at:(worker_next_batch_at t)
-        ~embedding_last_error:t.worker.last_error
+        ~embedding_last_error:(Embedding_worker.last_error t.worker)
         ~embedding_compatible:t.embedding_compatible
         ~unindexed_documents:(Hashtbl.length t.unindexed) ~reconciliation_errors
         ~corpus_last_error:t.corpus_last_error
@@ -477,17 +458,17 @@ let job_state_error message =
     ~message:("service-state mutation failed: " ^ message) ()
 
 let save_retry_error t ~message ?retry_after_until () =
-  match t.worker.next_batch_at with
+  match (Embedding_worker.next_batch_at t.worker) with
   | None ->
       Error
         (job_state_error "embedding retry requires a not-before deadline")
   | Some not_before ->
       let retry : Service_state.sync_retry =
         {
-          attempts_in_cycle = t.embedding_attempts;
+          attempts_in_cycle = (Embedding_worker.attempts t.worker);
           not_before;
           retry_after_until = Option.map (fun _ -> not_before) retry_after_until;
-          bypass_quiet = t.worker.bypass_quiet;
+          bypass_quiet = (Embedding_worker.bypass_quiet t.worker);
           message;
         }
       in
@@ -515,7 +496,7 @@ let accept_job t kind =
       |> run_job_effect t
   |> Result.map (fun (job, created) ->
          if created then (
-           if kind = Service_state.Sync then t.embedding_dirty <- true;
+           if kind = Service_state.Sync then Embedding_worker.set_dirty t.worker true;
            signal_background t);
          job)
 
@@ -770,7 +751,7 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
                | Unindexed _ | Clear_error _ -> false)
              plan.changes
       then (
-        t.embedding_dirty <- true;
+        Embedding_worker.set_dirty t.worker true;
         signal_background t);
       Ok
         {
@@ -1282,7 +1263,7 @@ let job_embedding_coverage (job : Service_state.job) =
 
 let fail_running_sync t (job : Service_state.job) ~code ~message ~covered
     ~total =
-  t.worker.bypass_quiet <- false;
+  Embedding_worker.set_bypass_quiet t.worker false;
   let details =
     Output.Json.Object
       [
@@ -1291,12 +1272,16 @@ let fail_running_sync t (job : Service_state.job) ~code ~message ~covered
       ]
   in
   let operational =
-    match (code, t.worker.state, t.worker.next_batch_at) with
+    match
+      ( code,
+        Embedding_worker.state t.worker,
+        Embedding_worker.next_batch_at t.worker )
+    with
     | Error.Embedding_provider_unavailable, Health.Backoff, Some not_before ->
         Some
           (Service_state.Sync_retry
              {
-               attempts_in_cycle = t.embedding_attempts;
+               attempts_in_cycle = (Embedding_worker.attempts t.worker);
                not_before;
                retry_after_until = None;
                bypass_quiet = false;
@@ -1304,7 +1289,7 @@ let fail_running_sync t (job : Service_state.job) ~code ~message ~covered
              })
     | _ -> None
   in
-  t.worker.bypass_quiet <- false;
+  Embedding_worker.set_bypass_quiet t.worker false;
   match
     Job_store.fail t.jobs ~kind:Service_state.Sync ~id:(Service_state.id job)
       ~finished_at:(Time_util.now_unix ())
@@ -1338,7 +1323,7 @@ let fail_active_sync_embedding t ~message =
                 ~code:Error.Embedding_provider_unavailable ~message ~covered
                 ~total
           | Error coverage_error ->
-              t.worker.last_error <- Some coverage_error;
+              Embedding_worker.set_last_error t.worker (Some coverage_error);
               Output.Stderr.error coverage_error;
               let covered, total = job_embedding_coverage job in
               fail_running_sync t job ~code:Error.Internal_error
@@ -1352,29 +1337,29 @@ let mark_embedding_idle_or_waiting t ~now =
   with
   | Error error ->
       let message = Corpus_store.show_error error in
-      t.worker.last_error <- Some message;
-      t.worker.state <- Health.Backoff;
+      Embedding_worker.set_last_error t.worker (Some message);
+      Embedding_worker.set_state t.worker Health.Backoff;
       ignore (set_worker_delay t 1.);
-      t.embedding_dirty <- false;
+      Embedding_worker.set_dirty t.worker false;
       Error message
   | Ok (eligible, waiting, next_eligible_at)
     when eligible = 0 && waiting > 0 ->
-      t.worker.state <- Health.Waiting;
+      Embedding_worker.set_state t.worker Health.Waiting;
       (match next_eligible_at with
       | Some deadline -> set_worker_deadline t deadline
       | None -> clear_worker_deadline t);
-      t.embedding_dirty <- false;
+      Embedding_worker.set_dirty t.worker false;
       Ok ()
   | Ok (eligible, _waiting, _) when eligible > 0 ->
       (* More eligible demand remains for a later maintenance tick. *)
-      t.worker.state <- Health.Idle;
+      Embedding_worker.set_state t.worker Health.Idle;
       clear_worker_deadline t;
-      t.embedding_dirty <- true;
+      Embedding_worker.set_dirty t.worker true;
       Ok ()
   | Ok _ ->
-      t.worker.state <- Health.Idle;
+      Embedding_worker.set_state t.worker Health.Idle;
       clear_worker_deadline t;
-      t.embedding_dirty <- false;
+      Embedding_worker.set_dirty t.worker false;
       let readiness =
         Gate.with_write t.gate (fun () ->
             if not t.embedding_compatible then Ok ()
@@ -1406,7 +1391,7 @@ let mark_embedding_idle_or_waiting t ~now =
           | Ok () -> Ok ()
           | Error error -> Error error.Error.message)
       | Error message ->
-          t.worker.last_error <- Some message;
+          Embedding_worker.set_last_error t.worker (Some message);
           Error message)
 
 let materialize_cached_embeddings t =
@@ -1417,29 +1402,28 @@ let materialize_cached_embeddings t =
 let restore_intrinsic_worker_availability t =
   match t.runtime.embedding_provider with
   | Provider_unavailable message ->
-      t.worker.state <- Health.Unavailable;
-      t.worker.last_error <- Some message
+      Embedding_worker.set_availability t.worker ~state:Health.Unavailable
+        ~last_error:(Some message)
   | Openrouter _ -> ()
 
 let rec process_embeddings_step_raw t ~bypass_quiet =
-  t.embedding_dirty <- false;
+  Embedding_worker.set_dirty t.worker false;
   if not t.embedding_compatible then (
     let state, error =
       worker_availability ~embedding_compatible:false
         ~embedding_provider:t.runtime.embedding_provider
     in
-    t.worker.state <- state;
-    t.worker.last_error <- error;
+    Embedding_worker.set_availability t.worker ~state ~last_error:error;
     clear_worker_deadline t;
     Ok ())
   else
     match materialize_cached_embeddings t with
     | Error error ->
         let message = Corpus_store.show_error error in
-        t.worker.last_error <- Some message;
+        Embedding_worker.set_last_error t.worker (Some message);
         Error message
     | Ok _ ->
-        let explicit_bypass = bypass_quiet || t.worker.bypass_quiet in
+        let explicit_bypass = bypass_quiet || (Embedding_worker.bypass_quiet t.worker) in
         let now = Time_util.now_unix () in
         (match
            Corpus_store.pending_embeddings t.conn
@@ -1448,7 +1432,7 @@ let rec process_embeddings_step_raw t ~bypass_quiet =
          with
         | Error error ->
             let message = Corpus_store.show_error error in
-            t.worker.last_error <- Some message;
+            Embedding_worker.set_last_error t.worker (Some message);
             Error message
         | Ok [] -> (
             match
@@ -1458,13 +1442,13 @@ let rec process_embeddings_step_raw t ~bypass_quiet =
             with
             | Error error ->
                 let message = Corpus_store.show_error error in
-                t.worker.last_error <- Some message;
+                Embedding_worker.set_last_error t.worker (Some message);
                 Error message
             | Ok (0, 0, _) ->
-                t.worker.last_error <- None;
+                Embedding_worker.set_last_error t.worker None;
                 clear_worker_deadline t;
-                t.worker.bypass_quiet <- false;
-                t.embedding_attempts <- 0;
+                Embedding_worker.set_bypass_quiet t.worker false;
+                Embedding_worker.set_attempts t.worker 0;
                 (match clear_retry_error t with
                 | Error error -> Error error.Error.message
                 | Ok () -> (
@@ -1483,24 +1467,24 @@ let rec process_embeddings_step_raw t ~bypass_quiet =
 and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
   match t.runtime.embedding_provider with
   | Provider_unavailable message ->
-      t.worker.state <- Health.Unavailable;
-      t.worker.last_error <- Some message;
+      Embedding_worker.set_availability t.worker ~state:Health.Unavailable
+        ~last_error:(Some message);
       clear_worker_deadline t;
-      t.embedding_dirty <- false;
+      Embedding_worker.set_dirty t.worker false;
       Ok ()
   | Openrouter { api_key; http } ->
       let runner = t.runtime.effects.run in
       (
       let in_backoff =
-        match (t.worker.state, t.worker_deadline_mono) with
+        match (Embedding_worker.state t.worker), (Embedding_worker.deadline_mono t.worker) with
         | Health.Backoff, Some deadline -> deadline > t.runtime.now_mono ()
         | _ -> false
       in
       (* Sync bypasses only the embedding quiet period. Provider Retry-After and
          bounded-cycle backoff remain authoritative. *)
       if in_backoff then
-        (t.worker.state <- Health.Backoff;
-         t.embedding_dirty <- false;
+        (Embedding_worker.set_state t.worker Health.Backoff;
+         Embedding_worker.set_dirty t.worker false;
          Ok ())
       else if pending = [] then (
         mark_embedding_idle_or_waiting t ~now)
@@ -1515,23 +1499,23 @@ and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
         (* embd-l7v4: capture Corpus generation before the provider call so a
            superseded generation cannot publish this prepared embedding set. *)
         let generation_at_prepare = Corpus_store.read_generation t.conn in
-        t.worker.state <- Health.Running;
+        Embedding_worker.set_state t.worker Health.Running;
         let effect = Query_embed.embed_many ~http ~api_key t.embedding_config texts in
         match runner effect with
           | Error error ->
               let message = Query_embed.message error in
               let retry_after_s = Query_embed.retry_after_s error in
-              t.embedding_attempts <- t.embedding_attempts + 1;
-              t.worker.last_error <- Some message;
+              ignore (Embedding_worker.increment_attempts t.worker);
+              Embedding_worker.set_last_error t.worker (Some message);
               Output.Stderr.error message;
-              t.worker.state <- Health.Backoff;
+              Embedding_worker.set_state t.worker Health.Backoff;
               let delay, attempts' =
-                Embedding_retry.next_delay ~attempts:t.embedding_attempts
-                  ~random:t.retry_random ~retry_after_s
+                Embedding_retry.next_delay ~attempts:(Embedding_worker.attempts t.worker)
+                  ~random:(Embedding_worker.random t.worker) ~retry_after_s
               in
-              t.embedding_attempts <- attempts';
+              Embedding_worker.set_attempts t.worker attempts';
               let retry_deadline = set_worker_delay t delay in
-              t.embedding_dirty <- false;
+              Embedding_worker.set_dirty t.worker false;
               let retry_after_until =
                 match retry_after_s with
                 | Some seconds when seconds > 0. -> Some retry_deadline
@@ -1565,20 +1549,20 @@ and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
                with
               | Error error ->
                   let message = Corpus_store.show_error error in
-                  t.worker.state <- Health.Backoff;
-                  t.worker.last_error <- Some message;
+                  Embedding_worker.set_state t.worker Health.Backoff;
+                  Embedding_worker.set_last_error t.worker (Some message);
                   ignore (set_worker_delay t 1.);
-                  t.embedding_dirty <- false;
+                  Embedding_worker.set_dirty t.worker false;
                   Error message
               | Ok (Corpus_store.Published | Corpus_store.Superseded) ->
-                  t.worker.last_error <- None;
+                  Embedding_worker.set_last_error t.worker None;
                   clear_worker_deadline t;
-                  t.embedding_attempts <- 0;
+                  Embedding_worker.set_attempts t.worker 0;
                   (match clear_retry_error t with
                   | Error error -> Error error.Error.message
                   | Ok () ->
-                      t.worker.state <- Health.Idle;
-                      t.embedding_dirty <- true;
+                      Embedding_worker.set_state t.worker Health.Idle;
+                      Embedding_worker.set_dirty t.worker true;
                       Ok ())))
 
 let process_embeddings_step t ~bypass_quiet =
@@ -1586,14 +1570,14 @@ let process_embeddings_step t ~bypass_quiet =
   | Ok () -> Ok ()
   | Error message ->
       let existing_backoff =
-        match (t.worker.state, t.worker_deadline_mono) with
+        match (Embedding_worker.state t.worker), (Embedding_worker.deadline_mono t.worker) with
         | Health.Backoff, Some deadline -> deadline > t.runtime.now_mono ()
         | _ -> false
       in
-      t.worker.state <- Health.Backoff;
+      Embedding_worker.set_state t.worker Health.Backoff;
       if not existing_backoff then ignore (set_worker_delay t 1.);
-      t.worker.last_error <- Some message;
-      t.embedding_dirty <- false;
+      Embedding_worker.set_last_error t.worker (Some message);
+      Embedding_worker.set_dirty t.worker false;
       Error message
 
 let process_embeddings_once t ~bypass_quiet =
@@ -1659,7 +1643,7 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                         in
                         (match persisted with
                         | Ok _ ->
-                            t.worker.bypass_quiet <- false;
+                            Embedding_worker.set_bypass_quiet t.worker false;
                             Sync_completed
                         | Error error ->
                             Sync_publication_failed
@@ -1678,7 +1662,7 @@ let active_running_sync t id =
       | _ -> None)
 
 let continue_running_sync t (job : Service_state.job) =
-  t.worker.bypass_quiet <- true;
+  Embedding_worker.set_bypass_quiet t.worker true;
   match process_embeddings_step t ~bypass_quiet:true with
   | Error message -> (
       match active_running_sync t (Service_state.id job) with
@@ -1708,11 +1692,11 @@ let continue_running_sync t (job : Service_state.job) =
                 fail_running_sync t active ~code:Error.Internal_error ~message
                   ~covered ~total
             | Sync_embedding_incomplete (covered, total) ->
-                if t.worker.state = Health.Unavailable then
+                if (Embedding_worker.state t.worker) = Health.Unavailable then
                   fail_running_sync t active
                     ~code:Error.Embedding_provider_unavailable
                     ~message:
-                      (Option.value t.worker.last_error
+                      (Option.value (Embedding_worker.last_error t.worker)
                          ~default:"embedding provider is unavailable")
                     ~covered ~total)
 
@@ -1725,7 +1709,7 @@ let run_sync_job t (job : Service_state.job) =
   match started with
   | Error error -> log_persistence_error error
   | Ok job ->
-      t.worker.bypass_quiet <- true;
+      Embedding_worker.set_bypass_quiet t.worker true;
       (match structural_reconcile t ~force_reparse:false () with
   | Error message ->
       (match
@@ -1786,11 +1770,11 @@ let run_sync_job t (job : Service_state.job) =
                     fail_running_sync t active ~code:Error.Internal_error
                       ~message ~covered ~total
                 | Sync_embedding_incomplete (covered, total) ->
-                    if t.worker.state = Health.Unavailable then
+                    if (Embedding_worker.state t.worker) = Health.Unavailable then
                       fail_running_sync t active
                         ~code:Error.Embedding_provider_unavailable
                         ~message:
-                          (Option.value t.worker.last_error
+                          (Option.value (Embedding_worker.last_error t.worker)
                              ~default:"embedding provider is unavailable")
                         ~covered ~total
                     else
@@ -1823,8 +1807,7 @@ let rebuild_schema_in_place t =
         worker_availability ~embedding_compatible:true
           ~embedding_provider:t.runtime.embedding_provider
       in
-      t.worker.state <- state;
-      t.worker.last_error <- error;
+      Embedding_worker.set_availability t.worker ~state ~last_error:error;
       Ok ()
 
 type rebuild_outcome = Rebuild_completed | Rebuild_not_completed
@@ -2032,8 +2015,8 @@ let next_job t =
   | Error error -> failwith error.Error.message
 
 let worker_deadline t ~now_mono =
-  if t.embedding_dirty then Some now_mono
-  else t.worker_deadline_mono
+  if (Embedding_worker.dirty t.worker) then Some now_mono
+  else (Embedding_worker.deadline_mono t.worker)
 
 let watcher_deadline t ~now_mono =
   if t.pending_watch_overflow then
@@ -2131,14 +2114,15 @@ let run_due_background_work t ~initial =
         failwith ("accepted maintenance job did not start: " ^ (Service_state.id before))
     | _ -> ()));
   let no_job = Option.is_none (next_job t) in
-  if no_job && (embedding_due || t.embedding_dirty) then (
+  if no_job && (embedding_due || Embedding_worker.dirty t.worker) then (
     did_work := true;
     match
       observe_work t ~name:"nema.maintenance.embeddings"
         [
-          ("attempts", string_of_int t.embedding_attempts);
-          ("worker_state", Health.worker_state_to_string t.worker.state);
-          ("dirty", string_of_bool t.embedding_dirty);
+          ("attempts", string_of_int (Embedding_worker.attempts t.worker));
+          ( "worker_state",
+            Health.worker_state_to_string (Embedding_worker.state t.worker) );
+          ("dirty", string_of_bool (Embedding_worker.dirty t.worker));
         ]
         (fun () ->
           process_embeddings_step t ~bypass_quiet:false)
@@ -2273,7 +2257,7 @@ let search_embedding_snapshot t ~needs_vector =
     | Ok snapshot -> Ok snapshot
     | Error error ->
         let message = Corpus_store.show_error error in
-        t.worker.last_error <- Some message;
+        Embedding_worker.set_last_error t.worker (Some message);
         Output.Stderr.error message;
         Error (Error.make ~code:Error.Internal_error ~message ())
 
@@ -2356,10 +2340,10 @@ let search_handler t mode body =
                                ( "worker_state",
                                  Output.Json.String
                                    (Health.worker_state_to_string
-                                      t.worker.state) );
+                                      (Embedding_worker.state t.worker)) );
                              ]
                             @
-                            match t.worker.next_batch_at with
+                            match (Embedding_worker.next_batch_at t.worker) with
                             | None -> []
                             | Some value ->
                                 [
@@ -2422,7 +2406,7 @@ let search_handler t mode body =
                                     covered;
                                     total;
                                     worker_state =
-                                      (match t.worker.state with
+                                      (match (Embedding_worker.state t.worker) with
                                       | Health.Idle -> Search.Worker_idle
                                       | Waiting -> Worker_waiting
                                       | Running -> Worker_running

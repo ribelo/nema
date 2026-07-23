@@ -1831,6 +1831,37 @@ let test_embedding_retry_policy () =
   in
   Alcotest.(check int) "saturate retry-after attempts" 3 a_ra4
 
+let test_embedding_worker_owns_scheduling_state () =
+  let worker =
+    Nema__Embedding_worker.create ~state:Health.Idle ~next_batch_at:None
+      ~last_error:None ~bypass_quiet:false ~attempts:0 ~dirty:true
+      ~deadline_mono:None ~random:(Eta.Capabilities.random_default ())
+  in
+  Nema__Embedding_worker.set_deadline worker ~wall:20. ~monotonic:10.;
+  Alcotest.(check (option (float 0.)))
+    "wall deadline" (Some 20.) (Nema__Embedding_worker.next_batch_at worker);
+  Alcotest.(check (option (float 0.)))
+    "monotonic deadline" (Some 10.)
+    (Nema__Embedding_worker.deadline_mono worker);
+  Alcotest.(check int)
+    "incremented attempts" 1
+    (Nema__Embedding_worker.increment_attempts worker);
+  Nema__Embedding_worker.set_availability worker ~state:Health.Backoff
+    ~last_error:(Some "provider unavailable");
+  Alcotest.(check string)
+    "backoff state" "backoff"
+    (Health.worker_state_to_string (Nema__Embedding_worker.state worker));
+  Alcotest.(check (option string))
+    "worker error" (Some "provider unavailable")
+    (Nema__Embedding_worker.last_error worker);
+  Nema__Embedding_worker.clear_deadline worker;
+  Alcotest.(check (option (float 0.)))
+    "wall deadline cleared" None
+    (Nema__Embedding_worker.next_batch_at worker);
+  Alcotest.(check (option (float 0.)))
+    "monotonic deadline cleared" None
+    (Nema__Embedding_worker.deadline_mono worker)
+
 let test_embedding_batch_validation () =
   let ok =
     Query_embed.validate_batch_vectors ~dimensions:2 ~expected_count:2
@@ -2318,6 +2349,8 @@ let () =
           Alcotest.test_case "batch validation" `Quick
             test_embedding_batch_validation;
           Alcotest.test_case "retry policy" `Quick test_embedding_retry_policy;
+          Alcotest.test_case "worker owns scheduling state" `Quick
+            test_embedding_worker_owns_scheduling_state;
         ] );
       ( "search",
         [

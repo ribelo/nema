@@ -84,6 +84,10 @@ HTTP Service --> Job_store (serialized durable Sync/Rebuild transitions)
   and a complete embedding provider or explicit unavailable reason.
 - **Availability**: one closed state (`Starting`, `Serving`, `Rebuilding`, or
   `Unavailable reason`) drives readiness, health, and query admission.
+- **Embedding worker**: an abstract state-owning component holds worker health,
+  retry attempts/randomness, quiet-period bypass, demand dirtiness, and paired
+  wall/monotonic deadlines; the Service coordinates it but does not own those
+  mutable fields.
 - **Watcher**: coalesce 500ms, path-scoped content-hash reconcile; overflow
   triggers authoritative rescan.
 - **Sync**: async job; structural reconcile + embedding quiet-period bypass.
