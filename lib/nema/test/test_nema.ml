@@ -1574,6 +1574,21 @@ let test_frontmatter_flow_plain_scalars_allow_apostrophes () =
         ("valid flow plain scalar rejected: "
        ^ Format.asprintf "%a" Parse_error.pp error)
 
+let test_frontmatter_structure_scanner () =
+  let valid =
+    "---\nflow: {message: \"a,b:c#d\", values: [1, 2]} # ] ignored\n---\n"
+  in
+  (match Parser.parse valid with
+  | Ok _ -> ()
+  | Error error ->
+      Alcotest.fail
+        ("quoted flow separators were misclassified: "
+        ^ Format.asprintf "%a" Parse_error.pp error));
+  let malformed = "---\nflow: {message: value]]}\n---\n" in
+  match Parser.parse malformed with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "unbalanced flow delimiters were accepted"
+
 let test_parse_json_preserves_large_numbers () =
   let source =
     "---\nlarge_integer: 123456789012345678901234567890\nlarge_exponent: 1e1000\n---\n"
@@ -1885,6 +1900,8 @@ let () =
         [
           Alcotest.test_case "flow plain scalar apostrophes" `Quick
             test_frontmatter_flow_plain_scalars_allow_apostrophes;
+          Alcotest.test_case "frontmatter structure scanner" `Quick
+            test_frontmatter_structure_scanner;
           Alcotest.test_case "JSON preserves large numbers" `Quick
             test_parse_json_preserves_large_numbers;
           Alcotest.test_case "ordered list marker is bounded" `Quick

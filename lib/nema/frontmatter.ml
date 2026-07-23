@@ -265,115 +265,82 @@ let quote_starts_scalar text index =
   | None | Some ('[' | '{' | ',' | ':') -> true
   | Some _ -> false
 
-let split_top_level_commas text =
+type structure = {
+  commas : int list;
+  colons : int list;
+  comment : int option;
+  balanced : bool;
+}
+
+let scan_structure text =
   let len = String.length text in
-  let buffer = Buffer.create len in
-  let push acc =
-    let value = Buffer.contents buffer |> trim in
-    Buffer.clear buffer;
-    value :: acc
+  let starts_comment index =
+    Char.equal text.[index] '#'
+    && (index = 0 || match text.[index - 1] with ' ' | '\t' -> true | _ -> false)
   in
-  let rec loop acc depth quote index =
-    if index >= len then (
-      match push acc with
-      | "" :: (_ :: _ as rest) -> List.rev rest
-      | items -> List.rev items)
+  let rec loop depth quote underflow commas colons comment index =
+    if index >= len || Option.is_some comment then
+      {
+        commas = List.rev commas;
+        colons = List.rev colons;
+        comment;
+        balanced = depth = 0 && not underflow;
+      }
     else
       let ch = text.[index] in
       match quote with
       | Some quote ->
-          Buffer.add_char buffer ch;
-          if ch = '\\' && index + 1 < len then (
-            Buffer.add_char buffer text.[index + 1];
-            loop acc depth (Some quote) (index + 2))
-          else if ch = quote then loop acc depth None (index + 1)
-          else loop acc depth (Some quote) (index + 1)
-      | None -> (
-          match ch with
-          | ('\'' | '"') when quote_starts_scalar text index ->
-              Buffer.add_char buffer ch;
-              loop acc depth (Some ch) (index + 1)
-          | '[' | '{' ->
-              Buffer.add_char buffer ch;
-              loop acc (depth + 1) None (index + 1)
-          | ']' | '}' ->
-              Buffer.add_char buffer ch;
-              loop acc (max 0 (depth - 1)) None (index + 1)
-          | ',' when depth = 0 -> loop (push acc) depth None (index + 1)
-          | _ ->
-              Buffer.add_char buffer ch;
-              loop acc depth None (index + 1))
+          if ch = '\\' && index + 1 < len then
+            loop depth (Some quote) underflow commas colons comment (index + 2)
+          else if ch = quote then
+            loop depth None underflow commas colons comment (index + 1)
+          else loop depth (Some quote) underflow commas colons comment (index + 1)
+      | None ->
+          if starts_comment index then
+            loop depth None underflow commas colons (Some index) index
+          else
+            match ch with
+            | ('\'' | '"') when quote_starts_scalar text index ->
+                loop depth (Some ch) underflow commas colons comment (index + 1)
+            | '[' | '{' ->
+                loop (depth + 1) None underflow commas colons comment (index + 1)
+            | ']' | '}' when depth = 0 ->
+                loop depth None true commas colons comment (index + 1)
+            | ']' | '}' ->
+                loop (depth - 1) None underflow commas colons comment (index + 1)
+            | ',' when depth = 0 ->
+                loop depth None underflow (index :: commas) colons comment (index + 1)
+            | ':' when depth = 0 ->
+                loop depth None underflow commas (index :: colons) comment (index + 1)
+            | _ ->
+                loop depth None underflow commas colons comment (index + 1)
   in
-  loop [] 0 None 0
+  loop 0 None false [] [] None 0
+
+let split_top_level_commas text =
+  let structure = scan_structure text in
+  let stop = Option.value structure.comment ~default:(String.length text) in
+  let rec split start acc = function
+    | comma :: rest when comma < stop ->
+        let item = String.sub text start (comma - start) |> trim in
+        split (comma + 1) (item :: acc) rest
+    | _ ->
+        let item = String.sub text start (stop - start) |> trim in
+        let items = List.rev (item :: acc) in
+        (match items with "" :: (_ :: _ as rest) -> rest | items -> items)
+  in
+  split 0 [] structure.commas
 
 let find_top_level_colon text =
-  let len = String.length text in
-  let rec loop depth quote index =
-    if index >= len then None
-    else
-      let ch = text.[index] in
-      match quote with
-      | Some quote ->
-          if ch = '\\' && index + 1 < len then loop depth (Some quote) (index + 2)
-          else if ch = quote then loop depth None (index + 1)
-          else loop depth (Some quote) (index + 1)
-      | None -> (
-          match ch with
-          | ('\'' | '"') when quote_starts_scalar text index ->
-              loop depth (Some ch) (index + 1)
-          | '[' | '{' -> loop (depth + 1) None (index + 1)
-          | ']' | '}' -> loop (max 0 (depth - 1)) None (index + 1)
-          | ':' when depth = 0 -> Some index
-          | _ -> loop depth None (index + 1))
-	  in
-	  loop 0 None 0
+  match (scan_structure text).colons with index :: _ -> Some index | [] -> None
 
 let find_flow_object_colon text =
   let len = String.length text in
-  let rec loop depth quote index =
-    if index >= len then None
-    else
-      let ch = text.[index] in
-      match quote with
-      | Some quote ->
-          if ch = '\\' && index + 1 < len then loop depth (Some quote) (index + 2)
-          else if ch = quote then loop depth None (index + 1)
-          else loop depth (Some quote) (index + 1)
-      | None -> (
-          match ch with
-          | ('\'' | '"') when quote_starts_scalar text index ->
-              loop depth (Some ch) (index + 1)
-          | '[' | '{' -> loop (depth + 1) None (index + 1)
-          | ']' | '}' -> loop (max 0 (depth - 1)) None (index + 1)
-          | ':'
-            when depth = 0
-                 && (index + 1 = len || text.[index + 1] = ' ' || text.[index + 1] = '\t') ->
-              Some index
-          | _ -> loop depth None (index + 1))
-  in
-  loop 0 None 0
+  (scan_structure text).colons
+  |> List.find_opt (fun index ->
+         index + 1 = len || text.[index + 1] = ' ' || text.[index + 1] = '\t')
 
-let balanced_flow text =
-  let len = String.length text in
-  let rec loop depth quote index =
-    if index >= len then depth = 0
-    else
-      let ch = text.[index] in
-      match quote with
-      | Some quote ->
-          if ch = '\\' && index + 1 < len then loop depth (Some quote) (index + 2)
-          else if ch = quote then loop depth None (index + 1)
-          else loop depth (Some quote) (index + 1)
-      | None -> (
-          match ch with
-          | ('\'' | '"') when quote_starts_scalar text index ->
-              loop depth (Some ch) (index + 1)
-          | '[' | '{' -> loop (depth + 1) None (index + 1)
-          | ']' | '}' when depth = 0 -> false
-          | ']' | '}' -> loop (depth - 1) None (index + 1)
-          | _ -> loop depth None (index + 1))
-  in
-  loop 0 None 0
+let balanced_flow text = (scan_structure text).balanced
 
 let unsafe_flow_key key_text =
   let quoted =
@@ -397,27 +364,9 @@ let starts_flow_collection text =
 
 let strip_inline_comment text =
   let text = trim text in
-  let len = String.length text in
-  let starts_comment index =
-    Char.equal text.[index] '#'
-    && (index = 0 || match text.[index - 1] with ' ' | '\t' -> true | _ -> false)
-  in
-  let rec loop quote index =
-    if index >= len then text
-    else
-      match quote with
-      | Some q when Char.equal text.[index] q -> loop None (index + 1)
-      | Some _ when text.[index] = '\\' && index + 1 < len ->
-          loop quote (index + 2)
-      | Some _ -> loop quote (index + 1)
-      | None
-        when (text.[index] = '\'' || text.[index] = '"')
-             && quote_starts_scalar text index ->
-          loop (Some text.[index]) (index + 1)
-      | None when starts_comment index -> String.sub text 0 index |> trim
-      | None -> loop None (index + 1)
-  in
-  loop None 0
+  match (scan_structure text).comment with
+  | None -> text
+  | Some index -> String.sub text 0 index |> trim
 
 let yaml position value : Ast.yaml = { position; value }
 

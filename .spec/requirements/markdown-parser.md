@@ -29,3 +29,4 @@ defines a Nema-specific Markdown dialect.
 - A link-reference definition AST node shall be either a complete label/destination definition with an optional title or an explicitly malformed definition, never an arbitrary combination of optional fields. ^prsr-ldef
 - If frontmatter uses an unsupported YAML feature such as anchors, aliases, tags, or block scalars, then the parser shall return a parse error identifying the line. ^prsr-qatc
 - The parser shall accept a frontmatter YAML subset of scalars, ISO dates, lists, and nested objects that round-trips through JSON. ^prsr-oh54
+- Frontmatter flow commas, mapping colons, comments, quotes, and collection balance shall be classified by one structural scan so the same bytes cannot receive conflicting quote or nesting interpretations. ^prsr-yscn
