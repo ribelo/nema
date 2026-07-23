@@ -429,59 +429,63 @@ let physical_schema_error conn ~embedding_dimensions =
                     if List.length indexes = 2 && List.for_all valid indexes then None
                     else Some "physical search indexes differ"))
 
-let rebuild_schema_in_place conn
-    ~(embedding_config : Embedding_config.t) =
+let rebuild_schema_in_place conn ~(embedding_config : Embedding_config.t) =
   let ( let* ) = Result.bind in
   let* tables = catalog_tables conn in
-  let* indexes = catalog_indexes conn in
-  let rel_tables, node_tables =
-    List.partition
-      (fun (_, kind) -> String.equal (String.uppercase_ascii kind) "REL")
-      tables
+  let expected_tables =
+    List.map (fun (table : Schema.node_table) -> (table.name, "NODE"))
+      (Schema.node_tables ~embedding_dimensions:embedding_config.dimensions)
+    @ List.map (fun (table : Schema.rel_table) -> (table.name, "REL"))
+        (Schema.rel_tables ())
   in
-  let quote value =
-    "'" ^ String.concat "\\'" (String.split_on_char '\'' value) ^ "'"
+  let normalize tables =
+    tables
+    |> List.map (fun (name, kind) -> (name, String.uppercase_ascii kind))
+    |> List.sort compare
   in
-  let drop_index index =
-    let index_type = String.uppercase_ascii index.index_type in
-    if String_util.contains_substring ~needle:"FTS" index_type then
-      Ok
-        ("CALL DROP_FTS_INDEX(" ^ quote index.table_name ^ ", "
-       ^ quote index.index_name ^ ")")
-    else if
-      String_util.contains_substring ~needle:"HNSW" index_type
-      || String_util.contains_substring ~needle:"VECTOR" index_type
-    then
-      Ok
-        ("CALL DROP_VECTOR_INDEX(" ^ quote index.table_name ^ ", "
-       ^ quote index.index_name ^ ")")
+  let unexpected () =
+    Error
+      (Rebuild_required
+         "database physical state is unexpected; delete the derived database and recreate it")
+  in
+  if normalize tables <> normalize expected_tables then unexpected ()
+  else
+    let* indexes = catalog_indexes conn in
+    let expected_indexes =
+      [
+        ("SearchChunk", Schema.fts_index.name);
+        ("SearchChunk", Schema.vector_index.name);
+      ]
+      |> List.sort compare
+    in
+    let actual_indexes =
+      indexes
+      |> List.map (fun index -> (index.table_name, index.index_name))
+      |> List.sort compare
+    in
+    if actual_indexes <> expected_indexes then unexpected ()
     else
-      Error
-        (Schema_mismatch
-           ("cannot rebuild database with unsupported index " ^ index.index_name))
-  in
-  let* index_statements =
-    List.fold_left
-      (fun result index ->
-        let* statements = result in
-        let* statement = drop_index index in
-        Ok (statement :: statements))
-      (Ok []) indexes
-    |> Result.map List.rev
-  in
-  let statements =
-    index_statements
-    @ List.map (fun (name, _) -> "DROP TABLE " ^ name) rel_tables
-    @ List.map (fun (name, _) -> "DROP TABLE " ^ name) node_tables
-  in
-  let rec drop = function
-    | [] -> bootstrap conn ~embedding_config
-    | statement :: rest ->
-        (match exec_bootstrap conn statement with
-        | Ok () -> drop rest
-        | Error _ as error -> error)
-  in
-  drop statements
+      let statements =
+        [
+          "CALL DROP_FTS_INDEX('SearchChunk', 'fts_search_chunk_text')";
+          "CALL DROP_VECTOR_INDEX('SearchChunk', 'hnsw_search_chunk_embedding')";
+        ]
+        @ List.rev_map
+            (fun (table : Schema.rel_table) -> "DROP TABLE " ^ table.name)
+            (Schema.rel_tables ())
+        @ List.rev_map
+            (fun (table : Schema.node_table) -> "DROP TABLE " ^ table.name)
+            (Schema.node_tables
+               ~embedding_dimensions:embedding_config.dimensions)
+      in
+      let rec drop = function
+        | [] -> bootstrap conn ~embedding_config
+        | statement :: rest ->
+            (match exec_bootstrap conn statement with
+            | Ok () -> drop rest
+            | Error _ as error -> error)
+      in
+      drop statements
 
 let open_fresh ~path ~embedding_config =
   match connect_database "open fresh database" path with

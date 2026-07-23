@@ -870,18 +870,6 @@ let test_rebuild_schema_changes_vector_dimensions () =
       let embedding =
         Embedding_config.openrouter ~model:"rebuild-dimensions" ~dimensions:16
       in
-      (* Simulate a crash part-way through an earlier replacement. *)
-      List.iter
-        (fun statement ->
-          match Db.Connection.exec conn statement with
-          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
-          | Ok () -> ())
-        [
-          "CREATE NODE TABLE Legacy(id STRING, PRIMARY KEY(id))";
-          "CALL CREATE_FTS_INDEX('Document', 'legacy_fts', ['title'])";
-          "DROP TABLE HasSection";
-          "DROP TABLE Meta";
-        ];
       (match Db.rebuild_schema_in_place conn ~embedding_config:embedding with
       | Error e -> Alcotest.fail (Db.show_error e)
       | Ok () -> ());
@@ -903,16 +891,23 @@ let test_rebuild_schema_changes_vector_dimensions () =
              literal)
       with
       | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
-      | Ok () ->
-          let q =
-            Db.Query.raw ~cypher:"CALL SHOW_TABLES() RETURN name"
-              ~decode:Db.Decode.(string "name") ()
-          in
-          (match Db.Connection.query conn q with
-          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
-          | Ok names ->
-              Alcotest.(check bool)
-                "legacy table removed" false (List.mem "Legacy" names)))
+      | Ok () -> ())
+
+let test_rebuild_rejects_unexpected_physical_state () =
+  with_db (fun conn embedding ->
+      (match
+         Db.Connection.exec conn
+           "CREATE NODE TABLE Legacy(id STRING, PRIMARY KEY(id))"
+       with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok () -> ());
+      match Db.rebuild_schema_in_place conn ~embedding_config:embedding with
+      | Error (Db.Rebuild_required message) ->
+          Alcotest.(check bool)
+            "action tells operator to recreate" true
+            (String.ends_with ~suffix:"recreate it" message)
+      | Error error -> Alcotest.fail (Db.show_error error)
+      | Ok () -> Alcotest.fail "generic schema migration accepted an unknown table")
 
 let test_partial_rebuild_reopens_for_recovery () =
   let state = temp_dir "nema-state-partial-rebuild" in
@@ -10056,6 +10051,8 @@ let () =
             test_vector_search_empty_complete_corpus;
           Alcotest.test_case "rebuild schema changes vector dimensions" `Quick
             test_rebuild_schema_changes_vector_dimensions;
+          Alcotest.test_case "rebuild rejects unexpected physical state" `Quick
+            test_rebuild_rejects_unexpected_physical_state;
           Alcotest.test_case "partial rebuild reopens for recovery" `Quick
             test_partial_rebuild_reopens_for_recovery;
           Alcotest.test_case "http handler surface" `Quick
