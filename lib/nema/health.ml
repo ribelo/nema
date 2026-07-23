@@ -259,13 +259,13 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
       | [ current ], [ stale ] -> (
           match Indexer.read_meta conn with
           | Error error -> Error (Indexer.show_error error)
-          | Ok (generation, _hash, embedding_generation, embedding_ready_flag) ->
+          | Ok meta ->
+              let generation = meta.corpus_generation in
               let embedding_ready =
-                embedding_ready_flag
-                &&
-                match embedding_generation with
-                | Some value -> Int64.equal value generation
-                | None -> false
+                match meta.embedding with
+                | Indexer.Ready embedding_generation ->
+                    Int64.equal embedding_generation generation
+                | Incomplete -> false
               in
               (
               match Indexer.embedding_coverage conn with

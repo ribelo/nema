@@ -58,16 +58,20 @@ val generation_still_current :
   generation_at_prepare:int64 option -> generation_now:int64 option -> bool
 (** False when a prepared embedding batch targets a superseded Corpus generation. *)
 
-val set_embedding_ready :
-  Db.Connection.t ->
-  ready:bool ->
-  generation:int64 option ->
-  (unit, error) result
+type embedding_publication = Incomplete | Ready of int64
+
+type meta = {
+  corpus_generation : int64;
+  embedding_config_hash : string;
+  embedding : embedding_publication;
+}
+
+val set_embedding_publication :
+  Db.Connection.t -> embedding_publication -> (unit, error) result
 
 val read_meta :
   Db.Connection.t ->
-  (int64 * string * int64 option * bool, error) result
-(** generation, embedding_config_hash, embedding_generation, embedding_ready *)
+  (meta, error) result
 
 val embedding_coverage : Db.Connection.t -> (int * int, error) result
 (** covered, total *)

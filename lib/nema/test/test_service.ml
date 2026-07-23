@@ -192,6 +192,18 @@ let test_health_rejects_stale_embedding_generation () =
             "stale generation is incomplete" "incomplete"
             health.embedding_status)
 
+let test_meta_rejects_illegal_embedding_state () =
+  with_db (fun conn _embedding ->
+      (match
+         Db.Connection.exec conn
+           "MATCH (m:Meta {id: 'meta'}) SET m.embedding_ready = true, m.embedding_generation = NULL"
+       with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok () -> ());
+      match Indexer.read_meta conn with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail "ready without a generation must be rejected")
+
 let test_unavailable_health_uses_authoritative_unindexed_count () =
   let health =
     Health.unavailable ~pid:42 ~instance_id:"rebuilding"
@@ -2972,8 +2984,7 @@ let test_embedding_ready_requires_matching_generation () =
                 | Ok g -> g
               in
               (match
-                 Indexer.set_embedding_ready conn ~ready:true
-                   ~generation:(Some generation)
+                 Indexer.set_embedding_publication conn (Indexer.Ready generation)
                with
               | Error e -> Alcotest.fail (Indexer.show_error e)
               | Ok () -> ());
@@ -2984,12 +2995,11 @@ let test_embedding_ready_requires_matching_generation () =
               let embedding_ready =
                 match Indexer.read_meta conn with
                 | Error e -> Alcotest.fail (Indexer.show_error e)
-                | Ok (g, _hash, eg, ready) ->
-                    ready
-                    &&
-                    match eg with
-                    | Some eg -> Int64.equal eg g
-                    | None -> false
+                | Ok meta -> (
+                    match meta.embedding with
+                    | Indexer.Ready embedding_generation ->
+                        Int64.equal embedding_generation meta.corpus_generation
+                    | Incomplete -> false)
               in
               Alcotest.(check bool)
                 "not ready after generation bump" true (not embedding_ready);
@@ -4986,7 +4996,7 @@ let test_shared_embedding_cache_keeps_distinct_chunks () =
         | Ok g -> g
       in
       (match
-         Indexer.set_embedding_ready conn ~ready:true ~generation:(Some generation)
+         Indexer.set_embedding_publication conn (Indexer.Ready generation)
        with
       | Error e -> Alcotest.fail (Indexer.show_error e)
       | Ok () -> ());
@@ -7163,8 +7173,7 @@ let test_vector_search_exposes_distance () =
                 | Ok g -> g
               in
               (match
-                 Indexer.set_embedding_ready conn ~ready:true
-                   ~generation:(Some generation)
+                 Indexer.set_embedding_publication conn (Indexer.Ready generation)
                with
               | Error e -> Alcotest.fail (Indexer.show_error e)
               | Ok () -> ());
@@ -7287,7 +7296,7 @@ let test_hybrid_search_with_vectors () =
         | Ok g -> g
       in
       (match
-         Indexer.set_embedding_ready conn ~ready:true ~generation:(Some generation)
+         Indexer.set_embedding_publication conn (Indexer.Ready generation)
        with
       | Error e -> Alcotest.fail (Indexer.show_error e)
       | Ok () -> ());
@@ -9825,6 +9834,8 @@ let () =
             `Quick test_embedding_verify_requires_matching_cache_rows;
           Alcotest.test_case "health stale embedding generation" `Quick
             test_health_rejects_stale_embedding_generation;
+          Alcotest.test_case "Meta rejects illegal embedding state" `Quick
+            test_meta_rejects_illegal_embedding_state;
           Alcotest.test_case "vector preconditions" `Quick
             test_filter_vector_precondition_errors;
           Alcotest.test_case "graph and note" `Quick

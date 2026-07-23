@@ -1512,8 +1512,7 @@ let mark_embedding_idle_or_waiting t ~now =
               with
               | Error verification_error -> (
                   match
-                    Indexer.set_embedding_ready t.conn ~ready:false
-                      ~generation:None
+                    Indexer.set_embedding_publication t.conn Indexer.Incomplete
                   with
                   | Ok () -> Error (Indexer.show_error verification_error)
                   | Error publication_error ->
@@ -1522,8 +1521,8 @@ let mark_embedding_idle_or_waiting t ~now =
                        ^ Indexer.show_error publication_error))
               | Ok generation -> (
                   match
-                    Indexer.set_embedding_ready t.conn ~ready:true
-                      ~generation:(Some generation)
+                    Indexer.set_embedding_publication t.conn
+                      (Indexer.Ready generation)
                   with
                   | Ok () -> Ok ()
                   | Error error -> Error (Indexer.show_error error)))
@@ -1778,8 +1777,10 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
       else
         match Indexer.read_meta t.conn with
         | Error error -> Sync_publication_failed (Indexer.show_error error, None)
-        | Ok (_generation, stored_hash, _embedding_generation, _ready)
-          when not (String.equal stored_hash t.embedding_config.hash) ->
+        | Ok meta
+          when not
+                 (String.equal meta.embedding_config_hash
+                    t.embedding_config.hash) ->
             Sync_embedding_incompatible
               "embedding configuration is incompatible; run `nema rebuild`"
         | Ok _ -> (
@@ -1798,8 +1799,8 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                       (Indexer.show_error error, Some (covered, total))
                 | Ok generation -> (
                     match
-                      Indexer.set_embedding_ready t.conn ~ready:true
-                        ~generation:(Some generation)
+                      Indexer.set_embedding_publication t.conn
+                        (Indexer.Ready generation)
                     with
                     | Error error ->
                         Sync_publication_failed
@@ -2481,15 +2482,12 @@ let with_query_read_response t f =
 let embedding_snapshot t =
   let ( let* ) = Result.bind in
   let* covered, total = Indexer.embedding_coverage t.conn in
-  let* generation, _hash, embedding_generation, ready =
-    Indexer.read_meta t.conn
-  in
+  let* meta = Indexer.read_meta t.conn in
   let embedding_ready =
-    ready
-    &&
-    match embedding_generation with
-    | Some value -> Int64.equal value generation
-    | None -> false
+    match meta.embedding with
+    | Indexer.Ready generation ->
+        Int64.equal generation meta.corpus_generation
+    | Incomplete -> false
   in
   Ok (covered, total, embedding_ready, t.embedding_compatible)
 

@@ -572,28 +572,29 @@ let bump_generation conn ~from_generation =
   | Error _ as error -> error
   | Ok () -> Ok next
 
-let set_embedding_ready conn ~ready ~generation =
-  let result =
-    match generation with
-    | None ->
-        exec conn ~operation:"clear embedding ready"
-          ~params:[ Db.Param.bool "ready" ready ]
-          "MATCH (m:Meta {id: 'meta'}) SET m.embedding_ready = $ready, m.embedding_generation = NULL"
-    | Some generation ->
-        exec conn ~operation:"set embedding ready"
-          ~params:
-            [
-              Db.Param.bool "ready" ready;
-              Db.Param.int "generation" generation;
-            ]
-          "MATCH (m:Meta {id: 'meta'}) SET m.embedding_ready = $ready, m.embedding_generation = $generation"
+type embedding_publication = Incomplete | Ready of int64
+
+type meta = {
+  corpus_generation : int64;
+  embedding_config_hash : string;
+  embedding : embedding_publication;
+}
+
+let set_embedding_publication conn publication =
+  let operation, cypher, params =
+    match publication with
+    | Incomplete ->
+        ( "clear embedding publication",
+          "MATCH (m:Meta {id: 'meta'}) SET m.embedding_ready = false, m.embedding_generation = NULL",
+          [] )
+    | Ready generation ->
+        ( "publish embedding generation",
+          "MATCH (m:Meta {id: 'meta'}) SET m.embedding_ready = true, m.embedding_generation = $generation",
+          [ Db.Param.int "generation" generation ] )
   in
-  match result with
-  | Error _ as error -> error
-  | Ok () -> (
-      match Db.checkpoint conn with
-      | Ok () -> Ok ()
-      | Error error -> Error (File_error (Db.show_error error)))
+  Db.with_checkpoint_on_commit conn ~operation (fun () ->
+      Db.Connection.exec ~params conn cypher)
+  |> db operation
 
 let read_meta conn =
   let q =
@@ -609,14 +610,28 @@ let read_meta conn =
   in
   match query conn ~operation:"read meta" q with
   | Error _ as error -> error
-  | Ok [ ((g, hash), (eg, ready)) ] ->
-      (match eg with
-      | Db.Value.Null -> Ok (g, hash, None, ready)
-      | Db.Value.Int value -> Ok (g, hash, Some value, ready)
-      | _ ->
+  | Ok [ ((corpus_generation, embedding_config_hash), (eg, ready)) ] ->
+      (match (eg, ready) with
+      | Db.Value.Null, false ->
+          Ok { corpus_generation; embedding_config_hash; embedding = Incomplete }
+      | Db.Value.Int generation, true ->
+          Ok
+            {
+              corpus_generation;
+              embedding_config_hash;
+              embedding = Ready generation;
+            }
+      | Db.Value.Null, true ->
           Error
             (File_error
-               "Meta.embedding_generation must be an INT64 or null"))
+               "Meta is corrupt: embedding_ready=true requires embedding_generation")
+      | Db.Value.Int _, false ->
+          Error
+            (File_error
+               "Meta is corrupt: embedding_generation requires embedding_ready=true")
+      | _ ->
+          Error
+            (File_error "Meta.embedding_generation must be an INT64 or null"))
   | Ok _ -> Error (File_error "invalid Meta row")
 
 let embedding_coverage conn =
@@ -646,8 +661,8 @@ let embedding_coverage conn =
 
 let verify_embedding_ready conn ~expected_config_hash =
   let ( let* ) = Result.bind in
-  let* generation, stored_hash, _eg, _ready = read_meta conn in
-  if not (String.equal stored_hash expected_config_hash) then
+  let* meta = read_meta conn in
+  if not (String.equal meta.embedding_config_hash expected_config_hash) then
     Error
       (File_error
          "embedding_config_hash does not match live configuration; rebuild required")
@@ -670,7 +685,8 @@ let verify_embedding_ready conn ~expected_config_hash =
       in
       match query conn ~operation:"verify embedding completeness" compatible_q with
       | Error _ as error -> error
-      | Ok [ compatible ] when compatible = Int64.of_int total -> Ok generation
+      | Ok [ compatible ] when compatible = Int64.of_int total ->
+          Ok meta.corpus_generation
       | Ok [ compatible ] ->
           Error
             (File_error
