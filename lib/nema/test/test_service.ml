@@ -5502,11 +5502,17 @@ let test_empty_object_endpoint_bodies () =
               | _ -> Alcotest.fail "missing error envelope")
           | _ -> Alcotest.fail "expected error object")
         [
+	          ("/sync", "");
           ("/sync", "{");
           ("/sync", {|{"unexpected":true}|});
           ("/rebuild", {|{"unexpected":true}|});
           ("/graph/orphans", "[]");
           ("/graph/orphans", {|{"unexpected":true}|});
+	          ("/search", {|{"query":"a","query":"b"}|});
+	          ("/search", {|{"query":"a","unexpected":true}|});
+	          ("/note/show", {|{"ref":"a","unexpected":true}|});
+	          ( "/cypher",
+	            {|{"query":"RETURN $x","params":{"x":1,"x":2}}|} );
         ];
       (match Service_state.load () with
       | Error message -> Alcotest.fail message

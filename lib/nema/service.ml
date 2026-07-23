@@ -271,14 +271,41 @@ let parse_json_body request =
   Eta_http.Server.Body.read_all (Eta_http.Server.Request.body request)
   |> Eta.Effect.map (fun bytes ->
          let text = String.trim (Bytes.to_string bytes) in
-         let text = if text = "" then "{}" else text in
-         match Output.Json.parse text with
+         if text = "" then
+           Error
+             (Error.make ~code:Error.Invalid_request
+                ~message:"request body is required" ())
+         else match Output.Json.parse text with
          | Ok json -> Ok json
          | Error message ->
              Error
                (Error.make ~code:Error.Invalid_request
                   ~message:("invalid JSON body: " ^ message)
                   ()))
+
+let validate_object_members ~allowed = function
+  | Output.Json.Object fields as body ->
+      let seen = Hashtbl.create (List.length fields) in
+      let rec loop = function
+        | [] -> Ok body
+        | (name, _) :: rest ->
+            if Hashtbl.mem seen name then
+              Error
+                (Error.make ~code:Error.Invalid_request
+                   ~message:("duplicate request member: " ^ name) ())
+            else if not (List.mem name allowed) then
+              Error
+                (Error.make ~code:Error.Invalid_request
+                   ~message:("unknown request member: " ^ name) ())
+            else (
+              Hashtbl.add seen name ();
+              loop rest)
+      in
+      loop fields
+  | _ ->
+      Error
+        (Error.make ~code:Error.Invalid_request
+           ~message:"request body must be an object" ())
 
 let json_field name = function
   | Output.Json.Object fields ->
@@ -350,7 +377,19 @@ let cypher_params body =
   match json_field "params" body with
   | None -> Ok []
   | Some (Output.Json.Object fields) ->
-      Ok (List.map (fun (name, value) -> ladybug_param_of_json name value) fields)
+      let seen = Hashtbl.create (List.length fields) in
+      let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | (name, value) :: rest ->
+            if Hashtbl.mem seen name then
+              Error
+                (Error.make ~code:Error.Invalid_request
+                   ~message:("duplicate Cypher parameter: " ^ name) ())
+            else (
+              Hashtbl.add seen name ();
+              loop (ladybug_param_of_json name value :: acc) rest)
+      in
+      loop [] fields
   | Some _ ->
       Error
         (Error.make ~code:Error.Invalid_request
@@ -2657,7 +2696,10 @@ let accept_job_response ~kind (job : Service_state.job) =
          ("state", Output.Json.String (job_state_string job.state));
        ])
 
-let with_json_body request f = parse_json_body request |> Eta.Effect.map f
+let with_json_body request ~allowed f =
+  parse_json_body request
+  |> Eta.Effect.map (fun body ->
+         f (Result.bind body (validate_object_members ~allowed)))
 
 let run_cypher t ~cypher ~params =
   match t.effect_runner with
@@ -2693,13 +2735,16 @@ let handler t request =
                     ~check_id:"schema" message))
         | Ok h -> json_response (Health.to_json h))
   | "POST", "/search" ->
-      with_json_body request (fun body -> search_handler t Search.Bm25 body)
+      with_json_body request ~allowed:[ "query"; "top"; "filter" ] (fun body ->
+          search_handler t Search.Bm25 body)
   | "POST", "/vsearch" ->
-      with_json_body request (fun body -> search_handler t Search.Vector body)
+      with_json_body request ~allowed:[ "query"; "top"; "filter" ] (fun body ->
+          search_handler t Search.Vector body)
   | "POST", "/query" ->
-      with_json_body request (fun body -> search_handler t Search.Hybrid body)
+      with_json_body request ~allowed:[ "query"; "top"; "filter" ] (fun body ->
+          search_handler t Search.Hybrid body)
   | "POST", "/sync" ->
-      with_json_body request (function
+      with_json_body request ~allowed:[] (function
         | Error e -> error_response e
         | Ok body -> (
             match require_empty_object body with
@@ -2709,7 +2754,7 @@ let handler t request =
                 | Error e -> error_response e
                 | Ok job -> accept_job_response ~kind:"sync" job)))
   | "POST", "/rebuild" ->
-      with_json_body request (function
+      with_json_body request ~allowed:[] (function
         | Error e -> error_response e
         | Ok body -> (
             match require_empty_object body with
@@ -2731,7 +2776,7 @@ let handler t request =
         | Error e -> error_response e
         | Ok job -> json_response (Service_state.job_to_json job))
   | "POST", "/note/show" ->
-      with_json_body request (function
+      with_json_body request ~allowed:[ "ref" ] (function
         | Error e -> error_response e
         | Ok body -> (
             match require_string_field body "ref" with
@@ -2750,7 +2795,7 @@ let handler t request =
                             | Ok record ->
                                 json_response (Note.show_to_json record))))))
   | "POST", "/cypher" ->
-      with_json_body request (function
+      with_json_body request ~allowed:[ "query"; "params" ] (function
         | Error e -> error_response e
         | Ok body -> (
             match require_string_field body "query" with
@@ -2766,7 +2811,11 @@ let handler t request =
   | "POST", "/graph/backlinks"
   | "POST", "/graph/neighborhood" ->
       let op = path in
-      with_json_body request (function
+      with_json_body request
+        ~allowed:
+          (if String.equal op "/graph/neighborhood" then [ "ref"; "depth" ]
+           else [ "ref" ])
+        (function
         | Error e -> error_response e
         | Ok body -> (
             match require_string_field body "ref" with
@@ -2812,7 +2861,7 @@ let handler t request =
                                     | Ok rows ->
                                         json_response (Output.Json.List rows))))))))
   | "POST", "/graph/tagged" ->
-      with_json_body request (function
+      with_json_body request ~allowed:[ "tag" ] (function
         | Error e -> error_response e
         | Ok body -> (
             match require_string_field body "tag" with
@@ -2834,7 +2883,7 @@ let handler t request =
                             | Ok rows ->
                                 json_response (Output.Json.List rows))))))
   | "POST", "/graph/orphans" ->
-      with_json_body request (function
+      with_json_body request ~allowed:[] (function
         | Error e -> error_response e
         | Ok body -> (
             match require_empty_object body with
