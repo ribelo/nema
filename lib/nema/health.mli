@@ -13,7 +13,10 @@ type embedding_status =
   | Embedding_incomplete
   | Embedding_unavailable
 
-type t = {
+type check_status = Check_healthy | Check_unhealthy | Check_skipped
+type check_severity = Severity_error | Severity_warning | Severity_info
+
+type t = private {
   pid : int;
   instance_id : string;
   ready : bool;
@@ -46,6 +49,8 @@ val worker_state_to_string : worker_state -> string
 val corpus_status_to_string : corpus_status -> string
 val watcher_status_to_string : watcher_status -> string
 val embedding_status_to_string : embedding_status -> string
+val check_status_to_string : check_status -> string
+val check_severity_to_string : check_severity -> string
 val to_json : t -> Output.Json.t
 
 val unavailable :

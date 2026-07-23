@@ -13,6 +13,9 @@ type embedding_status =
   | Embedding_incomplete
   | Embedding_unavailable
 
+type check_status = Check_healthy | Check_unhealthy | Check_skipped
+type check_severity = Severity_error | Severity_warning | Severity_info
+
 type t = {
   pid : int;
   instance_id : string;
@@ -64,12 +67,22 @@ let embedding_status_to_string = function
   | Embedding_incomplete -> "incomplete"
   | Embedding_unavailable -> "unavailable"
 
+let check_status_to_string = function
+  | Check_healthy -> "healthy"
+  | Check_unhealthy -> "unhealthy"
+  | Check_skipped -> "skipped"
+
+let check_severity_to_string = function
+  | Severity_error -> "error"
+  | Severity_warning -> "warning"
+  | Severity_info -> "info"
+
 let check ~id ~status ~severity ~message ~remediation =
   Output.Json.Object
     [
       ("id", Output.Json.String id);
-      ("status", Output.Json.String status);
-      ("severity", Output.Json.String severity);
+      ("status", Output.Json.String (check_status_to_string status));
+      ("severity", Output.Json.String (check_severity_to_string severity));
       ("message", Output.Json.String message);
       ("remediation", Output.Json.String remediation);
     ]
@@ -175,19 +188,20 @@ let unavailable ?previous ?observation ~pid ~instance_id ~unindexed_documents
     embedding_last_error;
     checks =
       [
-        check ~id:check_id ~status:"unhealthy" ~severity:"error"
+        check ~id:check_id ~status:Check_unhealthy ~severity:Severity_error
           ~message:reason
           ~remediation:"run `nema rebuild` to recreate the derived index";
-        check ~id:"corpus" ~status:"unhealthy" ~severity:"error"
+        check ~id:"corpus" ~status:Check_unhealthy ~severity:Severity_error
           ~message:"corpus is unavailable"
           ~remediation:"resolve the reported error and run `nema rebuild`";
         check ~id:"watcher"
           ~status:
-            (if watcher_status = Watcher_healthy then "healthy" else "unhealthy")
-          ~severity:"warning"
+            (if watcher_status = Watcher_healthy then Check_healthy
+             else Check_unhealthy)
+          ~severity:Severity_warning
           ~message:("watcher is " ^ watcher_status_to_string watcher_status)
           ~remediation:"restart the service if watcher events are lost";
-        check ~id:"embeddings" ~status:"skipped" ~severity:"info"
+        check ~id:"embeddings" ~status:Check_skipped ~severity:Severity_info
           ~message:"embeddings are unavailable while the corpus is unavailable"
           ~remediation:"restore structural readiness before retrying embeddings";
       ];
@@ -351,7 +365,8 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                 | None -> []
                 | Some reason ->
                     [
-                      check ~id:"schema" ~status:"unhealthy" ~severity:"error"
+                      check ~id:"schema" ~status:Check_unhealthy
+                        ~severity:Severity_error
                         ~message:reason
                         ~remediation:"run `nema rebuild` to recreate the derived index";
                     ]
@@ -360,8 +375,8 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                 match (embedding_compatible, rebuild_required) with
                 | false, None ->
                     [
-                      check ~id:"embedding_config" ~status:"unhealthy"
-                        ~severity:"error"
+                      check ~id:"embedding_config" ~status:Check_unhealthy
+                        ~severity:Severity_error
                         ~message:
                           "embedding configuration is incompatible with the active vector index"
                         ~remediation:
@@ -372,8 +387,8 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
               let unindexed_checks =
                 List.map
                   (fun (path, message) ->
-                    check ~id:("unindexed:" ^ path) ~status:"unhealthy"
-                      ~severity:"warning"
+                    check ~id:("unindexed:" ^ path) ~status:Check_unhealthy
+                      ~severity:Severity_warning
                       ~message:(path ^ ": " ^ message)
                       ~remediation:
                         ("fix `" ^ path
@@ -386,8 +401,8 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                 @ unindexed_checks
                 @ [
                     check ~id:"database"
-                      ~status:(if ready then "healthy" else "unhealthy")
-                      ~severity:"error"
+                      ~status:(if ready then Check_healthy else Check_unhealthy)
+                      ~severity:Severity_error
                       ~message:
                         (if ready then "database is ready"
                          else "database is not ready")
@@ -395,29 +410,29 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                         "run `nema rebuild` if the database is corrupt";
                     check ~id:"corpus"
                       ~status:
-                        (if corpus_status = Corpus_healthy then "healthy"
-                         else "unhealthy")
-                      ~severity:"warning"
+                        (if corpus_status = Corpus_healthy then Check_healthy
+                         else Check_unhealthy)
+                      ~severity:Severity_warning
                       ~message:
                         ("corpus is " ^ corpus_status_to_string corpus_status)
                       ~remediation:
                         "run `nema sync` or fix malformed Markdown files";
                     check ~id:"watcher"
                       ~status:
-                        (if watcher_status = Watcher_healthy then "healthy"
-                         else "unhealthy")
-                      ~severity:"warning"
+                        (if watcher_status = Watcher_healthy then Check_healthy
+                         else Check_unhealthy)
+                      ~severity:Severity_warning
                       ~message:
                         ("watcher is " ^ watcher_status_to_string watcher_status)
                       ~remediation:
                         "restart the service if watcher events are lost";
                     check ~id:"embeddings"
                       ~status:
-                        (if embedding_status = Embedding_ready then "healthy"
+                        (if embedding_status = Embedding_ready then Check_healthy
                          else if embedding_status = Embedding_unavailable then
-                           "skipped"
-                         else "unhealthy")
-                      ~severity:"info"
+                           Check_skipped
+                         else Check_unhealthy)
+                      ~severity:Severity_info
                       ~message:
                         ("embeddings are "
                         ^ embedding_status_to_string embedding_status)

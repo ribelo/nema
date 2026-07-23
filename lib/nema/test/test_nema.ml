@@ -1702,6 +1702,18 @@ let test_health_status_serialization () =
          Health.Embedding_ready;
          Health.Embedding_incomplete;
          Health.Embedding_unavailable;
+       ]);
+  Alcotest.(check (list string))
+    "check statuses" [ "healthy"; "unhealthy"; "skipped" ]
+    (List.map Health.check_status_to_string
+       [ Health.Check_healthy; Health.Check_unhealthy; Health.Check_skipped ]);
+  Alcotest.(check (list string))
+    "check severities" [ "error"; "warning"; "info" ]
+    (List.map Health.check_severity_to_string
+       [
+         Health.Severity_error;
+         Health.Severity_warning;
+         Health.Severity_info;
        ])
 
 let () =
