@@ -454,7 +454,7 @@ let run_service () =
                             Eta_http_eio.Client.make_h1 ~sw ~net ()
                           in
                           let domain_mgr = Eio.Stdenv.domain_mgr env in
-                          let runtime =
+                          let eta_runtime =
                             Eta_eio.Runtime.create ~sw ~clock ()
                           in
                           let cypher_runtime =
@@ -483,21 +483,8 @@ let run_service () =
                                            cause));
                             }
                           in
-                          let service =
-                            Service.create ~config ~conn ~embedding_compatible
-                              ~persisted_state ?rebuild_required ~instance_id ~base_url
-                              ~work_observer ()
-                          in
-                          service_ref := Some service;
-                          Service.set_monotonic_clock service mono_clock;
-                          Service.set_http_client service client;
-                          Service.set_planner_runner service
-                            {
-                              Service.run =
-                                (fun f -> Eio.Domain_manager.run domain_mgr f);
-                            };
                           let run_effect effect =
-                            match Eta.Runtime.run runtime effect with
+                            match Eta.Runtime.run eta_runtime effect with
                             | Eta.Exit.Ok value -> Ok value
                             | Eta.Exit.Error cause -> (
                                 match Eta.Exit.to_result (Eta.Exit.Error cause) with
@@ -512,11 +499,40 @@ let run_service () =
                                 | Some result -> result
                                 | None -> failwith "Cypher effect failed")
                           in
-                          Service.set_effect_runner service
+                          let runtime : Service.runtime =
                             {
-                              Service.run = run_effect;
-                              run_cypher;
-                            };
+                              effects =
+                                { Service.run = run_effect; run_cypher };
+                              planner =
+                                {
+                                  Service.run =
+                                    (fun f -> Eio.Domain_manager.run domain_mgr f);
+                                };
+                              now_mono =
+                                (fun () ->
+                                  Eio.Time.Mono.now mono_clock
+                                  |> Mtime.to_uint64_ns |> Int64.to_float
+                                  |> fun nanoseconds ->
+                                  nanoseconds /. 1_000_000_000.);
+                              embedding_provider =
+                                (match Sys.getenv_opt "OPENROUTER_API_KEY" with
+                                | None | Some "" ->
+                                    Service.Provider_unavailable
+                                      "OPENROUTER_API_KEY is not set"
+                                | Some key ->
+                                    Service.Openrouter
+                                      {
+                                        api_key = Eta_ai.api_key key;
+                                        http = client;
+                                      });
+                            }
+                          in
+                          let service =
+                            Service.create ~config ~conn ~embedding_compatible
+                              ~persisted_state ?rebuild_required ~instance_id ~base_url
+                              ~runtime ~work_observer ()
+                          in
+                          service_ref := Some service;
                               let addr =
                                 match String.lowercase_ascii config.bind.host with
                                 | "localhost" ->

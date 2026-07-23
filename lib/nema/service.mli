@@ -7,6 +7,20 @@ type effect_runner = {
 
 type planner_runner = { run : 'a. (unit -> 'a) -> 'a }
 
+type embedding_provider =
+  | Provider_unavailable of string
+  | Openrouter of {
+      api_key : Eta_ai.api_key;
+      http : Eta_http.Client.t;
+    }
+
+type runtime = {
+  effects : effect_runner;
+  planner : planner_runner;
+  now_mono : unit -> float;
+  embedding_provider : embedding_provider;
+}
+
 type work_observer = {
   run : 'a. name:string -> attrs:(string * string) list -> (unit -> 'a) -> 'a;
 }
@@ -19,6 +33,7 @@ val create :
   ?rebuild_required:string ->
   instance_id:string ->
   base_url:string ->
+  runtime:runtime ->
   work_observer:work_observer ->
   unit ->
   t
@@ -27,10 +42,6 @@ val close : t -> unit
 (** Release Service-owned runtime resources. Does not close the caller-owned
     database connection. *)
 
-val set_http_client : t -> Eta_http.Client.t -> unit
-val set_effect_runner : t -> effect_runner -> unit
-val set_planner_runner : t -> planner_runner -> unit
-val set_monotonic_clock : t -> _ Eio.Time.Mono.t -> unit
 val ready : t -> bool
 val instance_id : t -> string
 val base_url : t -> string

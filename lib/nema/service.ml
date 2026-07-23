@@ -12,6 +12,20 @@ type effect_runner = {
 
 type planner_runner = { run : 'a. (unit -> 'a) -> 'a }
 
+type embedding_provider =
+  | Provider_unavailable of string
+  | Openrouter of {
+      api_key : Eta_ai.api_key;
+      http : Eta_http.Client.t;
+    }
+
+type runtime = {
+  effects : effect_runner;
+  planner : planner_runner;
+  now_mono : unit -> float;
+  embedding_provider : embedding_provider;
+}
+
 type work_observer = {
   run : 'a. name:string -> attrs:(string * string) list -> (unit -> 'a) -> 'a;
 }
@@ -37,9 +51,7 @@ type t = {
   mutable watcher_last_event_at : string option;
   mutable watcher_last_error : string option;
   worker : worker_snapshot;
-  mutable http_client : Eta_http.Client.t option;
-  mutable effect_runner : effect_runner option;
-  mutable planner_runner : planner_runner;
+  runtime : runtime;
   work_observer : work_observer;
   gate : Gate.t;
   jobs : Job_store.t;
@@ -56,23 +68,20 @@ type t = {
   mutable pending_watch_overflow : bool;
   mutable watch_last_event_mono : float option;
   mutable watch_retry_at_mono : float option;
-  mutable now_mono : unit -> float;
-  mutable monotonic_clock_set : bool;
   mutable buffering_startup_events : bool;
   mutable tag_catalog : Tag_catalog.t;
   mutable resolve_index : (Resolve.index, string) result;
 }
 
-let worker_availability ~embedding_compatible =
+let worker_availability ~embedding_compatible ~embedding_provider =
   if not embedding_compatible then
     ( Health.Unavailable,
       Some
         "embedding configuration is incompatible with the active vector index; run `nema rebuild`" )
   else
-    match Sys.getenv_opt "OPENROUTER_API_KEY" with
-    | None | Some "" ->
-        (Health.Unavailable, Some "OPENROUTER_API_KEY is not set")
-    | Some _ -> (Health.Idle, None)
+    match embedding_provider with
+    | Provider_unavailable message -> (Health.Unavailable, Some message)
+    | Openrouter _ -> (Health.Idle, None)
 
 let retry_of_state (state : Service_state.t) =
   match state.sync.active with
@@ -85,8 +94,11 @@ let retry_of_state (state : Service_state.t) =
       | [] | _ :: _ -> None)
 
 let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_required
-    ~instance_id ~base_url ~work_observer () =
-  let worker_state, worker_error = worker_availability ~embedding_compatible in
+    ~instance_id ~base_url ~runtime ~work_observer () =
+  let worker_state, worker_error =
+    worker_availability ~embedding_compatible
+      ~embedding_provider:runtime.embedding_provider
+  in
   let persisted_retry = retry_of_state persisted_state in
   let now = Time_util.now_unix () in
   let worker_state, next_batch_at, worker_error, bypass_quiet, attempts =
@@ -134,9 +146,7 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
         last_error = worker_error;
         bypass_quiet;
       };
-    http_client = None;
-    effect_runner = None;
-    planner_runner = { run = (fun f -> f ()) };
+    runtime;
     work_observer;
     gate = Gate.create ();
     jobs = Job_store.create ();
@@ -145,7 +155,11 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     embedding_attempts = attempts;
     retry_random = Eta.Capabilities.random_default ();
     embedding_dirty = true;
-    worker_deadline_mono = next_batch_at;
+    worker_deadline_mono =
+      Option.map
+        (fun deadline ->
+          runtime.now_mono () +. max 0. (deadline -. Time_util.now_unix ()))
+        next_batch_at;
     file_mtimes = Hashtbl.create 256;
     rebuild_required_reason = rebuild_required;
     watcher = None;
@@ -153,44 +167,20 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     pending_watch_overflow = false;
     watch_last_event_mono = None;
     watch_retry_at_mono = None;
-    now_mono = Unix.gettimeofday;
-    monotonic_clock_set = false;
     buffering_startup_events = false;
     tag_catalog = Tag_catalog.empty ();
     resolve_index =
       Result.map_error Corpus_store.show_error (Corpus_store.load_resolve_index conn);
   }
 
-let set_http_client t client = t.http_client <- Some client
 let ready t = t.ready
 let instance_id t = t.instance_id
 let base_url t = t.base_url
 let pid t = t.pid
 let new_instance_id () = Ids.instance ()
 
-let set_effect_runner t runner = t.effect_runner <- Some runner
-let set_planner_runner t runner = t.planner_runner <- runner
-
 let worker_next_batch_at t =
   Option.map Time_util.to_rfc3339 t.worker.next_batch_at
-
-let monotonic_seconds clock =
-  Eio.Time.Mono.now clock |> Mtime.to_uint64_ns |> Int64.to_float
-  |> fun nanoseconds -> nanoseconds /. 1_000_000_000.
-
-let set_monotonic_clock t clock =
-  if not t.monotonic_clock_set then (
-    let remaining =
-      Option.map
-        (fun deadline -> max 0. (deadline -. Time_util.now_unix ()))
-        t.worker.next_batch_at
-    in
-    t.now_mono <- (fun () -> monotonic_seconds clock);
-    t.worker_deadline_mono <-
-      Option.map (fun delay -> t.now_mono () +. delay) remaining;
-    if Option.is_some t.watch_last_event_mono then
-      t.watch_last_event_mono <- Some (t.now_mono ());
-    t.monotonic_clock_set <- true)
 
 let clear_worker_deadline t =
   t.worker.next_batch_at <- None;
@@ -199,22 +189,17 @@ let clear_worker_deadline t =
 let set_worker_deadline t deadline =
   t.worker.next_batch_at <- Some deadline;
   let delay = max 0. (deadline -. Time_util.now_unix ()) in
-  t.worker_deadline_mono <- Some (t.now_mono () +. delay)
+  t.worker_deadline_mono <- Some (t.runtime.now_mono () +. delay)
 
 let set_worker_delay t delay =
   let deadline = Time_util.now_unix () +. delay in
   t.worker.next_batch_at <- Some deadline;
-  t.worker_deadline_mono <- Some (t.now_mono () +. delay);
+  t.worker_deadline_mono <- Some (t.runtime.now_mono () +. delay);
   deadline
 
 let signal_background t =
   t.wake_generation <- t.wake_generation + 1;
   Eio.Condition.broadcast t.wake
-
-let api_key () =
-  match Sys.getenv_opt "OPENROUTER_API_KEY" with
-  | None | Some "" -> None
-  | Some key -> Some (Eta_ai.api_key key)
 
 let json_headers =
   match
@@ -528,7 +513,7 @@ let stage_tags ?base t changes =
 
 let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
   let vault = Vault.make t.config.vault in
-  match t.planner_runner.run (fun () -> Vault.walk vault) with
+  match t.runtime.planner.run (fun () -> Vault.walk vault) with
   | Error error ->
       t.vault_unavailable <- true;
       t.corpus_last_error <- Some (Vault.show_error error);
@@ -564,7 +549,7 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
                  always content-hashes eligible files even when mtime is unchanged
                  (rcn-hash). Watcher path manifests use [plan_paths] instead. *)
               match
-                t.planner_runner.run (fun () ->
+                t.runtime.planner.run (fun () ->
                     Vault.read_file vault ~vault_path:file.vault_path)
               with
               | Error error ->
@@ -578,7 +563,7 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
                       changes := Unindexed (file.vault_path, message) :: !changes)
               | Ok source -> (
                   let content_hash =
-                    t.planner_runner.run (fun () -> Ids.content_hash source)
+                    t.runtime.planner.run (fun () -> Ids.content_hash source)
                   in
                   let previous = Hashtbl.find_opt existing_tbl file.vault_path in
                   let unchanged =
@@ -589,7 +574,7 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
                   if unchanged && not force_reparse then ()
                   else
                     match
-                      t.planner_runner.run (fun () ->
+                      t.runtime.planner.run (fun () ->
                           Project.of_source ~path:file.vault_path ~source
                             ~embedding_config:t.embedding_config)
                     with
@@ -771,10 +756,10 @@ let is_obsidian_path path =
 let mark_watch_activity t =
   t.watcher_last_event_at <-
     Some (Time_util.to_rfc3339 (Time_util.now_unix ()));
-  t.watch_last_event_mono <- Some (t.now_mono ())
+  t.watch_last_event_mono <- Some (t.runtime.now_mono ())
 
 let schedule_watch_retry t =
-  t.watch_retry_at_mono <- Some (t.now_mono () +. 1.)
+  t.watch_retry_at_mono <- Some (t.runtime.now_mono () +. 1.)
 
 let note_watch_event t (ev : Watcher.event) =
   match ev.kind with
@@ -872,7 +857,7 @@ let plan_paths t (paths : (string * bool) list) =
             else
               let absolute = Filename.concat t.config.vault vault_path in
               let stat =
-                t.planner_runner.run (fun () ->
+                t.runtime.planner.run (fun () ->
                     try Ok (Unix.lstat absolute)
                     with Unix.Unix_error (error, _, message) ->
                       Error (error, message))
@@ -897,7 +882,7 @@ let plan_paths t (paths : (string * bool) list) =
                     (vault_path, Int64.of_float (st.Unix.st_mtime *. 1000.))
                     :: !mtimes;
                   match
-                    t.planner_runner.run (fun () ->
+                    t.runtime.planner.run (fun () ->
                         Vault.read_file vault ~vault_path)
                   with
                   | Error error ->
@@ -911,7 +896,7 @@ let plan_paths t (paths : (string * bool) list) =
                           changes := Unindexed (vault_path, message) :: !changes)
                   | Ok source -> (
                       let content_hash =
-                        t.planner_runner.run (fun () -> Ids.content_hash source)
+                        t.runtime.planner.run (fun () -> Ids.content_hash source)
                       in
                       let previous = Hashtbl.find_opt existing_tbl vault_path in
                       let unchanged =
@@ -922,7 +907,7 @@ let plan_paths t (paths : (string * bool) list) =
                       if unchanged then ()
                       else
                         match
-                          t.planner_runner.run (fun () ->
+                          t.runtime.planner.run (fun () ->
                               Project.of_source ~path:vault_path ~source
                                 ~embedding_config:t.embedding_config)
                         with
@@ -1090,7 +1075,7 @@ let flush_pending_paths_if_quiet t =
   | None when Hashtbl.length t.pending_watch_paths = 0 -> true
   | None -> flush_watch_manifest t
   | Some last ->
-      let quiet = t.now_mono () -. last in
+      let quiet = t.runtime.now_mono () -. last in
       if quiet >= 0.5 then flush_watch_manifest t else false
 
 let maybe_coalesce_watch t =
@@ -1102,7 +1087,7 @@ let maybe_coalesce_watch t =
     false)
   else if t.pending_watch_overflow then
     (match t.watch_retry_at_mono with
-    | Some retry_at when retry_at > t.now_mono () -> false
+    | Some retry_at when retry_at > t.runtime.now_mono () -> false
     | None | Some _ -> flush_watch_manifest t)
   else (
     (match t.watcher with
@@ -1348,22 +1333,19 @@ let materialize_cached_embeddings t =
       Corpus_store.materialize_cached_embeddings t.conn)
 
 let restore_intrinsic_worker_availability t =
-  match api_key (), t.http_client, t.effect_runner with
-  | None, _, _ ->
+  match t.runtime.embedding_provider with
+  | Provider_unavailable message ->
       t.worker.state <- Health.Unavailable;
-      t.worker.last_error <- Some "OPENROUTER_API_KEY is not set"
-  | _, None, _ ->
-      t.worker.state <- Health.Unavailable;
-      t.worker.last_error <- Some "HTTP client is not configured"
-  | _, _, None ->
-      t.worker.state <- Health.Unavailable;
-      t.worker.last_error <- Some "effect runtime is not configured"
-  | Some _, Some _, Some _ -> ()
+      t.worker.last_error <- Some message
+  | Openrouter _ -> ()
 
 let rec process_embeddings_step_raw t ~bypass_quiet =
   t.embedding_dirty <- false;
   if not t.embedding_compatible then (
-    let state, error = worker_availability ~embedding_compatible:false in
+    let state, error =
+      worker_availability ~embedding_compatible:false
+        ~embedding_provider:t.runtime.embedding_provider
+    in
     t.worker.state <- state;
     t.worker.last_error <- error;
     clear_worker_deadline t;
@@ -1417,29 +1399,19 @@ let rec process_embeddings_step_raw t ~bypass_quiet =
               ~pending)
 
 and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
-  match api_key (), t.http_client, t.effect_runner with
-  | None, _, _ ->
+  match t.runtime.embedding_provider with
+  | Provider_unavailable message ->
       t.worker.state <- Health.Unavailable;
-      t.worker.last_error <- Some "OPENROUTER_API_KEY is not set";
+      t.worker.last_error <- Some message;
       clear_worker_deadline t;
       t.embedding_dirty <- false;
       Ok ()
-  | _, None, _ ->
-      t.worker.state <- Health.Unavailable;
-      t.worker.last_error <- Some "HTTP client is not configured";
-      clear_worker_deadline t;
-      t.embedding_dirty <- false;
-      Ok ()
-  | _, _, None ->
-      t.worker.state <- Health.Unavailable;
-      t.worker.last_error <- Some "effect runtime is not configured";
-      clear_worker_deadline t;
-      t.embedding_dirty <- false;
-      Ok ()
-  | Some api_key, Some http, Some { run = runner } -> (
+  | Openrouter { api_key; http } ->
+      let runner = t.runtime.effects.run in
+      (
       let in_backoff =
         match (t.worker.state, t.worker_deadline_mono) with
-        | Health.Backoff, Some deadline -> deadline > t.now_mono ()
+        | Health.Backoff, Some deadline -> deadline > t.runtime.now_mono ()
         | _ -> false
       in
       (* Sync bypasses only the embedding quiet period. Provider Retry-After and
@@ -1532,7 +1504,7 @@ let process_embeddings_step t ~bypass_quiet =
   | Error message ->
       let existing_backoff =
         match (t.worker.state, t.worker_deadline_mono) with
-        | Health.Backoff, Some deadline -> deadline > t.now_mono ()
+        | Health.Backoff, Some deadline -> deadline > t.runtime.now_mono ()
         | _ -> false
       in
       t.worker.state <- Health.Backoff;
@@ -1757,7 +1729,10 @@ let rebuild_schema_in_place t =
   | Error error -> Error (Db.show_error error)
   | Ok () ->
       t.embedding_compatible <- true;
-      let state, error = worker_availability ~embedding_compatible:true in
+      let state, error =
+        worker_availability ~embedding_compatible:true
+          ~embedding_provider:t.runtime.embedding_provider
+      in
       t.worker.state <- state;
       t.worker.last_error <- error;
       Ok ()
@@ -2015,7 +1990,7 @@ let due now = function Some deadline -> deadline <= now | None -> false
 let observe_work t ~name attrs f = t.work_observer.run ~name ~attrs f
 
 let run_due_background_work t ~initial =
-  let now_mono = t.now_mono () in
+  let now_mono = t.runtime.now_mono () in
   let watch_due = due now_mono (watcher_deadline t ~now_mono) in
   let job_due = initial || due now_mono (job_deadline t ~now_mono) in
   let embedding_due = due now_mono (worker_deadline t ~now_mono) in
@@ -2100,7 +2075,7 @@ let wait_for_background_wake t ~mono_clock ~stop ~observed_generation ~deadline 
     match deadline with
     | None -> Eio.Fiber.await_cancel ()
     | Some deadline ->
-        Eio.Time.Mono.sleep mono_clock (max 0. (deadline -. t.now_mono ()));
+        Eio.Time.Mono.sleep mono_clock (max 0. (deadline -. t.runtime.now_mono ()));
         Deadline
   in
   Eio.Fiber.first
@@ -2112,7 +2087,6 @@ let wait_for_background_wake t ~mono_clock ~stop ~observed_generation ~deadline 
           Eio.Fiber.first wait_watcher wait_deadline))
 
 let run_background t ~mono_clock ~stop =
-  set_monotonic_clock t mono_clock;
   let rec loop ~initial =
     if Eio.Promise.is_resolved stop then ()
     else
@@ -2123,7 +2097,7 @@ let run_background t ~mono_clock ~stop =
         Eio.Fiber.yield ();
         loop ~initial:false)
       else
-        let now_mono = t.now_mono () in
+        let now_mono = t.runtime.now_mono () in
         let no_job = Option.is_none (next_job t) in
         let deadline =
           earliest_deadline
@@ -2257,14 +2231,18 @@ let search_handler t mode body =
                         total,
                         embedding_ready,
                         embedding_compatible ) ->
-                      let has_key = Option.is_some (api_key ()) in
+                      let provider_available =
+                        match t.runtime.embedding_provider with
+                        | Openrouter _ -> true
+                        | Provider_unavailable _ -> false
+                      in
                       if needs_vector && not embedding_compatible then
                         error_response
                           (Error.make ~code:Error.Rebuild_required
                              ~message:
                                "embedding configuration is incompatible with indexed vectors; run `nema rebuild`"
                              ())
-                      else if needs_vector && not has_key then
+                      else if needs_vector && not provider_available then
                         error_response
                           (Error.make ~code:Error.Embedding_provider_unavailable
                              ~message:"embedding provider is unavailable"
@@ -2309,13 +2287,13 @@ let search_handler t mode body =
                           match mode with
                           | Search.Bm25 -> (None, None)
                           | Search.Vector | Search.Hybrid -> (
-                              match api_key (), t.http_client, t.effect_runner with
-                              | Some api_key, Some http, Some { run } -> (
+                              match t.runtime.embedding_provider with
+                              | Openrouter { api_key; http } -> (
                                   let effect =
                                     Query_embed.embed ~http ~api_key
                                       t.embedding_config query
                                   in
-                                  match run effect with
+                                  match t.runtime.effects.run effect with
                                   | Ok vector -> (Some vector, None)
                                   | Error error ->
                                       ( None,
@@ -2326,12 +2304,11 @@ let search_handler t mode body =
                                             retry_after_s =
                                               Query_embed.retry_after_s error;
                                           } ))
-                              | _ ->
+                              | Provider_unavailable message ->
                                   ( None,
                                     Some
                                       {
-                                        Search.message =
-                                          "query embedding runtime is unavailable";
+                                        Search.message = message;
                                         retry_after_s = None;
                                       } ))
                         in
@@ -2421,20 +2398,16 @@ let with_json_body request ~allowed f =
          f (Result.bind body (validate_object_members ~allowed)))
 
 let run_cypher t ~cypher ~params =
-  match t.effect_runner with
-  | None ->
-      error_response
-        (Error.make ~code:Error.Service_unavailable
-           ~message:"effect runtime is not configured" ())
-  | Some { run_cypher; _ } ->
-      with_query_read_response t (fun () ->
-          match run_cypher (Cypher.query t.conn ~cypher ~params) with
-          | Error (Cypher.Api error) -> error_response error
-          | Error error ->
-              error_response
-                (Error.make ~code:Error.Internal_error
-                   ~message:(Cypher.show_error error) ())
-          | Ok rows -> json_response (Output.Json.List rows))
+  with_query_read_response t (fun () ->
+      match
+        t.runtime.effects.run_cypher (Cypher.query t.conn ~cypher ~params)
+      with
+      | Error (Cypher.Api error) -> error_response error
+      | Error error ->
+          error_response
+            (Error.make ~code:Error.Internal_error
+               ~message:(Cypher.show_error error) ())
+      | Ok rows -> json_response (Output.Json.List rows))
 
 let handler t request =
   let method_ = String.uppercase_ascii request.Eta_http.Server.Request.method_ in

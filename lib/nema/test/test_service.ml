@@ -847,8 +847,37 @@ let make_config ?(host = "127.0.0.1") ?(port = 6362)
   | Ok config -> config
   | Error error -> Alcotest.fail (Config.show_error error)
 
+let run_query_effect effect =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let runtime = Eta_eio.Runtime.create ~sw ~clock () in
+  match Eta.Runtime.run runtime effect with
+  | Eta.Exit.Ok value -> Ok value
+  | Eta.Exit.Error cause -> (
+      match Eta.Exit.to_result (Eta.Exit.Error cause) with
+      | Some result -> result
+      | None -> failwith "effect failed")
+
+let run_cypher_effect effect =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let clock = Eio.Stdenv.clock env in
+  let runtime = Eta_eio.Runtime.create ~sw ~clock () in
+  match Eta.Runtime.run runtime effect with
+  | Eta.Exit.Ok value -> Ok value
+  | Eta.Exit.Error cause -> (
+      match Eta.Exit.to_result (Eta.Exit.Error cause) with
+      | Some result -> result
+      | None -> failwith "Cypher effect failed")
+
 let create_service ~config ~conn ~embedding_compatible ?rebuild_required
-    ?work_observer ~instance_id ~base_url () =
+    ?work_observer ?(effects : Service.effect_runner option)
+    ?(planner : Service.planner_runner = { run = (fun f -> f ()) })
+    ?(now_mono = Unix.gettimeofday)
+    ?(embedding_provider =
+      Service.Provider_unavailable "OPENROUTER_API_KEY is not set")
+    ~instance_id ~base_url () =
   let persisted_state =
     match Service_state.load () with
     | Ok state -> state
@@ -858,10 +887,18 @@ let create_service ~config ~conn ~embedding_compatible ?rebuild_required
     Option.value work_observer
       ~default:{ Service.run = (fun ~name:_ ~attrs:_ f -> f ()) }
   in
+  let effects : Service.effect_runner =
+    Option.value effects
+      ~default:{ Service.run = run_query_effect; run_cypher = run_cypher_effect }
+  in
+  let runtime : Service.runtime =
+    { effects; planner; now_mono; embedding_provider }
+  in
   Service.create ~config ~conn ~embedding_compatible ~persisted_state
-    ?rebuild_required ~instance_id ~base_url ~work_observer ()
+    ?rebuild_required ~instance_id ~base_url ~runtime ~work_observer ()
 
-let with_ready_service ?(startup = true) ?work_observer ~vault_contents f =
+let with_ready_service ?(startup = true) ?work_observer ?effects ?planner
+    ?embedding_provider ~vault_contents f =
   (* [f] receives [service] and absolute [vault] path. *)
   let vault = temp_dir "nema-vault" in
   let state = temp_dir "nema-state" in
@@ -894,7 +931,8 @@ let with_ready_service ?(startup = true) ?work_observer ~vault_contents f =
       | Ok conn ->
           let service =
             create_service ~config:cfg ~conn ~embedding_compatible:true
-              ?work_observer ~instance_id:"test-instance"
+              ?work_observer ?effects ?planner ?embedding_provider
+              ~instance_id:"test-instance"
               ~base_url:"http://127.0.0.1:0" ()
           in
           Fun.protect
@@ -902,35 +940,6 @@ let with_ready_service ?(startup = true) ?work_observer ~vault_contents f =
               Service.close service;
               Db.close_connection conn)
             (fun () ->
-              let run_effect effect =
-                Eio_main.run @@ fun env ->
-                Eio.Switch.run @@ fun sw ->
-                let clock = Eio.Stdenv.clock env in
-                let runtime = Eta_eio.Runtime.create ~sw ~clock () in
-                match Eta.Runtime.run runtime effect with
-                | Eta.Exit.Ok value -> Ok value
-                | Eta.Exit.Error cause -> (
-                    match Eta.Exit.to_result (Eta.Exit.Error cause) with
-                    | Some result -> result
-                    | None -> failwith "effect failed")
-              in
-              let run_cypher effect =
-                Eio_main.run @@ fun env ->
-                Eio.Switch.run @@ fun sw ->
-                let clock = Eio.Stdenv.clock env in
-                let runtime = Eta_eio.Runtime.create ~sw ~clock () in
-                match Eta.Runtime.run runtime effect with
-                | Eta.Exit.Ok value -> Ok value
-                | Eta.Exit.Error cause -> (
-                    match Eta.Exit.to_result (Eta.Exit.Error cause) with
-                    | Some result -> result
-                    | None -> failwith "Cypher effect failed")
-              in
-              Service.set_effect_runner service
-                {
-                  Service.run = run_effect;
-                  run_cypher;
-                };
               if startup then (
                 match Service.startup_reconcile service with
                 | Error message -> Alcotest.fail message
@@ -1203,22 +1212,25 @@ let test_job_does_not_start_when_running_state_cannot_persist () =
             "still accepted" true (Service_state.state job = Service_state.Accepted))
 
 let test_job_does_not_complete_when_terminal_state_cannot_persist () =
-  with_ready_service ~vault_contents:[] (fun service _vault ->
+  let made_unwritable = ref false in
+  let armed = ref false in
+  let planner : Service.planner_runner =
+    {
+      run =
+        (fun f ->
+          if !armed && not !made_unwritable then (
+            made_unwritable := true;
+            Unix.chmod (Filename.dirname (Paths.service_state_path ())) 0o500);
+          f ());
+    }
+  in
+  with_ready_service ~planner ~vault_contents:[] (fun service _vault ->
       let accepted =
         match Service.accept_rebuild service with
         | Ok job -> job
         | Error error -> Alcotest.fail error.Error.message
       in
-      let made_unwritable = ref false in
-      Service.set_planner_runner service
-        {
-          Service.run =
-            (fun f ->
-              if not !made_unwritable then (
-                made_unwritable := true;
-                Unix.chmod (Filename.dirname (Paths.service_state_path ())) 0o500);
-              f ());
-        };
+      armed := true;
       Fun.protect
         ~finally:(fun () ->
           Unix.chmod (Filename.dirname (Paths.service_state_path ())) 0o700)
@@ -2855,7 +2867,33 @@ let test_resume_pending_rebuild_job () =
           Alcotest.(check bool) "ready" true (Service.ready service))
 
 let test_resume_running_rebuild_preserves_started_at () =
-  with_ready_service ~vault_contents:[ ("a.md", "# A\n\nresume_started_at\n") ]
+  let service_ref = ref None in
+  let job_ref = ref None in
+  let probed_http = ref false in
+  let planner : Service.planner_runner =
+    {
+      run =
+        (fun f ->
+          (match (!probed_http, !service_ref, !job_ref) with
+          | false, Some service, Some job ->
+              probed_http := true;
+              let health_status, _ =
+                call_handler service ~method_:"GET" ~path:"/health" ()
+              in
+              Alcotest.(check int)
+                "health available before resumed planning" 200 health_status;
+              let job_status, _ =
+                call_handler service ~method_:"GET"
+                  ~path:("/rebuild/" ^ Service_state.id job) ()
+              in
+              Alcotest.(check int)
+                "job status available before resumed planning" 200 job_status
+          | _ -> ());
+          f ());
+    }
+  in
+  with_ready_service ~planner
+    ~vault_contents:[ ("a.md", "# A\n\nresume_started_at\n") ]
     (fun service _vault ->
       let started_at = 1_700_000_000. in
       let job =
@@ -2870,26 +2908,8 @@ let test_resume_running_rebuild_preserves_started_at () =
           persisted with
           rebuild = { persisted.rebuild with active = Some job };
         };
-      let probed_http = ref false in
-      Service.set_planner_runner service
-        {
-          Service.run =
-            (fun f ->
-              if not !probed_http then (
-                probed_http := true;
-                let health_status, _ =
-                  call_handler service ~method_:"GET" ~path:"/health" ()
-                in
-                Alcotest.(check int)
-                  "health available before resumed planning" 200 health_status;
-                let job_status, _ =
-                  call_handler service ~method_:"GET"
-                    ~path:("/rebuild/" ^ (Service_state.id job)) ()
-                in
-                Alcotest.(check int)
-                  "job status available before resumed planning" 200 job_status);
-              f ());
-        };
+      service_ref := Some service;
+      job_ref := Some job;
       Service.set_ready service false;
       Service.resume_pending_rebuild service;
       match
@@ -3651,32 +3671,36 @@ let test_sync_honors_embedding_retry_delay () =
       with
       | Error e -> Alcotest.fail (Db.show_error e)
       | Ok conn ->
-          let service =
-            create_service ~config:cfg ~conn ~embedding_compatible:true
-              ~instance_id:"sync-fail-instance" ~base_url:"http://127.0.0.1:0"
-              ()
-          in
-          Fun.protect
-            ~finally:(fun () ->
-              Service.close service;
-              Db.close_connection conn;
-              Unix.putenv "OPENROUTER_API_KEY" "")
-            (fun () ->
-              Service.set_effect_runner service
+          Eio_main.run @@ fun env ->
+          Eio.Switch.run @@ fun sw ->
+              let client =
+                Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+              in
+              let effects : Service.effect_runner =
                 {
-                  Service.run =
+                  run =
                     (fun _effect ->
                       Error
                         (Query_embed.make_error ~retry_after_s:60.
                            "provider down"));
                   run_cypher = (fun _effect -> failwith "unused Cypher runner");
-                };
-              Eio_main.run @@ fun env ->
-              Eio.Switch.run @@ fun sw ->
-              let client =
-                Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+                }
               in
-              Service.set_http_client service client;
+              let embedding_provider =
+                Service.Openrouter
+                  { api_key = Eta_ai.api_key "test-key-for-sync-fail"; http = client }
+              in
+              let service =
+                create_service ~config:cfg ~conn ~embedding_compatible:true
+                  ~effects ~embedding_provider ~instance_id:"sync-fail-instance"
+                  ~base_url:"http://127.0.0.1:0" ()
+              in
+              Fun.protect
+                ~finally:(fun () ->
+                  Service.close service;
+                  Db.close_connection conn;
+                  Unix.putenv "OPENROUTER_API_KEY" "")
+                (fun () ->
               (match Service.startup_reconcile service with
               | Error message -> Alcotest.fail message
               | Ok () -> ());
@@ -3717,6 +3741,7 @@ let test_sync_honors_embedding_retry_delay () =
               | None -> Alcotest.fail "running Sync retry was not persisted");
               let restarted =
                 create_service ~config:cfg ~conn ~embedding_compatible:true
+                  ~effects ~embedding_provider
                   ~instance_id:"sync-fail-restarted"
                   ~base_url:"http://127.0.0.1:0" ()
               in
@@ -3784,34 +3809,42 @@ let test_repeated_retry_after_attempts_are_bounded () =
       with
       | Error error -> Alcotest.fail (Db.show_error error)
       | Ok conn ->
-          let service =
-            create_service ~config:cfg ~conn ~embedding_compatible:true
-              ~instance_id:"repeated-retry-after"
-              ~base_url:"http://127.0.0.1:0" ()
-          in
-          Fun.protect
-            ~finally:(fun () ->
-              Service.close service;
-              Db.close_connection conn;
-              Unix.putenv "OPENROUTER_API_KEY" "")
-            (fun () ->
+          Eio_main.run @@ fun env ->
+          Eio.Switch.run @@ fun sw ->
+              let client =
+                Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+              in
               let calls = ref 0 in
-              Service.set_effect_runner service
+              let effects : Service.effect_runner =
                 {
-                  Service.run =
+                  run =
                     (fun _effect ->
                       incr calls;
                       Error
                         (Query_embed.make_error ~retry_after_s:0.001
                            (Printf.sprintf "provider failure %d" !calls)));
                   run_cypher = (fun _effect -> failwith "unused Cypher runner");
-                };
-              Eio_main.run @@ fun env ->
-              Eio.Switch.run @@ fun sw ->
-              let client =
-                Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+                }
               in
-              Service.set_http_client service client;
+              let embedding_provider =
+                Service.Openrouter
+                  {
+                    api_key = Eta_ai.api_key "repeated-retry-after-key";
+                    http = client;
+                  }
+              in
+              let service =
+                create_service ~config:cfg ~conn ~embedding_compatible:true
+                  ~effects ~embedding_provider
+                  ~instance_id:"repeated-retry-after"
+                  ~base_url:"http://127.0.0.1:0" ()
+              in
+              Fun.protect
+                ~finally:(fun () ->
+                  Service.close service;
+                  Db.close_connection conn;
+                  Unix.putenv "OPENROUTER_API_KEY" "")
+                (fun () ->
               (match Service.startup_reconcile service with
               | Error message -> Alcotest.fail message
               | Ok () -> ());
@@ -3881,30 +3914,38 @@ let test_restart_restores_failed_sync_cooldown () =
       let cfg =
         make_config vault
       in
-      let service =
-        create_service ~config:cfg ~conn ~embedding_compatible:true
-          ~instance_id:"failed-sync-restart" ~base_url:"http://127.0.0.1:0" ()
-      in
-      Fun.protect
-        ~finally:(fun () ->
-          Service.close service;
-          Unix.putenv "OPENROUTER_API_KEY" "")
-        (fun () ->
-          Service.set_effect_runner service
+      Eio_main.run @@ fun env ->
+      Eio.Switch.run @@ fun sw ->
+          let client =
+            Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+          in
+          let effects : Service.effect_runner =
             {
-              Service.run =
+              run =
                 (fun _effect ->
                   Error
                     (Query_embed.make_error ~retry_after_s:120.
                        "newest automatic failure"));
               run_cypher = (fun _effect -> failwith "unused Cypher runner");
-            };
-          Eio_main.run @@ fun env ->
-          Eio.Switch.run @@ fun sw ->
-          let client =
-            Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+            }
           in
-          Service.set_http_client service client;
+          let embedding_provider =
+            Service.Openrouter
+              {
+                api_key = Eta_ai.api_key "failed-sync-cooldown-key";
+                http = client;
+              }
+          in
+          let service =
+            create_service ~config:cfg ~conn ~embedding_compatible:true
+              ~effects ~embedding_provider ~instance_id:"failed-sync-restart"
+              ~base_url:"http://127.0.0.1:0" ()
+          in
+          Fun.protect
+            ~finally:(fun () ->
+              Service.close service;
+              Unix.putenv "OPENROUTER_API_KEY" "")
+            (fun () ->
           Service.process_embeddings_once service ~bypass_quiet:false;
           let persisted = load_test_state () in
           let refreshed_deadline, refreshed_message =
@@ -3924,6 +3965,7 @@ let test_restart_restores_failed_sync_cooldown () =
             (refreshed_deadline <> not_before_text);
           let restarted =
             create_service ~config:cfg ~conn ~embedding_compatible:true
+              ~effects ~embedding_provider
               ~instance_id:"failed-sync-restarted"
               ~base_url:"http://127.0.0.1:0" ()
           in
@@ -3997,30 +4039,38 @@ let test_automatic_retry_success_clears_failed_sync_cooldown () =
       let cfg =
         make_config vault
       in
-      let service =
-        create_service ~config:cfg ~conn ~embedding_compatible:true
-          ~instance_id:"auto-retry-success" ~base_url:"http://127.0.0.1:0" ()
-      in
-      Fun.protect
-        ~finally:(fun () ->
-          Service.close service;
-          Unix.putenv "OPENROUTER_API_KEY" "")
-        (fun () ->
-          Service.set_effect_runner service
+      Eio_main.run @@ fun env ->
+      Eio.Switch.run @@ fun sw ->
+          let client =
+            Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+          in
+          let effects : Service.effect_runner =
             {
-              Service.run =
+              run =
                 (fun _effect ->
                   Error
                     (Query_embed.make_error
                        "provider must not be called after cache hit"));
               run_cypher = (fun _effect -> failwith "unused Cypher runner");
-            };
-          Eio_main.run @@ fun env ->
-          Eio.Switch.run @@ fun sw ->
-          let client =
-            Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+            }
           in
-          Service.set_http_client service client;
+          let embedding_provider =
+            Service.Openrouter
+              {
+                api_key = Eta_ai.api_key "auto-retry-success-key";
+                http = client;
+              }
+          in
+          let service =
+            create_service ~config:cfg ~conn ~embedding_compatible:true
+              ~effects ~embedding_provider ~instance_id:"auto-retry-success"
+              ~base_url:"http://127.0.0.1:0" ()
+          in
+          Fun.protect
+            ~finally:(fun () ->
+              Service.close service;
+              Unix.putenv "OPENROUTER_API_KEY" "")
+            (fun () ->
           Service.process_embeddings_once service ~bypass_quiet:false;
           let persisted = load_test_state () in
           (match persisted.sync.history with
@@ -4038,6 +4088,7 @@ let test_automatic_retry_success_clears_failed_sync_cooldown () =
           | _ -> Alcotest.fail "missing failed Sync history");
           let restarted =
             create_service ~config:cfg ~conn ~embedding_compatible:true
+              ~effects ~embedding_provider
               ~instance_id:"auto-retry-success-restarted"
               ~base_url:"http://127.0.0.1:0" ()
           in
@@ -4087,6 +4138,38 @@ let test_persisted_retry_does_not_override_missing_api_key () =
               Alcotest.(check (option string))
                 "intrinsic error is preserved"
                 (Some "OPENROUTER_API_KEY is not set")
+                health.embedding_last_error))
+
+let test_embedding_provider_is_fixed_at_construction () =
+  with_db (fun conn _embedding ->
+      let state_home = temp_dir "nema-fixed-provider-state" in
+      let vault = temp_dir "nema-fixed-provider-vault" in
+      Unix.putenv "XDG_STATE_HOME" state_home;
+      let cfg = make_config vault in
+      (match Paths.ensure_state_dir () with
+      | Error message -> Alcotest.fail message
+      | Ok () -> ());
+      Unix.putenv "OPENROUTER_API_KEY" "added-after-construction";
+      let service =
+        create_service ~config:cfg ~conn ~embedding_compatible:true
+          ~embedding_provider:
+            (Service.Provider_unavailable "provider unavailable at startup")
+          ~instance_id:"fixed-provider" ~base_url:"http://127.0.0.1:0" ()
+      in
+      Fun.protect
+        ~finally:(fun () ->
+          Service.close service;
+          Unix.putenv "OPENROUTER_API_KEY" "")
+        (fun () ->
+          match Service.health service with
+          | Error message -> Alcotest.fail message
+          | Ok health ->
+              Alcotest.(check string)
+                "runtime remains unavailable" "unavailable"
+                (Health.worker_state_to_string health.worker_state);
+              Alcotest.(check (option string))
+                "construction-time reason is retained"
+                (Some "provider unavailable at startup")
                 health.embedding_last_error))
 
 let test_no_pending_embeddings_clear_retry_without_provider () =
@@ -4768,30 +4851,35 @@ let test_worker_waiting_during_quiet_period () =
       with
       | Error e -> Alcotest.fail (Db.show_error e)
       | Ok conn ->
-          let service =
-            create_service ~config:cfg ~conn ~embedding_compatible:true
-              ~instance_id:"wait-instance" ~base_url:"http://127.0.0.1:0" ()
-          in
-          Fun.protect
-            ~finally:(fun () ->
-              Service.close service;
-              Db.close_connection conn;
-              Unix.putenv "OPENROUTER_API_KEY" "")
-            (fun () ->
-              Service.set_effect_runner service
+          Eio_main.run @@ fun env ->
+          Eio.Switch.run @@ fun sw ->
+              let client =
+                Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+              in
+              let effects : Service.effect_runner =
                 {
-                  Service.run =
+                  run =
                     (fun _effect ->
                       Error
                         (Query_embed.make_error "provider must not be called"));
                   run_cypher = (fun _effect -> failwith "unused Cypher runner");
-                };
-              Eio_main.run @@ fun env ->
-              Eio.Switch.run @@ fun sw ->
-              let client =
-                Eta_http_eio.Client.make_h1 ~sw ~net:(Eio.Stdenv.net env) ()
+                }
               in
-              Service.set_http_client service client;
+              let embedding_provider =
+                Service.Openrouter
+                  { api_key = Eta_ai.api_key "test-key-not-used"; http = client }
+              in
+              let service =
+                create_service ~config:cfg ~conn ~embedding_compatible:true
+                  ~effects ~embedding_provider ~instance_id:"wait-instance"
+                  ~base_url:"http://127.0.0.1:0" ()
+              in
+              Fun.protect
+                ~finally:(fun () ->
+                  Service.close service;
+                  Db.close_connection conn;
+                  Unix.putenv "OPENROUTER_API_KEY" "")
+                (fun () ->
               (match Service.startup_reconcile service with
               | Error message -> Alcotest.fail message
               | Ok () -> ());
@@ -10269,6 +10357,8 @@ let () =
             `Quick test_automatic_retry_success_clears_failed_sync_cooldown;
           Alcotest.test_case "persisted retry does not override missing key"
             `Quick test_persisted_retry_does_not_override_missing_api_key;
+          Alcotest.test_case "embedding provider fixed at construction" `Quick
+            test_embedding_provider_is_fixed_at_construction;
           Alcotest.test_case "local markdown link resolves" `Quick
             test_local_markdown_link_resolves;
           Alcotest.test_case "rebuild_required blocks queries" `Quick
