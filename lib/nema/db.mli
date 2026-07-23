@@ -76,7 +76,7 @@ val cypher_value_to_json :
 val cypher_row_to_json :
   ?pk_by_id:(int64, Output.Json.t) Hashtbl.t ->
   (string * Value.t) list ->
-  Output.Json.t
+  (Output.Json.t, error) result
 (** Encode one Cypher result row. Nodes in the row and optional [pk_by_id]
     supply primary-key resolution for relationship endpoints (cyph-tag2). *)
 

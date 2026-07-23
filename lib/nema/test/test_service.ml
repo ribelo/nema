@@ -521,7 +521,12 @@ let test_cypher_relationship_endpoints () =
       ("section", Db.Value.Node section);
     ]
   in
-  let encoded = Db.cypher_row_to_json row in
+  let encode row =
+    match Db.cypher_row_to_json row with
+    | Ok json -> json
+    | Error error -> Alcotest.fail (Db.show_error error)
+  in
+  let encoded = encode row in
   (match json_field "rel" encoded with
   | Some (Output.Json.Object fields) ->
       Alcotest.(check bool)
@@ -547,7 +552,7 @@ let test_cypher_relationship_endpoints () =
   let path_row =
     [ ("p", Db.Value.Path { nodes = [ doc; section ]; rels = [ rel ] }) ]
   in
-  match json_field "p" (Db.cypher_row_to_json path_row) with
+  (match json_field "p" (encode path_row) with
   | Some (Output.Json.Object fields) -> (
       match List.assoc_opt "relationships" fields with
       | Some (Output.Json.List (Output.Json.Object rel_fields :: _)) -> (
@@ -559,7 +564,19 @@ let test_cypher_relationship_endpoints () =
                ^ Output.Json.to_string other)
           | None -> Alcotest.fail "path missing source")
       | _ -> Alcotest.fail "path missing relationships")
-  | _ -> Alcotest.fail "path missing"
+  | _ -> Alcotest.fail "path missing");
+  let unresolved =
+    Db.Value.Rel { rel with src = Some 99L; dst = Some 100L }
+  in
+  match Db.cypher_row_to_json [ ("rel", unresolved) ] with
+  | Error error ->
+      Alcotest.(check bool)
+        "unresolved endpoints fail loudly" true
+        (String.ends_with ~suffix:"endpoint has no public primary key"
+           (Db.show_error error))
+  | Ok json ->
+      Alcotest.fail
+        ("unresolved relationship was encoded: " ^ Output.Json.to_string json)
 
 let test_graph_and_note_after_index () =
   with_db (fun conn embedding ->

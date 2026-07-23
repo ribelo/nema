@@ -212,6 +212,16 @@ let rollback conn =
 let row_to_json ?pk_by_id (row : (string * Db.Value.t) list) =
   Db.cypher_row_to_json ?pk_by_id row
 
+let encode_rows ?pk_by_id rows =
+  let rec loop acc = function
+    | [] -> Ok (List.rev acc)
+    | row :: rest -> (
+        match row_to_json ?pk_by_id row with
+        | Error error -> Error (db_error error)
+        | Ok json -> loop (json :: acc) rest)
+  in
+  loop [] rows
+
 let classify_db_error lexical cause =
   let message = Eta_ladybug.show_error cause in
   let lower = String.lowercase_ascii message in
@@ -252,14 +262,17 @@ let execute_rows conn ~cypher ~params ~lexical =
          | Some name ->
              Eta.Effect.fail
                (api_invalid ("duplicate Cypher result column: " ^ name))
-         | None when not (Db.rows_need_endpoint_index rows) ->
-           Eta.Effect.pure (List.map (fun row -> row_to_json row) rows)
+         | None when not (Db.rows_need_endpoint_index rows) -> (
+             match encode_rows rows with
+             | Ok json -> Eta.Effect.pure json
+             | Error error -> Eta.Effect.fail error)
          | None ->
            match Db.load_primary_key_index conn with
            | Error error -> Eta.Effect.fail (db_error error)
-           | Ok pk_by_id ->
-               Eta.Effect.pure
-                 (List.map (fun row -> row_to_json ~pk_by_id row) rows))
+           | Ok pk_by_id -> (
+               match encode_rows ~pk_by_id rows with
+               | Ok json -> Eta.Effect.pure json
+               | Error error -> Eta.Effect.fail error))
 
 let with_lexical_preference lexical effect =
   match lexical with

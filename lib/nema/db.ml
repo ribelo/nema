@@ -831,6 +831,49 @@ let row_needs_endpoint_index row =
 let rows_need_endpoint_index rows =
   List.exists row_needs_endpoint_index rows
 
+let invalid_cypher_value message =
+  Error
+    (Ladybug
+       {
+         operation = "encode Cypher result";
+         cause = Eta_ladybug.Invalid_value message;
+       })
+
+let rec validate_relationship_endpoints pk_by_id = function
+  | Value.Rel rel ->
+      let validate_endpoint name = function
+        | None -> invalid_cypher_value ("relationship has no " ^ name ^ " endpoint")
+        | Some id when Hashtbl.mem pk_by_id id -> Ok ()
+        | Some _ ->
+            invalid_cypher_value
+              ("relationship " ^ name ^ " endpoint has no public primary key")
+      in
+      Result.bind (validate_endpoint "source" rel.Value.src) (fun () ->
+          validate_endpoint "target" rel.Value.dst)
+  | Value.Path path ->
+      let rec loop = function
+        | [] -> Ok ()
+        | rel :: rest ->
+            Result.bind
+              (validate_relationship_endpoints pk_by_id (Value.Rel rel))
+              (fun () -> loop rest)
+      in
+      loop path.Value.rels
+  | Value.List values ->
+      let rec loop = function
+        | [] -> Ok ()
+        | value :: rest ->
+            Result.bind (validate_relationship_endpoints pk_by_id value) (fun () ->
+                loop rest)
+      in
+      loop values
+  | Value.Map fields | Value.Struct fields ->
+      validate_relationship_endpoints pk_by_id
+        (Value.List (List.map snd fields))
+  | Value.Node _ | Value.Null | Value.Bool _ | Value.Int _ | Value.Float _
+  | Value.String _ ->
+      Ok ()
+
 let load_primary_key_index conn =
   (* Build internal-id → primary-key map. Prefer scalar projections so we do not
      depend on full-node Arrow export for endpoint resolution (cyph-tag2). *)
@@ -899,10 +942,14 @@ let cypher_row_to_json ?pk_by_id (row : (string * Value.t) list) =
   List.iter
     (fun (_, value) -> register_node_pks pk_by_id (collect_nodes [] value))
     row;
-  Output.Json.Object
-    (List.map
-       (fun (name, value) -> (name, cypher_value_to_json_with pk_by_id value))
-       row)
+  Result.map
+    (fun () ->
+      Output.Json.Object
+        (List.map
+           (fun (name, value) ->
+             (name, cypher_value_to_json_with pk_by_id value))
+           row))
+    (validate_relationship_endpoints pk_by_id (Value.List (List.map snd row)))
 
 let quote_float value =
   if Float.is_finite value then
