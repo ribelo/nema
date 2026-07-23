@@ -787,7 +787,7 @@ let merge_text_inlines inlines =
   in
   loop [] inlines
 
-let rec parse_inlines ?(references = []) ?(allow_dataview = true)
+let rec parse_inlines ?(references = [])
     ?(allow_block_id = true) ?(allow_wikilinks = true)
     ?(allow_highlight = true) ~base text =
   let len = String.length text in
@@ -796,7 +796,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
       Option.map
         (fun alias ->
           let marker_len = if bang then 3 else 2 in
-          parse_inlines ~references ~allow_dataview:false ~allow_block_id:false
+          parse_inlines ~references ~allow_block_id:false
             ~allow_wikilinks
             ~base:(base + marker_len + String.length body - String.length alias)
             alias)
@@ -895,8 +895,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                   | Some (destination, title) ->
                       let acc = emit_text text_start index acc in
                       let alt =
-                        parse_inlines ~references ~allow_dataview
-                          ~allow_block_id:false ~allow_wikilinks:false
+                        parse_inlines ~references                           ~allow_block_id:false ~allow_wikilinks:false
                           ~base:(base + index + 2) alt_text
                       in
                       let item =
@@ -920,8 +919,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                   | Some (destination, title) ->
                       let acc = emit_text text_start index acc in
                       let alt =
-                        parse_inlines ~references ~allow_dataview
-                          ~allow_block_id:false ~allow_wikilinks:false
+                        parse_inlines ~references                           ~allow_block_id:false ~allow_wikilinks:false
                           ~base:(base + index + 2) alt_text
                       in
                       let item =
@@ -936,8 +934,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
               | Some (destination, title) ->
                   let acc = emit_text text_start index acc in
                   let alt =
-                    parse_inlines ~references ~allow_dataview
-                      ~allow_block_id:false ~allow_wikilinks:false
+                    parse_inlines ~references                       ~allow_block_id:false ~allow_wikilinks:false
                       ~base:(base + index + 2) alt_text
                   in
                   let item =
@@ -984,8 +981,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                   | Some (destination, title) ->
                       let acc = emit_text text_start index acc in
                       let label =
-                        parse_inlines ~references ~allow_dataview
-                          ~base:(base + index + 1) label_text
+                        parse_inlines ~references                           ~base:(base + index + 1) label_text
                       in
                       let item =
                         inline (pos (base + index) (base + dest_close + 1))
@@ -1008,8 +1004,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                   | Some (destination, title) ->
                       let acc = emit_text text_start index acc in
                       let label =
-                        parse_inlines ~references ~allow_dataview
-                          ~base:(base + index + 1) label_text
+                        parse_inlines ~references                           ~base:(base + index + 1) label_text
                       in
                       let item =
                         inline (pos (base + index) (base + ref_close + 1))
@@ -1023,8 +1018,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
               | Some (destination, title) ->
                   let acc = emit_text text_start index acc in
                   let label =
-                    parse_inlines ~references ~allow_dataview
-                      ~base:(base + index + 1) label_text
+                    parse_inlines ~references                       ~base:(base + index + 1) label_text
                   in
                   let item =
                     inline (pos (base + index) (base + close + 1))
@@ -1108,15 +1102,14 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                 [
                   inline (pos (base + index + 2) (base + close + 1))
                     (Strong
-                       (parse_inlines ~references ~allow_dataview
-                          ~base:inner_base inner));
+                       (parse_inlines ~references                           ~base:inner_base inner));
                 ]))
       | '*' when index + 1 < len && text.[index + 1] = '*' -> (
           if not (can_open_delimiter text index 2) then loop (index + 1) text_start acc
           else emit_delimited index text_start acc ~width:2 ~delimiter:"**"
             ~make:(fun ~inner ~inner_base ~close:_ ->
               Strong
-                (parse_inlines ~references ~allow_dataview ~base:inner_base
+                (parse_inlines ~references ~base:inner_base
                    inner)))
       | '*' -> (
           if not (can_open_delimiter text index 1) then loop (index + 1) text_start acc
@@ -1127,7 +1120,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
               || not (can_close_delimiter text close))
             ~make:(fun ~inner ~inner_base ->
               Emphasis
-                (parse_inlines ~references ~allow_dataview ~base:inner_base
+                (parse_inlines ~references ~base:inner_base
                    inner)))
       | '_' when index + 2 < len && text.[index + 1] = '_' && text.[index + 2] = '_' -> (
           if intraword_underscore text index 3 || not (can_open_delimiter text index 3)
@@ -1139,8 +1132,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                   [
                     inline (pos (base + index + 2) (base + close + 1))
                       (Strong
-                         (parse_inlines ~references ~allow_dataview
-                            ~base:inner_base inner));
+                         (parse_inlines ~references                             ~base:inner_base inner));
                   ]))
       | '_' when index + 1 < len && text.[index + 1] = '_' -> (
           if intraword_underscore text index 2 || not (can_open_delimiter text index 2)
@@ -1149,7 +1141,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
             emit_delimited index text_start acc ~width:2 ~delimiter:"__"
               ~make:(fun ~inner ~inner_base ~close:_ ->
                 Strong
-                  (parse_inlines ~references ~allow_dataview ~base:inner_base
+                  (parse_inlines ~references ~base:inner_base
                      inner)))
       | '_' -> (
           if intraword_underscore text index 1 || not (can_open_delimiter text index 1)
@@ -1163,7 +1155,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                 || not (can_close_delimiter text close))
               ~make:(fun ~inner ~inner_base ->
                 Emphasis
-                  (parse_inlines ~references ~allow_dataview ~base:inner_base
+                  (parse_inlines ~references ~base:inner_base
                      inner)))
       | '=' when allow_highlight && index + 1 < len && text.[index + 1] = '=' -> (
           if not (can_open_delimiter text index 2) then loop (index + 1) text_start acc
@@ -1176,8 +1168,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
               let item =
                 inline (pos (base + index) (base + close + 2))
                   (Highlight
-                     (parse_inlines ~references ~allow_dataview
-                        ~allow_highlight:false
+                     (parse_inlines ~references                         ~allow_highlight:false
                         ~base:(base + index + 2) inner))
               in
               loop (close + 2) (close + 2) (item :: acc))
