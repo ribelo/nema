@@ -34,6 +34,16 @@ type wikilink = {
   alias : inline list option;
 }
 
+and link_target =
+  | Direct of { destination : string; title : string option }
+  | Resolved_reference of {
+      label : string;
+      destination : string;
+      title : string option;
+    }
+  | Unresolved_reference of string
+  | Unresolved_inline
+
 and inline = {
   position : Position.t;
   value : inline_value;
@@ -45,8 +55,8 @@ and inline_value =
   | Strong of inline list
   | Strikethrough of inline list
   | Code_span of string
-  | Markdown_link of { label : inline list; destination : string option; title : string option }
-  | Image of { alt : inline list; destination : string option; title : string option }
+  | Markdown_link of { label : inline list; target : link_target }
+  | Image of { alt : inline list; target : link_target }
   | Autolink of string
   | Html_inline of string
   | Soft_break
@@ -64,6 +74,9 @@ type table_align = Left | Center | Right
 type table_row = Header of inline list list | Separator of table_align option list | Data of inline list list
 type task_status = Checked | Unchecked | Cancelled | Other of Uchar.t
 type link_reference = { label : string option; destination : string option; title : string option }
+
+val link_destination : link_target -> string option
+val link_title : link_target -> string option
 
 type list_item = {
   position : Position.t;

@@ -420,9 +420,9 @@ let collect_inline_references ~path blocks =
             ~link ()
           :: !refs;
         Option.iter (List.iter inline) link.alias
-    | Markdown_link { label; destination; _ } -> (
+    | Markdown_link { label; target } -> (
         List.iter inline label;
-        match Option.bind destination markdown_link_target with
+        match Option.bind (Ast.link_destination target) markdown_link_target with
         | None -> ()
         | Some link ->
             refs :=

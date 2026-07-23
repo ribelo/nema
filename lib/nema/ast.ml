@@ -34,6 +34,16 @@ type wikilink = {
   alias : inline list option;
 }
 
+and link_target =
+  | Direct of { destination : string; title : string option }
+  | Resolved_reference of {
+      label : string;
+      destination : string;
+      title : string option;
+    }
+  | Unresolved_reference of string
+  | Unresolved_inline
+
 and inline = {
   position : Position.t;
   value : inline_value;
@@ -45,8 +55,8 @@ and inline_value =
   | Strong of inline list
   | Strikethrough of inline list
   | Code_span of string
-  | Markdown_link of { label : inline list; destination : string option; title : string option }
-  | Image of { alt : inline list; destination : string option; title : string option }
+  | Markdown_link of { label : inline list; target : link_target }
+  | Image of { alt : inline list; target : link_target }
   | Autolink of string
   | Html_inline of string
   | Soft_break
@@ -64,6 +74,16 @@ type table_align = Left | Center | Right
 type table_row = Header of inline list list | Separator of table_align option list | Data of inline list list
 type task_status = Checked | Unchecked | Cancelled | Other of Uchar.t
 type link_reference = { label : string option; destination : string option; title : string option }
+
+let link_destination = function
+  | Direct { destination; _ } | Resolved_reference { destination; _ } ->
+      Some destination
+  | Unresolved_reference _ | Unresolved_inline -> None
+
+let link_title = function
+  | Direct { title; _ } | Resolved_reference { title; _ } -> title
+  | Unresolved_reference _ | Unresolved_inline -> None
+
 
 type list_item = {
   position : Position.t;
@@ -135,6 +155,20 @@ let equal_option equal left right =
   | Some left, Some right -> equal left right
   | _ -> false
 
+let equal_link_target left right =
+  match (left, right) with
+  | Direct left, Direct right ->
+      String.equal left.destination right.destination
+      && equal_option String.equal left.title right.title
+  | Resolved_reference left, Resolved_reference right ->
+      String.equal left.label right.label
+      && String.equal left.destination right.destination
+      && equal_option String.equal left.title right.title
+  | Unresolved_reference left, Unresolved_reference right ->
+      String.equal left right
+  | Unresolved_inline, Unresolved_inline -> true
+  | _ -> false
+
 let equal_reference_definition (left : reference_definition)
     (right : reference_definition) =
   String.equal left.label right.label
@@ -159,12 +193,10 @@ and equal_inline_value (left : inline_value) (right : inline_value) =
   | Code_span left, Code_span right -> String.equal left right
   | Markdown_link left, Markdown_link right ->
       equal_list equal_inline left.label right.label
-      && equal_option String.equal left.destination right.destination
-      && equal_option String.equal left.title right.title
+      && equal_link_target left.target right.target
   | Image left, Image right ->
       equal_list equal_inline left.alt right.alt
-      && equal_option String.equal left.destination right.destination
-      && equal_option String.equal left.title right.title
+      && equal_link_target left.target right.target
   | Autolink left, Autolink right -> String.equal left right
   | Html_inline left, Html_inline right -> String.equal left right
   | Soft_break, Soft_break | Hard_break, Hard_break -> true

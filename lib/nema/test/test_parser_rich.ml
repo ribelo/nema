@@ -61,8 +61,13 @@ let test_reference_link_resolves_definition () =
                Markdown_link
                  {
                    label = [ { value = Text "label"; _ } ];
-                   destination = Some "https://example.com";
-                   title = Some "Title";
+                   target =
+                     Resolved_reference
+                       {
+                         label = "ref";
+                         destination = "https://example.com";
+                         title = Some "Title";
+                       };
                  };
              _;
            };

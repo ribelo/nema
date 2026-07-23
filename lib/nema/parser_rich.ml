@@ -39,19 +39,26 @@ let link_definition def =
 let obsidian_text_inlines ~base text = Parser_inline.parse ~base text
 
 let rec link_from_cmarkit ~source ~base defs label reference =
-  let destination, title =
+  let target =
     match reference with
     | `Inline (def, _) ->
         let def = link_definition def in
-        (def.destination, def.title)
+        (match def.destination with
+        | Some destination -> R.Direct { destination; title = def.title }
+        | None -> R.Unresolved_inline)
     | `Ref (_layout, _label, referenced) ->
+        let label = Cmarkit.Label.text_to_string referenced in
         (match Cmarkit.Label.Map.find_opt (Cmarkit.Label.key referenced) defs with
         | Some (Cmarkit.Link_definition.Def (def, _)) ->
             let def = link_definition def in
-            (def.destination, def.title)
-        | _ -> (None, None))
+            (match def.destination with
+            | Some destination ->
+                R.Resolved_reference
+                  { label; destination; title = def.title }
+            | None -> R.Unresolved_reference label)
+        | _ -> R.Unresolved_reference label)
   in
-  (inlines_from_cmarkit ~source ~base defs label, destination, title)
+  (inlines_from_cmarkit ~source ~base defs label, target)
 
 and inlines_from_cmarkit ~source ~base defs inline_node =
   match inline_node with
@@ -88,20 +95,19 @@ and inline_from_cmarkit ~source ~base defs inline_node =
       in
       inline (span_of_meta ~base meta) (R.Strong children)
   | Cmarkit.Inline.Link (link, meta) ->
-      let label, destination, title =
+      let label, target =
         link_from_cmarkit ~source ~base defs
           (Cmarkit.Inline.Link.text link)
           (Cmarkit.Inline.Link.reference link)
       in
-      inline (span_of_meta ~base meta)
-        (R.Markdown_link { label; destination; title })
+      inline (span_of_meta ~base meta) (R.Markdown_link { label; target })
   | Cmarkit.Inline.Image (link, meta) ->
-      let alt, destination, title =
+      let alt, target =
         link_from_cmarkit ~source ~base defs
           (Cmarkit.Inline.Link.text link)
           (Cmarkit.Inline.Link.reference link)
       in
-      inline (span_of_meta ~base meta) (R.Image { alt; destination; title })
+      inline (span_of_meta ~base meta) (R.Image { alt; target })
   | Cmarkit.Inline.Autolink (autolink, meta) ->
       let link = Cmarkit.Inline.Autolink.link autolink |> fst in
       inline (span_of_meta ~base meta) (R.Autolink link)

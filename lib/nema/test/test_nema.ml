@@ -1716,6 +1716,23 @@ let test_health_status_serialization () =
          Health.Severity_info;
        ])
 
+let test_closed_markdown_link_targets () =
+  let destination target = Ast.link_destination target in
+  Alcotest.(check (option string))
+    "direct destination" (Some "direct.md")
+    (destination (Ast.Direct { destination = "direct.md"; title = None }));
+  Alcotest.(check (option string))
+    "resolved reference destination" (Some "resolved.md")
+    (destination
+       (Ast.Resolved_reference
+          { label = "ref"; destination = "resolved.md"; title = Some "Title" }));
+  Alcotest.(check (option string))
+    "unresolved reference has no destination" None
+    (destination (Ast.Unresolved_reference "missing"));
+  Alcotest.(check (option string))
+    "unresolved inline has no title" None
+    (Ast.link_title Ast.Unresolved_inline)
+
 let () =
   Alcotest.run "nema"
     [
@@ -1859,5 +1876,7 @@ let () =
             test_ordered_list_marker_is_bounded;
           Alcotest.test_case "plain inline parse is linear" `Quick
             test_plain_inline_parse_is_linear;
+          Alcotest.test_case "closed Markdown link targets" `Quick
+            test_closed_markdown_link_targets;
         ] );
     ]

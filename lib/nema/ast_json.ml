@@ -72,19 +72,19 @@ and of_inline (inline : Ast.inline) =
           ("children", List (List.map of_inline children));
         ]
     | Code_span contents -> [ ("kind", String "code_span"); ("contents", String contents) ]
-    | Markdown_link { label; destination; title } ->
+    | Markdown_link { label; target } ->
         [
           ("kind", String "markdown_link");
           ("label", List (List.map of_inline label));
-          ("destination", string_option destination);
-          ("title", string_option title);
+          ("destination", string_option (Ast.link_destination target));
+          ("title", string_option (Ast.link_title target));
         ]
-    | Image { alt; destination; title } ->
+    | Image { alt; target } ->
         [
           ("kind", String "image");
           ("alt", List (List.map of_inline alt));
-          ("destination", string_option destination);
-          ("title", string_option title);
+          ("destination", string_option (Ast.link_destination target));
+          ("title", string_option (Ast.link_title target));
         ]
     | Autolink url -> [ ("kind", String "autolink"); ("url", String url) ]
     | Html_inline html -> [ ("kind", String "html_inline"); ("html", String html) ]
