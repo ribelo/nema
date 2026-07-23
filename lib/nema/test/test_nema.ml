@@ -288,6 +288,13 @@ let test_service_state_save_load_roundtrip () =
   (match Service_state.save state with
   | Error e -> Alcotest.fail e
   | Ok () -> ());
+  let state_path = Paths.service_state_path () in
+  Alcotest.(check int)
+    "state file mode" 0o600 ((Unix.stat state_path).st_perm land 0o777);
+  Alcotest.(check (list string))
+    "atomic save leaves no temporary file" []
+    (Sys.readdir (Filename.dirname state_path) |> Array.to_list
+    |> List.filter (String.starts_with ~prefix:"service-state.json.tmp."));
   match Service_state.load () with
   | Error e -> Alcotest.fail e
   | Ok loaded -> (

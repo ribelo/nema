@@ -801,9 +801,23 @@ let save state =
       let path = Paths.service_state_path () in
       let temp = path ^ ".tmp." ^ string_of_int (Unix.getpid ()) in
       (try
-         Out_channel.with_open_bin temp (fun oc ->
-             output_string oc (Output.Json.to_string (to_json state)));
+         let fd =
+           Unix.openfile temp [ Unix.O_WRONLY; O_CREAT; O_TRUNC ] 0o600
+         in
+         let oc = Unix.out_channel_of_descr fd in
+         Fun.protect
+           ~finally:(fun () -> close_out_noerr oc)
+           (fun () ->
+             output_string oc (Output.Json.to_string (to_json state));
+             flush oc;
+             Unix.fsync fd);
          Unix.rename temp path;
+         let dir_fd =
+           Unix.openfile (Filename.dirname path) [ Unix.O_RDONLY ] 0
+         in
+         Fun.protect
+           ~finally:(fun () -> Unix.close dir_fd)
+           (fun () -> Unix.fsync dir_fd);
          Ok ()
        with
       | Sys_error message | Unix.Unix_error (_, _, message) ->
