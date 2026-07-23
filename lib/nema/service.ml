@@ -1004,11 +1004,25 @@ let note_watch_event t (ev : Watcher.event) =
 let drain_watcher t =
   match t.watcher with
   | None -> []
-  | Some w ->
-      let events = Watcher.poll w in
-      ignore (report_watcher_diagnostics t w);
-      List.iter (note_watch_event t) events;
-      events
+  | Some w -> (
+      match Watcher.poll w with
+      | events ->
+          ignore (report_watcher_diagnostics t w);
+          List.iter (note_watch_event t) events;
+          events
+      | exception Unix.Unix_error (error, operation, path) ->
+          let message =
+            Printf.sprintf "watcher read failed: %s (%s %s)"
+              (Unix.error_message error) operation path
+          in
+          Output.Stderr.error message;
+          t.watcher_status <- "degraded";
+          t.watcher_last_error <- Some message;
+          Watcher.close w;
+          t.watcher <- None;
+          t.pending_watch_overflow <- true;
+          mark_watch_activity t;
+          [])
 
 let stop_watcher t =
   match t.watcher with
