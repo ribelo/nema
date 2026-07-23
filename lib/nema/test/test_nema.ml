@@ -1487,6 +1487,13 @@ let test_parse_json_preserves_large_numbers () =
           | _ -> Alcotest.fail "missing frontmatter object")
       | _ -> Alcotest.fail "parse view must be an object"
 
+let test_ordered_list_marker_is_bounded () =
+  let source = String.make 100 '9' ^ ". item\n" in
+  match Parser.parse source with
+  | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+  | Ok { blocks = [ { value = Ast.Paragraph _; _ } ]; _ } -> ()
+  | Ok _ -> Alcotest.fail "an overlong CommonMark list marker must remain text"
+
 let test_project_title_and_chunks () =
   let source = "---\ntitle: Hello\n---\n\n# Heading\n\nBody text.\n" in
   let embedding_config =
@@ -1671,6 +1678,8 @@ let () =
             test_frontmatter_flow_plain_scalars_allow_apostrophes;
           Alcotest.test_case "JSON preserves large numbers" `Quick
             test_parse_json_preserves_large_numbers;
+          Alcotest.test_case "ordered list marker is bounded" `Quick
+            test_ordered_list_marker_is_bounded;
           Alcotest.test_case "emit roundtrip" `Quick
             test_parse_emit_parse_roundtrip;
         ] );

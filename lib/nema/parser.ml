@@ -358,7 +358,7 @@ let list_marker text =
         else index
       in
       let stop = digits indent in
-      if stop > indent && stop + 1 < String.length text
+      if stop > indent && stop - indent <= 9 && stop + 1 < String.length text
          && (text.[stop] = '.' || text.[stop] = ')')
          && (text.[stop + 1] = ' ' || text.[stop + 1] = '\t')
       then
