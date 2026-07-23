@@ -249,6 +249,61 @@ let assignment_key line =
   in
   loop 0 None false
 
+type multiline_string = Basic | Literal
+
+let multiline_state state line =
+  let len = String.length line in
+  let triple_at index quote =
+    index + 2 < len && line.[index] = quote && line.[index + 1] = quote
+    && line.[index + 2] = quote
+  in
+  let rec normal index quote escaped =
+    if index >= len then None
+    else
+      match quote with
+      | Some '"' when line.[index] = '\\' && not escaped ->
+          normal (index + 1) quote true
+      | Some q when line.[index] = q && not escaped ->
+          normal (index + 1) None false
+      | Some _ -> normal (index + 1) quote false
+      | None when line.[index] = '#' -> None
+      | None when triple_at index '"' -> Some Basic
+      | None when triple_at index '\'' -> Some Literal
+      | None when line.[index] = '"' || line.[index] = '\'' ->
+          normal (index + 1) (Some line.[index]) false
+      | None -> normal (index + 1) None false
+  in
+  let rec closing index kind =
+    if index >= len then Some kind
+    else
+      let quote = match kind with Basic -> '"' | Literal -> '\'' in
+      if triple_at index quote
+         && (kind = Literal || index = 0 || line.[index - 1] <> '\\')
+      then normal (index + 3) None false
+      else closing (index + 1) kind
+  in
+  match state with None -> normal 0 None false | Some kind -> closing 0 kind
+
+let normalized_table_header line =
+  let probe = "__nema_duplicate_probe" in
+  let rec find path table =
+    Toml.Types.Table.fold
+      (fun key value found ->
+        match found with
+        | Some _ -> found
+        | None ->
+            let key = Toml.Types.Table.Key.to_string key in
+            if key = probe then Some (List.rev path)
+            else
+              match value with
+              | Toml.Types.TTable child -> find (key :: path) child
+              | _ -> None)
+      table None
+  in
+  match Toml.Parser.from_string (line ^ "\n" ^ probe ^ " = 0\n") with
+  | `Error _ -> None
+  | `Ok table -> find [] table
+
 let reject_duplicate_definitions text =
   let duplicate key =
     Error
@@ -258,30 +313,37 @@ let reject_duplicate_definitions text =
            expected = "one key assignment or table header, not both";
          })
   in
-  let rec lines section defined = function
+  let rec lines state section defined = function
     | [] -> Ok ()
     | raw :: rest ->
-        let line = trim_comment raw |> String.trim in
-        if line = "" then lines section defined rest
+        let next_state = multiline_state state raw in
+        let line =
+          match state with
+          | Some _ -> ""
+          | None -> trim_comment raw |> String.trim
+        in
+        if line = "" then lines next_state section defined rest
         else if
           String.length line >= 2 && line.[0] = '['
           && line.[String.length line - 1] = ']'
           && (String.length line < 4 || line.[1] <> '[')
         then
-          let key =
-            String.sub line 1 (String.length line - 2) |> String.trim
-          in
+          let key_path = normalized_table_header line in
+          let key = Option.map (String.concat ".") key_path in
+          match key with
+          | None -> lines next_state section defined rest
+          | Some key ->
           if List.mem key defined then duplicate key
-          else lines key (key :: defined) rest
+          else lines next_state key (key :: defined) rest
         else
           match assignment_key line with
-          | None -> lines section defined rest
+          | None -> lines next_state section defined rest
           | Some key ->
               let full = if section = "" then key else section ^ "." ^ key in
               if List.mem full defined then duplicate full
-              else lines section (full :: defined) rest
+              else lines next_state section (full :: defined) rest
   in
-  lines "" [] (String.split_on_char '\n' text)
+  lines None "" [] (String.split_on_char '\n' text)
 
 let parse_toml ~source text =
   match reject_duplicate_definitions text with

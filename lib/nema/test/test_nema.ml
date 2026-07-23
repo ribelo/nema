@@ -896,8 +896,22 @@ let test_config_rejects_duplicate_definitions () =
   check "vault = %S\nvault = \"duplicate\"\n" "vault";
   check "vault = %S\n[embedding]\nmodel = \"a\"\n[embedding]\n" "embedding";
   check
+    "vault = %S\n[embedding]\nmodel = \"a\"\n[\"embedding\"]\n"
+    "embedding";
+  check
     "vault = %S\n[embedding]\ndimensions = 8\ndimensions = 16\n"
-    "embedding.dimensions"
+    "embedding.dimensions";
+  Out_channel.with_open_bin path (fun oc ->
+      output_string oc
+        (Printf.sprintf
+           "vault = %S\n[embedding]\nmodel = \"\"\"\ndimensions = 1\n\"\"\"\ndimensions = 8\n"
+           vault));
+  match Config.load_file path with
+  | Ok config ->
+      Alcotest.(check int)
+        "assignment-looking multiline content is not a definition" 8
+        config.embedding.dimensions
+  | Error error -> Alcotest.fail (Config.show_error error)
 
 let json text =
   match Output.Json.parse text with
