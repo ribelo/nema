@@ -47,19 +47,16 @@ let find_split text ~budget ~from ~block_boundaries =
     with
     | boundary when boundary > from -> boundary
     | _ ->
-        let rec loop i best =
+        let rec loop i =
           if i <= from then
-            match best with
-            | Some index -> index + 2
-            | None ->
-                let hard = utf8_prev_boundary text limit in
-                if hard <= from then limit else hard
-          else if is_block_boundary text i then loop (i - 1) (Some i)
-          else loop (i - 1) best
+            let hard = utf8_prev_boundary text limit in
+            if hard <= from then limit else hard
+          else if is_block_boundary text i then i + 2
+          else loop (i - 1)
         in
         (* A blank-line split consumes both newline bytes, so its first byte must be
            at most [limit - 2]. *)
-        loop (limit - 2) None
+        loop (limit - 2)
 
 let header_budget ~title ~breadcrumb =
   let title = clip_utf8 ~max_bytes:max_title_bytes title in

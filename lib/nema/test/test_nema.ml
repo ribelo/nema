@@ -755,6 +755,20 @@ let test_search_payload_prefers_markdown_block_boundary () =
       Alcotest.(check int) "first block boundary" 20_000 byte_end
   | [] -> Alcotest.fail "expected chunks"
 
+let test_search_payload_prefers_latest_blank_boundary () =
+  let text = Bytes.make 40_000 'x' in
+  Bytes.set text 10_000 '\n';
+  Bytes.set text 10_001 '\n';
+  Bytes.set text 30_000 '\n';
+  Bytes.set text 30_001 '\n';
+  match
+    Search_payload.chunk_section ~section_id:"blank-boundary" ~title:""
+      ~breadcrumb:"" ~text:(Bytes.unsafe_to_string text) ~byte_start:0 ()
+  with
+  | _ :: (_, byte_start, _, _, _) :: _ ->
+      Alcotest.(check int) "latest blank line" 30_002 byte_start
+  | _ -> Alcotest.fail "expected multiple chunks"
+
 let test_resolve_does_not_invent_timestamp_alias () =
   let path = "202606191451-nbis.md" in
   let index =
@@ -1654,6 +1668,8 @@ let () =
             test_search_payload_never_truncates_boundary_bytes;
           Alcotest.test_case "prefers Markdown block boundary" `Quick
             test_search_payload_prefers_markdown_block_boundary;
+          Alcotest.test_case "prefers latest blank boundary" `Quick
+            test_search_payload_prefers_latest_blank_boundary;
           Alcotest.test_case "no invented timestamp alias" `Quick
             test_resolve_does_not_invent_timestamp_alias;
           Alcotest.test_case "source-directory resolution" `Quick
