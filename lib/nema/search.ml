@@ -8,6 +8,28 @@ type error =
 
 type mode = Bm25 | Vector | Hybrid
 
+type worker_state =
+  | Worker_idle
+  | Worker_waiting
+  | Worker_running
+  | Worker_backoff
+  | Worker_unavailable
+
+type embedding_diagnostics = {
+  covered : int;
+  total : int;
+  worker_state : worker_state;
+  next_batch_at : string option;
+}
+
+type vector_input =
+  | Vector_ready of { vector : float array; total : int }
+  | Vector_incompatible
+  | Vector_provider_unavailable of embedding_diagnostics
+  | Vector_incomplete of embedding_diagnostics
+
+type plan = Bm25_plan | Vector_plan of vector_input | Hybrid_plan of vector_input
+
 type hit = {
   search_chunk_id : string;
   section_id : string;
@@ -563,6 +585,14 @@ let finalize conn ~top ranked ~score_of ~distance_of =
       loop [] (Hashtbl.create 16) hydrated
 
 let embedding_error ~code ~message ~covered ~total ~worker_state ~next_batch_at =
+  let worker_state =
+    match worker_state with
+    | Worker_idle -> "idle"
+    | Worker_waiting -> "waiting"
+    | Worker_running -> "running"
+    | Worker_backoff -> "backoff"
+    | Worker_unavailable -> "unavailable"
+  in
   let details =
     Output.Json.Object
       ([
@@ -577,26 +607,28 @@ let embedding_error ~code ~message ~covered ~total ~worker_state ~next_batch_at 
   in
   Error (Api (Error.make ~code ~message ~details ()))
 
-let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
-    ~embedding_compatible ~provider_available ~covered ~total ~worker_state
-    ~next_batch_at =
-  let check_vector_preconditions () =
-    if not embedding_compatible then
-      Error
-        (Api
-           (Error.make ~code:Error.Rebuild_required
-              ~message:
-                "embedding configuration is incompatible with indexed vectors; run `nema rebuild`"
-              ()))
-    else if not provider_available then
-      embedding_error ~code:Error.Embedding_provider_unavailable
-        ~message:"embedding provider is unavailable" ~covered ~total
-        ~worker_state ~next_batch_at
-    else if (not embedding_ready) || covered <> total then
-      embedding_error ~code:Error.Embedding_incomplete
-        ~message:"embedding coverage is incomplete" ~covered ~total
-        ~worker_state ~next_batch_at
-    else Ok ()
+let search conn ~plan ~query ~top ~filter =
+  let vector = function
+    | Vector_ready { vector; _ } -> Ok vector
+    | Vector_incompatible ->
+        Error
+          (Api
+             (Error.make ~code:Error.Rebuild_required
+                ~message:
+                  "embedding configuration is incompatible with indexed vectors; run `nema rebuild`"
+                ()))
+    | Vector_provider_unavailable diagnostics ->
+        embedding_error ~code:Error.Embedding_provider_unavailable
+          ~message:"embedding provider is unavailable"
+          ~covered:diagnostics.covered ~total:diagnostics.total
+          ~worker_state:diagnostics.worker_state
+          ~next_batch_at:diagnostics.next_batch_at
+    | Vector_incomplete diagnostics ->
+        embedding_error ~code:Error.Embedding_incomplete
+          ~message:"embedding coverage is incomplete"
+          ~covered:diagnostics.covered ~total:diagnostics.total
+          ~worker_state:diagnostics.worker_state
+          ~next_batch_at:diagnostics.next_batch_at
   in
   let ( let* ) = Result.bind in
   let* eligible_ids =
@@ -608,44 +640,34 @@ let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
     match eligible_ids with
     | Some ids -> Ok (List.length ids)
     | None -> (
-        match mode with
-        | Bm25 -> search_chunk_count conn
-        | Vector | Hybrid -> Ok total)
+        match plan with
+        | Bm25_plan -> search_chunk_count conn
+        | Vector_plan (Vector_ready { total; _ })
+        | Hybrid_plan (Vector_ready { total; _ }) ->
+            Ok total
+        | Vector_plan Vector_incompatible | Hybrid_plan Vector_incompatible -> Ok 0
+        | Vector_plan (Vector_provider_unavailable diagnostics)
+        | Hybrid_plan (Vector_provider_unavailable diagnostics)
+        | Vector_plan (Vector_incomplete diagnostics)
+        | Hybrid_plan (Vector_incomplete diagnostics) ->
+            Ok diagnostics.total)
   in
   let* depth = candidate_depth ~top ~eligible:eligible_count in
-  match mode with
-  | Bm25 ->
+  match plan with
+  | Bm25_plan ->
       let* ranked = bm25 conn ~query ~top_k:depth ~eligible:eligible_ids in
       finalize conn ~top ranked
         ~score_of:(fun score -> Some score)
         ~distance_of:(fun _ -> None)
-  | Vector ->
-      let* () = check_vector_preconditions () in
-      let* query_vec =
-        match query_vec with
-        | Some v -> Ok v
-        | None ->
-            Error
-              (Api
-                 (Error.make ~code:Error.Embedding_provider_unavailable
-                    ~message:"query embedding is unavailable" ()))
-      in
+  | Vector_plan input ->
+      let* query_vec = vector input in
       let* ranked =
         vector_search conn ~query_vec ~top_k:depth ~eligible:eligible_ids
       in
       finalize conn ~top ranked ~score_of:(fun _ -> None)
         ~distance_of:(fun distance -> Some distance)
-  | Hybrid ->
-      let* () = check_vector_preconditions () in
-      let* query_vec =
-        match query_vec with
-        | Some v -> Ok v
-        | None ->
-            Error
-              (Api
-                 (Error.make ~code:Error.Embedding_provider_unavailable
-                    ~message:"query embedding is unavailable" ()))
-      in
+  | Hybrid_plan input ->
+      let* query_vec = vector input in
       let* bm25_rows = bm25 conn ~query ~top_k:depth ~eligible:eligible_ids in
       let* vector_rows =
         vector_search conn ~query_vec ~top_k:depth ~eligible:eligible_ids

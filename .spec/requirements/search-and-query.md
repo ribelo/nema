@@ -17,6 +17,7 @@ query partial, incompatible, or superseded embedding sets.
 
 ## Requirements
 - The system shall provide BM25 search, vector search, and their reciprocal-rank-fusion hybrid over SearchChunks. ^srch-hn32
+- Internal search execution shall use a closed plan: BM25 carries no vector state, while vector and hybrid carry exactly one of a ready query vector, incompatible-index state, unavailable-provider state, or incomplete-coverage state. ^srch-plan
 - `POST /search`, `POST /vsearch`, and `POST /query` shall accept the same composable structured filter expression and shall apply it before internal candidate-depth truncation. ^srch-43x4
 - When a search request omits its filter expression, the system shall search the whole Vault. ^srch-1fjy
 - `POST /search`, `POST /vsearch`, and `POST /query` shall each accept `{ "query": STRING, "top": POSITIVE_INT?, "filter": FILTER? }`, use `20` when `top` is absent, and return a JSON array of hits. ^srch-http

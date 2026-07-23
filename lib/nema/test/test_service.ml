@@ -33,6 +33,43 @@ let with_db f =
           rm dir)
         (fun () -> f conn embedding)
 
+let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
+    ~embedding_compatible ~provider_available ~covered ~total ~worker_state
+    ~next_batch_at =
+  let diagnostics : Search.embedding_diagnostics =
+    {
+      covered;
+      total;
+      worker_state =
+        (match worker_state with
+        | "idle" -> Search.Worker_idle
+        | "waiting" -> Worker_waiting
+        | "running" -> Worker_running
+        | "backoff" -> Worker_backoff
+        | "unavailable" -> Worker_unavailable
+        | state -> invalid_arg ("unknown test worker state: " ^ state));
+      next_batch_at;
+    }
+  in
+  let input =
+    if not embedding_compatible then Search.Vector_incompatible
+    else if not provider_available then
+      Search.Vector_provider_unavailable diagnostics
+    else if (not embedding_ready) || covered <> total then
+      Search.Vector_incomplete diagnostics
+    else
+      match query_vec with
+      | Some vector -> Search.Vector_ready { vector; total }
+      | None -> Search.Vector_provider_unavailable diagnostics
+  in
+  let plan =
+    match mode with
+    | Search.Bm25 -> Search.Bm25_plan
+    | Search.Vector -> Search.Vector_plan input
+    | Search.Hybrid -> Search.Hybrid_plan input
+  in
+  Search.search conn ~plan ~query ~top ~filter
+
 let test_index_and_bm25 () =
   with_db (fun conn embedding ->
       let source =
@@ -59,7 +96,7 @@ let test_index_and_bm25 () =
                       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
                       | Ok _ -> (
                           match
-                            Search.search conn ~mode:Search.Bm25
+                            search conn ~mode:Search.Bm25
                               ~query:"unique_token_xyz" ~top:5 ~filter:None
                               ~query_vec:None ~embedding_ready:false
                               ~embedding_compatible:true ~provider_available:false
@@ -97,7 +134,7 @@ let test_search_rejects_corrupt_hydration_row () =
       | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
       | Ok () -> ());
       match
-        Search.search conn ~mode:Search.Bm25
+        search conn ~mode:Search.Bm25
           ~query:"unique_corrupt_search_row" ~top:5 ~filter:None ~query_vec:None
           ~embedding_ready:false ~embedding_compatible:true
           ~provider_available:false ~covered:0 ~total:1 ~worker_state:"idle"
@@ -257,7 +294,7 @@ let test_unavailable_health_uses_authoritative_unindexed_count () =
 let test_filter_vector_precondition_errors () =
   with_db (fun conn _embedding ->
       let incomplete =
-        Search.search conn ~mode:Search.Vector ~query:"q" ~top:5 ~filter:None
+        search conn ~mode:Search.Vector ~query:"q" ~top:5 ~filter:None
           ~query_vec:None ~embedding_ready:false ~embedding_compatible:true
           ~provider_available:true ~covered:0 ~total:1 ~worker_state:"idle"
           ~next_batch_at:None
@@ -283,7 +320,7 @@ let test_filter_vector_precondition_errors () =
       | Ok _ -> Alcotest.fail "expected embedding_incomplete");
       (* Precedence: rebuild_required before provider/incomplete (srch-bxaz). *)
       let rebuild =
-        Search.search conn ~mode:Search.Hybrid ~query:"q" ~top:5 ~filter:None
+        search conn ~mode:Search.Hybrid ~query:"q" ~top:5 ~filter:None
           ~query_vec:None ~embedding_ready:false ~embedding_compatible:false
           ~provider_available:false ~covered:0 ~total:1 ~worker_state:"idle"
           ~next_batch_at:None
@@ -296,7 +333,7 @@ let test_filter_vector_precondition_errors () =
       | Ok _ -> Alcotest.fail "expected rebuild_required");
       (* Precedence: provider_unavailable before incomplete when both apply. *)
       let provider =
-        Search.search conn ~mode:Search.Vector ~query:"q" ~top:5 ~filter:None
+        search conn ~mode:Search.Vector ~query:"q" ~top:5 ~filter:None
           ~query_vec:None ~embedding_ready:false ~embedding_compatible:true
           ~provider_available:false ~covered:0 ~total:2 ~worker_state:"idle"
           ~next_batch_at:None
@@ -871,7 +908,7 @@ let rec await_until mono_clock attempts predicate =
 let test_vector_search_empty_complete_corpus () =
   with_db (fun conn _embedding ->
       match
-        Search.search conn ~mode:Search.Vector ~query:"empty" ~top:1 ~filter:None
+        search conn ~mode:Search.Vector ~query:"empty" ~top:1 ~filter:None
           ~query_vec:(Some [| 0.; 0.; 0.; 0.; 0.; 0.; 0.; 0. |])
           ~embedding_ready:true ~embedding_compatible:true
           ~provider_available:true ~covered:0 ~total:0 ~worker_state:"idle"
@@ -1208,7 +1245,7 @@ let test_path_under_filter_search () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_under_token" ~top:10
+        search conn ~mode:Search.Bm25 ~query:"unique_under_token" ~top:10
           ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:3 ~worker_state:"idle" ~next_batch_at:None
@@ -1258,7 +1295,7 @@ let test_path_under_excludes_equal_document_path () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_under_equal_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_under_equal_token"
           ~top:10 ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:1 ~worker_state:"idle" ~next_batch_at:None
@@ -1303,7 +1340,7 @@ let test_incoming_reference_filter_search () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_in_token" ~top:10
+        search conn ~mode:Search.Bm25 ~query:"unique_in_token" ~top:10
           ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:3 ~worker_state:"idle" ~next_batch_at:None
@@ -1394,7 +1431,7 @@ let test_reference_filter_search () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_ref_token" ~top:10
+        search conn ~mode:Search.Bm25 ~query:"unique_ref_token" ~top:10
           ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:3 ~worker_state:"idle" ~next_batch_at:None
@@ -1536,7 +1573,7 @@ let test_not_tag_filter_search () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_not_token" ~top:10
+        search conn ~mode:Search.Bm25 ~query:"unique_not_token" ~top:10
           ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -1630,7 +1667,7 @@ let test_property_number_and_boolean_eq () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_numbool_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_numbool_token"
           ~top:10 ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -1696,7 +1733,7 @@ let test_large_frontmatter_number_is_lossless () =
         | Ok filter -> filter
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"large_number_token" ~top:1
+        search conn ~mode:Search.Bm25 ~query:"large_number_token" ~top:1
           ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:1 ~worker_state:"idle" ~next_batch_at:None
@@ -1853,7 +1890,7 @@ let test_property_date_eq_filter () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_date_token" ~top:10
+        search conn ~mode:Search.Bm25 ~query:"unique_date_token" ~top:10
           ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -2257,7 +2294,7 @@ let test_filtered_bm25_keeps_unfiltered_scores () =
       upsert "drop.md" "# Drop\n\nunique_bm25_score_token beta\n";
       let unfiltered =
         match
-          Search.search conn ~mode:Search.Bm25 ~query:"unique_bm25_score_token"
+          search conn ~mode:Search.Bm25 ~query:"unique_bm25_score_token"
             ~top:10 ~filter:None ~query_vec:None ~embedding_ready:false
             ~embedding_compatible:true ~provider_available:false ~covered:0
             ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -2289,7 +2326,7 @@ let test_filtered_bm25_keeps_unfiltered_scores () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_bm25_score_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_bm25_score_token"
           ~top:10 ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -3030,7 +3067,7 @@ let test_search_hit_backlinks_cap_five () =
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_backlink_cap_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_backlink_cap_token"
           ~top:5 ~filter:None ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:1 ~worker_state:"idle" ~next_batch_at:None
@@ -3096,7 +3133,7 @@ let test_embedding_ready_requires_matching_generation () =
                 "not ready after generation bump" true (not embedding_ready);
               let query_vec = [| 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. |] in
               match
-                Search.search conn ~mode:Search.Vector
+                search conn ~mode:Search.Vector
                   ~query:"unique_gen_match_token" ~top:5 ~filter:None
                   ~query_vec:(Some query_vec) ~embedding_ready
                   ~embedding_compatible:true ~provider_available:true ~covered:1
@@ -4152,7 +4189,7 @@ let test_property_wikilink_reference_resolves () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_prop_ref_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_prop_ref_token"
           ~top:10 ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:3 ~worker_state:"idle" ~next_batch_at:None
@@ -4274,7 +4311,7 @@ let test_property_array_exists_not_eq () =
         | Error e -> Alcotest.fail e
       in
       (match
-         Search.search conn ~mode:Search.Bm25 ~query:"unique_array_exists_token"
+         search conn ~mode:Search.Bm25 ~query:"unique_array_exists_token"
            ~top:10 ~filter:exists ~query_vec:None ~embedding_ready:false
            ~embedding_compatible:true ~provider_available:false ~covered:0
            ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -4372,7 +4409,7 @@ let test_property_date_not_coerced_from_string () =
       in
       let paths_for filter =
         match
-          Search.search conn ~mode:Search.Bm25 ~query:"unique_date_string_token"
+          search conn ~mode:Search.Bm25 ~query:"unique_date_string_token"
             ~top:10 ~filter ~query_vec:None ~embedding_ready:false
             ~embedding_compatible:true ~provider_available:false ~covered:0
             ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -4749,7 +4786,7 @@ let test_any_filter_union_search () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_any_union_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_any_union_token"
           ~top:10 ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:3 ~worker_state:"idle" ~next_batch_at:None
@@ -4788,7 +4825,7 @@ let test_tag_filter_matches_descendants () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_tag_desc_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_tag_desc_token"
           ~top:10 ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -4899,7 +4936,7 @@ let test_backlinks_sort_by_count_then_title () =
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_bl_sort_token" ~top:5
+        search conn ~mode:Search.Bm25 ~query:"unique_bl_sort_token" ~top:5
           ~filter:None ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:1 ~worker_state:"idle" ~next_batch_at:None
@@ -4933,7 +4970,7 @@ let test_search_hit_backlinks_include_self_reference () =
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_self_backlink_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_self_backlink_token"
           ~top:1 ~filter:None ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:1 ~worker_state:"idle" ~next_batch_at:None
@@ -5051,7 +5088,7 @@ let test_shared_embedding_cache_keeps_distinct_chunks () =
       | Ok () -> ());
       let query_vec = [| 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. |] in
       match
-        Search.search conn ~mode:Search.Vector ~query:"shared_body_for_embedding_key"
+        search conn ~mode:Search.Vector ~query:"shared_body_for_embedding_key"
           ~top:10 ~filter:None ~query_vec:(Some query_vec) ~embedding_ready:true
           ~embedding_compatible:true ~provider_available:true ~covered:2 ~total:2
           ~worker_state:"idle" ~next_batch_at:None
@@ -5716,7 +5753,7 @@ let test_property_object_exists_not_eq () =
             | Error e -> Alcotest.fail e
           in
           (match
-             Search.search conn ~mode:Search.Bm25 ~query:"unique_obj_prop_token"
+             search conn ~mode:Search.Bm25 ~query:"unique_obj_prop_token"
                ~top:5 ~filter:exists ~query_vec:None ~embedding_ready:false
                ~embedding_compatible:true ~provider_available:false ~covered:0
                ~total:1 ~worker_state:"idle" ~next_batch_at:None
@@ -6954,7 +6991,7 @@ let test_reference_filter_section_and_block_targets () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_frag_ref_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_frag_ref_token"
           ~top:10 ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:3 ~worker_state:"idle" ~next_batch_at:None
@@ -7026,7 +7063,7 @@ let test_self_link_still_orphan_and_filterable () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_self_ref_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_self_ref_token"
           ~top:5 ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:1 ~worker_state:"idle" ~next_batch_at:None
@@ -7101,7 +7138,7 @@ let test_kind_frontmatter_is_ordinary_property () =
                 | Error e -> Alcotest.fail e
               in
               match
-                Search.search conn ~mode:Search.Bm25 ~query:"unique_kind_token"
+                search conn ~mode:Search.Bm25 ~query:"unique_kind_token"
                   ~top:5 ~filter ~query_vec:None ~embedding_ready:false
                   ~embedding_compatible:true ~provider_available:false ~covered:0
                   ~total:1 ~worker_state:"idle" ~next_batch_at:None
@@ -7250,7 +7287,7 @@ let test_vector_search_exposes_distance () =
               | Ok () -> ());
               let query_vec = [| 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. |] in
               match
-                Search.search conn ~mode:Search.Vector
+                search conn ~mode:Search.Vector
                   ~query:"unique_vector_distance_token" ~top:5 ~filter:None
                   ~query_vec:(Some query_vec) ~embedding_ready:true
                   ~embedding_compatible:true ~provider_available:true ~covered:1
@@ -7314,7 +7351,7 @@ let test_property_origin_any_filter () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_origin_any_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_origin_any_token"
           ~top:10 ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:3 ~worker_state:"idle" ~next_batch_at:None
@@ -7373,7 +7410,7 @@ let test_hybrid_search_with_vectors () =
       | Ok () -> ());
       let query_vec = [| 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. |] in
       match
-        Search.search conn ~mode:Search.Hybrid ~query:"unique_hybrid_token"
+        search conn ~mode:Search.Hybrid ~query:"unique_hybrid_token"
           ~top:5 ~filter:None ~query_vec:(Some query_vec) ~embedding_ready:true
           ~embedding_compatible:true ~provider_available:true ~covered:2
           ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -7413,7 +7450,7 @@ let test_freshness_stale_only () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_stale_only_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_stale_only_token"
           ~top:10 ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -7540,7 +7577,7 @@ let test_property_null_eq_filter () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_null_token" ~top:10
+        search conn ~mode:Search.Bm25 ~query:"unique_null_token" ~top:10
           ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -7586,7 +7623,7 @@ let test_path_eq_filter_search () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_patheq_token" ~top:10
+        search conn ~mode:Search.Bm25 ~query:"unique_patheq_token" ~top:10
           ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -7761,7 +7798,7 @@ let test_property_exists_filter () =
         | Error e -> Alcotest.fail e
       in
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_exists_token" ~top:10
+        search conn ~mode:Search.Bm25 ~query:"unique_exists_token" ~top:10
           ~filter ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -7777,7 +7814,7 @@ let test_property_exists_filter () =
 let test_empty_bm25_query () =
   with_db (fun conn _embedding ->
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"" ~top:5 ~filter:None
+        search conn ~mode:Search.Bm25 ~query:"" ~top:5 ~filter:None
           ~query_vec:None ~embedding_ready:false ~embedding_compatible:true
           ~provider_available:false ~covered:0 ~total:0 ~worker_state:"idle"
           ~next_batch_at:None
@@ -7890,7 +7927,7 @@ let test_dataview_field_remains_uninterpreted_text () =
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_inline_prop_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_inline_prop_token"
           ~top:10 ~filter:None ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:1 ~worker_state:"idle" ~next_batch_at:None
@@ -7924,7 +7961,7 @@ let test_search_hit_backlinks_and_fields () =
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_hit_token" ~top:5
+        search conn ~mode:Search.Bm25 ~query:"unique_hit_token" ~top:5
           ~filter:None ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0
           ~total:1 ~worker_state:"idle" ~next_batch_at:None
@@ -8764,7 +8801,7 @@ let test_freshness_current_excludes_stale () =
             | Error e -> Alcotest.fail e
           in
           match
-            Search.search conn ~mode:Search.Bm25 ~query:"unique_fresh_token"
+            search conn ~mode:Search.Bm25 ~query:"unique_fresh_token"
               ~top:5 ~filter ~query_vec:None ~embedding_ready:false
               ~embedding_compatible:true ~provider_available:false ~covered:0
               ~total:1 ~worker_state:"idle" ~next_batch_at:None
@@ -8849,7 +8886,7 @@ let test_property_filter_search () =
             | Error e -> Alcotest.fail e
           in
           match
-            Search.search conn ~mode:Search.Bm25 ~query:"unique_prop_token"
+            search conn ~mode:Search.Bm25 ~query:"unique_prop_token"
               ~top:10 ~filter ~query_vec:None ~embedding_ready:false
               ~embedding_compatible:true ~provider_available:false ~covered:0
               ~total:2 ~worker_state:"idle" ~next_batch_at:None
@@ -9034,7 +9071,7 @@ let test_malformed_file_marks_stale_not_delete () =
       | Ok () -> ());
       (* Prior content must remain searchable as stale evidence. *)
       match
-        Search.search conn ~mode:Search.Bm25 ~query:"unique_malformed_token"
+        search conn ~mode:Search.Bm25 ~query:"unique_malformed_token"
           ~top:5 ~filter:None ~query_vec:None ~embedding_ready:false
           ~embedding_compatible:true ~provider_available:false ~covered:0 ~total:1
           ~worker_state:"idle" ~next_batch_at:None
@@ -9129,7 +9166,7 @@ let test_two_chunks_per_document_cap () =
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> ());
           match
-            Search.search conn ~mode:Search.Bm25 ~query:"unique_cap_token" ~top:20
+            search conn ~mode:Search.Bm25 ~query:"unique_cap_token" ~top:20
               ~filter:None ~query_vec:None ~embedding_ready:false
               ~embedding_compatible:true ~provider_available:false ~covered:0
               ~total:(List.length doc.search_chunks) ~worker_state:"idle"
@@ -9193,7 +9230,7 @@ let test_hybrid_fuses_before_cap_and_top () =
       | Ok () -> ());
       let total = List.length items in
       match
-        Search.search conn ~mode:Search.Hybrid
+        search conn ~mode:Search.Hybrid
           ~query:"unique_hybrid_cap_token" ~top:3 ~filter:None
           ~query_vec:(Some [| 1.; 0.; 0.; 0.; 0.; 0.; 0.; 0. |])
           ~embedding_ready:true ~embedding_compatible:true
@@ -9299,7 +9336,7 @@ let test_stale_included_in_default_search () =
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
               | Ok () -> ());
               match
-                Search.search conn ~mode:Search.Bm25 ~query:"unique_stale_token"
+                search conn ~mode:Search.Bm25 ~query:"unique_stale_token"
                   ~top:5 ~filter:None ~query_vec:None ~embedding_ready:false
                   ~embedding_compatible:true ~provider_available:false ~covered:0
                   ~total:1 ~worker_state:"idle" ~next_batch_at:None

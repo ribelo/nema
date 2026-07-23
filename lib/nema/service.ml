@@ -2606,15 +2606,44 @@ let search_handler t mode body =
                                       total,
                                       embedding_ready,
                                       embedding_compatible ) ->
+                                let diagnostics : Search.embedding_diagnostics =
+                                  {
+                                    covered;
+                                    total;
+                                    worker_state =
+                                      (match t.worker.state with
+                                      | Health.Idle -> Search.Worker_idle
+                                      | Waiting -> Worker_waiting
+                                      | Running -> Worker_running
+                                      | Backoff -> Worker_backoff
+                                      | Unavailable -> Worker_unavailable);
+                                    next_batch_at = worker_next_batch_at t;
+                                  }
+                                in
+                                let input =
+                                  if not embedding_compatible then
+                                    Search.Vector_incompatible
+                                  else if not provider_available then
+                                    Search.Vector_provider_unavailable diagnostics
+                                  else if
+                                    (not embedding_ready) || covered <> total
+                                  then Search.Vector_incomplete diagnostics
+                                  else
+                                    match query_vec with
+                                    | Some vector ->
+                                        Search.Vector_ready { vector; total }
+                                    | None ->
+                                        Search.Vector_provider_unavailable
+                                          diagnostics
+                                in
+                                let plan =
+                                  match mode with
+                                  | Search.Bm25 -> Search.Bm25_plan
+                                  | Search.Vector -> Search.Vector_plan input
+                                  | Search.Hybrid -> Search.Hybrid_plan input
+                                in
                                 match
-                                  Search.search t.conn ~mode ~query ~top ~filter
-                                    ~query_vec ~embedding_ready
-                                    ~embedding_compatible ~provider_available
-                                    ~covered ~total
-                                    ~worker_state:
-                                      (Health.worker_state_to_string
-                                         t.worker.state)
-                                    ~next_batch_at:(worker_next_batch_at t)
+                                  Search.search t.conn ~plan ~query ~top ~filter
                                 with
                                 | Error (Search.Api error) -> error_response error
                                 | Error error ->

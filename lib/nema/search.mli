@@ -8,6 +8,28 @@ type error =
 
 type mode = Bm25 | Vector | Hybrid
 
+type worker_state =
+  | Worker_idle
+  | Worker_waiting
+  | Worker_running
+  | Worker_backoff
+  | Worker_unavailable
+
+type embedding_diagnostics = {
+  covered : int;
+  total : int;
+  worker_state : worker_state;
+  next_batch_at : string option;
+}
+
+type vector_input =
+  | Vector_ready of { vector : float array; total : int }
+  | Vector_incompatible
+  | Vector_provider_unavailable of embedding_diagnostics
+  | Vector_incomplete of embedding_diagnostics
+
+type plan = Bm25_plan | Vector_plan of vector_input | Hybrid_plan of vector_input
+
 type hit = {
   search_chunk_id : string;
   section_id : string;
@@ -29,18 +51,10 @@ val show_error : error -> string
 
 val search :
   Db.Connection.t ->
-  mode:mode ->
+  plan:plan ->
   query:string ->
   top:int ->
   filter:Filter.t option ->
-  query_vec:float array option ->
-  embedding_ready:bool ->
-  embedding_compatible:bool ->
-  provider_available:bool ->
-  covered:int ->
-  total:int ->
-  worker_state:string ->
-  next_batch_at:string option ->
   (hit list, error) result
 
 val hit_to_json : hit -> Output.Json.t
