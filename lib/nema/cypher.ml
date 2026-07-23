@@ -320,14 +320,16 @@ let query conn ~cypher ~params =
      (cyph-il7r / cyph-xikc). READ ONLY transactions are the fallback when
      prepare cannot classify (cyph-fbck). *)
   let lexical = validate_read_only cypher in
-  match Db.Connection.classify_read_only conn cypher with
-  | Ok false ->
-      let message =
-        match lexical with
-        | Error e -> lexical_message e
-        | Ok () -> "cypher query is not read-only"
-      in
-      Eta.Effect.fail (api_not_ro message)
-  | Ok true -> execute_auto_transaction conn ~cypher ~params ~lexical
-  | Error prepare_error ->
-      execute_read_only_transaction conn ~cypher ~params ~lexical ~prepare_error
+  Eta.Effect.sync (fun () -> Db.Connection.classify_read_only conn cypher)
+  |> Eta.Effect.bind (function
+       | Ok false ->
+           let message =
+             match lexical with
+             | Error e -> lexical_message e
+             | Ok () -> "cypher query is not read-only"
+           in
+           Eta.Effect.fail (api_not_ro message)
+       | Ok true -> execute_auto_transaction conn ~cypher ~params ~lexical
+       | Error prepare_error ->
+           execute_read_only_transaction conn ~cypher ~params ~lexical
+             ~prepare_error)
