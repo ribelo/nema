@@ -1,7 +1,10 @@
-type t = { mutex : Eio.Mutex.t }
+type t = {
+  mutex : Eio.Mutex.t;
+  mutable snapshot : Service_state.t option;
+}
 type 'a mutation = Unchanged of 'a | Replace of Service_state.t * 'a
 
-let create () = { mutex = Eio.Mutex.create () }
+let create () = { mutex = Eio.Mutex.create (); snapshot = None }
 
 let persistence_error operation message =
   Error.make ~code:Error.Internal_error
@@ -11,23 +14,34 @@ let with_lock t f =
   Eio.Mutex.lock t.mutex;
   Fun.protect ~finally:(fun () -> Eio.Mutex.unlock t.mutex) f
 
-let load () =
+let load_file () =
   Result.map_error (persistence_error "load") (Service_state.load ())
 
 let save state =
   Result.map_error (persistence_error "save") (Service_state.save state)
 
-let read_now t = with_lock t load
+let snapshot t =
+  match t.snapshot with
+  | Some state -> Ok state
+  | None ->
+      Result.map
+        (fun state ->
+          t.snapshot <- Some state;
+          state)
+        (load_file ())
+
+let read_now t = with_lock t (fun () -> snapshot t)
 
 let transact_now t mutation =
   with_lock t (fun () ->
       let ( let* ) = Result.bind in
-      let* state = load () in
+      let* state = snapshot t in
       match mutation state with
       | Error _ as error -> error
       | Ok (Unchanged result) -> Ok result
       | Ok (Replace (state, result)) ->
           let* () = save state in
+          t.snapshot <- Some state;
           Ok result)
 
 let mutation_error message =

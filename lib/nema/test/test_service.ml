@@ -1014,8 +1014,8 @@ let create_service ~config ~conn ~embedding_compatible ?rebuild_required
   Service.create ~config ~conn ~embedding_compatible ~persisted_state
     ?rebuild_required ~instance_id ~base_url ~runtime ~work_observer ()
 
-let with_ready_service ?(startup = true) ?work_observer ?effects ?planner
-    ?embedding_provider ~vault_contents f =
+let with_ready_service ?(startup = true) ?restart_state ?work_observer ?effects
+    ?planner ?embedding_provider ~vault_contents f =
   (* [f] receives [service] and absolute [vault] path. *)
   let vault = temp_dir "nema-vault" in
   let state = temp_dir "nema-state" in
@@ -1052,16 +1052,34 @@ let with_ready_service ?(startup = true) ?work_observer ?effects ?planner
               ~instance_id:"test-instance"
               ~base_url:"http://127.0.0.1:0" ()
           in
+          let current_service = ref service in
           Fun.protect
             ~finally:(fun () ->
-              Service.close service;
+              Service.close !current_service;
               Db.close_connection conn)
             (fun () ->
               if startup then (
                 match Service.startup_reconcile service with
                 | Error message -> Alcotest.fail message
                 | Ok () -> Service.resume_pending_jobs service);
-              f service vault))
+              (match restart_state with
+              | None -> ()
+              | Some transform ->
+                  let state =
+                    match Service_state.load () with
+                    | Ok state -> transform state
+                    | Error message -> Alcotest.fail message
+                  in
+                  (match Service_state.save state with
+                  | Ok () -> ()
+                  | Error message -> Alcotest.fail message);
+                  Service.close service;
+                  current_service :=
+                    create_service ~config:cfg ~conn ~embedding_compatible:true
+                      ?work_observer ?effects ?planner ?embedding_provider
+                      ~instance_id:"test-instance"
+                      ~base_url:"http://127.0.0.1:0" ());
+              f !current_service vault))
 
 let with_background service f =
   Eio_main.run @@ fun env ->
@@ -1287,11 +1305,16 @@ let test_service_state_schema_mismatch () =
          contains "incompatible" || contains "schema_version")
   | Ok _ -> Alcotest.fail "expected service-state schema mismatch"
 
+let with_unwritable_state_dir f =
+  let dir = Filename.dirname (Paths.service_state_path ()) in
+  Unix.chmod dir 0o500;
+  Fun.protect ~finally:(fun () -> Unix.chmod dir 0o700) f
+
 let test_job_persistence_failure_is_internal_error () =
   with_ready_service ~vault_contents:[] (fun service _vault ->
-      write_file (Paths.service_state_path ()) "{not-json";
       let status, body =
-        call_handler service ~method_:"POST" ~path:"/sync" ~body:"{}" ()
+        with_unwritable_state_dir (fun () ->
+            call_handler service ~method_:"POST" ~path:"/sync" ~body:"{}" ())
       in
       Alcotest.(check int) "accept persistence failure" 500 status;
       (match parse_json_body body with
@@ -1304,12 +1327,7 @@ let test_job_persistence_failure_is_internal_error () =
       let status, _ =
         call_handler service ~method_:"GET" ~path:"/sync/not-accepted" ()
       in
-      Alcotest.(check int) "status persistence failure" 500 status)
-
-let with_unwritable_state_dir f =
-  let dir = Filename.dirname (Paths.service_state_path ()) in
-  Unix.chmod dir 0o500;
-  Fun.protect ~finally:(fun () -> Unix.chmod dir 0o700) f
+      Alcotest.(check int) "failed acceptance was not published" 404 status)
 
 let test_job_does_not_start_when_running_state_cannot_persist () =
   with_ready_service ~vault_contents:[] (fun service _vault ->
@@ -2804,23 +2822,23 @@ let failed_sync_retry ~id ~not_before ~attempts ~covered ~total =
   | Error message -> Alcotest.fail message
 
 let test_resume_running_sync_before_accepted_rebuild () =
-  with_ready_service ~vault_contents:[] (fun service _vault ->
-      let now = Time_util.now_unix () in
-      let sync =
-        pending_job ~kind:Service_state.Sync ~state:Service_state.Running
-          ~id:"running-sync" ~accepted_at:now
-      in
-      let rebuild =
-        pending_job ~kind:Service_state.Rebuild ~state:Service_state.Accepted
-          ~id:"older-accepted-rebuild" ~accepted_at:(now -. 10.)
-      in
-      let persisted = load_test_state () in
-      save_test_state
-        {
+  let now = Time_util.now_unix () in
+  let sync =
+    pending_job ~kind:Service_state.Sync ~state:Service_state.Running
+      ~id:"running-sync" ~accepted_at:now
+  in
+  let rebuild =
+    pending_job ~kind:Service_state.Rebuild ~state:Service_state.Accepted
+      ~id:"older-accepted-rebuild" ~accepted_at:(now -. 10.)
+  in
+  with_ready_service ~vault_contents:[]
+    ~restart_state:(fun persisted ->
+      {
           persisted with
           sync = { persisted.sync with active = Some sync };
           rebuild = { persisted.rebuild with active = Some rebuild };
-        };
+      })
+    (fun service _vault ->
       Service.resume_pending_jobs service;
       let rebuild_after =
         match
@@ -2841,18 +2859,21 @@ let test_resume_running_sync_before_accepted_rebuild () =
         "running sync resumed" true (Service_state.state sync_after <> Service_state.Running))
 
 let test_running_sync_reconciles_watch_before_completion () =
-  with_ready_service ~vault_contents:[] (fun service vault ->
-      let now = Time_util.now_unix () in
-      let sync =
-        pending_job ~kind:Service_state.Sync ~state:Service_state.Running
-          ~id:"watch-during-sync" ~accepted_at:now
-      in
-      let persisted = load_test_state () in
-      save_test_state
-        {
+  let sync =
+    pending_job ~kind:Service_state.Sync ~state:Service_state.Running
+      ~id:"watch-during-sync" ~accepted_at:(Time_util.now_unix ())
+  in
+  with_ready_service ~vault_contents:[]
+    ~restart_state:(fun persisted ->
+      {
           persisted with
           sync = { persisted.sync with active = Some sync };
-        };
+      })
+    (fun service vault ->
+      (match Service.startup_reconcile service with
+      | Ok () -> ()
+      | Error message -> Alcotest.fail message);
+      Service.resume_pending_rebuild service;
       write_file (Filename.concat vault "during.md")
         "# During\n\nwatch_during_running_sync_token\n";
       Alcotest.(check bool)
@@ -3006,24 +3027,23 @@ let test_resume_running_rebuild_preserves_started_at () =
           f ());
     }
   in
+  let started_at = 1_700_000_000. in
+  let job =
+    pending_job ~kind:Service_state.Rebuild ~state:Service_state.Running
+      ~id:"running-rebuild-started-at" ~accepted_at:started_at
+    |> Service_state.with_rebuild_mutation_started
+    |> transitioned
+  in
+  job_ref := Some job;
   with_ready_service ~planner
+    ~restart_state:(fun persisted ->
+      {
+        persisted with
+        rebuild = { persisted.rebuild with active = Some job };
+      })
     ~vault_contents:[ ("a.md", "# A\n\nresume_started_at\n") ]
     (fun service _vault ->
-      let started_at = 1_700_000_000. in
-      let job =
-        pending_job ~kind:Service_state.Rebuild ~state:Service_state.Running
-          ~id:"running-rebuild-started-at" ~accepted_at:started_at
-        |> Service_state.with_rebuild_mutation_started
-        |> transitioned
-      in
-      let persisted = load_test_state () in
-      save_test_state
-        {
-          persisted with
-          rebuild = { persisted.rebuild with active = Some job };
-        };
       service_ref := Some service;
-      job_ref := Some job;
       Service.resume_pending_rebuild service;
       match
         Service.job_status service ~kind:Service_state.Rebuild ~id:(Service_state.id job)
@@ -3044,29 +3064,29 @@ let test_resume_running_rebuild_preserves_started_at () =
                (Service_state.error resumed)))
 
 let check_failed_resumed_rebuild_recovery ~marked ~expect_rebuild_required =
-  with_ready_service ~vault_contents:[ ("a.md", "# A\n\nresume_failure\n") ]
+  let unmarked_job =
+    pending_job ~kind:Service_state.Rebuild ~state:Service_state.Running
+      ~id:"running-rebuild-pre-mutation-failure"
+      ~accepted_at:(Time_util.now_unix ())
+  in
+  let job =
+    if marked then
+      Service_state.with_rebuild_mutation_started unmarked_job |> transitioned
+    else unmarked_job
+  in
+  with_ready_service
+    ~restart_state:(fun persisted ->
+      {
+        persisted with
+        rebuild = { persisted.rebuild with active = Some job };
+      })
+    ~vault_contents:[ ("a.md", "# A\n\nresume_failure\n") ]
     (fun service vault ->
       let baseline =
         match Service.health service with
         | Ok health -> health
         | Error message -> Alcotest.fail message
       in
-      let unmarked_job =
-        pending_job ~kind:Service_state.Rebuild ~state:Service_state.Running
-          ~id:"running-rebuild-pre-mutation-failure"
-          ~accepted_at:(Time_util.now_unix ())
-      in
-      let job =
-        if marked then
-          Service_state.with_rebuild_mutation_started unmarked_job |> transitioned
-        else unmarked_job
-      in
-      let persisted = load_test_state () in
-      save_test_state
-        {
-          persisted with
-          rebuild = { persisted.rebuild with active = Some job };
-        };
       Service.close service;
       Unix.unlink (Filename.concat vault "a.md");
       Unix.rmdir vault;

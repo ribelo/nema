@@ -672,6 +672,44 @@ let test_job_store_transaction_validation () =
       | Error error -> Alcotest.fail error.Error.message)
   | Ok None -> Alcotest.fail "accepted job disappeared"
 
+let test_job_store_publishes_durable_snapshot () =
+  let state_home = Filename.temp_file "nema-job-snapshot" "" in
+  Sys.remove state_home;
+  Unix.mkdir state_home 0o755;
+  Unix.putenv "XDG_STATE_HOME" state_home;
+  (match Paths.ensure_state_dir () with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message);
+  (match Service_state.save Service_state.empty with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message);
+  let store = Nema__Job_store.create () in
+  (match
+     run_eta_effect
+       (Nema__Job_store.accept store ~kind:Service_state.Sync ~id:"snapshot-sync"
+          ~accepted_at:1.)
+   with
+  | Ok (_, true) -> ()
+  | Ok (_, false) -> Alcotest.fail "new snapshot job was not accepted"
+  | Error error -> Alcotest.fail error.Error.message);
+  let path = Paths.service_state_path () in
+  let moved = path ^ ".moved" in
+  Unix.rename path moved;
+  Fun.protect
+    ~finally:(fun () -> Unix.rename moved path)
+    (fun () ->
+      match
+        run_eta_effect
+          (Nema__Job_store.find_job store ~kind:Service_state.Sync
+             ~id:"snapshot-sync")
+      with
+      | Ok (Some job) ->
+          Alcotest.(check bool)
+            "published snapshot remains readable" true
+            (Service_state.state job = Service_state.Accepted)
+      | Ok None -> Alcotest.fail "snapshot job disappeared"
+      | Error error -> Alcotest.fail error.Error.message)
+
 let test_time_util_strict_rfc3339 () =
   let parse text =
     match Time_util.of_rfc3339 text with
@@ -2193,6 +2231,8 @@ let () =
             test_service_state_typed_transitions;
           Alcotest.test_case "transaction validation" `Quick
             test_job_store_transaction_validation;
+          Alcotest.test_case "durable snapshot publication" `Quick
+            test_job_store_publishes_durable_snapshot;
           Alcotest.test_case "identity matches" `Quick
             test_service_state_identity_matches;
           Alcotest.test_case "decode health identity" `Quick
