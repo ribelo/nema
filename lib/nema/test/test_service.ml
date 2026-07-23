@@ -62,8 +62,9 @@ let publish_embeddings conn ~embedding_config ~items =
   | Error _ as error -> error
   | Ok meta -> (
       match
-        Nema__Corpus_store.publish_embedding_batch conn ~embedding_config
-          ~generation_at_prepare:meta.corpus_generation ~items
+        run_eta_effect
+          (Nema__Corpus_store.publish_embedding_batch conn ~embedding_config
+             ~generation_at_prepare:meta.corpus_generation ~items)
       with
       | Error _ as error -> error
       | Ok Nema__Corpus_store.Published -> Ok ()
@@ -4717,7 +4718,10 @@ let test_pending_applies_embedding_cache_before_dispatch () =
                   | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
                   | Ok () -> ())
                 chunks;
-              (match Nema__Corpus_store.materialize_cached_embeddings conn with
+              (match
+                 run_eta_effect
+                   (Nema__Corpus_store.materialize_cached_embeddings conn)
+               with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
               | Ok applied ->
                   Alcotest.(check int)
@@ -4762,9 +4766,10 @@ let test_structural_publication_owns_generation () =
       let b = project "b.md" "# B\n\nbeta\n" in
       let publish changes =
         match
-          Nema__Corpus_store.publish_structural conn ~embedding_config:embedding
-            ~now:(Time_util.now_unix ()) ~changes ~tag_displays:[]
-            ~force_generation_bump:false
+          run_eta_effect
+            (Nema__Corpus_store.publish_structural conn
+               ~embedding_config:embedding ~now:(Time_util.now_unix ()) ~changes
+               ~tag_displays:[] ~force_generation_bump:false)
         with
         | Ok result -> result
         | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -4784,6 +4789,40 @@ let test_structural_publication_owns_generation () =
             "all structural changes committed"
             [ "a.md:stale" ]
             (List.map (fun (path, _, state) -> path ^ ":" ^ state) rows))
+
+let test_corpus_publication_defers_transaction_until_run () =
+  with_db (fun conn embedding ->
+      let document =
+        match
+          Project.of_source ~path:"deferred-publication.md"
+            ~source:"# Deferred\n\npublication_effect_token\n"
+            ~embedding_config:embedding
+        with
+        | Ok document -> document
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+      in
+      let effect =
+        Nema__Corpus_store.publish_structural conn
+          ~embedding_config:embedding ~now:(Time_util.now_unix ())
+          ~changes:[ Nema__Corpus_store.Upsert document ] ~tag_displays:[]
+          ~force_generation_bump:false
+      in
+      (match Nema__Corpus_store.read_document_hashes conn with
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+      | Ok rows ->
+          Alcotest.(check int) "no transaction during effect assembly" 0
+            (List.length rows));
+      (match run_eta_effect effect with
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+      | Ok (generation, _) ->
+          Alcotest.(check int64) "published generation" 1L generation);
+      match Nema__Corpus_store.read_document_hashes conn with
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+      | Ok [ ("deferred-publication.md", _, "current") ] -> ()
+      | Ok rows ->
+          Alcotest.failf "expected one deferred publication row, got %d"
+            (List.length rows))
 
 let test_cached_embedding_materialization_is_transactional () =
   with_db (fun conn embedding ->
@@ -4853,7 +4892,10 @@ let test_cached_embedding_materialization_is_transactional () =
                with
               | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
               | Ok () -> ());
-              (match Nema__Corpus_store.materialize_cached_embeddings conn with
+              (match
+                 run_eta_effect
+                   (Nema__Corpus_store.materialize_cached_embeddings conn)
+               with
               | Ok _ -> Alcotest.fail "expected invalid cached vector failure"
               | Error _ -> ());
               let q =
@@ -10488,6 +10530,8 @@ let () =
             test_pending_applies_embedding_cache_before_dispatch;
           Alcotest.test_case "structural publication owns generation" `Quick
             test_structural_publication_owns_generation;
+          Alcotest.test_case "Corpus publication is a lazy Eta effect" `Quick
+            test_corpus_publication_defers_transaction_until_run;
           Alcotest.test_case "cached embedding materialization transactional"
             `Quick test_cached_embedding_materialization_is_transactional;
           Alcotest.test_case "property wikilink reference resolves" `Quick

@@ -37,7 +37,7 @@ val publish_structural :
   changes:structural_change list ->
   tag_displays:(string * string option) list ->
   force_generation_bump:bool ->
-  ((int64 * Resolve.index), error) result
+  ((int64 * Resolve.index), error) Eta.Effect.t
 (** Atomically apply structural changes, reconcile tag display winners, resolve
     references, and publish one Corpus generation. *)
 
@@ -103,7 +103,8 @@ val verify_embedding_ready :
     config hash, returns the corpus generation to publish as
     embedding_generation. Otherwise [Error]. *)
 
-val materialize_cached_embeddings : Db.Connection.t -> (int, error) result
+val materialize_cached_embeddings :
+  Db.Connection.t -> (int, error) Eta.Effect.t
 (** Transactionally attach cached vectors to current SearchChunks that still
     have null embeddings. The caller must hold the exclusive publication gate. *)
 
@@ -131,6 +132,6 @@ val publish_embedding_batch :
   embedding_config:Embedding_config.t ->
   generation_at_prepare:int64 ->
   items:(string * string * float list) list ->
-  (embedding_batch_publication, error) result
+  (embedding_batch_publication, error) Eta.Effect.t
 (** Under the caller-held publication gate, atomically publish a prepared batch
     only when its Corpus generation is still current. *)

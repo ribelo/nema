@@ -701,9 +701,11 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
       plan.changes
   in
   match
-    Corpus_store.publish_structural t.conn ~embedding_config:t.embedding_config ~now
-      ~changes ~tag_displays:tags.displays
-      ~force_generation_bump:plan.force_generation_bump
+    t.runtime.effects.run_io
+      (Corpus_store.publish_structural t.conn
+         ~embedding_config:t.embedding_config ~now ~changes
+         ~tag_displays:tags.displays
+         ~force_generation_bump:plan.force_generation_bump)
   with
   | Error
       (Corpus_store.Db_error
@@ -1398,7 +1400,8 @@ let mark_embedding_idle_or_waiting t ~now =
 
 let materialize_cached_embeddings t =
   Gate.with_write t.gate (fun () ->
-      Corpus_store.materialize_cached_embeddings t.conn)
+      t.runtime.effects.run_io
+        (Corpus_store.materialize_cached_embeddings t.conn))
 
 let restore_intrinsic_worker_availability t =
   match t.runtime.embedding_provider with
@@ -1544,9 +1547,10 @@ and process_embeddings_with_provider t ~bypass_quiet ~now ~pending =
                      match generation_at_prepare with
                      | Error error -> Error error
                      | Ok generation_at_prepare ->
-                         Corpus_store.publish_embedding_batch t.conn
-                           ~embedding_config:t.embedding_config
-                           ~generation_at_prepare ~items)
+                         t.runtime.effects.run_io
+                           (Corpus_store.publish_embedding_batch t.conn
+                              ~embedding_config:t.embedding_config
+                              ~generation_at_prepare ~items))
                with
               | Error error ->
                   let message = Corpus_store.show_error error in

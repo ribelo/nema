@@ -811,7 +811,7 @@ let publish_with_transaction conn f =
       in
       Error (Db_error { operation; cause })
 
-let publish_structural conn ~embedding_config ~now ~changes ~tag_displays
+let publish_structural_now conn ~embedding_config ~now ~changes ~tag_displays
     ~force_generation_bump =
   let as_ladybug_error = function
     | Db_error { cause; _ } -> cause
@@ -857,7 +857,14 @@ let publish_structural conn ~embedding_config ~now ~changes ~tag_displays
                           | Error error -> Error (as_ladybug_error error)
                           | Ok index -> Ok (generation, index))))))
 
-let materialize_cached_embeddings conn =
+let publish_structural conn ~embedding_config ~now ~changes ~tag_displays
+    ~force_generation_bump =
+  Eta.Effect.sync_result (fun () ->
+      publish_structural_now conn ~embedding_config ~now ~changes ~tag_displays
+        ~force_generation_bump)
+  |> Eta.Effect.named "nema.corpus.publish_structural"
+
+let materialize_cached_embeddings_now conn =
   (* embd-tf34 / rcn-vec1: copy every compatible cache hit inside Ladybug so
      vectors never cross the Arrow boundary. [OPTIONAL MATCH] keeps corrupt
      parent ids visible; the count check rejects and rolls back the whole set. *)
@@ -885,6 +892,10 @@ let materialize_cached_embeddings conn =
   with
   | Ok applied -> Ok (Int64.to_int applied)
   | Error _ as error -> error
+
+let materialize_cached_embeddings conn =
+  Eta.Effect.sync_result (fun () -> materialize_cached_embeddings_now conn)
+  |> Eta.Effect.named "nema.corpus.materialize_cached_embeddings"
 
 let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
   let ( let* ) = Result.bind in
@@ -969,7 +980,7 @@ let publish_embeddings conn ~embedding_config ~items =
 
 type embedding_batch_publication = Published | Superseded
 
-let publish_embedding_batch conn ~embedding_config ~generation_at_prepare ~items =
+let publish_embedding_batch_now conn ~embedding_config ~generation_at_prepare ~items =
   let as_ladybug_error = function
     | Db_error { cause; _ } -> cause
     | error -> Eta_ladybug.Invalid_value (show_error error)
@@ -987,3 +998,9 @@ let publish_embedding_batch conn ~embedding_config ~generation_at_prepare ~items
           match publish_embeddings conn ~embedding_config ~items with
           | Ok () -> Ok Published
           | Error error -> Error (as_ladybug_error error)))
+
+let publish_embedding_batch conn ~embedding_config ~generation_at_prepare ~items =
+  Eta.Effect.sync_result (fun () ->
+      publish_embedding_batch_now conn ~embedding_config ~generation_at_prepare
+        ~items)
+  |> Eta.Effect.named "nema.corpus.publish_embedding_batch"
