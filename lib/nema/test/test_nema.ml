@@ -202,7 +202,7 @@ let test_service_state_identity_matches () =
     "pid mismatch" true
     (not (Service_state.identity_matches instance ~instance_id:"abc" ~pid:1))
 
-let test_health_matches_ready_instance () =
+let test_health_decodes_instance_status () =
   let health ~pid ~instance_id ~ready =
     Output.Json.Object
       [
@@ -211,22 +211,18 @@ let test_health_matches_ready_instance () =
         ("ready", Output.Json.Bool ready);
       ]
   in
-  let matches =
-    Health.matches_ready_instance ~expected_pid:42 ~expected_instance_id:"svc-1"
-  in
-  Alcotest.(check bool)
-    "ready matching identity" true
-    (matches (health ~pid:42 ~instance_id:"svc-1" ~ready:true));
-  Alcotest.(check bool)
-    "structurally unready" false
-    (matches (health ~pid:42 ~instance_id:"svc-1" ~ready:false));
-  Alcotest.(check bool)
-    "wrong pid" false
-    (matches (health ~pid:41 ~instance_id:"svc-1" ~ready:true));
-  Alcotest.(check bool)
-    "wrong instance" false
-    (matches (health ~pid:42 ~instance_id:"svc-2" ~ready:true));
-  Alcotest.(check bool) "malformed response" false (matches Output.Json.Null);
+  (match
+     Health.decode_instance_status
+       (health ~pid:42 ~instance_id:"svc-1" ~ready:true)
+   with
+  | Ok (pid, instance_id, ready) ->
+      Alcotest.(check int) "pid" 42 pid;
+      Alcotest.(check string) "instance id" "svc-1" instance_id;
+      Alcotest.(check bool) "ready" true ready
+  | Error message -> Alcotest.fail message);
+  (match Health.decode_instance_status Output.Json.Null with
+  | Error _ -> ()
+  | Ok _ -> Alcotest.fail "non-object readiness must fail decoding");
   (match
      Health.decode_instance_status
        (Output.Json.Object
@@ -2199,8 +2195,8 @@ let () =
             test_job_store_transaction_validation;
           Alcotest.test_case "identity matches" `Quick
             test_service_state_identity_matches;
-          Alcotest.test_case "ready health identity" `Quick
-            test_health_matches_ready_instance;
+          Alcotest.test_case "decode health identity" `Quick
+            test_health_decodes_instance_status;
           Alcotest.test_case "next job order" `Quick
             test_service_state_next_job_order;
           Alcotest.test_case "typed health statuses" `Quick

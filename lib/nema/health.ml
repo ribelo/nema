@@ -226,12 +226,6 @@ let decode_instance_status = function
       | _ -> Error "health identity fields have invalid shapes")
   | _ -> Error "health response must be an object"
 
-let matches_ready_instance ~expected_pid ~expected_instance_id json =
-  match decode_instance_status json with
-  | Ok (pid, instance_id, ready) ->
-      ready && pid = expected_pid && instance_id = expected_instance_id
-  | Error _ -> false
-
 let to_json h =
   Output.Json.Object
     [
