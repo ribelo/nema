@@ -600,7 +600,7 @@ let rec legacy_references_from_block (block : R.block) =
              List.concat_map legacy_references_from_block item.blocks)
   | _ -> []
 
-let to_legacy (document : R.document) =
+let to_document (document : R.document) =
   let blocks = List.filter_map legacy_block document.blocks in
   {
     Ast.position = document.span;

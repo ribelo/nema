@@ -1,8 +1,8 @@
 open Nema
-module R = Nema.Rich_ast
+module R = Nema__Rich_ast
 
 let parse source =
-  match Parser.Rich.parse source with
+  match Nema__Parser_rich.parse source with
   | Ok doc -> doc
   | Error error -> Alcotest.failf "parse failed: %a" Parse_error.pp error
 
@@ -171,7 +171,7 @@ let test_canonical_projection_preserves_rich_nodes () =
         ];
     }
   in
-  match (Parser.Rich.to_legacy unresolved).blocks with
+  match (Nema__Parser_rich.to_document unresolved).blocks with
   | [ { Ast.value = Paragraph [ { value = Markdown_link { destination = None; _ }; _ } ]; _ } ] ->
       ()
   | _ -> Alcotest.fail "missing link destination was fabricated"

@@ -205,7 +205,7 @@ and of_block (block : Ast.block) =
      ]
     @ fields)
 
-let of_document (document : Document.t) =
+let of_document (document : Ast.document) =
   Json.Object
     [
       ("position", position document.position);

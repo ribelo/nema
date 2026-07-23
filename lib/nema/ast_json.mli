@@ -1,1 +1,1 @@
-val of_document : Document.t -> Output.Json.t
+val of_document : Ast.document -> Output.Json.t
