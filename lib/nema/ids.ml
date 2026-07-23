@@ -18,6 +18,20 @@ let property ~document_path ~origin ~path ~ordinal =
   digest
     [ "property"; document_path; origin; path; string_of_int ordinal ]
 
+type reference_origin = Wikilink | Markdown_link | Frontmatter
+type reference_kind = Link | Embed | Property_reference
+type job_kind = Sync | Rebuild
+
+let reference_origin_to_string = function
+  | Wikilink -> "wikilink"
+  | Markdown_link -> "markdown_link"
+  | Frontmatter -> "frontmatter"
+
+let reference_kind_to_string = function
+  | Link -> "link"
+  | Embed -> "embed"
+  | Property_reference -> "property"
+
 let reference ~document_path ~byte_start ~byte_end ~origin ~property_path
     ~property_ordinal ~kind ~raw_target =
   digest
@@ -26,10 +40,10 @@ let reference ~document_path ~byte_start ~byte_end ~origin ~property_path
       document_path;
       string_of_int byte_start;
       string_of_int byte_end;
-      origin;
+      reference_origin_to_string origin;
       Option.value property_path ~default:"";
       Option.fold ~none:"" ~some:string_of_int property_ordinal;
-      kind;
+      reference_kind_to_string kind;
       raw_target;
     ]
 
@@ -65,6 +79,7 @@ let random_hex bytes =
 
 let job ~kind () =
   let now = Printf.sprintf "%.0f" (Unix.gettimeofday () *. 1000.) in
+  let kind = match kind with Sync -> "sync" | Rebuild -> "rebuild" in
   kind ^ "-" ^ now ^ "-" ^ String.sub (random_hex 8) 0 8
 
 let instance () =

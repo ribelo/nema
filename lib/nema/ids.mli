@@ -5,14 +5,19 @@ val section : document_path:string -> ordinal:int -> string
 val block : document_path:string -> block_id:string -> string
 val property :
   document_path:string -> origin:string -> path:string -> ordinal:int -> string
+type reference_origin = Wikilink | Markdown_link | Frontmatter
+type reference_kind = Link | Embed | Property_reference
+type job_kind = Sync | Rebuild
+val reference_origin_to_string : reference_origin -> string
+val reference_kind_to_string : reference_kind -> string
 val reference :
   document_path:string ->
   byte_start:int ->
   byte_end:int ->
-  origin:string ->
+  origin:reference_origin ->
   property_path:string option ->
   property_ordinal:int option ->
-  kind:string ->
+  kind:reference_kind ->
   raw_target:string ->
   string
 val opaque_content :
@@ -24,5 +29,5 @@ val embedding_key :
   payload_version:string ->
   search_text:string ->
   string
-val job : kind:string -> unit -> string
+val job : kind:job_kind -> unit -> string
 val instance : unit -> string

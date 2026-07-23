@@ -308,11 +308,11 @@ let make_reference ~path ~origin ~kind ~byte_start ~byte_end ~link
         ~property_path ~property_ordinal ~raw_target;
     byte_start;
     byte_end;
-    origin;
+    origin = Ids.reference_origin_to_string origin;
     property_path;
     raw_target;
     display_text = display_of_link link;
-    kind;
+    kind = Ids.reference_kind_to_string kind;
     fragment_kind;
     fragment;
     resolve_target = link.target;
@@ -406,7 +406,7 @@ let collect_inline_references ~path blocks =
     match node.value with
     | Wikilink link ->
         refs :=
-          make_reference ~path ~origin:"wikilink" ~kind:"link"
+          make_reference ~path ~origin:Ids.Wikilink ~kind:Ids.Link
             ~byte_start:(Position.start_offset node.position)
             ~byte_end:(Position.end_offset node.position)
             ~link ()
@@ -414,7 +414,7 @@ let collect_inline_references ~path blocks =
         Option.iter (List.iter inline) link.alias
     | Embed link ->
         refs :=
-          make_reference ~path ~origin:"wikilink" ~kind:"embed"
+          make_reference ~path ~origin:Ids.Wikilink ~kind:Ids.Embed
             ~byte_start:(Position.start_offset node.position)
             ~byte_end:(Position.end_offset node.position)
             ~link ()
@@ -426,7 +426,7 @@ let collect_inline_references ~path blocks =
         | None -> ()
         | Some link ->
             refs :=
-              make_reference ~path ~origin:"markdown_link" ~kind:"link"
+              make_reference ~path ~origin:Ids.Markdown_link ~kind:Ids.Link
                 ~byte_start:(Position.start_offset node.position)
                 ~byte_end:(Position.end_offset node.position)
                 ~link ()
@@ -532,7 +532,7 @@ let property_references ~path ~source fields =
         | Some link ->
             let byte_start, byte_end = reference_position yaml.position in
             [
-              make_reference ~path ~origin:"frontmatter" ~kind:"property"
+              make_reference ~path ~origin:Ids.Frontmatter ~kind:Ids.Property_reference
                 ~byte_start ~byte_end ~link
                 ~property_path:(Some (Property.path_of_tokens tokens))
                 ~property_ordinal:(Some current_ordinal) ();

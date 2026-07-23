@@ -551,7 +551,7 @@ let accept_job t kind =
               id =
                 Ids.job
                   ~kind:
-                    (match kind with Sync -> "sync" | Rebuild -> "rebuild")
+                    (match kind with Sync -> Ids.Sync | Rebuild -> Ids.Rebuild)
                   ();
               state = Service_state.Accepted;
               accepted_at = Time_util.now_unix ();
