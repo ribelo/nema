@@ -41,5 +41,4 @@ module Exit : sig
     | Connection_error
 
   val code : t -> int
-  val exit_with : t -> 'a
 end

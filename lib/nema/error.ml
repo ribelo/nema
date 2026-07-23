@@ -67,14 +67,6 @@ let cli_exit = function
       69
   | Internal_error -> 70
 
-let exit_status code =
-  match cli_exit code with
-  | 0 -> Output.Exit.Ok
-  | 64 -> Output.Exit.Usage_error
-  | 65 -> Output.Exit.State_error
-  | 69 -> Output.Exit.Unavailable
-  | _ -> Output.Exit.Internal_error
-
 let make ?(details = Output.Json.Null) ~code ~message () =
   { code; message; details }
 

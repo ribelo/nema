@@ -11,5 +11,3 @@ let of_tokens tokens =
   | tokens ->
       tokens |> List.map escape_token |> List.map (fun token -> "/" ^ token)
       |> String.concat ""
-
-let root = ""

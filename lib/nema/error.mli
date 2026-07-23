@@ -26,7 +26,6 @@ type decoded_http_response =
 val code_to_string : code -> string
 val http_status : code -> int
 val cli_exit : code -> int
-val exit_status : code -> Output.Exit.t
 val make : ?details:Output.Json.t -> code:code -> message:string -> unit -> t
 val to_json : t -> Output.Json.t
 val envelope : t -> Output.Json.t

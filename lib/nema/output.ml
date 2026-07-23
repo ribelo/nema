@@ -166,5 +166,4 @@ module Exit = struct
     | Unavailable | Connection_error -> 69
     | Internal_error -> 70
 
-  let exit_with status = Stdlib.exit (code status)
 end

@@ -15,18 +15,6 @@ let normalize text =
   add `End;
   Buffer.contents buf
 
-let display_width text =
-  Uutf.String.fold_utf_8
-    (fun acc _ -> function
-      | `Uchar uchar -> (
-          match Uucp.Break.tty_width_hint uchar with
-          | -1 -> acc
-          | 0 -> acc
-          | 2 -> acc + 2
-          | _ -> acc + 1)
-      | `Malformed bytes -> acc + String.length bytes)
-    0 text
-
 let lowercase text =
   let buffer = Buffer.create (String.length text) in
   Uutf.String.fold_utf_8
