@@ -45,11 +45,13 @@ let rec inline_of_legacy (inline : Ast.inline) : R.inline =
     | Code_span text -> Code_span text
     | Emphasis children -> Emphasis (List.map inline_of_legacy children)
     | Strong children -> Strong (List.map inline_of_legacy children)
+    | Strikethrough children ->
+        Strikethrough (List.map inline_of_legacy children)
     | Markdown_link { label; destination; title } ->
         Link
           {
             label = List.map inline_of_legacy label;
-            destination = Some destination;
+            destination;
             title;
             reference_label = None;
           }
@@ -57,7 +59,7 @@ let rec inline_of_legacy (inline : Ast.inline) : R.inline =
         Image
           {
             label = List.map inline_of_legacy alt;
-            destination = Some destination;
+            destination;
             title;
             reference_label = None;
           }
@@ -454,14 +456,14 @@ let rec legacy_inline (inline : R.inline) : Ast.inline =
         Markdown_link
           {
             label = List.map legacy_inline label;
-            destination = Option.value ~default:"" destination;
+            destination;
             title;
           }
     | Image { label; destination; title; _ } ->
         Image
           {
             alt = List.map legacy_inline label;
-            destination = Option.value ~default:"" destination;
+            destination;
             title;
           }
     | Autolink { link; _ } -> Autolink link
@@ -487,7 +489,7 @@ let rec legacy_inline (inline : R.inline) : Ast.inline =
     | Block_id id -> Block_id id
     | Highlight children -> Highlight (List.map legacy_inline children)
     | Footnote_ref label -> Footnote_ref label
-    | Strikethrough children -> Emphasis (List.map legacy_inline children)
+    | Strikethrough children -> Ast.Strikethrough (List.map legacy_inline children)
   in
   { Ast.position = inline.span; value }
 
@@ -508,11 +510,13 @@ and legacy_list_item (item : R.list_item) : Ast.list_item =
   {
     Ast.position = item.span;
     marker = item.marker;
-    checked =
+    task =
       (match item.task with
-      | Some Checked -> Some true
-      | Some Unchecked -> Some false
-      | _ -> None);
+      | Some Checked -> Some Ast.Checked
+      | Some Unchecked -> Some Ast.Unchecked
+      | Some Cancelled -> Some Ast.Cancelled
+      | Some (Other marker) -> Some (Ast.Other marker)
+      | None -> None);
     block_id = None;
     content;
     children = legacy_list_children item.blocks;
@@ -521,6 +525,17 @@ and legacy_list_item (item : R.list_item) : Ast.list_item =
         (function { Ast.value = Ast.List _; _ } -> false | _ -> true)
         blocks;
   }
+
+and legacy_table_align = function
+  | R.Left -> Ast.Left
+  | Center -> Center
+  | Right -> Right
+
+and legacy_table_row = function
+  | R.Header cells -> Ast.Header (List.map (List.map legacy_inline) cells)
+  | Separator alignments ->
+      Ast.Separator (List.map (Option.map legacy_table_align) alignments)
+  | Data cells -> Ast.Data (List.map (List.map legacy_inline) cells)
 
 and legacy_block (block : R.block) : Ast.block option =
   let value =
@@ -557,16 +572,10 @@ and legacy_block (block : R.block) : Ast.block option =
     | List { items; _ } ->
         Some (List (List.map legacy_list_item items))
     | Footnote_def { label; contents } ->
-        let content =
-          contents
-          |> List.filter_map legacy_block
-          |> List.concat_map (fun block ->
-                 match block.Ast.value with
-                 | Paragraph inlines -> inlines
-                 | _ -> [])
-        in
-        Some (Footnote_def { label; content })
-    | Link_reference_definition _ | Table _ -> None
+        Some (Footnote_def { label; contents = List.filter_map legacy_block contents })
+    | Table rows -> Some (Ast.Table (List.map legacy_table_row rows))
+    | Link_reference_definition { label; destination; title } ->
+        Some (Ast.Link_reference_definition { label; destination; title })
   in
   Option.map
     (fun value -> { Ast.position = block.span; block_id = block.block_id; value })

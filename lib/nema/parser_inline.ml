@@ -901,7 +901,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                       in
                       let item =
                         inline (pos (base + index) (base + dest_close + 1))
-                          (Ast.Image { alt; destination; title })
+                          (Ast.Image { alt; destination = Some destination; title })
                       in
                       loop (dest_close + 1) (dest_close + 1) (item :: acc)))
           | Some close when close + 1 < len && text.[close + 1] = '[' -> (
@@ -926,7 +926,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                       in
                       let item =
                         inline (pos (base + index) (base + ref_close + 1))
-                          (Ast.Image { alt; destination; title })
+                          (Ast.Image { alt; destination = Some destination; title })
                       in
                       loop (ref_close + 1) (ref_close + 1) (item :: acc)))
           | Some close -> (
@@ -942,7 +942,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                   in
                   let item =
                     inline (pos (base + index) (base + close + 1))
-                      (Ast.Image { alt; destination; title })
+                      (Ast.Image { alt; destination = Some destination; title })
                   in
                   loop (close + 1) (close + 1) (item :: acc)))
       | '[' when allow_wikilinks && index + 1 < len && text.[index + 1] = '[' -> (
@@ -989,7 +989,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                       in
                       let item =
                         inline (pos (base + index) (base + dest_close + 1))
-                          (Markdown_link { label; destination; title })
+                          (Markdown_link { label; destination = Some destination; title })
                       in
                       loop (dest_close + 1) (dest_close + 1) (item :: acc)))
           | Some close when close + 1 < len && text.[close + 1] = '[' -> (
@@ -1013,7 +1013,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                       in
                       let item =
                         inline (pos (base + index) (base + ref_close + 1))
-                          (Markdown_link { label; destination; title })
+                          (Markdown_link { label; destination = Some destination; title })
                       in
                       loop (ref_close + 1) (ref_close + 1) (item :: acc)))
           | Some close -> (
@@ -1028,7 +1028,7 @@ let rec parse_inlines ?(references = []) ?(allow_dataview = true)
                   in
                   let item =
                     inline (pos (base + index) (base + close + 1))
-                      (Markdown_link { label; destination; title })
+                      (Markdown_link { label; destination = Some destination; title })
                   in
                   loop (close + 1) (close + 1) (item :: acc))
       )

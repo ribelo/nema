@@ -12,9 +12,12 @@ let string_option = function
   | None -> Json.Null
   | Some value -> String value
 
-let bool_option = function
+let task_status = function
   | None -> Json.Null
-  | Some value -> Bool value
+  | Some Ast.Checked -> String "checked"
+  | Some Unchecked -> String "unchecked"
+  | Some Cancelled -> String "cancelled"
+  | Some (Other marker) -> String (Uchar.to_int marker |> Printf.sprintf "U+%04X")
 
 let rec yaml (node : Ast.yaml) =
   match node.value with
@@ -63,19 +66,24 @@ and of_inline (inline : Ast.inline) =
         [ ("kind", String "emphasis"); ("children", List (List.map of_inline children)) ]
     | Strong children ->
         [ ("kind", String "strong"); ("children", List (List.map of_inline children)) ]
+    | Strikethrough children ->
+        [
+          ("kind", String "strikethrough");
+          ("children", List (List.map of_inline children));
+        ]
     | Code_span contents -> [ ("kind", String "code_span"); ("contents", String contents) ]
     | Markdown_link { label; destination; title } ->
         [
           ("kind", String "markdown_link");
           ("label", List (List.map of_inline label));
-          ("destination", String destination);
+          ("destination", string_option destination);
           ("title", string_option title);
         ]
     | Image { alt; destination; title } ->
         [
           ("kind", String "image");
           ("alt", List (List.map of_inline alt));
-          ("destination", String destination);
+          ("destination", string_option destination);
           ("title", string_option title);
         ]
     | Autolink url -> [ ("kind", String "autolink"); ("url", String url) ]
@@ -99,12 +107,38 @@ let code_kind = function
   | Math -> "math"
   | Excalidraw -> "excalidraw"
 
+let table_align = function
+  | None -> Null
+  | Some Ast.Left -> String "left"
+  | Some Center -> String "center"
+  | Some Right -> String "right"
+
+let table_row = function
+  | Ast.Header cells ->
+      Object
+        [
+          ("kind", String "header");
+          ("cells", List (List.map (fun cell -> List (List.map of_inline cell)) cells));
+        ]
+  | Separator alignments ->
+      Object
+        [
+          ("kind", String "separator");
+          ("alignments", List (List.map table_align alignments));
+        ]
+  | Data cells ->
+      Object
+        [
+          ("kind", String "data");
+          ("cells", List (List.map (fun cell -> List (List.map of_inline cell)) cells));
+        ]
+
 let rec list_item (item : Ast.list_item) =
   Json.Object
     [
       ("position", position item.position);
       ("marker", String item.marker);
-      ("checked", bool_option item.checked);
+      ("task", task_status item.task);
       ("block_id", string_option item.block_id);
       ("content", List (List.map of_inline item.content));
       ("children", List (List.map list_item item.children));
@@ -148,11 +182,20 @@ and of_block (block : Ast.block) =
           ("contents", Json.List (List.map of_block contents));
         ]
     | List items -> [ ("kind", String "list"); ("items", Json.List (List.map list_item items)) ]
-    | Footnote_def { label; content } ->
+    | Footnote_def { label; contents } ->
         [
           ("kind", String "footnote_def");
           ("label", String label);
-          ("content", List (List.map of_inline content));
+          ("contents", List (List.map of_block contents));
+        ]
+    | Table rows ->
+        [ ("kind", String "table"); ("rows", List (List.map table_row rows)) ]
+    | Link_reference_definition { label; destination; title } ->
+        [
+          ("kind", String "link_reference_definition");
+          ("label", string_option label);
+          ("destination", string_option destination);
+          ("title", string_option title);
         ]
   in
   Object

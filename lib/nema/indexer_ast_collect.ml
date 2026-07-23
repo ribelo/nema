@@ -4,7 +4,9 @@ let inline_text inlines =
     match value with
     | Text text | Code_span text | Autolink text | Html_inline text | Math_span text ->
         Buffer.add_string buffer text
-    | Emphasis children | Strong children | Highlight children -> List.iter inline children
+    | Emphasis children | Strong children | Strikethrough children
+    | Highlight children ->
+        List.iter inline children
     | Markdown_link { label; _ } | Image { alt = label; _ } -> List.iter inline label
     | Soft_break | Hard_break -> Buffer.add_char buffer '\n'
     | Wikilink link | Embed link -> (
@@ -37,7 +39,8 @@ let rec inline acc ({ Ast.value; _ } : Ast.inline) =
       (match link.alias with None -> acc | Some alias -> List.fold_left inline acc alias)
   | Tag tag -> { acc with tags = tag :: acc.tags }
   | Markdown_link { label = children; _ } -> List.fold_left inline acc children
-  | Emphasis children | Strong children | Highlight children
+  | Emphasis children | Strong children | Strikethrough children
+  | Highlight children
   | Image { alt = children; _ } ->
       List.fold_left inline acc children
   | _ -> acc
@@ -55,13 +58,21 @@ and list_item acc (item : Ast.list_item) =
 and block acc (item : Ast.block) =
   let acc =
     match item.value with
-    | Heading { content; _ } | Paragraph content | Footnote_def { content; _ } ->
+    | Heading { content; _ } | Paragraph content ->
         List.fold_left inline acc content
+    | Footnote_def { contents; _ } -> List.fold_left block acc contents
     | Callout { title; contents; _ } ->
         let acc = List.fold_left inline acc title in
         List.fold_left block acc contents
     | Block_quote contents -> List.fold_left block acc contents
     | List items -> List.fold_left list_item acc items
+    | Table rows ->
+        List.fold_left
+          (fun acc -> function
+            | Ast.Header cells | Data cells ->
+                List.fold_left (List.fold_left inline) acc cells
+            | Separator _ -> acc)
+          acc rows
     | _ -> acc
   in
   match item.block_id with

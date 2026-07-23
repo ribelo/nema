@@ -422,7 +422,7 @@ let collect_inline_references ~path blocks =
         Option.iter (List.iter inline) link.alias
     | Markdown_link { label; destination; _ } -> (
         List.iter inline label;
-        match markdown_link_target destination with
+        match Option.bind destination markdown_link_target with
         | None -> ()
         | Some link ->
             refs :=
@@ -431,18 +431,26 @@ let collect_inline_references ~path blocks =
                 ~byte_end:(Position.end_offset node.position)
                 ~link ()
               :: !refs)
-    | Emphasis children | Strong children | Highlight children
+    | Emphasis children | Strong children | Strikethrough children
+    | Highlight children
     | Image { alt = children; _ } ->
         List.iter inline children
     | _ -> ()
   and block (node : Ast.block) =
     match node.value with
-    | Heading { content; _ } | Paragraph content | Footnote_def { content; _ }
-      ->
+    | Heading { content; _ } | Paragraph content ->
         List.iter inline content
+    | Footnote_def { contents; _ } -> List.iter block contents
     | Callout { title; contents; _ } ->
         List.iter inline title;
         List.iter block contents
+    | Table rows ->
+        List.iter
+          (function
+            | Ast.Header cells | Data cells ->
+                List.iter (List.iter inline) cells
+            | Separator _ -> ())
+          rows
     | Block_quote contents -> List.iter block contents
     | List items -> List.iter list_item items
     | _ -> ()

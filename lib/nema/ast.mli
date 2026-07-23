@@ -43,9 +43,10 @@ and inline_value =
   | Text of string
   | Emphasis of inline list
   | Strong of inline list
+  | Strikethrough of inline list
   | Code_span of string
-  | Markdown_link of { label : inline list; destination : string; title : string option }
-  | Image of { alt : inline list; destination : string; title : string option }
+  | Markdown_link of { label : inline list; destination : string option; title : string option }
+  | Image of { alt : inline list; destination : string option; title : string option }
   | Autolink of string
   | Html_inline of string
   | Soft_break
@@ -59,11 +60,15 @@ and inline_value =
   | Footnote_ref of string
 
 type code_kind = Generic | Mermaid | Math | Excalidraw
+type table_align = Left | Center | Right
+type table_row = Header of inline list list | Separator of table_align option list | Data of inline list list
+type task_status = Checked | Unchecked | Cancelled | Other of Uchar.t
+type link_reference = { label : string option; destination : string option; title : string option }
 
 type list_item = {
   position : Position.t;
   marker : string;
-  checked : bool option;
+  task : task_status option;
   block_id : string option;
   content : inline list;
   children : list_item list;
@@ -87,7 +92,9 @@ and block_value =
   | Html_block of string
   | Callout of { kind : string; title : inline list; contents : block list }
   | List of list_item list
-  | Footnote_def of { label : string; content : inline list }
+  | Footnote_def of { label : string; contents : block list }
+  | Table of table_row list
+  | Link_reference_definition of link_reference
 
 type document = {
   position : Position.t;

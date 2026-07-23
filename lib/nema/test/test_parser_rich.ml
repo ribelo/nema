@@ -115,6 +115,67 @@ let test_cmarkit_extensions_are_rich_nodes () =
   Alcotest.(check bool) "table" true has_table;
   Alcotest.(check bool) "math" true has_math
 
+let test_canonical_projection_preserves_rich_nodes () =
+  let source = "~~gone~~\n\n| A |\n|---|\n| B |\n" in
+  let document =
+    match Parser.parse source with
+    | Ok document -> document
+    | Error error -> Alcotest.failf "parse failed: %a" Parse_error.pp error
+  in
+  let has_strikethrough =
+    List.exists
+      (function
+        | {
+            Ast.value =
+              Paragraph [ { value = Strikethrough [ { value = Text "gone"; _ } ]; _ } ];
+            _;
+          } ->
+            true
+        | _ -> false)
+      document.blocks
+  in
+  let has_table =
+    List.exists
+      (function { Ast.value = Table (_ :: _); _ } -> true | _ -> false)
+      document.blocks
+  in
+  Alcotest.(check bool) "strikethrough preserved" true has_strikethrough;
+  Alcotest.(check bool) "table preserved" true has_table;
+  let span = Position.unsafe_make ~start_offset:0 ~end_offset:1 in
+  let unresolved : R.document =
+    {
+      span;
+      frontmatter = None;
+      body_start = 0;
+      blocks =
+        [
+          {
+            span;
+            block_id = None;
+            value =
+              Paragraph
+                [
+                  {
+                    span;
+                    value =
+                      Link
+                        {
+                          label = [ { span; value = Text "label" } ];
+                          destination = None;
+                          title = None;
+                          reference_label = Some "missing";
+                        };
+                  };
+                ];
+          };
+        ];
+    }
+  in
+  match (Parser.Rich.to_legacy unresolved).blocks with
+  | [ { Ast.value = Paragraph [ { value = Markdown_link { destination = None; _ }; _ } ]; _ } ] ->
+      ()
+  | _ -> Alcotest.fail "missing link destination was fabricated"
+
 let test_obsidian_inline_extensions_in_text_nodes () =
   let doc = parse "See [[Target#Heading|Alias]] #tag ==mark==\n" in
   match doc.blocks with
@@ -294,6 +355,8 @@ let () =
             test_reference_link_resolves_definition;
           Alcotest.test_case "cmarkit extensions are rich nodes" `Quick
             test_cmarkit_extensions_are_rich_nodes;
+          Alcotest.test_case "canonical projection preserves rich nodes" `Quick
+            test_canonical_projection_preserves_rich_nodes;
           Alcotest.test_case "obsidian inline extensions in text nodes" `Quick
             test_obsidian_inline_extensions_in_text_nodes;
           Alcotest.test_case "obsidian wikilink uses raw source escapes" `Quick

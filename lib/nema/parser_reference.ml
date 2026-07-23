@@ -254,7 +254,7 @@ let definition line =
     else None
 
 let collect lines =
-  let rec loop acc pending_def = function
+  let rec loop acc (pending_def : Ast.reference_definition option) = function
     | [] ->
         (match pending_def with
          | Some def -> List.rev (def :: acc)

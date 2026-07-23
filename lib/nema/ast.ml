@@ -43,9 +43,10 @@ and inline_value =
   | Text of string
   | Emphasis of inline list
   | Strong of inline list
+  | Strikethrough of inline list
   | Code_span of string
-  | Markdown_link of { label : inline list; destination : string; title : string option }
-  | Image of { alt : inline list; destination : string; title : string option }
+  | Markdown_link of { label : inline list; destination : string option; title : string option }
+  | Image of { alt : inline list; destination : string option; title : string option }
   | Autolink of string
   | Html_inline of string
   | Soft_break
@@ -59,11 +60,15 @@ and inline_value =
   | Footnote_ref of string
 
 type code_kind = Generic | Mermaid | Math | Excalidraw
+type table_align = Left | Center | Right
+type table_row = Header of inline list list | Separator of table_align option list | Data of inline list list
+type task_status = Checked | Unchecked | Cancelled | Other of Uchar.t
+type link_reference = { label : string option; destination : string option; title : string option }
 
 type list_item = {
   position : Position.t;
   marker : string;
-  checked : bool option;
+  task : task_status option;
   block_id : string option;
   content : inline list;
   children : list_item list;
@@ -87,7 +92,9 @@ and block_value =
   | Html_block of string
   | Callout of { kind : string; title : inline list; contents : block list }
   | List of list_item list
-  | Footnote_def of { label : string; content : inline list }
+  | Footnote_def of { label : string; contents : block list }
+  | Table of table_row list
+  | Link_reference_definition of link_reference
 
 type document = {
   position : Position.t;
@@ -128,7 +135,8 @@ let equal_option equal left right =
   | Some left, Some right -> equal left right
   | _ -> false
 
-let equal_reference_definition left right =
+let equal_reference_definition (left : reference_definition)
+    (right : reference_definition) =
   String.equal left.label right.label
   && String.equal left.destination right.destination
   && equal_option String.equal left.title right.title
@@ -147,14 +155,15 @@ and equal_inline_value (left : inline_value) (right : inline_value) =
   | Text left, Text right -> String.equal left right
   | Emphasis left, Emphasis right -> equal_list equal_inline left right
   | Strong left, Strong right -> equal_list equal_inline left right
+  | Strikethrough left, Strikethrough right -> equal_list equal_inline left right
   | Code_span left, Code_span right -> String.equal left right
   | Markdown_link left, Markdown_link right ->
       equal_list equal_inline left.label right.label
-      && String.equal left.destination right.destination
+      && equal_option String.equal left.destination right.destination
       && equal_option String.equal left.title right.title
   | Image left, Image right ->
       equal_list equal_inline left.alt right.alt
-      && String.equal left.destination right.destination
+      && equal_option String.equal left.destination right.destination
       && equal_option String.equal left.title right.title
   | Autolink left, Autolink right -> String.equal left right
   | Html_inline left, Html_inline right -> String.equal left right
@@ -175,7 +184,7 @@ let equal_code_kind left right =
 
 let rec equal_list_item left right =
   String.equal left.marker right.marker
-  && equal_option Bool.equal left.checked right.checked
+  && equal_option equal_task_status left.task right.task
   && equal_option String.equal left.block_id right.block_id
   && equal_list equal_inline left.content right.content
   && equal_list equal_list_item left.children right.children
@@ -206,7 +215,31 @@ and equal_block_value (left : block_value) (right : block_value) =
       && equal_list equal_block left.contents right.contents
   | List left, List right -> equal_list equal_list_item left right
   | Footnote_def left, Footnote_def right ->
-      String.equal left.label right.label && equal_list equal_inline left.content right.content
+      String.equal left.label right.label && equal_list equal_block left.contents right.contents
+  | Table left, Table right -> equal_list equal_table_row left right
+  | Link_reference_definition left, Link_reference_definition right ->
+      equal_option String.equal left.label right.label
+      && equal_option String.equal left.destination right.destination
+      && equal_option String.equal left.title right.title
+  | _ -> false
+
+and equal_table_row left right =
+  match (left, right) with
+  | Header left, Header right | Data left, Data right ->
+      equal_list (equal_list equal_inline) left right
+  | Separator left, Separator right ->
+      equal_list (equal_option equal_table_align) left right
+  | _ -> false
+
+and equal_table_align left right =
+  match (left, right) with
+  | Left, Left | Center, Center | Right, Right -> true
+  | _ -> false
+
+and equal_task_status left right =
+  match (left, right) with
+  | Checked, Checked | Unchecked, Unchecked | Cancelled, Cancelled -> true
+  | Other left, Other right -> Uchar.equal left right
   | _ -> false
 
 let equal_document left right =
