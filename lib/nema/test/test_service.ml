@@ -214,7 +214,7 @@ let test_health_rejects_stale_embedding_generation () =
       | Ok () -> ());
       match
         Health.collect conn ~pid:1 ~instance_id:"health-generation" ~ready:true
-          ~watcher_status:"healthy" ~watcher_last_event_at:None
+          ~watcher_status:Health.Watcher_healthy ~watcher_last_event_at:None
           ~watcher_last_error:None ~worker_state:Health.Idle
           ~next_batch_at:None ~embedding_last_error:None
           ~embedding_compatible:true ~unindexed_documents:0
@@ -225,10 +225,10 @@ let test_health_rejects_stale_embedding_generation () =
       | Ok health ->
           Alcotest.(check bool) "structurally ready" true health.ready;
           Alcotest.(check string)
-            "corpus remains healthy" "healthy" health.corpus_status;
+            "corpus remains healthy" "healthy" (Health.corpus_status_to_string health.corpus_status);
           Alcotest.(check string)
             "stale generation is incomplete" "incomplete"
-            health.embedding_status)
+            (Health.embedding_status_to_string health.embedding_status))
 
 let test_meta_rejects_illegal_embedding_state () =
   with_db (fun conn _embedding ->
@@ -245,13 +245,13 @@ let test_meta_rejects_illegal_embedding_state () =
 let test_unavailable_health_uses_authoritative_unindexed_count () =
   let health =
     Health.unavailable ~pid:42 ~instance_id:"rebuilding"
-      ~unindexed_documents:3 ~watcher_status:"healthy"
+      ~unindexed_documents:3 ~watcher_status:Health.Watcher_healthy
       ~watcher_last_event_at:None ~watcher_last_error:None
       ~worker_state:Health.Idle ~next_batch_at:None ~embedding_last_error:None
       ~check_id:"rebuild" ~reason:"rebuild is in progress" ()
   in
   Alcotest.(check bool) "not ready" false health.ready;
-  Alcotest.(check string) "corpus unavailable" "unavailable" health.corpus_status;
+  Alcotest.(check string) "corpus unavailable" "unavailable" (Health.corpus_status_to_string health.corpus_status);
   Alcotest.(check int) "current unindexed count" 3 health.unindexed_documents
 
 let test_filter_vector_precondition_errors () =
@@ -2068,7 +2068,7 @@ let test_rebuild_omits_malformed_documents () =
           | Ok h ->
               Alcotest.(check bool) "ready" true h.Health.ready;
               Alcotest.(check string)
-                "degraded" "degraded" h.Health.corpus_status;
+                "degraded" "degraded" (Health.corpus_status_to_string h.Health.corpus_status);
               Alcotest.(check int)
                 "two unindexed" 2 h.Health.unindexed_documents;
               let omitted_paths =
@@ -2224,7 +2224,7 @@ let test_sync_vault_unavailable_does_not_delete () =
           Alcotest.(check bool)
             "not ready while Vault unavailable" false h.Health.ready;
           Alcotest.(check string)
-            "corpus unavailable" "unavailable" h.Health.corpus_status)
+            "corpus unavailable" "unavailable" (Health.corpus_status_to_string h.Health.corpus_status))
 
 let test_bm25_tie_breaks_by_search_chunk_id () =
   (* Equal scores must order by ascending search_chunk_id (srch-ord1). *)
@@ -4091,7 +4091,7 @@ let test_no_pending_embeddings_clear_retry_without_provider () =
                 (Some "OPENROUTER_API_KEY is not set")
                 health.embedding_last_error;
               Alcotest.(check string) "provider remains unavailable" "unavailable"
-                health.embedding_status);
+                (Health.embedding_status_to_string health.embedding_status));
           match (load_test_state ()).sync.active with
           | Some { error = None; _ } -> ()
           | _ -> Alcotest.fail "persisted retry details were not cleared"))
@@ -6652,7 +6652,7 @@ let test_watch_populated_directory_move () =
       (match Service.health service with
       | Error message -> Alcotest.fail message
       | Ok h ->
-          if not (String.equal h.Health.watcher_status "healthy") then
+          if not (String.equal (Health.watcher_status_to_string h.Health.watcher_status) "healthy") then
             Alcotest.skip ());
       let outside = temp_dir "nema-watch-move" in
       let incoming = Filename.concat outside "incoming" in
@@ -6772,13 +6772,13 @@ let test_watch_overflow_triggers_rescan () =
       | Error message -> Alcotest.fail message
       | Ok h ->
           Alcotest.(check string)
-            "degraded after overflow" "degraded" h.Health.watcher_status);
+            "degraded after overflow" "degraded" (Health.watcher_status_to_string h.Health.watcher_status));
       Service.run_maintenance_once service;
       (match Service.health service with
       | Error message -> Alcotest.fail message
       | Ok h ->
           Alcotest.(check string)
-            "healthy after rescan" "healthy" h.Health.watcher_status);
+            "healthy after rescan" "healthy" (Health.watcher_status_to_string h.Health.watcher_status));
       let status, body =
         call_handler service ~method_:"POST" ~path:"/search"
           ~body:{|{"query":"unique_overflow_token","top":10}|} ()
@@ -6814,7 +6814,7 @@ let test_watch_overflow_retries_after_vault_returns () =
       | Error message -> Alcotest.fail message
       | Ok h ->
           Alcotest.(check string)
-            "recovery remains degraded" "degraded" h.Health.watcher_status);
+            "recovery remains degraded" "degraded" (Health.watcher_status_to_string h.Health.watcher_status));
       Unix.rename unavailable vault;
       write_file (Filename.concat vault "b.md") "# B\n\noverflow_retry_b\n";
       Unix.sleepf 1.1;
@@ -7797,7 +7797,7 @@ let test_vault_unavailable_health () =
                   Alcotest.(check bool)
                     "not ready" false h.Health.ready;
                   Alcotest.(check string)
-                    "corpus unavailable" "unavailable" h.Health.corpus_status))
+                    "corpus unavailable" "unavailable" (Health.corpus_status_to_string h.Health.corpus_status)))
 
 let test_vault_unavailable_blocks_queries () =
   with_ready_service
@@ -9564,7 +9564,7 @@ let test_embedding_config_mismatch_health_check () =
                     "structurally ready" true h.Health.ready;
                   Alcotest.(check string)
                     "embedding unavailable" "unavailable"
-                    h.Health.embedding_status;
+                    (Health.embedding_status_to_string h.Health.embedding_status);
                   Alcotest.(check bool)
                     "worker unavailable" true
                     (h.Health.worker_state = Health.Unavailable);

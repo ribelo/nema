@@ -1686,6 +1686,24 @@ let test_opaque_raw_source_matches_source_range () =
             (opaque.syntax_hint ^ " exact source slice") expected opaque.raw_source)
         doc.opaque
 
+let test_health_status_serialization () =
+  Alcotest.(check (list string))
+    "corpus statuses" [ "healthy"; "degraded"; "unavailable" ]
+    (List.map Health.corpus_status_to_string
+       [ Health.Corpus_healthy; Health.Corpus_degraded; Health.Corpus_unavailable ]);
+  Alcotest.(check (list string))
+    "watcher statuses" [ "healthy"; "degraded" ]
+    (List.map Health.watcher_status_to_string
+       [ Health.Watcher_healthy; Health.Watcher_degraded ]);
+  Alcotest.(check (list string))
+    "embedding statuses" [ "ready"; "incomplete"; "unavailable" ]
+    (List.map Health.embedding_status_to_string
+       [
+         Health.Embedding_ready;
+         Health.Embedding_incomplete;
+         Health.Embedding_unavailable;
+       ])
+
 let () =
   Alcotest.run "nema"
     [
@@ -1732,6 +1750,8 @@ let () =
             test_health_matches_ready_instance;
           Alcotest.test_case "next job order" `Quick
             test_service_state_next_job_order;
+          Alcotest.test_case "typed health statuses" `Quick
+            test_health_status_serialization;
         ] );
       ( "search_payload",
         [

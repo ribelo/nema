@@ -5,20 +5,28 @@ type worker_state =
   | Backoff
   | Unavailable
 
+type corpus_status = Corpus_healthy | Corpus_degraded | Corpus_unavailable
+type watcher_status = Watcher_healthy | Watcher_degraded
+
+type embedding_status =
+  | Embedding_ready
+  | Embedding_incomplete
+  | Embedding_unavailable
+
 type t = {
   pid : int;
   instance_id : string;
   ready : bool;
-  corpus_status : string;
+  corpus_status : corpus_status;
   generation : int64;
   current_documents : int;
   stale_documents : int;
   unindexed_documents : int;
   corpus_last_error : string option;
-  watcher_status : string;
+  watcher_status : watcher_status;
   watcher_last_event_at : string option;
   watcher_last_error : string option;
-  embedding_status : string;
+  embedding_status : embedding_status;
   covered_chunks : int;
   total_chunks : int;
   queue_size : int;
@@ -35,6 +43,9 @@ val observe : Db.Connection.t -> observation * string list
     a partial schema. Every failed read is returned for mandatory logging. *)
 
 val worker_state_to_string : worker_state -> string
+val corpus_status_to_string : corpus_status -> string
+val watcher_status_to_string : watcher_status -> string
+val embedding_status_to_string : embedding_status -> string
 val to_json : t -> Output.Json.t
 
 val unavailable :
@@ -43,7 +54,7 @@ val unavailable :
   pid:int ->
   instance_id:string ->
   unindexed_documents:int ->
-  watcher_status:string ->
+  watcher_status:watcher_status ->
   watcher_last_event_at:string option ->
   watcher_last_error:string option ->
   worker_state:worker_state ->
@@ -76,7 +87,7 @@ val collect :
   pid:int ->
   instance_id:string ->
   ready:bool ->
-  watcher_status:string ->
+  watcher_status:watcher_status ->
   watcher_last_event_at:string option ->
   watcher_last_error:string option ->
   worker_state:worker_state ->

@@ -5,20 +5,28 @@ type worker_state =
   | Backoff
   | Unavailable
 
+type corpus_status = Corpus_healthy | Corpus_degraded | Corpus_unavailable
+type watcher_status = Watcher_healthy | Watcher_degraded
+
+type embedding_status =
+  | Embedding_ready
+  | Embedding_incomplete
+  | Embedding_unavailable
+
 type t = {
   pid : int;
   instance_id : string;
   ready : bool;
-  corpus_status : string;
+  corpus_status : corpus_status;
   generation : int64;
   current_documents : int;
   stale_documents : int;
   unindexed_documents : int;
   corpus_last_error : string option;
-  watcher_status : string;
+  watcher_status : watcher_status;
   watcher_last_event_at : string option;
   watcher_last_error : string option;
-  embedding_status : string;
+  embedding_status : embedding_status;
   covered_chunks : int;
   total_chunks : int;
   queue_size : int;
@@ -41,6 +49,20 @@ let worker_state_to_string = function
   | Running -> "running"
   | Backoff -> "backoff"
   | Unavailable -> "unavailable"
+
+let corpus_status_to_string = function
+  | Corpus_healthy -> "healthy"
+  | Corpus_degraded -> "degraded"
+  | Corpus_unavailable -> "unavailable"
+
+let watcher_status_to_string = function
+  | Watcher_healthy -> "healthy"
+  | Watcher_degraded -> "degraded"
+
+let embedding_status_to_string = function
+  | Embedding_ready -> "ready"
+  | Embedding_incomplete -> "incomplete"
+  | Embedding_unavailable -> "unavailable"
 
 let check ~id ~status ~severity ~message ~remediation =
   Output.Json.Object
@@ -135,7 +157,7 @@ let unavailable ?previous ?observation ~pid ~instance_id ~unindexed_documents
     pid;
     instance_id;
     ready = false;
-    corpus_status = "unavailable";
+    corpus_status = Corpus_unavailable;
     generation;
     current_documents;
     stale_documents;
@@ -144,7 +166,7 @@ let unavailable ?previous ?observation ~pid ~instance_id ~unindexed_documents
     watcher_status;
     watcher_last_event_at;
     watcher_last_error;
-    embedding_status = "unavailable";
+    embedding_status = Embedding_unavailable;
     covered_chunks;
     total_chunks;
     queue_size;
@@ -160,8 +182,10 @@ let unavailable ?previous ?observation ~pid ~instance_id ~unindexed_documents
           ~message:"corpus is unavailable"
           ~remediation:"resolve the reported error and run `nema rebuild`";
         check ~id:"watcher"
-          ~status:(if watcher_status = "healthy" then "healthy" else "unhealthy")
-          ~severity:"warning" ~message:("watcher is " ^ watcher_status)
+          ~status:
+            (if watcher_status = Watcher_healthy then "healthy" else "unhealthy")
+          ~severity:"warning"
+          ~message:("watcher is " ^ watcher_status_to_string watcher_status)
           ~remediation:"restart the service if watcher events are lost";
         check ~id:"embeddings" ~status:"skipped" ~severity:"info"
           ~message:"embeddings are unavailable while the corpus is unavailable"
@@ -203,7 +227,8 @@ let to_json h =
       ( "corpus",
         Output.Json.Object
           ([
-             ("status", Output.Json.String h.corpus_status);
+             ( "status",
+               Output.Json.String (corpus_status_to_string h.corpus_status) );
              ( "generation",
                if
                  h.generation >= Int64.of_int min_int
@@ -220,7 +245,10 @@ let to_json h =
           | Some err -> [ ("last_error", Output.Json.String err) ]) );
       ( "watcher",
         Output.Json.Object
-          ([ ("status", Output.Json.String h.watcher_status) ]
+          ([
+             ( "status",
+               Output.Json.String (watcher_status_to_string h.watcher_status) );
+           ]
           @ (match h.watcher_last_event_at with
             | None -> []
             | Some t -> [ ("last_event_at", Output.Json.String t) ])
@@ -231,7 +259,9 @@ let to_json h =
       ( "embedding",
         Output.Json.Object
           ([
-             ("status", Output.Json.String h.embedding_status);
+             ( "status",
+               Output.Json.String
+                 (embedding_status_to_string h.embedding_status) );
              ("covered_chunks", Output.Json.Int h.covered_chunks);
              ("total_chunks", Output.Json.Int h.total_chunks);
              ("queue_size", Output.Json.Int h.queue_size);
@@ -298,23 +328,23 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
               let stale_documents = Int64.to_int stale in
               let reported_ready = ready && not vault_unavailable in
               let corpus_status =
-                if vault_unavailable then "unavailable"
-                else if not ready then "unavailable"
+                if vault_unavailable then Corpus_unavailable
+                else if not ready then Corpus_unavailable
                 else if
                   stale_documents > 0 || unindexed_documents > 0
                   || Option.is_some corpus_last_error
                 then
-                  "degraded"
-                else "healthy"
+                  Corpus_degraded
+                else Corpus_healthy
               in
               let embedding_status =
-                if not embedding_compatible then "unavailable"
+                if not embedding_compatible then Embedding_unavailable
                 else
                   match worker_state with
-                | Unavailable -> "unavailable"
+                | Unavailable -> Embedding_unavailable
                 | _ when embedding_ready && covered = total && total >= 0 ->
-                    "ready"
-                | _ -> "incomplete"
+                    Embedding_ready
+                | _ -> Embedding_incomplete
               in
               let rebuild_check =
                 match rebuild_required with
@@ -365,27 +395,32 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                         "run `nema rebuild` if the database is corrupt";
                     check ~id:"corpus"
                       ~status:
-                        (if corpus_status = "healthy" then "healthy"
+                        (if corpus_status = Corpus_healthy then "healthy"
                          else "unhealthy")
                       ~severity:"warning"
-                      ~message:("corpus is " ^ corpus_status)
+                      ~message:
+                        ("corpus is " ^ corpus_status_to_string corpus_status)
                       ~remediation:
                         "run `nema sync` or fix malformed Markdown files";
                     check ~id:"watcher"
                       ~status:
-                        (if watcher_status = "healthy" then "healthy"
+                        (if watcher_status = Watcher_healthy then "healthy"
                          else "unhealthy")
                       ~severity:"warning"
-                      ~message:("watcher is " ^ watcher_status)
+                      ~message:
+                        ("watcher is " ^ watcher_status_to_string watcher_status)
                       ~remediation:
                         "restart the service if watcher events are lost";
                     check ~id:"embeddings"
                       ~status:
-                        (if embedding_status = "ready" then "healthy"
-                         else if embedding_status = "unavailable" then "skipped"
+                        (if embedding_status = Embedding_ready then "healthy"
+                         else if embedding_status = Embedding_unavailable then
+                           "skipped"
                          else "unhealthy")
                       ~severity:"info"
-                      ~message:("embeddings are " ^ embedding_status)
+                      ~message:
+                        ("embeddings are "
+                        ^ embedding_status_to_string embedding_status)
                       ~remediation:
                         (if not embedding_compatible then
                            "run `nema rebuild` to recreate embeddings and the vector index"

@@ -33,7 +33,7 @@ type t = {
   reconciliation_errors : (string, string) Hashtbl.t;
   mutable corpus_last_error : string option;
   mutable vault_unavailable : bool;
-  mutable watcher_status : string;
+  mutable watcher_status : Health.watcher_status;
   mutable watcher_last_event_at : string option;
   mutable watcher_last_error : string option;
   worker : worker_snapshot;
@@ -123,7 +123,7 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     reconciliation_errors = Hashtbl.create 16;
     corpus_last_error = None;
     vault_unavailable = false;
-    watcher_status = "healthy";
+    watcher_status = Health.Watcher_healthy;
     watcher_last_event_at = None;
     watcher_last_error = None;
     worker =
@@ -900,7 +900,7 @@ let report_watcher_diagnostics t watcher =
   | [] -> false
   | diagnostics ->
       List.iter Output.Stderr.error diagnostics;
-      t.watcher_status <- "degraded";
+      t.watcher_status <- Health.Watcher_degraded;
       t.watcher_last_error <- Some (List.hd (List.rev diagnostics));
       true
 
@@ -912,11 +912,11 @@ let start_watcher t =
         let w = Watcher.start ~vault_root:t.config.vault in
         t.watcher <- Some w;
         if not (report_watcher_diagnostics t w) then (
-          t.watcher_status <- "healthy";
+          t.watcher_status <- Health.Watcher_healthy;
           t.watcher_last_error <- None);
         Ok ()
       with Unix.Unix_error (_, _, message) ->
-        t.watcher_status <- "degraded";
+        t.watcher_status <- Health.Watcher_degraded;
         t.watcher_last_error <- Some ("inotify unavailable: " ^ message);
         Error ("inotify unavailable: " ^ message))
 
@@ -938,7 +938,7 @@ let note_watch_event t (ev : Watcher.event) =
       mark_watch_activity t;
       t.pending_watch_overflow <- true;
       t.watch_retry_at_mono <- None;
-      t.watcher_status <- "degraded";
+      t.watcher_status <- Health.Watcher_degraded;
       t.watcher_last_error <- Some "inotify queue overflow; running authoritative rescan"
   | _ -> (
       match ev.vault_path with
@@ -968,7 +968,7 @@ let drain_watcher t =
               (Unix.error_message error) operation path
           in
           Output.Stderr.error message;
-          t.watcher_status <- "degraded";
+          t.watcher_status <- Health.Watcher_degraded;
           t.watcher_last_error <- Some message;
           Watcher.close w;
           t.watcher <- None;
@@ -1175,7 +1175,7 @@ let flush_watch_manifest t =
   else if t.rebuild_in_progress then false
   else if t.pending_watch_overflow then (
     Hashtbl.clear t.pending_watch_paths;
-    t.watcher_status <- "degraded";
+    t.watcher_status <- Health.Watcher_degraded;
     stop_watcher t;
     match start_watcher t with
     | Error message ->
@@ -1192,7 +1192,7 @@ let flush_watch_manifest t =
             t.buffering_startup_events <- false;
             t.pending_watch_overflow <- true;
             Hashtbl.clear t.pending_watch_paths;
-            t.watcher_status <- "degraded";
+            t.watcher_status <- Health.Watcher_degraded;
             t.watcher_last_error <- Some message;
             schedule_watch_retry t;
             false
@@ -1202,13 +1202,13 @@ let flush_watch_manifest t =
             t.buffering_startup_events <- false;
             if t.pending_watch_overflow then (
               Hashtbl.clear t.pending_watch_paths;
-              t.watcher_status <- "degraded";
+              t.watcher_status <- Health.Watcher_degraded;
               t.watcher_last_error <-
                 Some "inotify queue overflowed again during recovery";
               schedule_watch_retry t;
               false)
             else (
-              t.watcher_status <- "healthy";
+              t.watcher_status <- Health.Watcher_healthy;
               t.watcher_last_error <- None;
               t.watch_retry_at_mono <- None;
               if Hashtbl.length t.pending_watch_paths = 0 then
@@ -1226,12 +1226,12 @@ let flush_watch_manifest t =
     match plan_paths t paths with
     | Error message ->
         t.pending_watch_overflow <- true;
-        t.watcher_status <- "degraded";
+        t.watcher_status <- Health.Watcher_degraded;
         t.watcher_last_error <- Some message;
         schedule_watch_retry t;
         false
     | Ok plan when plan.changes = [] && plan.failures = [] ->
-        t.watcher_status <- "healthy";
+        t.watcher_status <- Health.Watcher_healthy;
         t.watcher_last_error <- None;
         true
     | Ok plan ->
@@ -1243,13 +1243,13 @@ let flush_watch_manifest t =
          with
         | Error message ->
             t.pending_watch_overflow <- true;
-            t.watcher_status <- "degraded";
+            t.watcher_status <- Health.Watcher_degraded;
             t.watcher_last_error <- Some message;
             schedule_watch_retry t;
             false
         | Ok summary ->
             merge_running_sync_reconcile t summary;
-            t.watcher_status <- "healthy";
+            t.watcher_status <- Health.Watcher_healthy;
             t.watcher_last_error <- None;
             t.watch_retry_at_mono <- None;
             true)
@@ -1297,7 +1297,7 @@ let rec flush_startup_watch_manifest t attempts =
   if attempts <= 0 then Error "watch events did not quiesce during startup"
   else if not (flush_watch_manifest t) then
     match t.watcher_last_error with
-    | Some message when t.watcher_status = "degraded" -> Error message
+    | Some message when t.watcher_status = Health.Watcher_degraded -> Error message
     | _ -> flush_startup_watch_manifest t (attempts - 1)
   else (
     ignore (drain_watcher t);
@@ -2381,7 +2381,7 @@ let run_due_background_work t ~initial =
            ( "pending_paths",
              string_of_int (Hashtbl.length t.pending_watch_paths) );
            ("overflow", string_of_bool t.pending_watch_overflow);
-           ("status", t.watcher_status);
+           ("status", Health.watcher_status_to_string t.watcher_status);
          ]
          (fun () ->
            maybe_coalesce_watch t)));
