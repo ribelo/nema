@@ -1,6 +1,11 @@
 type positioned = { position : Position.t }
 
-type yaml =
+type yaml = {
+  position : Position.t;
+  value : yaml_value;
+}
+
+and yaml_value =
   | Yaml_null
   | Yaml_bool of bool
   | Yaml_number of string

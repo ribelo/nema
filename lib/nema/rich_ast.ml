@@ -1,6 +1,11 @@
 type span = Position.t
 
-type yaml = Ast.yaml =
+type yaml = Ast.yaml = {
+  position : Position.t;
+  value : yaml_value;
+}
+
+and yaml_value = Ast.yaml_value =
   | Yaml_null
   | Yaml_bool of bool
   | Yaml_number of string

@@ -36,7 +36,8 @@ let value_type_of_string = function
   | "date" -> Some Date
   | _ -> None
 
-let rec yaml_to_json = function
+let rec yaml_to_json (yaml : Ast.yaml) =
+  match yaml.value with
   | Ast.Yaml_null -> Output.Json.Null
   | Yaml_bool value -> Output.Json.Bool value
   | Yaml_number value -> Output.Json.Number value
@@ -46,7 +47,8 @@ let rec yaml_to_json = function
       Output.Json.Object
         (List.map (fun (key, value) -> (key, yaml_to_json value)) fields)
 
-let rec property_json = function
+let rec property_json (yaml : Ast.yaml) =
+  match yaml.value with
   | Ast.Yaml_number value -> (
       match Json_number.canonical value with
       | Ok value -> Output.Json.Number value
@@ -55,7 +57,7 @@ let rec property_json = function
   | Yaml_object fields ->
       Output.Json.Object
         (List.map (fun (key, value) -> (key, property_json value)) fields)
-  | value -> yaml_to_json value
+  | _ -> yaml_to_json yaml
 
 let classify_json = function
   | Output.Json.Null -> Null
@@ -66,7 +68,8 @@ let classify_json = function
   | Object _ -> Object
 
 (* Observed type for YAML dates must be projected before JSON conversion. *)
-let classify_yaml = function
+let classify_yaml (yaml : Ast.yaml) =
+  match yaml.value with
   | Ast.Yaml_null -> Null
   | Yaml_bool _ -> Boolean
   | Yaml_number _ -> Number
@@ -88,8 +91,9 @@ let make ~document_path ~origin ~path ~ordinal ~value_type ~value =
 
 let project_frontmatter ~document_path fields =
   let counter = ref 0 in
-  let rec walk tokens = function
-    | Ast.Yaml_object fields as value ->
+  let rec walk tokens (value : Ast.yaml) =
+    match value.value with
+    | Ast.Yaml_object fields ->
         let self =
           let ordinal = !counter in
           incr counter;
@@ -103,7 +107,7 @@ let project_frontmatter ~document_path fields =
         @ List.concat_map
             (fun (key, child) -> walk (tokens @ [ key ]) child)
             fields
-    | Yaml_list values as value ->
+    | Yaml_list values ->
         let self =
           let ordinal = !counter in
           incr counter;
@@ -118,7 +122,7 @@ let project_frontmatter ~document_path fields =
           |> List.mapi (fun index child ->
                  walk (tokens @ [ string_of_int index ]) child)
           |> List.concat)
-    | value ->
+    | _ ->
         let ordinal = !counter in
         incr counter;
         [

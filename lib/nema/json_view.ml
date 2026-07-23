@@ -16,7 +16,8 @@ let bool_option = function
   | None -> Json.Null
   | Some value -> Bool value
 
-let rec yaml = function
+let rec yaml (node : Ast.yaml) =
+  match node.value with
   | Ast.Yaml_null -> Json.Null
   | Yaml_bool value -> Bool value
   | Yaml_number value -> Number value

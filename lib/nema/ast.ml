@@ -1,6 +1,11 @@
 type positioned = { position : Position.t }
 
-type yaml =
+type yaml = {
+  position : Position.t;
+  value : yaml_value;
+}
+
+and yaml_value =
   | Yaml_null
   | Yaml_bool of bool
   | Yaml_number of string
@@ -102,8 +107,8 @@ let rec equal_list equal left right =
 let equal_pair equal_value (left_key, left_value) (right_key, right_value) =
   String.equal left_key right_key && equal_value left_value right_value
 
-let rec equal_yaml left right =
-  match (left, right) with
+let rec equal_yaml (left : yaml) (right : yaml) =
+  match (left.value, right.value) with
   | Yaml_null, Yaml_null -> true
   | Yaml_bool left, Yaml_bool right -> Bool.equal left right
   | Yaml_number left, Yaml_number right -> String.equal left right

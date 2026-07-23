@@ -416,49 +416,51 @@ let strip_inline_comment text =
   in
   loop None 0
 
-let rec parse_scalar ~start_offset raw text =
+let yaml position value : Ast.yaml = { position; value }
+
+let rec parse_scalar ~start_offset ~value_position raw text =
   let text = strip_inline_comment text in
   match reject_yaml_feature ~start_offset raw text with
   | Error _ as error -> error
   | Ok () -> (
   match String.lowercase_ascii text with
-  | "" | "null" | "~" -> Ok Ast.Yaml_null
-	  | "true" -> Ok (Yaml_bool true)
-	  | "false" -> Ok (Yaml_bool false)
+  | "" | "null" | "~" -> Ok (yaml value_position Ast.Yaml_null)
+		  | "true" -> Ok (yaml value_position (Yaml_bool true))
+		  | "false" -> Ok (yaml value_position (Yaml_bool false))
 	  | _ when String.length text >= 2 && text.[0] = '[' && text.[String.length text - 1] = ']' ->
 	      let inner = String.sub text 1 (String.length text - 2) in
 	      let items =
         if trim inner = "" then [] else split_top_level_commas inner
       in
-      parse_list_items ~start_offset raw items
-      |> Result.map (fun values -> Ast.Yaml_list values)
-  | _ when is_number text -> Ok (Yaml_number text)
+	      parse_list_items ~start_offset ~value_position raw items
+	      |> Result.map (fun values -> yaml value_position (Ast.Yaml_list values))
+	  | _ when is_number text -> Ok (yaml value_position (Yaml_number text))
 	  | _ when looks_like_number text ->
 	      error ~start_offset raw "frontmatter number is malformed"
 	  | _ when is_iso_date text ->
-	      if is_valid_iso_date text then Ok (Yaml_date text)
-	      else Ok (Yaml_string text)
-	  | _ when String.length text > 0 && (text.[0] = '\'' || text.[0] = '"') ->
-	      parse_quoted_scalar ~start_offset raw text
-	      |> Result.map (fun value -> Ast.Yaml_string value)
-	  | _ -> Ok (Yaml_string (unquote text)))
+	      if is_valid_iso_date text then Ok (yaml value_position (Yaml_date text))
+	      else Ok (yaml value_position (Yaml_string text))
+		  | _ when String.length text > 0 && (text.[0] = '\'' || text.[0] = '"') ->
+		      parse_quoted_scalar ~start_offset raw text
+		      |> Result.map (fun value -> yaml value_position (Ast.Yaml_string value))
+		  | _ -> Ok (yaml value_position (Yaml_string (unquote text))))
 
-and parse_list_items ~start_offset raw = function
+and parse_list_items ~start_offset ~value_position raw = function
   | [] -> Ok []
   | item :: _ when trim item = "" ->
       error ~start_offset raw "frontmatter flow list contains an empty item"
   | item :: rest -> (
-        match parse_value ~start_offset raw item with
+	        match parse_value ~start_offset ~value_position raw item with
       | Error _ as error -> error
       | Ok value ->
-          parse_list_items ~start_offset raw rest
+	          parse_list_items ~start_offset ~value_position raw rest
           |> Result.map (fun values -> value :: values))
 
-and parse_flow_object ~start_offset raw text =
+and parse_flow_object ~start_offset ~value_position raw text =
   let inner = String.sub text 1 (String.length text - 2) in
   let fields = if trim inner = "" then [] else split_top_level_commas inner in
 	let rec loop acc = function
-	  | [] -> Ok (Ast.Yaml_object (List.rev acc))
+		  | [] -> Ok (yaml value_position (Ast.Yaml_object (List.rev acc)))
 	  | field :: rest -> (
 	      match find_flow_object_colon field with
 	      | None -> error ~start_offset raw "frontmatter flow object field must contain ':'"
@@ -476,26 +478,26 @@ and parse_flow_object ~start_offset raw text =
 	                let value_text =
 	                  String.sub field (index + 1) (String.length field - index - 1)
 	                in
-                  match parse_value ~start_offset raw value_text with
+	                  match parse_value ~start_offset ~value_position raw value_text with
                   | Error _ as error -> error
                   | Ok value -> loop ((key, value) :: acc) rest))
   in
   loop [] fields
 
-and parse_value ~start_offset raw text =
+and parse_value ~start_offset ~value_position raw text =
   let text = strip_inline_comment text in
   if String.length text > 0 && (text.[0] = '{' || text.[0] = '[')
      && not (balanced_flow text)
   then error ~start_offset raw "frontmatter flow collection is malformed"
   else if String.length text >= 2 && text.[0] = '{'
      && text.[String.length text - 1] = '}'
-  then parse_flow_object ~start_offset raw text
+	  then parse_flow_object ~start_offset ~value_position raw text
   else if String.length text > 0 && text.[0] = '{' then
     error ~start_offset raw "frontmatter flow object is unterminated"
   else if String.length text > 0 && text.[0] = '['
           && text.[String.length text - 1] <> ']'
   then error ~start_offset raw "frontmatter flow list is unterminated"
-  else parse_scalar ~start_offset raw text
+	  else parse_scalar ~start_offset ~value_position raw text
 
 type row = {
   indent : int;
@@ -520,6 +522,24 @@ let row_of_line ~line_start line =
 let error_row ~start_offset row message =
   error_at ~start_offset ~line_start:row.line_start ~line_length:row.line_length
     message
+
+let row_position ~start_offset row =
+  Position.unsafe_make
+    ~start_offset:(start_offset + row.line_start)
+    ~end_offset:(start_offset + row.line_start + row.line_length)
+
+let scalar_position ~start_offset row colon value_text =
+  let first = row.line_start + row.indent + colon + 1 in
+  let rec skip index =
+    if index < row.line_start + row.line_length then
+      match row.content.[index - row.line_start - row.indent] with
+      | ' ' | '\t' -> skip (index + 1)
+      | _ -> index
+    else index
+  in
+  let first = skip first in
+  Position.unsafe_make ~start_offset:(start_offset + first)
+    ~end_offset:(start_offset + first + String.length value_text)
 
 let collect_value_continuations indent value_text rows =
   let flow = starts_flow_collection value_text && not (balanced_flow value_text) in
@@ -601,14 +621,17 @@ let rec parse_object ~start_offset raw indent rows =
                         parse_list ~start_offset raw next.indent rest
                       else
                         parse_object ~start_offset raw next.indent rest
-                        |> Result.map (fun (fields, rest) -> (Ast.Yaml_object fields, rest))
-                  | _ -> Ok (Ast.Yaml_null, rest)
+	                        |> Result.map (fun (fields, rest) ->
+                               (yaml (row_position ~start_offset row) (Ast.Yaml_object fields), rest))
+	                  | _ -> Ok (yaml (row_position ~start_offset row) Ast.Yaml_null, rest)
                 in
 	              let value_result =
 	                if value_text = "" then parse_nested rest
 	                else
 	                  let value_text, rest = collect_value_continuations indent value_text rest in
-	                  parse_value ~start_offset raw value_text
+	                  parse_value ~start_offset
+                        ~value_position:(scalar_position ~start_offset row index value_text)
+                        raw value_text
 	                  |> Result.map (fun value -> (value, rest))
 	              in
                 (match value_result with
@@ -620,7 +643,8 @@ let rec parse_object ~start_offset raw indent rows =
 
 and parse_list ~start_offset raw indent rows =
   match rows with
-  | row :: _ when row.indent < indent -> Ok (Ast.Yaml_list [], rows)
+	  | row :: _ when row.indent < indent ->
+	      Ok (yaml (row_position ~start_offset row) (Ast.Yaml_list []), rows)
   | row :: _ when row.indent > indent ->
       error_row ~start_offset row "frontmatter indentation is malformed"
   | row :: rest when String.starts_with ~prefix:"-" row.content ->
@@ -639,8 +663,9 @@ and parse_list ~start_offset raw indent rows =
                     parse_list ~start_offset raw next.indent rest
                   else
                     parse_object ~start_offset raw next.indent rest
-                    |> Result.map (fun (fields, rest) -> (Ast.Yaml_object fields, rest))
-              | _ -> Ok (Ast.Yaml_null, rest)
+	                    |> Result.map (fun (fields, rest) ->
+                           (yaml (row_position ~start_offset row) (Ast.Yaml_object fields), rest))
+	              | _ -> Ok (yaml (row_position ~start_offset row) Ast.Yaml_null, rest)
             else
               match find_top_level_colon item_text with
               | Some index
@@ -662,14 +687,16 @@ and parse_list ~start_offset raw indent rows =
                           parse_list ~start_offset raw next.indent rest
                         else
                           parse_object ~start_offset raw next.indent rest
-                          |> Result.map (fun (fields, rest) ->
-                                 (Ast.Yaml_object fields, rest))
-                    | _ -> Ok (Ast.Yaml_null, rest)
+	                          |> Result.map (fun (fields, rest) ->
+	                                 (yaml (row_position ~start_offset row) (Ast.Yaml_object fields), rest))
+	                    | _ -> Ok (yaml (row_position ~start_offset row) Ast.Yaml_null, rest)
                   in
                   let value_result =
                     if value_text = "" then parse_empty_value rest
                     else
-                      parse_value ~start_offset raw value_text
+	                      parse_value ~start_offset
+                          ~value_position:(row_position ~start_offset row)
+                          raw value_text
                       |> Result.map (fun value -> (value, rest))
                   in
                   Result.bind value_result (fun (value, rest) ->
@@ -677,10 +704,17 @@ and parse_list ~start_offset raw indent rows =
                     | next :: _ when next.indent > indent ->
                         parse_object ~start_offset raw next.indent rest
                         |> Result.map (fun (fields, rest) ->
-                               (Ast.Yaml_object ((key, value) :: fields), rest))
-                    | _ -> Ok (Ast.Yaml_object [ (key, value) ], rest)))
-              | _ ->
-                  parse_value ~start_offset raw item_text
+	                               (yaml (row_position ~start_offset row)
+	                                  (Ast.Yaml_object ((key, value) :: fields)), rest))
+	                    | _ ->
+	                        Ok
+	                          ( yaml (row_position ~start_offset row)
+	                              (Ast.Yaml_object [ (key, value) ]),
+	                            rest )))
+	              | _ ->
+	                  parse_value ~start_offset
+	                    ~value_position:(row_position ~start_offset row)
+	                    raw item_text
                   |> Result.map (fun value -> (value, rest))
       in
       (match item_result with
@@ -688,9 +722,17 @@ and parse_list ~start_offset raw indent rows =
       | Ok (item, rest) -> (
           match parse_list ~start_offset raw indent rest with
           | Error _ as error -> error
-          | Ok (Ast.Yaml_list items, rest) -> Ok (Ast.Yaml_list (item :: items), rest)
-          | Ok (_, rest) -> Ok (Ast.Yaml_list [ item ], rest)))
-  | _ -> Ok (Ast.Yaml_list [], rows)
+	          | Ok (({ Ast.value = Ast.Yaml_list items; _ } as list), rest) ->
+	              Ok ({ list with value = Ast.Yaml_list (item :: items) }, rest)
+	          | Ok (_, rest) ->
+	              Ok (yaml (row_position ~start_offset row) (Ast.Yaml_list [ item ]), rest)))
+	  | _ ->
+	      let position =
+	        match rows with
+	        | row :: _ -> row_position ~start_offset row
+	        | [] -> position ~start_offset ""
+	      in
+	      Ok (yaml position (Ast.Yaml_list []), rows)
 
 let parse_lines ~start_offset raw =
   let rows = rows_of_raw raw in

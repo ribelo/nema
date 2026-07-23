@@ -4222,7 +4222,7 @@ let test_repeated_property_references_have_distinct_ids () =
       in
       upsert "target.md" "# Target\n";
       let source =
-        "---\nleft: \"[[target]]\"\nright: \"[[target]]\"\nnoise: \"[[wrong]] suffix\"\nescaped: \"[[ta\\u0072get]]\"\nmany:\n  - \"[[target]]\"\n  - \"[[target]]\"\nescaped_many:\n  - \"[[ta\\u0072get]]\"\nroot:\n  left: \"[[target]]\"\n  right: \"[[target]]\"\nobjects:\n  - left: \"[[target]]\"\n    right: \"[[target]]\"\n  - left: \"[[target]]\"\n    right: \"[[target]]\"\n\"quoted key\": \"[[target]]\"\n---\n# Source\n\n[[target]]\n"
+	        "---\nleft: \"[[target]]\"\nright: \"[[target]]\"\nnoise: \"[[wrong]] suffix\"\nescaped: \"[[ta\\u0072get]]\"\nfully_escaped: \"\\u005b\\u005btarget\\u005d\\u005d\"\nmany:\n  - \"[[target]]\"\n  - \"[[target]]\"\nescaped_many:\n  - \"[[ta\\u0072get]]\"\nroot:\n  left: \"[[target]]\"\n  right: \"[[target]]\"\nobjects:\n  - left: \"[[target]]\"\n    right: \"[[target]]\"\n  - left: \"[[target]]\"\n    right: \"[[target]]\"\n\"quoted key\": \"[[target]]\"\n---\n# Source\n\n[[target]]\n"
       in
       upsert "source.md" source;
       (match Indexer.resolve_all_references conn with
@@ -4243,35 +4243,40 @@ let test_repeated_property_references_have_distinct_ids () =
       match Db.Connection.query conn q with
       | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
       | Ok references ->
-          Alcotest.(check int)
-            "thirteen property references" 13 (List.length references);
+	          Alcotest.(check int)
+	            "fourteen property references" 14 (List.length references);
           let ids = List.map (fun ((id, _), _) -> id) references in
           Alcotest.(check int)
-            "distinct ids" 13
+	            "distinct ids" 14
             (List.length (List.sort_uniq String.compare ids));
           let ranges =
             List.map (fun (_, range) -> range) references
             |> List.sort_uniq compare
           in
-          Alcotest.(check int) "distinct source ranges" 13 (List.length ranges);
+	          Alcotest.(check int) "distinct source ranges" 14 (List.length ranges);
           List.iter
             (fun ((_, property_path), (byte_start, byte_end)) ->
               let byte_start = Int64.to_int byte_start in
               let byte_end = Int64.to_int byte_end in
               let slice = String.sub source byte_start (byte_end - byte_start) in
-              Alcotest.(check bool)
-                "reference source slice" true
-                (String.starts_with ~prefix:"[[" slice
-                && String.ends_with ~suffix:"]]" slice
-                && not (String.equal slice "[[wrong]]"));
+	              if property_path = "/fully_escaped" then
+	                Alcotest.(check string)
+	                  "fully escaped reference remains source-grounded"
+	                  "\"\\u005b\\u005btarget\\u005d\\u005d\"" slice
+	              else
+	                Alcotest.(check bool)
+	                  "reference source slice" true
+	                  (String.starts_with ~prefix:"[[" slice
+	                  && String.ends_with ~suffix:"]]" slice
+	                  && not (String.equal slice "[[wrong]]"));
               if
                 property_path = "/escaped"
                 || property_path = "/escaped_many/0"
               then
                 Alcotest.(check string)
                   "escaped reference source" "[[ta\\u0072get]]" slice;
-              if property_path = "/quoted key" then
-                Alcotest.(check string) "quoted key source" "[[target]]" slice)
+	              if property_path = "/quoted key" then
+	                Alcotest.(check string) "quoted key source" "[[target]]" slice)
             references)
 
 let test_property_array_exists_not_eq () =
