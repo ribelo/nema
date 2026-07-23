@@ -72,6 +72,44 @@ let test_index_and_bm25 () =
                               Alcotest.(check string)
                                 "path" "notes/a.md" hit.document_path))))))
 
+let test_search_rejects_corrupt_hydration_row () =
+  with_db (fun conn embedding ->
+      let source = "# Corrupt\n\nunique_corrupt_search_row\n" in
+      let document =
+        match
+          Project.of_source ~path:"corrupt.md" ~source
+            ~embedding_config:embedding
+        with
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+        | Ok document -> document
+      in
+      (match
+         Indexer.upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) document
+       with
+      | Error error -> Alcotest.fail (Indexer.show_error error)
+      | Ok () -> ());
+      (match
+         Db.Connection.exec conn
+           "MATCH (d:Document {path: 'corrupt.md'}) SET d.state = 'corrupt'"
+       with
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
+      | Ok () -> ());
+      match
+        Search.search conn ~mode:Search.Bm25
+          ~query:"unique_corrupt_search_row" ~top:5 ~filter:None ~query_vec:None
+          ~embedding_ready:false ~embedding_compatible:true
+          ~provider_available:false ~covered:0 ~total:1 ~worker_state:"idle"
+          ~next_batch_at:None
+      with
+      | Error (Search.Invalid_value message) ->
+          Alcotest.(check string)
+            "error identifies corrupt document state"
+            "Document corrupt.md has invalid state \"corrupt\"" message
+      | Error error -> Alcotest.fail (Search.show_error error)
+      | Ok _ -> Alcotest.fail "corrupt hydration row must fail the search")
+
 let test_verify_config_mismatch () =
   with_db (fun conn _embedding ->
       match
@@ -9828,6 +9866,8 @@ let () =
       ( "indexer-search",
         [
           Alcotest.test_case "index and bm25" `Quick test_index_and_bm25;
+          Alcotest.test_case "rejects corrupt hydration row" `Quick
+            test_search_rejects_corrupt_hydration_row;
           Alcotest.test_case "embedding verify incomplete" `Quick
             test_embedding_verify_incomplete;
           Alcotest.test_case "embedding verify requires matching cache rows"

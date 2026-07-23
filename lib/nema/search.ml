@@ -211,7 +211,11 @@ let bm25 conn ~query ~top_k ~eligible =
 
 let cosine_distance (a : float array) (b : float list) =
   let n = Array.length a in
-  if List.length b <> n then None
+  if List.length b <> n then
+    Error
+      (Invalid_value
+         (Printf.sprintf "stored embedding has dimension %d, expected %d"
+            (List.length b) n))
   else
     let dot = ref 0. in
     let na = ref 0. in
@@ -226,19 +230,21 @@ let cosine_distance (a : float array) (b : float list) =
           na := !na +. (av *. av);
           nb := !nb +. (bv *. bv)))
       b;
-    if (not !ok) || !na = 0. || !nb = 0. then None
-    else Some (1. -. (!dot /. (sqrt !na *. sqrt !nb)))
+    if not !ok then Error (Invalid_value "embedding contains a non-finite value")
+    else if !na = 0. || !nb = 0. then
+      Error (Invalid_value "embedding cosine distance is undefined for a zero vector")
+    else Ok (1. -. (!dot /. (sqrt !na *. sqrt !nb)))
 
 let parse_embedding_value = function
   | Db.Value.List values ->
       let rec loop acc = function
-        | [] -> Some (List.rev acc)
+        | [] -> Ok (List.rev acc)
         | Db.Value.Float f :: rest -> loop (f :: acc) rest
         | Db.Value.Int i :: rest -> loop (Int64.to_float i :: acc) rest
-        | _ -> None
+        | _ -> Error (Invalid_value "stored embedding contains a non-numeric value")
       in
       loop [] values
-  | _ -> None
+  | _ -> Error (Invalid_value "stored embedding is not a vector")
 
 let vector_search_filtered conn ~query_vec ~top_k ~eligible_ids =
   if top_k <= 0 || eligible_ids = [] then Ok []
@@ -262,21 +268,23 @@ let vector_search_filtered conn ~query_vec ~top_k ~eligible_ids =
     match Db.Connection.query conn q |> db "filtered vector candidates" with
     | Error _ as error -> error
     | Ok rows ->
-        let scored =
-          rows
-          |> List.filter_map (fun (id, embedding_value) ->
-                 match parse_embedding_value embedding_value with
-                 | None -> None
-                 | Some embedding ->
-                     Option.map
-                       (fun distance -> (id, distance))
-                       (cosine_distance query_vec embedding))
-          |> List.sort (fun (id1, d1) (id2, d2) ->
-                 match Float.compare d1 d2 with
-                 | 0 -> String.compare id1 id2
-                 | c -> c)
+        let rec score acc = function
+          | [] -> Ok (List.rev acc)
+          | (id, embedding_value) :: rest ->
+              let ( let* ) = Result.bind in
+              let* embedding = parse_embedding_value embedding_value in
+              let* distance = cosine_distance query_vec embedding in
+              score ((id, distance) :: acc) rest
         in
-        Ok (take top_k scored)
+        Result.map
+          (fun scored ->
+            scored
+            |> List.sort (fun (id1, d1) (id2, d2) ->
+                   match Float.compare d1 d2 with
+                   | 0 -> String.compare id1 id2
+                   | c -> c)
+            |> take top_k)
+          (score [] rows)
 
 let vector_search conn ~query_vec ~top_k ~eligible =
   if top_k <= 0 then Ok []
@@ -407,34 +415,47 @@ let hydrate_hit conn ~id ~score ~distance =
   in
   match Db.Connection.query conn q |> db "hydrate search hit" with
   | Error _ as error -> error
-  | Ok [] -> Ok None
+  | Ok [] ->
+      Error
+        (Invalid_value
+           (Printf.sprintf "ranked SearchChunk %s is missing during hydration" id))
   | Ok
       [
         ( (search_chunk_id, section_id, document_path),
           ( (document_title, state, heading),
             (heading_breadcrumb, byte_start, (byte_end, text)) ) );
       ] -> (
-      match hydrate_backlinks conn ~document_path with
-      | Error _ as error -> error
-      | Ok backlinks ->
+      let stale =
+        match state with
+        | "current" -> Ok false
+        | "stale" -> Ok true
+        | state ->
+            Error
+              (Invalid_value
+                 (Printf.sprintf "Document %s has invalid state %S" document_path
+                    state))
+      in
+      match (stale, hydrate_backlinks conn ~document_path) with
+      | Error _ as error, _ -> error
+      | _, (Error _ as error) -> error
+      | Ok stale, Ok backlinks ->
           Ok
-            (Some
-               {
-                 search_chunk_id;
-                 section_id;
-                 document_path;
-                 document_title;
-                 stale = state = "stale";
-                 heading;
-                 heading_breadcrumb;
-                 byte_start = Int64.to_int byte_start;
-                 byte_end = Int64.to_int byte_end;
-                 text;
-                 backlinks;
-                 score;
-                 distance;
-               }))
-  | Ok _ -> Ok None
+            {
+              search_chunk_id;
+              section_id;
+              document_path;
+              document_title;
+              stale;
+              heading;
+              heading_breadcrumb;
+              byte_start = Int64.to_int byte_start;
+              byte_end = Int64.to_int byte_end;
+              text;
+              backlinks;
+              score;
+              distance;
+            })
+  | Ok _ -> Error (Invalid_value "search hit hydration returned duplicate rows")
 
 let finalize conn ~top ranked ~score_of ~distance_of =
   let rec loop acc counts = function
@@ -447,8 +468,7 @@ let finalize conn ~top ranked ~score_of ~distance_of =
               ~distance:(distance_of metric)
           with
           | Error _ as error -> error
-          | Ok None -> loop acc counts rest
-          | Ok (Some hit) ->
+          | Ok hit ->
               let count =
                 Option.value
                   (Hashtbl.find_opt counts hit.document_path)
