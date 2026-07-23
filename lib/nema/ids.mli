@@ -29,5 +29,5 @@ val embedding_key :
   payload_version:string ->
   search_text:string ->
   string
-val job : kind:job_kind -> unit -> string
-val instance : unit -> string
+val job : kind:job_kind -> (string, string) Eta.Effect.t
+val instance : unit -> (string, string) Eta.Effect.t

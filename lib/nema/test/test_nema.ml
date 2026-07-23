@@ -764,6 +764,26 @@ let test_ids_length_prefix_external_parts () =
   Alcotest.(check bool)
     "separator placement cannot collide" true (not (String.equal left right))
 
+let test_operational_ids_use_eta_entropy () =
+  let generate effect =
+    match run_eta_effect effect with
+    | Ok id -> id
+    | Error message -> Alcotest.fail message
+  in
+  let first = generate (Nema__Ids.job ~kind:Nema__Ids.Sync) in
+  let second = generate (Nema__Ids.job ~kind:Nema__Ids.Sync) in
+  let rebuild = generate (Nema__Ids.job ~kind:Nema__Ids.Rebuild) in
+  let instance = generate (Nema__Ids.instance ()) in
+  Alcotest.(check bool) "Sync prefix" true
+    (String.starts_with ~prefix:"sync-" first);
+  Alcotest.(check bool) "Rebuild prefix" true
+    (String.starts_with ~prefix:"rebuild-" rebuild);
+  Alcotest.(check bool) "instance prefix" true
+    (String.starts_with ~prefix:"nema-" instance);
+  Alcotest.(check int) "128-bit Sync nonce" 37 (String.length first);
+  Alcotest.(check int) "128-bit instance nonce" 37 (String.length instance);
+  Alcotest.(check bool) "fresh entropy" true (not (String.equal first second))
+
 let test_filter_path_under () =
   let filter =
     Filter.parse
@@ -2034,6 +2054,8 @@ let () =
             test_search_payload_version_constant;
           Alcotest.test_case "length prefixes external parts" `Quick
             test_ids_length_prefix_external_parts;
+          Alcotest.test_case "operational IDs use Eta entropy" `Quick
+            test_operational_ids_use_eta_entropy;
         ] );
       ( "service_state",
         [

@@ -456,9 +456,15 @@ let run_service () =
               Output.Stderr.error (Db.show_error error);
               Output.Exit.code Internal_error
           | Ok { conn; embedding_compatible; rebuild_required } ->
-              let instance_id = Service.new_instance_id () in
+              let instance_id = run_io_effect (Service.new_instance_id ()) in
               let base_url = Config.base_url config in
-              (match persist_instance ~instance_id ~base_url with
+              (match instance_id with
+              | Error message ->
+                  Db.close_connection conn;
+                  Unix.close lock_fd;
+                  Output.Stderr.error ("instance id generation failed: " ^ message);
+                  Output.Exit.code Internal_error
+              | Ok instance_id -> (match persist_instance ~instance_id ~base_url with
               | Error message ->
                   Db.close_connection conn;
                   Unix.close lock_fd;
@@ -632,7 +638,7 @@ let run_service () =
               Option.iter Service.close !service_ref;
               Db.close_connection conn;
               Unix.close lock_fd;
-              exit_code)))
+              exit_code))))
 
 let serve_cmd =
   let run () = run_service () in
@@ -1068,7 +1074,6 @@ let graph_cmd =
     ]
 
 let () =
-  Random.self_init ();
   let cmds =
     [
       init_cmd;

@@ -496,15 +496,20 @@ let clear_retry_error t =
   Result.map ignore (Job_store.clear_sync_retry t.jobs)
 
 let accept_job t kind =
-  let id =
-    Ids.job
-      ~kind:
-        (match kind with
-        | Service_state.Sync -> Ids.Sync
-        | Rebuild -> Ids.Rebuild)
-      ()
-  in
-  Job_store.accept t.jobs ~kind ~id ~accepted_at:(Time_util.now_unix ())
+  match
+    t.runtime.effects.run_io
+      (Ids.job
+         ~kind:
+           (match kind with
+           | Service_state.Sync -> Ids.Sync
+           | Rebuild -> Ids.Rebuild))
+  with
+  | Error message ->
+      Error
+        (Error.make ~code:Error.Internal_error
+           ~message:("generating job id failed: " ^ message) ())
+  | Ok id ->
+      Job_store.accept t.jobs ~kind ~id ~accepted_at:(Time_util.now_unix ())
   |> Result.map (fun (job, created) ->
          if created then (
            if kind = Service_state.Sync then t.embedding_dirty <- true;

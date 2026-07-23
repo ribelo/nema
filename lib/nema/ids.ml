@@ -69,20 +69,60 @@ let embedding_key ~embedding_config_hash ~payload_version ~search_text =
   digest
     [ "embedding"; embedding_config_hash; payload_version; search_text ]
 
-let random_hex bytes =
-  let buffer = Bytes.create bytes in
-  for i = 0 to bytes - 1 do
-    Bytes.set buffer i (Char.chr (Random.int 256))
-  done;
-  let text = Bytes.unsafe_to_string buffer in
-  Digest.string text |> Digest.to_hex
+let hex_of_bytes bytes =
+  let digits = "0123456789abcdef" in
+  let hex = Bytes.create (Bytes.length bytes * 2) in
+  Bytes.iteri
+    (fun index byte ->
+      let value = Char.code byte in
+      Bytes.set hex (index * 2) digits.[value lsr 4];
+      Bytes.set hex ((index * 2) + 1) digits.[value land 0xf])
+    bytes;
+  Bytes.unsafe_to_string hex
 
-let job ~kind () =
-  let now = Printf.sprintf "%.0f" (Unix.gettimeofday () *. 1000.) in
+let entropy_hex byte_count =
+  Eta.Effect.sync_result (fun () ->
+      match
+        try
+          Ok
+            (Unix.openfile "/dev/urandom"
+               [ Unix.O_RDONLY; Unix.O_CLOEXEC ] 0)
+        with Unix.Unix_error (error, operation, argument) ->
+          Error (Os_error.message error ~operation ~argument)
+      with
+      | Error _ as error -> error
+      | Ok fd ->
+          let bytes = Bytes.create byte_count in
+          let rec read offset =
+            if offset = byte_count then Ok ()
+            else
+              match Unix.read fd bytes offset (byte_count - offset) with
+              | 0 -> Error "read /dev/urandom: unexpected end of file"
+              | count -> read (offset + count)
+              | exception Unix.Unix_error (error, operation, argument) ->
+                  Error (Os_error.message error ~operation ~argument)
+          in
+          let read_result = read 0 in
+          let close_result =
+            match Unix.close fd with
+            | () -> Ok ()
+            | exception Unix.Unix_error (error, operation, argument) ->
+                Error (Os_error.message error ~operation ~argument)
+          in
+          match (read_result, close_result) with
+          | Ok (), Ok () -> Ok (hex_of_bytes bytes)
+          | Error message, Ok () -> Error message
+          | Ok (), Error message -> Error message
+          | Error message, Error close_message ->
+              Output.Stderr.error
+                ("closing entropy source after read failure failed: "
+               ^ close_message);
+              Error message)
+  |> Eta.Effect.named "nema.ids.entropy"
+
+let job ~kind =
   let kind = match kind with Sync -> "sync" | Rebuild -> "rebuild" in
-  kind ^ "-" ^ now ^ "-" ^ String.sub (random_hex 8) 0 8
+  entropy_hex 16 |> Eta.Effect.map (fun nonce -> kind ^ "-" ^ nonce)
 
 let instance () =
-  let pid = string_of_int (Unix.getpid ()) in
-  let now = Printf.sprintf "%.0f" (Unix.gettimeofday () *. 1000.) in
-  "nema-" ^ pid ^ "-" ^ now ^ "-" ^ String.sub (random_hex 8) 0 12
+  entropy_hex 16 |> Eta.Effect.map (fun nonce -> "nema-" ^ nonce)
