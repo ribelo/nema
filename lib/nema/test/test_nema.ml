@@ -1731,7 +1731,22 @@ let test_closed_markdown_link_targets () =
     (destination (Ast.Unresolved_reference "missing"));
   Alcotest.(check (option string))
     "unresolved inline has no title" None
-    (Ast.link_title Ast.Unresolved_inline)
+    (Ast.link_title Ast.Unresolved_inline);
+  let position = Position.unsafe_make ~start_offset:0 ~end_offset:1 in
+  let block definition : Ast.block =
+    {
+      position;
+      block_id = None;
+      value = Ast.Link_reference_definition definition;
+    }
+  in
+  Alcotest.(check bool)
+    "malformed definitions are a distinct state" false
+    (Ast.equal_block
+       (block Ast.Malformed_link_reference)
+       (block
+          (Ast.Defined_link_reference
+             { label = "ref"; destination = "note.md"; title = None })))
 
 let () =
   Alcotest.run "nema"

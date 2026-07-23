@@ -73,7 +73,13 @@ type code_kind = Generic | Mermaid | Math | Excalidraw
 type table_align = Left | Center | Right
 type table_row = Header of inline list list | Separator of table_align option list | Data of inline list list
 type task_status = Checked | Unchecked | Cancelled | Other of Uchar.t
-type link_reference = { label : string option; destination : string option; title : string option }
+type link_reference =
+  | Defined_link_reference of {
+      label : string;
+      destination : string;
+      title : string option;
+    }
+  | Malformed_link_reference
 
 let link_destination = function
   | Direct { destination; _ } | Resolved_reference { destination; _ } ->
@@ -249,10 +255,14 @@ and equal_block_value (left : block_value) (right : block_value) =
   | Footnote_def left, Footnote_def right ->
       String.equal left.label right.label && equal_list equal_block left.contents right.contents
   | Table left, Table right -> equal_list equal_table_row left right
-  | Link_reference_definition left, Link_reference_definition right ->
-      equal_option String.equal left.label right.label
-      && equal_option String.equal left.destination right.destination
+  | ( Link_reference_definition (Defined_link_reference left),
+      Link_reference_definition (Defined_link_reference right) ) ->
+      String.equal left.label right.label
+      && String.equal left.destination right.destination
       && equal_option String.equal left.title right.title
+  | ( Link_reference_definition Malformed_link_reference,
+      Link_reference_definition Malformed_link_reference ) ->
+      true
   | _ -> false
 
 and equal_table_row left right =

@@ -190,12 +190,20 @@ and of_block (block : Ast.block) =
         ]
     | Table rows ->
         [ ("kind", String "table"); ("rows", List (List.map table_row rows)) ]
-    | Link_reference_definition { label; destination; title } ->
+    | Link_reference_definition
+        (Defined_link_reference { label; destination; title }) ->
         [
           ("kind", String "link_reference_definition");
-          ("label", string_option label);
-          ("destination", string_option destination);
+          ("label", String label);
+          ("destination", String destination);
           ("title", string_option title);
+        ]
+    | Link_reference_definition Malformed_link_reference ->
+        [
+          ("kind", String "link_reference_definition");
+          ("label", Null);
+          ("destination", Null);
+          ("title", Null);
         ]
   in
   Object

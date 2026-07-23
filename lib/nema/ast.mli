@@ -73,7 +73,13 @@ type code_kind = Generic | Mermaid | Math | Excalidraw
 type table_align = Left | Center | Right
 type table_row = Header of inline list list | Separator of table_align option list | Data of inline list list
 type task_status = Checked | Unchecked | Cancelled | Other of Uchar.t
-type link_reference = { label : string option; destination : string option; title : string option }
+type link_reference =
+  | Defined_link_reference of {
+      label : string;
+      destination : string;
+      title : string option;
+    }
+  | Malformed_link_reference
 
 val link_destination : link_target -> string option
 val link_title : link_target -> string option

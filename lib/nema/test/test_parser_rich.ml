@@ -74,7 +74,17 @@ let test_reference_link_resolves_definition () =
          ];
      _;
    };
-   { value = Link_reference_definition { label = Some "ref"; destination = Some "https://example.com"; title = Some "Title" }; _ };
+   {
+     value =
+       Link_reference_definition
+         (Defined_link_reference
+            {
+              label = "ref";
+              destination = "https://example.com";
+              title = Some "Title";
+            });
+     _;
+   };
   ] ->
       ()
   | _ -> Alcotest.fail "expected resolved reference link and preserved definition"

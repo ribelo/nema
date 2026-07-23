@@ -34,7 +34,7 @@ let link_definition def =
   in
   let destination = def |> Cmarkit.Link_definition.dest |> Option.map fst in
   let title = def |> Cmarkit.Link_definition.title |> link_title in
-  { R.label; destination; title }
+  (label, destination, title)
 
 let obsidian_text_inlines ~base text = Parser_inline.parse ~base text
 
@@ -42,19 +42,19 @@ let rec link_from_cmarkit ~source ~base defs label reference =
   let target =
     match reference with
     | `Inline (def, _) ->
-        let def = link_definition def in
-        (match def.destination with
-        | Some destination -> R.Direct { destination; title = def.title }
+        let _, destination, title = link_definition def in
+        (match destination with
+        | Some destination -> R.Direct { destination; title }
         | None -> R.Unresolved_inline)
     | `Ref (_layout, _label, referenced) ->
         let label = Cmarkit.Label.text_to_string referenced in
         (match Cmarkit.Label.Map.find_opt (Cmarkit.Label.key referenced) defs with
         | Some (Cmarkit.Link_definition.Def (def, _)) ->
-            let def = link_definition def in
-            (match def.destination with
+            let _, destination, title = link_definition def in
+            (match destination with
             | Some destination ->
                 R.Resolved_reference
-                  { label; destination; title = def.title }
+                  { label; destination; title }
             | None -> R.Unresolved_reference label)
         | _ -> R.Unresolved_reference label)
   in
@@ -364,8 +364,15 @@ and block_from_cmarkit ~source ~base defs block_node =
       in
       block (span_of_meta ~base meta) (R.Footnote_def { label; contents })
   | Cmarkit.Block.Link_reference_definition (definition, meta) ->
+      let label, destination, title = link_definition definition in
+      let definition =
+        match (label, destination) with
+        | Some label, Some destination ->
+            R.Defined_link_reference { label; destination; title }
+        | _ -> R.Malformed_link_reference
+      in
       block (span_of_meta ~base meta)
-        (R.Link_reference_definition (link_definition definition))
+        (R.Link_reference_definition definition)
   | _ -> block position (R.Paragraph [])
 
 let line_text_without_newline = Parser_line.text_without_newline
@@ -396,7 +403,7 @@ let parse_frontmatter source source_lines =
 let rec references_from_block (block : R.block) =
   match block.value with
   | R.Link_reference_definition
-      { label = Some label; destination = Some destination; title } ->
+      (Defined_link_reference { label; destination; title }) ->
       [ { R.position = block.position; label; destination; title } ]
   | Block_quote blocks -> List.concat_map references_from_block blocks
   | Callout { contents; _ } -> List.concat_map references_from_block contents
