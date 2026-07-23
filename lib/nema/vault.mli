@@ -15,6 +15,13 @@ val pp_error : Format.formatter -> error -> unit
 val show_error : error -> string
 
 val make : string -> t
+val walk_with_directories :
+  ?absolute_path:string ->
+  ?vault_path:string ->
+  t ->
+  on_directory:
+    (vault_path:string -> absolute_path:string -> real_path:string -> bool) ->
+  (file list * error list, error) result
 val walk : t -> (file list * error list, error) result
 val read_file : t -> vault_path:string -> (string, error) result
 val content_hash_file : absolute_path:string -> (string, error) result

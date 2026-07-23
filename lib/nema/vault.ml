@@ -49,14 +49,21 @@ let join_vault parent name =
 external open_readonly_nofollow : string -> Unix.file_descr
   = "nema_open_readonly_nofollow"
 
-let walk vault =
+let walk_with_directories ?absolute_path ?(vault_path = "") vault ~on_directory =
   match realpath vault.root with
   | Error message -> Error (Io_error message)
   | Ok root_real ->
       let files = ref [] in
       let diagnostics = ref [] in
       let visited = Hashtbl.create 64 in
-      let rec walk_dir ~vault_prefix ~absolute ~logical_root_real =
+      let rec walk_dir ~vault_prefix ~absolute ~logical_root_real
+          ~directory_real =
+        if
+          not
+            (on_directory ~vault_path:vault_prefix ~absolute_path:absolute
+               ~real_path:directory_real)
+        then Ok ()
+        else
         match Unix.opendir absolute with
         | exception Unix.Unix_error (_, _, message) ->
             Error (Io_error (absolute ^ ": " ^ message))
@@ -145,6 +152,7 @@ let walk vault =
                                       walk_dir ~vault_prefix:child_vault
                                         ~absolute:child_abs
                                         ~logical_root_real:target_real
+                                        ~directory_real:target_real
                                     with
                                     | Error _ as error -> error
                                     | Ok () -> loop ()))
@@ -159,6 +167,7 @@ let walk vault =
                                 match
                                   walk_dir ~vault_prefix:child_vault
                                     ~absolute:child_abs ~logical_root_real
+                                    ~directory_real:child_real
                                 with
                                 | Error _ as error -> error
                                 | Ok () -> loop ()))
@@ -179,11 +188,86 @@ let walk vault =
                 in
                 loop ())
       in
+      let absolute = Option.value absolute_path ~default:vault.root in
+      let start =
+        if String.equal absolute vault.root then
+          Some (root_real, root_real)
+        else
+          match Unix.lstat absolute with
+          | exception Unix.Unix_error (_, _, message) ->
+              diagnostics :=
+                Symlink_excluded
+                  { path = vault_path; reason = "unresolvable path: " ^ message }
+                :: !diagnostics;
+              None
+          | { Unix.st_kind = S_LNK; _ } -> (
+              match Unix.stat absolute with
+              | exception Unix.Unix_error (_, _, message) ->
+                  diagnostics :=
+                    Symlink_excluded
+                      {
+                        path = vault_path;
+                        reason = "unresolvable symlink: " ^ message;
+                      }
+                    :: !diagnostics;
+                  None
+              | { Unix.st_kind = S_DIR; _ } -> (
+                  match realpath absolute with
+                  | Error message ->
+                      diagnostics :=
+                        Symlink_excluded { path = vault_path; reason = message }
+                        :: !diagnostics;
+                      None
+                  | Ok target_real ->
+                      if under_root ~root:root_real target_real then (
+                        diagnostics :=
+                          Symlink_excluded
+                            {
+                              path = vault_path;
+                              reason =
+                                "symlink target is already reachable inside the Vault";
+                            }
+                          :: !diagnostics;
+                        None)
+                      else if under_root ~root:target_real root_real then (
+                        diagnostics :=
+                          Symlink_excluded
+                            {
+                              path = vault_path;
+                              reason = "symlink points to a parent of the Vault";
+                            }
+                          :: !diagnostics;
+                        None)
+                      else Some (target_real, target_real))
+              | _ ->
+                  diagnostics :=
+                    Symlink_excluded
+                      {
+                        path = vault_path;
+                        reason = "file symlinks are not indexed";
+                      }
+                    :: !diagnostics;
+                  None)
+          | { Unix.st_kind = S_DIR; _ } -> (
+              match realpath absolute with
+              | Error message ->
+                  diagnostics :=
+                    Symlink_excluded { path = vault_path; reason = message }
+                    :: !diagnostics;
+                  None
+              | Ok directory_real -> Some (root_real, directory_real))
+          | _ -> None
+      in
       Hashtbl.add visited root_real ();
-      match
-        walk_dir ~vault_prefix:"" ~absolute:vault.root
-          ~logical_root_real:root_real
-      with
+      let walked =
+        match start with
+        | None -> Ok ()
+        | Some (logical_root_real, directory_real) ->
+            Hashtbl.replace visited directory_real ();
+            walk_dir ~vault_prefix:vault_path ~absolute ~logical_root_real
+              ~directory_real
+      in
+      match walked with
       | Error _ as error -> error
       | Ok () ->
           let files =
@@ -191,6 +275,10 @@ let walk vault =
             |> List.sort (fun a b -> String.compare a.vault_path b.vault_path)
           in
           Ok (files, List.rev !diagnostics)
+
+let walk vault =
+  walk_with_directories vault
+    ~on_directory:(fun ~vault_path:_ ~absolute_path:_ ~real_path:_ -> true)
 
 let read_file vault ~vault_path =
   match normalize_vault_path vault_path with

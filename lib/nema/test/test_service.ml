@@ -7672,6 +7672,26 @@ let test_vault_internal_symlink_excluded () =
       | [ Vault.Symlink_excluded { path = "dup"; _ } ] -> ()
       | _ -> Alcotest.fail "expected internal symlink excluded")
 
+let test_vault_directory_callback_uses_index_topology () =
+  let vault = temp_dir "nema-vault-directory-callback" in
+  let external_dir = temp_dir "nema-vault-directory-external" in
+  Unix.mkdir (Filename.concat vault "notes") 0o755;
+  Unix.symlink (Filename.concat vault "notes") (Filename.concat vault "dup");
+  Unix.symlink external_dir (Filename.concat vault "ext");
+  let directories = ref [] in
+  match
+    Vault.walk_with_directories (Vault.make vault)
+      ~on_directory:(fun ~vault_path ~absolute_path:_ ~real_path:_ ->
+        directories := vault_path :: !directories;
+        true)
+  with
+  | Error error -> Alcotest.fail (Vault.show_error error)
+  | Ok (_, _) ->
+      Alcotest.(check (list string))
+        "callback sees exactly indexed directory topology"
+        [ ""; "ext"; "notes" ]
+        (List.sort String.compare !directories)
+
 let test_property_exists_filter () =
   with_db (fun conn embedding ->
       let upsert path source =
@@ -10270,5 +10290,7 @@ let () =
             test_vault_file_symlink_excluded;
           Alcotest.test_case "internal symlink excluded" `Quick
             test_vault_internal_symlink_excluded;
+          Alcotest.test_case "directory callback uses index topology" `Quick
+            test_vault_directory_callback_uses_index_topology;
         ] );
     ]

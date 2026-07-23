@@ -8,7 +8,6 @@ type event = {
 type t = {
   fd : Unix.file_descr;
   vault_root : string;
-  root_real : string;
   (** wd -> absolute directory path *)
   by_wd : (int, string) Hashtbl.t;
   (** absolute directory path -> wd *)
@@ -32,33 +31,7 @@ let report_cleanup_error operation = function
            (Unix.error_message error) function_ argument)
   | exn -> Output.Stderr.error (operation ^ " failed: " ^ Printexc.to_string exn)
 
-let is_markdown name =
-  Filename.check_suffix name ".md"
-
-let join_vault parent name =
-  if parent = "" then name else parent ^ "/" ^ name
-
-let abs_join dir name = Filename.concat dir name
-
-let should_skip_name name =
-  name = "" || name = "." || name = ".." || name = ".obsidian"
-
-let starts_with ~prefix value =
-  let plen = String.length prefix in
-  String.length value >= plen && String.sub value 0 plen = prefix
-
-let under_root ~root candidate =
-  let prefix =
-    if String.ends_with ~suffix:Filename.dir_sep root then root
-    else root ^ Filename.dir_sep
-  in
-  String.equal candidate root || starts_with ~prefix candidate
-
-let supported_symlink_target t ~logical_root_real target_real =
-  not
-    (under_root ~root:t.root_real target_real
-    || under_root ~root:target_real t.root_real
-    || under_root ~root:target_real logical_root_real)
+let is_markdown name = Filename.check_suffix name ".md"
 
 let unregister_abs t absolute =
   match Hashtbl.find_opt t.real_by_abs absolute with
@@ -67,109 +40,17 @@ let unregister_abs t absolute =
       Hashtbl.remove t.real_by_abs absolute;
       Hashtbl.remove t.by_real real
 
-let rec add_dir_tree t ~absolute ~vault_prefix ~logical_root_real ~found =
-  match Unix.realpath absolute with
-  | exception Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) -> ()
-  | real ->
-      add_real_dir_tree t ~absolute ~vault_prefix ~logical_root_real ~found ~real
-
-and add_real_dir_tree t ~absolute ~vault_prefix ~logical_root_real ~found ~real =
-  let should_scan =
-    match Hashtbl.find_opt t.by_real real with
-    | Some watched ->
-        if not (String.equal watched absolute) then
-          diagnostic t ~vault_path:vault_prefix
-            "directory target is already reachable through another Vault path";
-        String.equal watched absolute
-    | None ->
-        let wd =
-          match Inotify.add_watch t.fd absolute ~mask:Inotify.mask_watch with
-          | exception Unix.Unix_error
-              ((Unix.ENOENT | Unix.ENOTDIR), _, _)
-            when not (String.equal absolute t.vault_root) ->
-              None
-          | exception Unix.Unix_error (err, _, _) ->
-              raise (Unix.Unix_error (err, "inotify_add_watch", absolute))
-          | wd -> Some wd
-        in
-        (match wd with
-        | None -> false
-        | Some wd ->
-            Hashtbl.replace t.by_wd wd absolute;
-            Hashtbl.replace t.by_abs absolute wd;
-            Hashtbl.replace t.by_real real absolute;
-            Hashtbl.replace t.real_by_abs absolute real;
-            true)
-  in
-  if should_scan then
-    match Unix.opendir absolute with
-    | exception Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) -> ()
-    | exception Unix.Unix_error (err, fn, arg) ->
-        raise (Unix.Unix_error (err, fn, arg))
-    | dir ->
-        Fun.protect
-          ~finally:(fun () -> Unix.closedir dir)
-          (fun () ->
-            let rec loop () =
-              match Unix.readdir dir with
-              | exception End_of_file -> ()
-              | name when should_skip_name name -> loop ()
-              | name ->
-                  let child_abs = abs_join absolute name in
-                  let child_vault = join_vault vault_prefix name in
-                  (match Unix.lstat child_abs with
-                  | exception Unix.Unix_error
-                      ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
-                      ()
-                  | exception Unix.Unix_error (err, fn, arg) ->
-                      raise (Unix.Unix_error (err, fn, arg))
-                  | { st_kind = S_DIR; _ } ->
-                      add_dir_tree t ~absolute:child_abs
-                        ~vault_prefix:child_vault ~logical_root_real ~found
-                  | { st_kind = S_LNK; _ } -> (
-                      match Unix.stat child_abs with
-                      | exception Unix.Unix_error _ -> ()
-                      | { st_kind = S_DIR; _ } ->
-                          (match Unix.realpath child_abs with
-                          | exception Unix.Unix_error
-                              ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
-                              ()
-                          | target_real ->
-                              if
-                                supported_symlink_target t ~logical_root_real
-                                  target_real
-                              then
-                                add_dir_tree t ~absolute:child_abs
-                                  ~vault_prefix:child_vault
-                                  ~logical_root_real:target_real ~found
-                              else
-                                diagnostic t ~vault_path:child_vault
-                                  "unsupported directory symlink target (inside, parent, or already reachable)")
-                      | _ -> ())
-                  | { st_kind = S_REG; _ } when is_markdown name ->
-                      let is_new =
-                        not (Hashtbl.mem t.known_files child_vault)
-                      in
-                      Hashtbl.replace t.known_files child_vault ();
-                      if is_new then found := child_vault :: !found
-                  | _ -> ());
-                  loop ()
-            in
-            loop ())
-
 let start ~vault_root =
   let root =
     if Filename.is_relative vault_root then
       Filename.concat (Sys.getcwd ()) vault_root
     else vault_root
   in
-  let root_real = Unix.realpath root in
   let fd = Inotify.init ~nonblock:true in
   let t =
     {
       fd;
       vault_root = root;
-      root_real;
       by_wd = Hashtbl.create 64;
       by_abs = Hashtbl.create 64;
       by_real = Hashtbl.create 64;
@@ -179,8 +60,32 @@ let start ~vault_root =
     }
   in
   (try
-     add_dir_tree t ~absolute:root ~vault_prefix:""
-       ~logical_root_real:root_real ~found:(ref [])
+     let on_directory ~vault_path:_ ~absolute_path ~real_path =
+       let wd =
+         match Inotify.add_watch t.fd absolute_path ~mask:Inotify.mask_watch with
+         | exception Unix.Unix_error (err, _, _) ->
+             raise (Unix.Unix_error (err, "inotify_add_watch", absolute_path))
+         | wd -> wd
+       in
+       Hashtbl.replace t.by_wd wd absolute_path;
+       Hashtbl.replace t.by_abs absolute_path wd;
+       Hashtbl.replace t.by_real real_path absolute_path;
+       Hashtbl.replace t.real_by_abs absolute_path real_path;
+       true
+     in
+     match Vault.walk_with_directories (Vault.make root) ~on_directory with
+     | Error error -> raise (Sys_error (Vault.show_error error))
+     | Ok (files, diagnostics) ->
+         List.iter
+           (fun (file : Vault.file) ->
+             Hashtbl.replace t.known_files file.vault_path ())
+           files;
+         List.iter
+           (function
+             | Vault.Symlink_excluded { path; reason } ->
+                 diagnostic t ~vault_path:path reason
+             | error -> diagnostic t ~vault_path:"" (Vault.show_error error))
+           diagnostics
    with
   | exn ->
       (try Unix.close fd with exn -> report_cleanup_error "closing failed watcher" exn);
@@ -199,26 +104,49 @@ let take_diagnostics t =
   diagnostics
 
 let note_directory t ~absolute_dir ~vault_prefix =
-  let logical_root_real =
-    match Unix.lstat absolute_dir with
-    | { st_kind = S_LNK; _ } ->
-        let target_real = Unix.realpath absolute_dir in
-        if
-          supported_symlink_target t ~logical_root_real:t.root_real target_real
-        then Some target_real
-        else (
-          diagnostic t ~vault_path:vault_prefix
-            "unsupported directory symlink target (inside, parent, or already reachable)";
-          None)
-    | _ -> Some t.root_real
+  let on_directory ~vault_path ~absolute_path ~real_path =
+    match Hashtbl.find_opt t.by_real real_path with
+    | Some watched ->
+        if not (String.equal watched absolute_path) then
+          diagnostic t ~vault_path
+            "directory target is already reachable through another Vault path";
+        false
+    | None -> (
+        match Inotify.add_watch t.fd absolute_path ~mask:Inotify.mask_watch with
+        | exception Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
+            diagnostic t ~vault_path
+              "directory disappeared while establishing its watch";
+            false
+        | exception Unix.Unix_error (err, _, _) ->
+            raise (Unix.Unix_error (err, "inotify_add_watch", absolute_path))
+        | wd ->
+            Hashtbl.replace t.by_wd wd absolute_path;
+            Hashtbl.replace t.by_abs absolute_path wd;
+            Hashtbl.replace t.by_real real_path absolute_path;
+            Hashtbl.replace t.real_by_abs absolute_path real_path;
+            true)
   in
-  match logical_root_real with
-  | None -> []
-  | Some logical_root_real ->
-      let found = ref [] in
-      add_dir_tree t ~absolute:absolute_dir ~vault_prefix ~logical_root_real
-        ~found;
-      List.rev !found
+  match
+    Vault.walk_with_directories ~absolute_path:absolute_dir
+      ~vault_path:vault_prefix (Vault.make t.vault_root) ~on_directory
+  with
+  | Error error ->
+      diagnostic t ~vault_path:vault_prefix (Vault.show_error error);
+      []
+  | Ok (files, diagnostics) ->
+      List.iter
+        (function
+          | Vault.Symlink_excluded { path; reason } ->
+              diagnostic t ~vault_path:path reason
+          | error -> diagnostic t ~vault_path:vault_prefix (Vault.show_error error))
+        diagnostics;
+      List.filter_map
+        (fun (file : Vault.file) ->
+          if Hashtbl.mem t.known_files file.vault_path then None
+          else (
+            Hashtbl.add t.known_files file.vault_path ();
+            Some file.vault_path))
+        files
 
 let under_directory ~directory path =
   directory = "" || String.equal path directory

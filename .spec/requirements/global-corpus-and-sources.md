@@ -25,6 +25,7 @@ directory target logically mounted through a supported symlink.
 - When a directory symlink beneath the Vault points to a fully disjoint directory, the system shall treat its target as logically mounted at the symlink's Vault path and shall index and watch eligible Markdown beneath it. ^vlt-sym1
 - If a directory symlink creates a loop, points to a parent, or points to another location already reachable inside the Vault, then the system shall exclude it and report an explicit diagnostic. ^vlt-sym2
 - The system shall not index or watch Markdown through a file symlink. ^vlt-sym3
+- Vault enumeration and recursive watch establishment shall use one canonical traversal and one symlink/exclusion policy; the watcher shall arm directories discovered by that traversal rather than implement a second filesystem walk. ^vlt-top1
 - If a Vault `.md` file is not valid UTF-8, then the system shall handle it as an isolated malformed file and report its path and decoding error. ^vlt-k2jx
 - The system shall not exclude a Vault `.md` file from indexing because of its file size. ^vlt-0pvi
 - The system shall maintain exactly one index and one graph for the configured Vault. ^src-nzlg
