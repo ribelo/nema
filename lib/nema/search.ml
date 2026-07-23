@@ -101,24 +101,34 @@ let bm25_query_text query =
     |> String.concat " "
     |> fun query -> Ok (Some query)
 
-let rec filter_cypher = function
-  | Filter.All children ->
-      children |> List.map filter_cypher |> String.concat " AND " |> fun s ->
-      "(" ^ s ^ ")"
-  | Any children ->
-      children |> List.map filter_cypher |> String.concat " OR " |> fun s ->
-      "(" ^ s ^ ")"
-  | Not child -> "NOT (" ^ filter_cypher child ^ ")"
-  | Path { op = Path_eq; value } -> Printf.sprintf "d.path = %S" value
+let filter_cypher filter =
+  let parameter next value =
+    let name = "filter_" ^ string_of_int next in
+    ("$" ^ name, Db.Param.string name value, next + 1)
+  in
+  let rec compile next = function
+    | Filter.All children -> compile_children next " AND " children
+    | Any children -> compile_children next " OR " children
+    | Not child ->
+      let text, params, next = compile next child in
+      ("NOT (" ^ text ^ ")", params, next)
+  | Path { op = Path_eq; value } ->
+      let name, param, next = parameter next value in
+      ("d.path = " ^ name, [ param ], next)
   | Path { op = Path_under; value } ->
-      Printf.sprintf "d.path STARTS WITH %S" (value ^ "/")
+      let name, param, next = parameter next (value ^ "/") in
+      ("d.path STARTS WITH " ^ name, [ param ], next)
   | Tag tag ->
       let key = Unicode_string.casefold tag in
-      Printf.sprintf
-        "EXISTS { MATCH (d)-[:Tagged]->(t:Tag) WHERE t.key = %S OR t.key STARTS WITH %S }"
-        key (key ^ "/")
-  | Freshness Current -> "d.state = 'current'"
-  | Freshness Stale -> "d.state = 'stale'"
+      let exact, exact_param, next = parameter next key in
+      let prefix, prefix_param, next = parameter next (key ^ "/") in
+      ( Printf.sprintf
+          "EXISTS { MATCH (d)-[:Tagged]->(t:Tag) WHERE t.key = %s OR t.key STARTS WITH %s }"
+          exact prefix,
+        [ exact_param; prefix_param ],
+        next )
+  | Freshness Current -> ("d.state = 'current'", [], next)
+  | Freshness Stale -> ("d.state = 'stale'", [], next)
   | Property { origin; path; op } ->
       let origin_clause =
         match origin with
@@ -128,9 +138,12 @@ let rec filter_cypher = function
       in
       (match op with
       | Exists ->
-          Printf.sprintf
-            "EXISTS { MATCH (d)-[:HasProperty]->(p:Property) WHERE %sp.path = %S }"
-            origin_clause path
+          let path_name, path_param, next = parameter next path in
+          ( Printf.sprintf
+              "EXISTS { MATCH (d)-[:HasProperty]->(p:Property) WHERE %sp.path = %s }"
+              origin_clause path_name,
+            [ path_param ],
+            next )
       | Eq (value_type, value) ->
           let vt =
             match value_type with
@@ -140,33 +153,62 @@ let rec filter_cypher = function
             | Boolean -> "boolean"
             | Date -> "date"
           in
-          Printf.sprintf
-            "EXISTS { MATCH (d)-[:HasProperty]->(p:Property) WHERE %sp.path = %S AND p.value_type = %S AND p.value = %S }"
-            origin_clause path vt (Output.Json.to_string value))
+          let path_name, path_param, next = parameter next path in
+          let type_name, type_param, next = parameter next vt in
+          let value_name, value_param, next =
+            parameter next (Output.Json.to_string value)
+          in
+          ( Printf.sprintf
+              "EXISTS { MATCH (d)-[:HasProperty]->(p:Property) WHERE %sp.path = %s AND p.value_type = %s AND p.value = %s }"
+              origin_clause path_name type_name value_name,
+            [ path_param; type_param; value_param ],
+            next ))
   | Reference { direction; document_path } -> (
       (* Expand ResolvesTo* separately: Ladybug mishandles relationship-type
          unions with coalesce inside some EXISTS shapes (see orphans). *)
       match direction with
       | Outgoing ->
-          Printf.sprintf
-            "(EXISTS { MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document) WHERE td.path = %S AND r.kind IN ['link','embed','property'] } OR EXISTS { MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section) WHERE ts.document_path = %S AND r.kind IN ['link','embed','property'] } OR EXISTS { MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block) WHERE tb.document_path = %S AND r.kind IN ['link','embed','property'] })"
-            document_path document_path document_path
+          let name, param, next = parameter next document_path in
+          ( Printf.sprintf
+              "(EXISTS { MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document) WHERE td.path = %s AND r.kind IN ['link','embed','property'] } OR EXISTS { MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section) WHERE ts.document_path = %s AND r.kind IN ['link','embed','property'] } OR EXISTS { MATCH (d)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block) WHERE tb.document_path = %s AND r.kind IN ['link','embed','property'] })"
+              name name name,
+            [ param ],
+            next )
       | Incoming ->
-          Printf.sprintf
-            "(EXISTS { MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document) WHERE src.path = %S AND td.path = d.path AND r.kind IN ['link','embed','property'] } OR EXISTS { MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section) WHERE src.path = %S AND ts.document_path = d.path AND r.kind IN ['link','embed','property'] } OR EXISTS { MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block) WHERE src.path = %S AND tb.document_path = d.path AND r.kind IN ['link','embed','property'] })"
-            document_path document_path document_path)
+          let name, param, next = parameter next document_path in
+          ( Printf.sprintf
+              "(EXISTS { MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToDocument]->(td:Document) WHERE src.path = %s AND td.path = d.path AND r.kind IN ['link','embed','property'] } OR EXISTS { MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToSection]->(ts:Section) WHERE src.path = %s AND ts.document_path = d.path AND r.kind IN ['link','embed','property'] } OR EXISTS { MATCH (src:Document)-[:HasReference]->(r:Reference)-[:ResolvesToBlock]->(tb:Block) WHERE src.path = %s AND tb.document_path = d.path AND r.kind IN ['link','embed','property'] })"
+              name name name,
+            [ param ],
+            next ))
+  and compile_children next separator children =
+    let rec loop texts params next = function
+      | [] ->
+          ( "(" ^ String.concat separator (List.rev texts) ^ ")",
+            List.rev params,
+            next )
+      | child :: rest ->
+          let text, child_params, next = compile next child in
+          loop (text :: texts) (List.rev_append child_params params) next rest
+    in
+    loop [] [] next children
+  in
+  let text, params, _ = compile 0 filter in
+  (text, params)
 
 let eligible_chunk_ids conn filter =
-  let where =
+  let where, params =
     match filter with
-    | None -> ""
-    | Some filter -> " WHERE " ^ filter_cypher filter
+    | None -> ("", [])
+    | Some filter ->
+        let text, params = filter_cypher filter in
+        (" WHERE " ^ text, params)
   in
   let cypher =
     "MATCH (d:Document)-[:HasSection]->(:Section)-[:HasSearchChunk]->(c:SearchChunk)"
     ^ where ^ " RETURN DISTINCT c.id AS id"
   in
-  let q = Db.Query.raw ~cypher ~decode:Db.Decode.(string "id") () in
+  let q = Db.Query.raw ~cypher ~params ~decode:Db.Decode.(string "id") () in
   Db.Connection.query conn q |> db "filter eligible search chunks"
 
 let bm25 conn ~query ~top_k ~eligible =
