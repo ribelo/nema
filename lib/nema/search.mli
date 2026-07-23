@@ -51,5 +51,4 @@ val candidate_depth : top:int -> eligible:int -> (int, error) result
 val rrf :
   bm25:(string * float) list ->
   vector:(string * float) list ->
-  top_k:int ->
   (string * float) list

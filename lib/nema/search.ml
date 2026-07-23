@@ -299,7 +299,7 @@ let vector_search conn ~query_vec ~top_k ~eligible =
             in
             Db.Connection.query conn q |> db "query SearchChunk vector")
 
-let rrf ~bm25 ~vector ~top_k =
+let rrf ~bm25 ~vector =
   let scores = Hashtbl.create 64 in
   let add rank id =
     let contrib = 1.0 /. (float_of_int rrf_k +. float_of_int rank) in
@@ -313,13 +313,6 @@ let rrf ~bm25 ~vector ~top_k =
          match Float.compare s2 s1 with
          | 0 -> String.compare id1 id2
          | c -> c)
-  |> fun rows ->
-  let rec take n = function
-    | [] -> []
-    | _ when n <= 0 -> []
-    | x :: xs -> x :: take (n - 1) xs
-  in
-  take top_k rows
 
 let hydrate_backlinks conn ~document_path =
   (* Collect via three direct MATCH branches then aggregate in OCaml. Ladybug
@@ -556,9 +549,7 @@ let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
       let* vector_rows =
         vector_search conn ~query_vec ~top_k:depth ~eligible:eligible_ids
       in
-      let ranked =
-        rrf ~bm25:bm25_rows ~vector:vector_rows ~top_k:(max top depth)
-      in
+      let ranked = rrf ~bm25:bm25_rows ~vector:vector_rows in
       finalize conn ~top ranked
         ~score_of:(fun score -> Some score)
         ~distance_of:(fun _ -> None)

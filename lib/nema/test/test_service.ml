@@ -307,16 +307,17 @@ let test_rrf_and_candidate_depth () =
     Search.rrf
       ~bm25:[ ("a", 1.0); ("b", 0.5); ("c", 0.1) ]
       ~vector:[ ("b", 0.9); ("a", 0.2); ("d", 0.05) ]
-      ~top_k:3
   in
   match fused with
-  | (id0, _) :: (id1, _) :: (id2, _) :: [] ->
+  | (id0, _) :: (id1, _) :: (id2, _) :: (id3, _) :: [] ->
       (* a ranks 1 in BM25 and 2 in vector; b ranks 2 BM25 and 1 vector. *)
       Alcotest.(check bool)
         "top ids are a/b" true
         (List.sort String.compare [ id0; id1 ] = [ "a"; "b" ]);
-      Alcotest.(check bool) "third present" true (id2 = "c" || id2 = "d")
-  | _ -> Alcotest.fail "expected three fused rows"
+      Alcotest.(check (list string))
+        "full union preserved" [ "c"; "d" ]
+        (List.sort String.compare [ id2; id3 ])
+  | _ -> Alcotest.fail "expected the full four-row fused union"
 
 let run_cypher effect =
   let effect =
@@ -4999,7 +5000,7 @@ let test_shared_embedding_cache_keeps_distinct_chunks () =
 let test_rrf_k_is_sixty () =
   (* Rank-1 contribution is 1/(60+1). *)
   let fused =
-    Search.rrf ~bm25:[ ("only", 1.0) ] ~vector:[ ("only", 0.0) ] ~top_k:1
+    Search.rrf ~bm25:[ ("only", 1.0) ] ~vector:[ ("only", 0.0) ]
   in
   match fused with
   | [ ("only", score) ] ->
