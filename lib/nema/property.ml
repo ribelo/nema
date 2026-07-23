@@ -17,6 +17,20 @@ type t = {
   value : Output.Json.t;
 }
 
+let escape_path_token token =
+  token
+  |> String.split_on_char '~'
+  |> String.concat "~0"
+  |> String.split_on_char '/'
+  |> String.concat "~1"
+
+let path_of_tokens = function
+  | [] -> ""
+  | tokens ->
+      tokens |> List.map escape_path_token
+      |> List.map (fun token -> "/" ^ token)
+      |> String.concat ""
+
 let value_type_to_string = function
   | Object -> "object"
   | Array -> "array"
@@ -99,7 +113,7 @@ let project_frontmatter ~document_path fields =
           incr counter;
           [
             make ~document_path ~origin:"frontmatter"
-              ~path:(Json_pointer.of_tokens tokens)
+              ~path:(path_of_tokens tokens)
               ~ordinal ~value_type:(classify_yaml value) ~value:(property_json value);
           ]
         in
@@ -113,7 +127,7 @@ let project_frontmatter ~document_path fields =
           incr counter;
           [
             make ~document_path ~origin:"frontmatter"
-              ~path:(Json_pointer.of_tokens tokens)
+              ~path:(path_of_tokens tokens)
               ~ordinal ~value_type:(classify_yaml value) ~value:(property_json value);
           ]
         in
@@ -127,7 +141,7 @@ let project_frontmatter ~document_path fields =
         incr counter;
         [
           make ~document_path ~origin:"frontmatter"
-            ~path:(Json_pointer.of_tokens tokens)
+            ~path:(path_of_tokens tokens)
             ~ordinal ~value_type:(classify_yaml value) ~value:(property_json value);
         ]
   in

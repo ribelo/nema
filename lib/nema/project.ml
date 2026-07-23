@@ -526,7 +526,7 @@ let property_references ~path ~source fields =
             [
               make_reference ~path ~origin:"frontmatter" ~kind:"property"
                 ~byte_start ~byte_end ~link
-                ~property_path:(Some (Json_pointer.of_tokens tokens))
+                ~property_path:(Some (Property.path_of_tokens tokens))
                 ~property_ordinal:(Some current_ordinal) ();
             ])
     | Yaml_null | Yaml_bool _ | Yaml_number _ | Yaml_date _ -> []
