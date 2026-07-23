@@ -2001,6 +2001,32 @@ let test_project_collects_nested_tags_and_block_ids () =
             ("block " ^ block_id) true (List.mem block_id block_ids))
         [ "root-block"; "quote-block" ]
 
+let test_property_yaml_numbers_are_validated () =
+  let yaml value : Ast.yaml =
+    {
+      position = Position.unsafe_make ~start_offset:0 ~end_offset:(String.length value);
+      value = Ast.Yaml_number value;
+    }
+  in
+  Alcotest.(check bool)
+    "valid frontmatter number preserves its lexeme" true
+    (Output.Json.equal
+       (Property.yaml_to_json (yaml "1.00e2"))
+       (Output.Json.Number "1.00e2"));
+  (match
+     Property.project_frontmatter ~document_path:"number.md"
+       [ ("number", yaml "1.00e2") ]
+   with
+  | [ property ] ->
+      Alcotest.(check bool)
+        "projected Property number is canonical" true
+        (Output.Json.equal property.Property.value (Output.Json.Number "1e2"))
+  | _ -> Alcotest.fail "one scalar must project to one Property");
+  Alcotest.check_raises "malformed number fails loudly"
+    (Invalid_argument
+       "invalid YAML number \"--1\" in projected AST: invalid JSON number")
+    (fun () -> ignore (Property.yaml_to_json (yaml "--1")))
+
 let test_opaque_raw_source_matches_source_range () =
   let source =
     String.concat ""
@@ -2240,6 +2266,8 @@ let () =
             test_project_title_precedence;
           Alcotest.test_case "collect nested tags and block ids" `Quick
             test_project_collects_nested_tags_and_block_ids;
+          Alcotest.test_case "validate projected YAML numbers" `Quick
+            test_property_yaml_numbers_are_validated;
           Alcotest.test_case "opaque raw source is exact source slice" `Quick
             test_opaque_raw_source_matches_source_range;
         ] );

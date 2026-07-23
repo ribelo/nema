@@ -40,6 +40,7 @@ interpretation (see `profiles-and-views`) and in callers, never in the schema.
 - `Property.origin` shall be exactly `frontmatter` or `inline`. ^schm-porg
 - `Property` columns shall be exactly `id STRING PRIMARY KEY`, `document_path STRING`, `origin STRING`, `path STRING`, `ordinal INT64`, `value_type STRING`, and `value STRING`, where `value` stores JSON text for the observed value. ^schm-prp1
 - `Property.value_type` shall be exactly `object`, `array`, `null`, `string`, `number`, `boolean`, or `date`. ^schm-pty1
+- A projected frontmatter Property whose observed type is `number` shall carry one validated canonical JSON number lexeme; malformed numeric AST values shall fail projection rather than be emitted as invalid JSON or silently retyped as strings. ^schm-pnum
 - A Property path shall use the empty string for its value root, `/`-prefixed reference tokens, `~0` for a literal `~`, `~1` for a literal `/`, and zero-based decimal array indexes as defined by RFC 6901. ^schm-jp69
 - The system shall project object, array, explicit-null, and scalar Property values so queries can distinguish a missing path from an empty container or explicit null. ^schm-o3jj
 - The system shall record each link, embed, and property-valued document reference as a first-class reference carrying its origin, path, raw target, and optional resolution to a document, section, or block. ^schm-pz6h

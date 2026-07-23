@@ -50,28 +50,32 @@ let value_type_of_string = function
   | "date" -> Some Date
   | _ -> None
 
-let rec yaml_to_json (yaml : Ast.yaml) =
+let yaml_number_to_json ~canonical_numbers value =
+  match Output.Json.Number.canonical value with
+  | Ok canonical ->
+      Output.Json.Number (if canonical_numbers then canonical else value)
+  | Error message ->
+      invalid_arg
+        (Printf.sprintf "invalid YAML number %S in projected AST: %s" value
+           message)
+
+let rec yaml_to_json_with ~canonical_numbers (yaml : Ast.yaml) =
   match yaml.value with
   | Ast.Yaml_null -> Output.Json.Null
   | Yaml_bool value -> Output.Json.Bool value
-  | Yaml_number value -> Output.Json.Number value
+  | Yaml_number value -> yaml_number_to_json ~canonical_numbers value
   | Yaml_date value | Yaml_string value -> Output.Json.String value
-  | Yaml_list values -> Output.Json.List (List.map yaml_to_json values)
+  | Yaml_list values ->
+      Output.Json.List (List.map (yaml_to_json_with ~canonical_numbers) values)
   | Yaml_object fields ->
       Output.Json.Object
-        (List.map (fun (key, value) -> (key, yaml_to_json value)) fields)
+        (List.map
+           (fun (key, value) ->
+             (key, yaml_to_json_with ~canonical_numbers value))
+           fields)
 
-let rec property_json (yaml : Ast.yaml) =
-  match yaml.value with
-  | Ast.Yaml_number value -> (
-      match Output.Json.Number.canonical value with
-      | Ok value -> Output.Json.Number value
-      | Error _ -> Output.Json.String value)
-  | Yaml_list values -> Output.Json.List (List.map property_json values)
-  | Yaml_object fields ->
-      Output.Json.Object
-        (List.map (fun (key, value) -> (key, property_json value)) fields)
-  | _ -> yaml_to_json yaml
+let yaml_to_json = yaml_to_json_with ~canonical_numbers:false
+let property_json = yaml_to_json_with ~canonical_numbers:true
 
 let classify_json = function
   | Output.Json.Null -> Null
