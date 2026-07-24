@@ -622,7 +622,7 @@ type meta = {
   embedding : embedding_publication;
 }
 
-let set_embedding_publication conn publication =
+let publish_embedding_state_now conn publication =
   let operation, cypher, params =
     match publication with
     | Incomplete ->
@@ -637,6 +637,10 @@ let set_embedding_publication conn publication =
   Db.with_checkpoint_on_commit conn ~operation (fun () ->
       Db.Connection.exec ~params conn cypher)
   |> db operation
+
+let publish_embedding_state conn publication =
+  Eta.Effect.sync_result (fun () -> publish_embedding_state_now conn publication)
+  |> Eta.Effect.named "nema.corpus.publish_embedding_state"
 
 let read_meta conn =
   let q =

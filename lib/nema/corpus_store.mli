@@ -65,8 +65,8 @@ type meta = {
   embedding : embedding_publication;
 }
 
-val set_embedding_publication :
-  Db.Connection.t -> embedding_publication -> (unit, error) result
+val publish_embedding_state :
+  Db.Connection.t -> embedding_publication -> (unit, error) Eta.Effect.t
 
 val read_meta :
   Db.Connection.t ->

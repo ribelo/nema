@@ -1088,7 +1088,9 @@ let mark_embedding_idle_or_waiting t ~now =
               with
               | Error verification_error -> (
                   match
-                    Corpus_store.set_embedding_publication t.conn Corpus_store.Incomplete
+                    t.runtime.effects.run_io
+                      (Corpus_store.publish_embedding_state t.conn
+                         Corpus_store.Incomplete)
                   with
                   | Ok () -> Error (Corpus_store.show_error verification_error)
                   | Error publication_error ->
@@ -1097,8 +1099,9 @@ let mark_embedding_idle_or_waiting t ~now =
                        ^ Corpus_store.show_error publication_error))
               | Ok generation -> (
                   match
-                    Corpus_store.set_embedding_publication t.conn
-                      (Corpus_store.Ready generation)
+                    t.runtime.effects.run_io
+                      (Corpus_store.publish_embedding_state t.conn
+                         (Corpus_store.Ready generation))
                   with
                   | Ok () -> Ok ()
                   | Error error -> Error (Corpus_store.show_error error)))
@@ -1343,8 +1346,9 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                       (Corpus_store.show_error error, Some (covered, total))
                 | Ok generation -> (
                     match
-                      Corpus_store.set_embedding_publication t.conn
-                        (Corpus_store.Ready generation)
+                      t.runtime.effects.run_io
+                        (Corpus_store.publish_embedding_state t.conn
+                           (Corpus_store.Ready generation))
                     with
                     | Error error ->
                         Sync_publication_failed

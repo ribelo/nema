@@ -195,6 +195,9 @@ let publish_embeddings conn ~embedding_config ~items =
             (Nema__Corpus_store.File_error
                "test embedding publication was unexpectedly superseded"))
 
+let test_publish_embedding_state conn state =
+  run_eta_effect (Nema__Corpus_store.publish_embedding_state conn state)
+
 let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
     ~embedding_compatible ~provider_available ~covered ~total ~worker_state
     ~next_batch_at =
@@ -3495,7 +3498,7 @@ let test_embedding_ready_requires_matching_generation () =
                 | Ok g -> g
               in
               (match
-                 Nema__Corpus_store.set_embedding_publication conn (Nema__Corpus_store.Ready generation)
+                 test_publish_embedding_state conn (Nema__Corpus_store.Ready generation)
                with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
               | Ok () -> ());
@@ -5005,6 +5008,25 @@ let test_corpus_publication_defers_transaction_until_run () =
           Alcotest.failf "expected one deferred publication row, got %d"
             (List.length rows))
 
+let test_embedding_state_publication_is_lazy () =
+  with_db (fun conn _embedding ->
+      let effect =
+        Nema__Corpus_store.publish_embedding_state conn
+          (Nema__Corpus_store.Ready 0L)
+      in
+      (match Nema__Corpus_store.read_meta conn with
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+      | Ok { embedding = Incomplete; _ } -> ()
+      | Ok _ -> Alcotest.fail "embedding state changed during effect assembly");
+      match run_eta_effect effect with
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+      | Ok () -> (
+          match Nema__Corpus_store.read_meta conn with
+          | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+          | Ok { embedding = Ready generation; _ } ->
+              Alcotest.(check int64) "published readiness" 0L generation
+          | Ok _ -> Alcotest.fail "embedding readiness was not published"))
+
 let test_cached_embedding_materialization_is_transactional () =
   with_db (fun conn embedding ->
       let source = "# First\n\nfirst cache body\n\n## Second\n\nsecond cache body\n" in
@@ -5545,7 +5567,7 @@ let test_shared_embedding_cache_keeps_distinct_chunks () =
         | Ok g -> g
       in
       (match
-         Nema__Corpus_store.set_embedding_publication conn (Nema__Corpus_store.Ready generation)
+         test_publish_embedding_state conn (Nema__Corpus_store.Ready generation)
        with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
@@ -7745,7 +7767,7 @@ let test_vector_search_exposes_distance () =
                 | Ok g -> g
               in
               (match
-                 Nema__Corpus_store.set_embedding_publication conn (Nema__Corpus_store.Ready generation)
+                 test_publish_embedding_state conn (Nema__Corpus_store.Ready generation)
                with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
               | Ok () -> ());
@@ -7868,7 +7890,7 @@ let test_hybrid_search_with_vectors () =
         | Ok g -> g
       in
       (match
-         Nema__Corpus_store.set_embedding_publication conn (Nema__Corpus_store.Ready generation)
+         test_publish_embedding_state conn (Nema__Corpus_store.Ready generation)
        with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
@@ -10728,6 +10750,8 @@ let () =
             test_structural_publication_owns_generation;
           Alcotest.test_case "Corpus publication is a lazy Eta effect" `Quick
             test_corpus_publication_defers_transaction_until_run;
+          Alcotest.test_case "embedding state publication is lazy" `Quick
+            test_embedding_state_publication_is_lazy;
           Alcotest.test_case "cached embedding materialization transactional"
             `Quick test_cached_embedding_materialization_is_transactional;
           Alcotest.test_case "property wikilink reference resolves" `Quick
