@@ -29,6 +29,7 @@ environment, and its absence never prevents structural service startup.
 - The system shall change `embedding_input_changed_at` exactly when a SearchChunk's `embedding_key` changes and shall use the persisted timestamp to determine quiet-period eligibility across Service restarts. ^embd-ukwi
 - When no embedding quiet period is configured, the system shall use five minutes from the SearchChunk's most recent embedding-input change. ^embd-trl2
 - When `nema sync` is invoked, the system shall bypass the embedding quiet period for current queued demand and trigger the Embedding worker immediately. ^embd-el44
+- When Rebuild publishes a new embedding queue, the system shall bypass the embedding quiet period and trigger the Embedding worker immediately. ^embd-rbyp
 - Before dispatching an embedding batch, the system shall remove superseded demand and shall not request an embedding already present in the cache. ^embd-tf34
 - The system shall reject an embedding-provider batch response whose item count is wrong, whose requested item is missing, whose vector contains a non-finite number, or whose vector dimension differs from configured dimensions. ^embd-rsp1
 - If an embedding-provider batch response is invalid, then the system shall publish none of that batch, record an actionable provider error, and apply the bounded retry policy. ^embd-rsp2

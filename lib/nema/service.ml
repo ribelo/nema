@@ -1666,6 +1666,10 @@ let run_rebuild_job t (job : Service_state.job) =
           | Error error -> log_persistence_error error);
           Rebuild_not_completed
       | Ok items ->
+          if items <> [] then (
+            Embedding_worker.set_bypass_quiet t.worker true;
+            Embedding_worker.set_dirty t.worker true;
+            signal_background t);
           let rebuild_summary =
             Service_state.Rebuild_summary
               {
