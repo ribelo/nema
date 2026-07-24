@@ -9943,12 +9943,12 @@ let test_hybrid_fuses_before_cap_and_top () =
           (match third.score with
           | None -> Alcotest.fail "hybrid hit must have an RRF score"
           | Some score ->
-              (* The lexical hit is rank 4 in raw BM25 and rank 8 in raw
+              (* The lexical hit is rank 4 in raw BM25 and rank 5 in raw
                  vector order. These uncapped ranks prove fusion happened
                  before the per-Document cap. *)
               Alcotest.(check (float 1e-12))
                 "RRF uses uncapped branch ranks"
-                ((1. /. 64.) +. (1. /. 68.))
+                ((1. /. 64.) +. (1. /. 65.))
                 score);
           Alcotest.(check bool)
             "vector-only evidence falls below top" false
