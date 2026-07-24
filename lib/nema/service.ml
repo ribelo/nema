@@ -2210,6 +2210,59 @@ let run_cypher t ~cypher ~params =
                ~message:(Cypher.show_error error) ())
       | Ok rows -> json_response (Output.Json.List rows))
 
+let graph_target_to_json = function
+  | Graph_query.Unresolved -> Output.Json.Null
+  | Document document_path ->
+      Output.Json.Object [ ("document_path", Output.Json.String document_path) ]
+  | Section { document_path; section_id } ->
+      Output.Json.Object
+        [
+          ("document_path", Output.Json.String document_path);
+          ("section_id", Output.Json.String section_id);
+        ]
+  | Block { document_path; block_id } ->
+      Output.Json.Object
+        [
+          ("document_path", Output.Json.String document_path);
+          ("block_id", Output.Json.String block_id);
+        ]
+
+let graph_link_to_json (row : Graph_query.link) =
+  Output.Json.Object
+    [
+      ("reference_id", Output.Json.String row.reference_id);
+      ("kind", Output.Json.String row.kind);
+      ("raw_target", Output.Json.String row.raw_target);
+      ("resolved", Output.Json.Bool (row.target <> Graph_query.Unresolved));
+      ("target", graph_target_to_json row.target);
+    ]
+
+let graph_backlink_to_json (row : Graph_query.backlink) =
+  Output.Json.Object
+    [
+      ("reference_id", Output.Json.String row.reference_id);
+      ("kind", Output.Json.String row.kind);
+      ("source_document_path", Output.Json.String row.source_document_path);
+    ]
+
+let graph_tagged_to_json (row : Graph_query.tagged) =
+  Output.Json.Object
+    [
+      ("document_path", Output.Json.String row.document_path);
+      ("tag", Output.Json.String row.tag);
+    ]
+
+let graph_orphan_to_json (row : Graph_query.orphan) =
+  Output.Json.Object
+    [ ("document_path", Output.Json.String row.document_path) ]
+
+let graph_neighbor_to_json (row : Graph_query.neighbor) =
+  Output.Json.Object
+    [
+      ("document_path", Output.Json.String row.document_path);
+      ("distance", Output.Json.Int row.distance);
+    ]
+
 let handler t request =
   let method_ = String.uppercase_ascii request.Eta_http.Server.Request.method_ in
   let path = request.path in
@@ -2340,14 +2393,20 @@ let handler t request =
                                           t.runtime.effects.run_io
                                             (Graph_query.links t.conn
                                                ~document_path:record.path)
+                                          |> Result.map
+                                               (List.map graph_link_to_json)
                                       | "/graph/backlinks" ->
                                           t.runtime.effects.run_io
                                             (Graph_query.backlinks t.conn
                                                ~document_path:record.path)
+                                          |> Result.map
+                                               (List.map graph_backlink_to_json)
                                       | _ ->
                                           t.runtime.effects.run_io
                                             (Graph_query.neighborhood t.conn
                                                ~document_path:record.path ~depth)
+                                          |> Result.map
+                                               (List.map graph_neighbor_to_json)
                                     in
                                     match result with
                                     | Error (Graph_query.Api e) -> error_response e
@@ -2381,7 +2440,9 @@ let handler t request =
                                   (Error.make ~code:Error.Internal_error
                                      ~message:(Graph_query.show_error e) ())
                             | Ok rows ->
-                                json_response (Output.Json.List rows))))))
+                                json_response
+                                  (Output.Json.List
+                                     (List.map graph_tagged_to_json rows)))))))
   | "POST", "/graph/orphans" ->
       with_json_body request ~allowed:[] (function
         | Error e -> error_response e
@@ -2401,7 +2462,10 @@ let handler t request =
                             error_response
                               (Error.make ~code:Error.Internal_error
                                  ~message:(Graph_query.show_error e) ())
-                        | Ok rows -> json_response (Output.Json.List rows)))))
+                        | Ok rows ->
+                            json_response
+                              (Output.Json.List
+                                 (List.map graph_orphan_to_json rows))))))
   | _ ->
       respond
         (error_response

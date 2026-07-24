@@ -16,13 +16,30 @@ let db operation = function
   | Ok value -> Ok value
   | Error cause -> Error (Db_error { operation; cause })
 
-type resolution_target =
+type target =
   | Unresolved
   | Document of string
   | Section of { document_path : string; section_id : string }
   | Block of { document_path : string; block_id : string }
 
-let resolution_target (doc_path : Db.Value.t) (section_id : Db.Value.t)
+type link = {
+  reference_id : string;
+  kind : string;
+  raw_target : string;
+  target : target;
+}
+
+type backlink = {
+  reference_id : string;
+  kind : string;
+  source_document_path : string;
+}
+
+type tagged = { document_path : string; tag : string }
+type orphan = { document_path : string }
+type neighbor = { document_path : string; distance : int }
+
+let decode_target (doc_path : Db.Value.t) (section_id : Db.Value.t)
     (section_doc : Db.Value.t) (block_id : Db.Value.t) (block_doc : Db.Value.t) =
   match (doc_path, section_id, section_doc, block_id, block_doc) with
   | Null, Null, Null, Null, Null -> Ok Unresolved
@@ -40,23 +57,6 @@ let resolution_target (doc_path : Db.Value.t) (section_id : Db.Value.t)
                Eta_ladybug.Invalid_value
                  "reference has an invalid or multiple resolution target";
            })
-
-let target_to_json = function
-  | Unresolved -> Output.Json.Null
-  | Document path ->
-      Output.Json.Object [ ("document_path", Output.Json.String path) ]
-  | Section { document_path; section_id } ->
-      Output.Json.Object
-        [
-          ("document_path", Output.Json.String document_path);
-          ("section_id", Output.Json.String section_id);
-        ]
-  | Block { document_path; block_id } ->
-      Output.Json.Object
-        [
-          ("document_path", Output.Json.String document_path);
-          ("block_id", Output.Json.String block_id);
-        ]
 
 let links_now conn ~document_path =
   let cypher =
@@ -91,21 +91,11 @@ let links_now conn ~document_path =
             ((doc_path, section_id, section_doc), (block_id, block_doc)) )
           :: rest -> (
             match
-              resolution_target doc_path section_id section_doc block_id block_doc
+              decode_target doc_path section_id section_doc block_id block_doc
             with
             | Error _ as error -> error
             | Ok target ->
-                let json =
-                  Output.Json.Object
-                    [
-                      ("reference_id", Output.Json.String reference_id);
-                      ("kind", Output.Json.String kind);
-                      ("raw_target", Output.Json.String raw_target);
-                      ("resolved", Output.Json.Bool (target <> Unresolved));
-                      ("target", target_to_json target);
-                    ]
-                in
-                encode (json :: acc) rest)
+                encode ({ reference_id; kind; raw_target; target } :: acc) rest)
       in
       encode [] rows
 
@@ -141,13 +131,7 @@ let backlinks_now conn ~document_path =
       Ok
         (List.map
            (fun (reference_id, kind, source_document_path) ->
-             Output.Json.Object
-               [
-                 ("reference_id", Output.Json.String reference_id);
-                 ("kind", Output.Json.String kind);
-                 ( "source_document_path",
-                   Output.Json.String source_document_path );
-               ])
+             { reference_id; kind; source_document_path })
            rows)
 
 let validate_tag tag =
@@ -180,15 +164,7 @@ let tagged_now conn ~tag =
     match Db.Connection.query conn q |> db "graph tagged" with
     | Error _ as error -> error
     | Ok rows ->
-        Ok
-          (List.map
-             (fun (document_path, tag) ->
-               Output.Json.Object
-                 [
-                   ("document_path", Output.Json.String document_path);
-                   ("tag", Output.Json.String tag);
-                 ])
-             rows)
+        Ok (List.map (fun (document_path, tag) -> { document_path; tag }) rows)
 
 let orphans_now conn =
   (* Ladybug mishandles relationship-type unions + coalesce inside EXISTS, so
@@ -233,12 +209,7 @@ let orphans_now conn =
   match Db.Connection.query conn q |> db "graph orphans" with
   | Error _ as error -> error
   | Ok rows ->
-      Ok
-        (List.map
-           (fun document_path ->
-             Output.Json.Object
-               [ ("document_path", Output.Json.String document_path) ])
-           rows)
+      Ok (List.map (fun document_path -> { document_path }) rows)
 
 let max_neighborhood_depth = 10
 
@@ -317,15 +288,7 @@ let neighborhood_now conn ~document_path ~depth =
                  | 0 -> String.compare p1 p2
                  | order -> order)
         in
-        Ok
-          (List.map
-             (fun (document_path, distance) ->
-               Output.Json.Object
-                 [
-                   ("document_path", Output.Json.String document_path);
-                   ("distance", Output.Json.Int distance);
-                 ])
-             rows)
+        Ok (List.map (fun (document_path, distance) -> { document_path; distance }) rows)
 
 let links conn ~document_path =
   Eta.Effect.sync_result (fun () -> links_now conn ~document_path)

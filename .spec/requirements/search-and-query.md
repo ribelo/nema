@@ -58,6 +58,7 @@ query partial, incompatible, or superseded embedding sets.
 - Each graph operation shall return a JSON array and shall represent every Document identity in that array as a normalized Vault path. ^grph-resp
 - Each `/graph/links` row shall contain `reference_id`, `kind`, `raw_target`, `resolved`, and `target`, where `target` is null or contains `document_path` and optional `section_id` or `block_id`. ^grph-lrow
 - `/graph/links` shall include unresolved link and embed References rather than hide them. ^grph-unrs
+- Graph query operations shall return typed link, backlink, tag, orphan, and neighborhood rows; a link target shall be exactly unresolved, Document, Section, or Block, and only the HTTP boundary shall serialize those rows to JSON. ^grph-typ1
 - Each `/graph/backlinks` row shall contain `reference_id`, `kind`, and `source_document_path`; each `/graph/tagged` row `document_path` and `tag`; each `/graph/orphans` row `document_path`; and each `/graph/neighborhood` row `document_path` and `distance`. ^grph-rows
 - Links, backlinks, tagged, and orphan rows shall sort by ascending relevant path and id fields; neighborhood rows shall sort by ascending distance and then document path. ^grph-ord1
 - A current Document shall be an orphan exactly when it has no resolved incoming or outgoing link or embed Reference to a different current Document. ^grph-orph

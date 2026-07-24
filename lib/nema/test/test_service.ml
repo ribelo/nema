@@ -55,14 +55,75 @@ let run_eta_effect : type a error.
       | None -> failwith "I/O effect failed")
 
 let show_note conn ~ref = run_eta_effect (Note.show conn ~ref)
+
+let graph_target_json = function
+  | Graph_query.Unresolved -> Output.Json.Null
+  | Document document_path ->
+      Output.Json.Object [ ("document_path", Output.Json.String document_path) ]
+  | Section { document_path; section_id } ->
+      Output.Json.Object
+        [
+          ("document_path", Output.Json.String document_path);
+          ("section_id", Output.Json.String section_id);
+        ]
+  | Block { document_path; block_id } ->
+      Output.Json.Object
+        [
+          ("document_path", Output.Json.String document_path);
+          ("block_id", Output.Json.String block_id);
+        ]
+
+let graph_link_json (row : Graph_query.link) =
+  Output.Json.Object
+    [
+      ("reference_id", Output.Json.String row.reference_id);
+      ("kind", Output.Json.String row.kind);
+      ("raw_target", Output.Json.String row.raw_target);
+      ("resolved", Output.Json.Bool (row.target <> Graph_query.Unresolved));
+      ("target", graph_target_json row.target);
+    ]
+
+let graph_backlink_json (row : Graph_query.backlink) =
+  Output.Json.Object
+    [
+      ("reference_id", Output.Json.String row.reference_id);
+      ("kind", Output.Json.String row.kind);
+      ("source_document_path", Output.Json.String row.source_document_path);
+    ]
+
+let graph_tagged_json (row : Graph_query.tagged) =
+  Output.Json.Object
+    [
+      ("document_path", Output.Json.String row.document_path);
+      ("tag", Output.Json.String row.tag);
+    ]
+
+let graph_orphan_json (row : Graph_query.orphan) =
+  Output.Json.Object
+    [ ("document_path", Output.Json.String row.document_path) ]
+
+let graph_neighbor_json (row : Graph_query.neighbor) =
+  Output.Json.Object
+    [
+      ("document_path", Output.Json.String row.document_path);
+      ("distance", Output.Json.Int row.distance);
+    ]
+
 let graph_links conn ~document_path =
   run_eta_effect (Graph_query.links conn ~document_path)
+  |> Result.map (List.map graph_link_json)
 let graph_backlinks conn ~document_path =
   run_eta_effect (Graph_query.backlinks conn ~document_path)
-let graph_tagged conn ~tag = run_eta_effect (Graph_query.tagged conn ~tag)
-let graph_orphans conn = run_eta_effect (Graph_query.orphans conn)
+  |> Result.map (List.map graph_backlink_json)
+let graph_tagged conn ~tag =
+  run_eta_effect (Graph_query.tagged conn ~tag)
+  |> Result.map (List.map graph_tagged_json)
+let graph_orphans conn =
+  run_eta_effect (Graph_query.orphans conn)
+  |> Result.map (List.map graph_orphan_json)
 let graph_neighborhood conn ~document_path ~depth =
   run_eta_effect (Graph_query.neighborhood conn ~document_path ~depth)
+  |> Result.map (List.map graph_neighbor_json)
 let vault_read_file vault ~vault_path =
   run_eta_effect (Vault.read_file vault ~vault_path)
 let vault_walk vault = run_eta_effect (Vault.walk vault)
@@ -237,11 +298,8 @@ let test_graph_query_defers_database_read_until_run () =
           Alcotest.(check bool)
             "late graph row" true
             (List.exists
-               (function
-                 | Output.Json.Object fields ->
-                     List.assoc_opt "document_path" fields
-                     = Some (Output.Json.String "late-graph.md")
-                 | _ -> false)
+               (fun (row : Graph_query.tagged) ->
+                 String.equal row.document_path "late-graph.md")
                rows))
 
 let test_search_rejects_corrupt_hydration_row () =
@@ -816,6 +874,10 @@ let test_graph_and_note_after_index () =
       (match graph_links conn ~document_path:"hub.md" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows -> Alcotest.(check bool) "has links" true (rows <> []));
+      (match run_eta_effect (Graph_query.links conn ~document_path:"hub.md") with
+      | Error error -> Alcotest.fail (Graph_query.show_error error)
+      | Ok [ { Graph_query.target = Document "spoke.md"; _ } ] -> ()
+      | Ok _ -> Alcotest.fail "expected one typed Document graph target");
       (match graph_backlinks conn ~document_path:"spoke.md" with
       | Error e -> Alcotest.fail (Graph_query.show_error e)
       | Ok rows -> Alcotest.(check bool) "has backlinks" true (rows <> []));
