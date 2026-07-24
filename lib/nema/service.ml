@@ -116,6 +116,10 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
           retry.attempts_in_cycle )
     | _, Some _ | _, None -> (worker_state, None, worker_error, false, 0)
   in
+  let resolve_index =
+    runtime.effects.run_io (Corpus_store.load_resolve_index conn)
+    |> Result.map_error Corpus_store.show_error
+  in
   {
     config;
     conn;
@@ -125,11 +129,7 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     pid = Unix.getpid ();
     started_at = Time_util.now_unix ();
     corpus =
-      Corpus_state.create ?rebuild_required
-        ~resolve_index:
-          (Result.map_error Corpus_store.show_error
-             (Corpus_store.load_resolve_index conn))
-        ();
+      Corpus_state.create ?rebuild_required ~resolve_index ();
     intake = Watch_intake.create ();
     worker =
       Embedding_worker.create ~compatible:embedding_compatible ~state:worker_state
@@ -392,7 +392,10 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
         diagnostics;
       match
         if ignore_existing then Ok []
-        else Gate.with_read t.gate (fun () -> Corpus_store.read_document_hashes t.conn)
+        else
+          Gate.with_read t.gate (fun () ->
+              t.runtime.effects.run_io
+                (Corpus_store.read_document_hashes t.conn))
       with
       | Error error -> Error (Corpus_store.show_error error)
       | Ok existing ->
@@ -601,7 +604,8 @@ let plan_paths t (paths : (string * bool) list) =
   (* Content-hash only the named vault paths; detect deletes when missing. *)
   let vault = Vault.make t.config.vault in
   match
-    Gate.with_read t.gate (fun () -> Corpus_store.read_document_hashes t.conn)
+    Gate.with_read t.gate (fun () ->
+        t.runtime.effects.run_io (Corpus_store.read_document_hashes t.conn))
   with
   | Error error -> Error (Corpus_store.show_error error)
   | Ok existing ->
@@ -897,7 +901,9 @@ let rec flush_startup_watch_manifest t attempts =
     else Ok ())
 
 let bootstrap_tag_catalog t =
-  match Corpus_store.read_document_sources t.conn with
+  match
+    t.runtime.effects.run_io (Corpus_store.read_document_sources t.conn)
+  with
   | Error error -> Error (Corpus_store.show_error error)
   | Ok documents ->
       let catalog = Tag_catalog.empty () in

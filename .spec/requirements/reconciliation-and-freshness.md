@@ -50,6 +50,7 @@ successfully indexed representation to be deleted.
 - The service shall perform filesystem enumeration, file parsing, candidate construction, and embedding-provider calls without holding the exclusive publication gate. ^rcn-gate
 - When publishing a Corpus generation or compatible embedding set, the service shall allow active queries to finish, acquire the exclusive publication gate, commit the changed rows and generation state, and then admit new queries. ^rcn-pub1
 - Structural, cached-vector, and provider-batch Corpus publications shall construct lazy typed Eta effects; no Ladybug transaction shall begin before the corresponding effect is interpreted. ^rcn-eff1
+- Document-hash enumeration, committed-source enumeration, and resolution-index loading shall construct named lazy Eta effects; their Ladybug queries shall not execute while reconciliation work is assembled. ^rcn-reff1
 - While publication holds the exclusive gate, a newly arriving query shall wait rather than observe intermediate row or index state. ^rcn-wait
 - The system shall not maintain a second structural database or generation-specific table set for normal Corpus publication. ^rcn-nshd
 - A normal changed-Document reconciliation shall rely on LadybugDB's incremental FTS and vector-index maintenance and shall not drop and recreate either index. ^rcn-idx1

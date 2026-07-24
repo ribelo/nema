@@ -198,6 +198,9 @@ let publish_embeddings conn ~embedding_config ~items =
 let test_publish_embedding_state conn state =
   run_eta_effect (Nema__Corpus_store.publish_embedding_state conn state)
 
+let test_read_document_hashes conn =
+  run_eta_effect (Nema__Corpus_store.read_document_hashes conn)
+
 let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
     ~embedding_compatible ~provider_available ~covered ~total ~worker_state
     ~next_batch_at =
@@ -4966,7 +4969,7 @@ let test_structural_publication_owns_generation () =
         publish [ Nema__Corpus_store.Mark_stale "a.md"; Nema__Corpus_store.Delete "b.md" ]
       in
       Alcotest.(check int64) "second atomic generation" 2L generation;
-      match Nema__Corpus_store.read_document_hashes conn with
+      match test_read_document_hashes conn with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
       | Ok rows ->
           Alcotest.(check (list string))
@@ -4992,7 +4995,7 @@ let test_corpus_publication_defers_transaction_until_run () =
           ~changes:[ Nema__Corpus_store.Upsert document ] ~tag_displays:[]
           ~force_generation_bump:false
       in
-      (match Nema__Corpus_store.read_document_hashes conn with
+      (match test_read_document_hashes conn with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
       | Ok rows ->
           Alcotest.(check int) "no transaction during effect assembly" 0
@@ -5001,12 +5004,48 @@ let test_corpus_publication_defers_transaction_until_run () =
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
       | Ok (generation, _) ->
           Alcotest.(check int64) "published generation" 1L generation);
-      match Nema__Corpus_store.read_document_hashes conn with
+      match test_read_document_hashes conn with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
       | Ok [ ("deferred-publication.md", _, "current") ] -> ()
       | Ok rows ->
           Alcotest.failf "expected one deferred publication row, got %d"
             (List.length rows))
+
+let test_corpus_reconciliation_reads_are_lazy () =
+  with_db (fun conn embedding ->
+      let hashes = Nema__Corpus_store.read_document_hashes conn in
+      let sources = Nema__Corpus_store.read_document_sources conn in
+      let resolve_index = Nema__Corpus_store.load_resolve_index conn in
+      let document =
+        match
+          Project.of_source ~path:"late-read.md"
+            ~source:"---\naliases: [LateRead]\n---\n# Late Read\n"
+            ~embedding_config:embedding
+        with
+        | Ok document -> document
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+      in
+      (match
+         test_upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) document
+       with
+      | Ok () -> ()
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error));
+      (match run_eta_effect hashes with
+      | Ok [ ("late-read.md", _, "current") ] -> ()
+      | Ok _ -> Alcotest.fail "document hashes were read during effect assembly"
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error));
+      (match run_eta_effect sources with
+      | Ok [ ("late-read.md", _) ] -> ()
+      | Ok _ -> Alcotest.fail "document sources were read during effect assembly"
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error));
+      match run_eta_effect resolve_index with
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
+      | Ok index -> (
+          match Nema__Resolve.resolve_ref index "LateRead" with
+          | Ok "late-read.md" -> ()
+          | _ -> Alcotest.fail "resolve index was loaded during effect assembly"))
 
 let test_embedding_state_publication_is_lazy () =
   with_db (fun conn _embedding ->
@@ -10750,6 +10789,8 @@ let () =
             test_structural_publication_owns_generation;
           Alcotest.test_case "Corpus publication is a lazy Eta effect" `Quick
             test_corpus_publication_defers_transaction_until_run;
+          Alcotest.test_case "Corpus reconciliation reads are lazy" `Quick
+            test_corpus_reconciliation_reads_are_lazy;
           Alcotest.test_case "embedding state publication is lazy" `Quick
             test_embedding_state_publication_is_lazy;
           Alcotest.test_case "cached embedding materialization transactional"

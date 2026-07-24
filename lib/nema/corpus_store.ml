@@ -392,7 +392,7 @@ let upsert_document conn ~embedding_config ~now (doc : Project.t) =
           create_search_chunk conn ~now ~previous_key ~previous_changed_at ~chunk)
     (Ok ()) doc.search_chunks
 
-let read_document_hashes conn =
+let read_document_hashes_now conn =
   let q =
     Db.Query.raw
       ~cypher:
@@ -404,7 +404,7 @@ let read_document_hashes conn =
   in
   query conn ~operation:"read document hashes" q
 
-let read_document_sources conn =
+let read_document_sources_now conn =
   let q =
     Db.Query.raw
       ~cypher:
@@ -460,7 +460,7 @@ let aliases_from_property_value ~path = function
         (Corrupt_state
            (Printf.sprintf "Document %s contains a non-string aliases row" path))
 
-let load_resolve_index conn =
+let load_resolve_index_now conn =
   let q =
     Db.Query.raw
       ~cypher:
@@ -499,6 +499,18 @@ RETURN d.path AS path, d.title AS title, collect(p.value) AS alias_values"
       in
       decode_documents [] rows
 
+let read_document_hashes conn =
+  Eta.Effect.sync_result (fun () -> read_document_hashes_now conn)
+  |> Eta.Effect.named "nema.corpus.read_document_hashes"
+
+let read_document_sources conn =
+  Eta.Effect.sync_result (fun () -> read_document_sources_now conn)
+  |> Eta.Effect.named "nema.corpus.read_document_sources"
+
+let load_resolve_index conn =
+  Eta.Effect.sync_result (fun () -> load_resolve_index_now conn)
+  |> Eta.Effect.named "nema.corpus.load_resolve_index"
+
 let clear_resolutions conn =
   exec conn ~operation:"clear resolutions"
     "MATCH (r:Reference)-[rel:ResolvesToDocument|ResolvesToSection|ResolvesToBlock]->() DELETE rel"
@@ -506,7 +518,7 @@ let clear_resolutions conn =
 let resolve_all_references conn =
   let ( let* ) = Result.bind in
   let* () = clear_resolutions conn in
-  let* index = load_resolve_index conn in
+  let* index = load_resolve_index_now conn in
   let q =
     Db.Query.raw
       ~cypher:
@@ -857,7 +869,7 @@ let publish_structural_now conn ~embedding_config ~now ~changes ~tag_displays
                       match generation with
                       | Error error -> Error (as_ladybug_error error)
                       | Ok generation -> (
-                          match load_resolve_index conn with
+                          match load_resolve_index_now conn with
                           | Error error -> Error (as_ladybug_error error)
                           | Ok index -> Ok (generation, index))))))
 

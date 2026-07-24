@@ -42,14 +42,15 @@ val publish_structural :
     references, and publish one Corpus generation. *)
 
 val read_document_hashes :
-  Db.Connection.t -> ((string * string * string) list, error) result
+  Db.Connection.t -> ((string * string * string) list, error) Eta.Effect.t
 (** [(path, content_hash, state)] *)
 
 val read_document_sources :
-  Db.Connection.t -> ((string * string) list, error) result
+  Db.Connection.t -> ((string * string) list, error) Eta.Effect.t
 (** Committed [(path, source)] rows ordered by normalized Vault path. *)
 
-val load_resolve_index : Db.Connection.t -> (Resolve.index, error) result
+val load_resolve_index :
+  Db.Connection.t -> (Resolve.index, error) Eta.Effect.t
 
 val read_generation : Db.Connection.t -> (int64, error) result
 
