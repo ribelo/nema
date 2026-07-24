@@ -49,26 +49,7 @@ val read_document_sources :
   Db.Connection.t -> ((string * string) list, error) result
 (** Committed [(path, source)] rows ordered by normalized Vault path. *)
 
-val reconcile_tag_displays :
-  Db.Connection.t -> (string * string option) list -> (unit, error) result
-(** Set deterministic display winners and delete tags with no occurrences. *)
-
-val delete_document : Db.Connection.t -> path:string -> (unit, error) result
-
-val upsert_document :
-  Db.Connection.t ->
-  embedding_config:Embedding_config.t ->
-  now:float ->
-  Project.t ->
-  (unit, error) result
-
-val mark_stale : Db.Connection.t -> path:string -> (unit, error) result
-
-val resolve_all_references : Db.Connection.t -> (unit, error) result
 val load_resolve_index : Db.Connection.t -> (Resolve.index, error) result
-
-val bump_generation :
-  Db.Connection.t -> from_generation:int64 -> (int64, error) result
 
 val read_generation : Db.Connection.t -> (int64, error) result
 

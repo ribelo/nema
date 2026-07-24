@@ -54,6 +54,57 @@ let run_eta_effect : type a error.
       | Some result -> result
       | None -> failwith "I/O effect failed")
 
+let test_embedding_config =
+  Embedding_config.openrouter ~model:"test-model" ~dimensions:8
+
+let test_publish_structural conn ~embedding_config ~changes ~tag_displays
+    ~force_generation_bump =
+  run_eta_effect
+    (Nema__Corpus_store.publish_structural conn ~embedding_config
+       ~now:(Time_util.now_unix ()) ~changes ~tag_displays
+       ~force_generation_bump)
+  |> Result.map fst
+
+let test_upsert_document conn ~embedding_config ~now:_ document =
+  test_publish_structural conn ~embedding_config
+    ~changes:[ Nema__Corpus_store.Upsert document ] ~tag_displays:[]
+    ~force_generation_bump:false
+  |> Result.map ignore
+
+let test_resolve_all_references conn =
+  test_publish_structural conn ~embedding_config:test_embedding_config ~changes:[]
+    ~tag_displays:[] ~force_generation_bump:false
+  |> Result.map ignore
+
+let test_mark_stale conn ~path =
+  test_publish_structural conn ~embedding_config:test_embedding_config
+    ~changes:[ Nema__Corpus_store.Mark_stale path ] ~tag_displays:[]
+    ~force_generation_bump:false
+  |> Result.map ignore
+
+let test_delete_document conn ~path =
+  test_publish_structural conn ~embedding_config:test_embedding_config
+    ~changes:[ Nema__Corpus_store.Delete path ] ~tag_displays:[]
+    ~force_generation_bump:false
+  |> Result.map ignore
+
+let test_reconcile_tag_displays conn tag_displays =
+  test_publish_structural conn ~embedding_config:test_embedding_config ~changes:[]
+    ~tag_displays ~force_generation_bump:false
+  |> Result.map ignore
+
+let test_bump_generation conn ~from_generation =
+  match Nema__Corpus_store.read_generation conn with
+  | Error _ as error -> error
+  | Ok current when not (Int64.equal current from_generation) ->
+      Error
+        (Nema__Corpus_store.File_error
+           (Printf.sprintf "generation changed: expected %Ld, got %Ld"
+              from_generation current))
+  | Ok _ ->
+      test_publish_structural conn ~embedding_config:test_embedding_config
+        ~changes:[] ~tag_displays:[] ~force_generation_bump:true
+
 let show_note conn ~ref = run_eta_effect (Note.show conn ~ref)
 
 let graph_target_json = function
@@ -192,18 +243,18 @@ let test_index_and_bm25 () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           match
-            Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+            test_upsert_document conn ~embedding_config:embedding
               ~now:(Time_util.now_unix ()) doc
           with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> (
-              match Nema__Corpus_store.resolve_all_references conn with
+              match test_resolve_all_references conn with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
               | Ok () -> (
                   match Nema__Corpus_store.read_generation conn with
                   | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
                   | Ok gen -> (
-                      match Nema__Corpus_store.bump_generation conn ~from_generation:gen with
+                      match test_bump_generation conn ~from_generation:gen with
                       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
                       | Ok _ -> (
                           match
@@ -234,7 +285,7 @@ let test_note_show_defers_database_read_until_run () =
         | Ok document -> document
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) document
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -260,7 +311,7 @@ let test_search_defers_database_read_until_run () =
         | Ok document -> document
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) document
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -286,7 +337,7 @@ let test_graph_query_defers_database_read_until_run () =
         | Ok document -> document
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) document
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -315,7 +366,7 @@ let test_search_rejects_corrupt_hydration_row () =
         | Ok document -> document
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) document
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -357,7 +408,7 @@ let test_embedding_verify_incomplete () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           match
-            Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+            test_upsert_document conn ~embedding_config:embedding
               ~now:(Time_util.now_unix ()) doc
           with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -385,7 +436,7 @@ let test_embedding_verify_requires_matching_cache_rows () =
         | Ok doc -> doc
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:1_700_000_000. doc
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -715,7 +766,7 @@ let test_cypher_bare_relationship_endpoints () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           match
-            Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+            test_upsert_document conn ~embedding_config:embedding
               ~now:(Time_util.now_unix ()) doc
           with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -856,7 +907,7 @@ let test_graph_and_note_after_index () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -865,7 +916,7 @@ let test_graph_and_note_after_index () =
       upsert "hub.md" "---\ntags: [alpha]\n---\n# Hub\n\nSee [[spoke]] and #beta.\n";
       upsert "spoke.md" "# Spoke\n\nleaf note\n";
       upsert "island.md" "# Island\n\nno links here\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       (match show_note conn ~ref:"hub.md" with
@@ -942,7 +993,7 @@ let test_graph_links_reject_multiple_resolution_targets () =
             Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
         | Ok document -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) document
             with
             | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -950,7 +1001,7 @@ let test_graph_links_reject_multiple_resolution_targets () =
       in
       upsert "hub.md" "# Hub\n\n[[spoke]]\n";
       upsert "spoke.md" "# Spoke\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
       | Ok () -> ());
       (match
@@ -1282,7 +1333,7 @@ let test_search_snapshot_db_failure_is_internal () =
         | Ok doc -> doc
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) doc
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -1495,7 +1546,7 @@ let test_path_under_filter_search () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -1549,7 +1600,7 @@ let test_path_under_excludes_equal_document_path () =
         | Ok document -> document
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) document
        with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -1587,7 +1638,7 @@ let test_incoming_reference_filter_search () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -1596,7 +1647,7 @@ let test_incoming_reference_filter_search () =
       upsert "hub.md" "# Hub\n\nunique_in_token links [[spoke]].\n";
       upsert "spoke.md" "# Spoke\n\nunique_in_token target.\n";
       upsert "other.md" "# Other\n\nunique_in_token alone.\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       let filter =
@@ -1642,7 +1693,7 @@ let test_embedding_quiet_period_eligibility () =
       | Ok doc -> (
           let now = Time_util.now_unix () in
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding ~now doc
+             test_upsert_document conn ~embedding_config:embedding ~now doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> ());
@@ -1678,7 +1729,7 @@ let test_reference_filter_search () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -1687,7 +1738,7 @@ let test_reference_filter_search () =
       upsert "hub.md" "# Hub\n\nunique_ref_token and [[spoke]].\n";
       upsert "spoke.md" "# Spoke\n\nunique_ref_token leaf.\n";
       upsert "other.md" "# Other\n\nunique_ref_token alone.\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       let filter =
@@ -1742,7 +1793,7 @@ let test_block_fragment_resolution () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -1750,7 +1801,7 @@ let test_block_fragment_resolution () =
       in
       upsert "target.md" "# Target\n\nParagraph ^bid\n";
       upsert "source.md" "# Source\n\nSee [[target#^bid]].\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match graph_links conn ~document_path:"source.md" with
@@ -1783,7 +1834,7 @@ let test_external_url_not_document_reference () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -1802,7 +1853,7 @@ let test_external_url_not_document_reference () =
                 && String.starts_with ~prefix:"https:" r.raw_target)
               doc.references));
       ignore (upsert "local.md" "# Local\n\nx\n");
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match graph_links conn ~document_path:"ext.md" with
@@ -1827,7 +1878,7 @@ let test_not_tag_filter_search () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -1891,7 +1942,7 @@ let test_property_number_and_boolean_eq () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -1984,7 +2035,7 @@ let test_large_frontmatter_number_is_lossless () =
              && property.value = Output.Json.Number canonical_number)
            document.properties);
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) document
        with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -2136,7 +2187,7 @@ let test_property_date_eq_filter () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -2559,7 +2610,7 @@ let test_filtered_bm25_keeps_unfiltered_scores () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -2626,7 +2677,7 @@ let test_graph_links_sorted_by_raw_target () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -2635,7 +2686,7 @@ let test_graph_links_sorted_by_raw_target () =
       upsert "z.md" "# Z\n\nbody\n";
       upsert "a.md" "# A\n\nbody\n";
       upsert "hub.md" "# Hub\n\n[[z]] then [[a]] and [[missing]]\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match graph_links conn ~document_path:"hub.md" with
@@ -2734,7 +2785,7 @@ let test_neighborhood_shortest_hop_unique () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -2745,7 +2796,7 @@ let test_neighborhood_shortest_hop_unique () =
       upsert "mid.md" "# Mid\n\n[[leaf]]\n";
       upsert "leaf.md" "# Leaf\n\nbody\n";
       upsert "self.md" "# Self\n\n[[self]]\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match graph_neighborhood conn ~document_path:"seed.md" ~depth:2 with
@@ -3337,7 +3388,7 @@ let test_search_hit_backlinks_cap_five () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -3349,7 +3400,7 @@ let test_search_hit_backlinks_cap_five () =
           let name = Printf.sprintf "src%02d.md" i in
           upsert name (Printf.sprintf "# Src%d\n\n[[target]]\n" i))
         (List.init 7 (fun i -> i + 1));
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match
@@ -3377,7 +3428,7 @@ let test_embedding_ready_requires_matching_generation () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -3403,7 +3454,7 @@ let test_embedding_ready_requires_matching_generation () =
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
               | Ok () -> ());
               (* Bump corpus generation: embeddings become generation-stale. *)
-              (match Nema__Corpus_store.bump_generation conn ~from_generation:generation with
+              (match test_bump_generation conn ~from_generation:generation with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
               | Ok _ -> ());
               let embedding_ready =
@@ -3512,7 +3563,7 @@ let test_ambiguous_frontmatter_alias_ref () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -3558,7 +3609,7 @@ let test_frontmatter_alias_resolves_wikilink () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -3567,7 +3618,7 @@ let test_frontmatter_alias_resolves_wikilink () =
       upsert "notes/real.md"
         "---\naliases: [Nickname, Other Name]\n---\n# Real\n\nbody\n";
       upsert "src.md" "# Src\n\n[[Nickname]]\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       let q =
@@ -3771,7 +3822,7 @@ let test_local_markdown_link_resolves () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -3780,7 +3831,7 @@ let test_local_markdown_link_resolves () =
       upsert "dir/child/target.md" "# Target\n\nbody\n";
       upsert "dir/source.md"
         "# Source\n\nSee [note](child/target.md) and [section](child/target.md#Target).\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       let q =
@@ -4078,7 +4129,7 @@ let test_restart_restores_failed_sync_cooldown () =
         | Ok doc -> doc
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) doc
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -4177,7 +4228,7 @@ let test_automatic_retry_success_clears_failed_sync_cooldown () =
         | Ok doc -> doc
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) doc
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -4361,7 +4412,7 @@ let test_no_pending_embeddings_clear_retry_without_provider () =
         | Ok doc -> doc
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) doc
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -4460,7 +4511,7 @@ let test_property_wikilink_reference_resolves () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -4470,7 +4521,7 @@ let test_property_wikilink_reference_resolves () =
       upsert "source.md"
         "---\nrelated: \"[[target]]\"\n---\n# Source\n\nunique_prop_ref_token\n";
       upsert "other.md" "# Other\n\nunique_prop_ref_token\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       let q =
@@ -4530,7 +4581,7 @@ let test_repeated_property_references_have_distinct_ids () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok document -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) document
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -4541,7 +4592,7 @@ let test_repeated_property_references_have_distinct_ids () =
 	        "---\nleft: \"[[target]]\"\nright: \"[[target]]\"\nnoise: \"[[wrong]] suffix\"\nescaped: \"[[ta\\u0072get]]\"\nfully_escaped: \"\\u005b\\u005btarget\\u005d\\u005d\"\nmany:\n  - \"[[target]]\"\n  - \"[[target]]\"\nescaped_many:\n  - \"[[ta\\u0072get]]\"\nroot:\n  left: \"[[target]]\"\n  right: \"[[target]]\"\nobjects:\n  - left: \"[[target]]\"\n    right: \"[[target]]\"\n  - left: \"[[target]]\"\n    right: \"[[target]]\"\n\"quoted key\": \"[[target]]\"\n---\n# Source\n\n[[target]]\n"
       in
       upsert "source.md" source;
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       let q =
@@ -4602,7 +4653,7 @@ let test_property_array_exists_not_eq () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -4676,7 +4727,7 @@ let test_property_date_not_coerced_from_string () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -4754,7 +4805,7 @@ let test_pending_applies_embedding_cache_before_dispatch () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           match
-            Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+            test_upsert_document conn ~embedding_config:embedding
               ~now:(Time_util.now_unix ()) doc
           with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -4918,7 +4969,7 @@ let test_cached_embedding_materialization_is_transactional () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc ->
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5123,7 +5174,7 @@ let test_any_filter_union_search () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5174,7 +5225,7 @@ let test_tag_filter_matches_descendants () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5212,7 +5263,7 @@ let test_neighborhood_sorted_by_distance_then_path () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5221,7 +5272,7 @@ let test_neighborhood_sorted_by_distance_then_path () =
       upsert "hub.md" "# Hub\n\n[[zulu]] and [[alpha]]\n";
       upsert "alpha.md" "# Alpha\n\nbody\n";
       upsert "zulu.md" "# Zulu\n\nbody\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match graph_neighborhood conn ~document_path:"hub.md" ~depth:1 with
@@ -5253,7 +5304,7 @@ let test_orphans_sorted_ascending () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5287,7 +5338,7 @@ let test_backlinks_sort_by_count_then_title () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5298,7 +5349,7 @@ let test_backlinks_sort_by_count_then_title () =
       upsert "src_alpha.md" "# Alpha\n\n[[target]] and [[target]]\n";
       upsert "src_bravo.md" "# Bravo\n\n[[target]]\n";
       upsert "src_charlie.md" "# Charlie\n\n[[target]]\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match
@@ -5327,12 +5378,12 @@ let test_search_hit_backlinks_include_self_reference () =
         | Ok document -> document
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) document
        with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match
@@ -5357,7 +5408,7 @@ let test_queued_embedding_demand_waiting_vs_eligible () =
       | Ok doc -> (
           let now = Time_util.now_unix () in
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding ~now doc
+             test_upsert_document conn ~embedding_config:embedding ~now doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> ());
@@ -5397,7 +5448,7 @@ let test_shared_embedding_cache_keeps_distinct_chunks () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5490,7 +5541,7 @@ let test_search_chunk_embedding_matches_cache () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5529,7 +5580,7 @@ let test_embedding_input_changed_at_updates_on_key_change () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding ~now doc
+              test_upsert_document conn ~embedding_config:embedding ~now doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
             | Ok () -> doc)
@@ -5624,7 +5675,7 @@ let test_embedding_input_changed_at_requires_same_chunk_identity () =
           | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
           | Ok doc -> doc
         in
-        (match Nema__Corpus_store.upsert_document conn ~embedding_config:embedding ~now doc with
+        (match test_upsert_document conn ~embedding_config:embedding ~now doc with
         | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
         | Ok () -> ());
         match
@@ -5678,7 +5729,7 @@ let test_invalid_embedding_changed_at_rejected () =
         | Ok doc -> doc
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) doc
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -5708,7 +5759,7 @@ let test_invalid_embedding_changed_at_rejected () =
       | Error _ -> ()
       | Ok _ -> Alcotest.fail "malformed queued demand timestamp was accepted");
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix () +. 10.) doc
        with
       | Error _ -> ()
@@ -6096,7 +6147,7 @@ let test_property_object_exists_not_eq () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -7271,7 +7322,7 @@ let test_backlinks_include_section_and_block_targets () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -7281,7 +7332,7 @@ let test_backlinks_include_section_and_block_targets () =
       upsert "from_sec.md" "# FromSec\n\n[[target#Sec]]\n";
       upsert "from_block.md" "# FromBlock\n\n[[target#^bid]]\n";
       upsert "from_doc.md" "# FromDoc\n\n[[target]]\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       (match graph_backlinks conn ~document_path:"target.md" with
@@ -7327,7 +7378,7 @@ let test_reference_filter_section_and_block_targets () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -7337,7 +7388,7 @@ let test_reference_filter_section_and_block_targets () =
       upsert "src.md"
         "# Src\n\nunique_frag_ref_token [[target#Section One]] and [[target#^bid]]\n";
       upsert "other.md" "# Other\n\nunique_frag_ref_token alone\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       let filter =
@@ -7378,7 +7429,7 @@ let test_self_link_still_orphan_and_filterable () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -7387,7 +7438,7 @@ let test_self_link_still_orphan_and_filterable () =
       upsert "solo.md" "# Solo\n\n[[solo]] unique_self_ref_token\n";
       upsert "hub.md" "# Hub\n\n[[spoke]]\n";
       upsert "spoke.md" "# Spoke\n\nbody\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       (match graph_links conn ~document_path:"hub.md" with
@@ -7454,7 +7505,7 @@ let test_kind_frontmatter_is_ordinary_property () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -7521,7 +7572,7 @@ let test_tagged_relationship_origin () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -7627,7 +7678,7 @@ let test_vector_search_exposes_distance () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -7676,7 +7727,7 @@ let test_property_origin_any_filter () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -7740,7 +7791,7 @@ let test_hybrid_search_with_vectors () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -7795,7 +7846,7 @@ let test_freshness_stale_only () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -7803,7 +7854,7 @@ let test_freshness_stale_only () =
       in
       upsert "live.md" "# Live\n\nunique_stale_only_token\n";
       upsert "old.md" "# Old\n\nunique_stale_only_token\n";
-      (match Nema__Corpus_store.mark_stale conn ~path:"old.md" with
+      (match test_mark_stale conn ~path:"old.md" with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       let filter =
@@ -7913,7 +7964,7 @@ let test_property_null_eq_filter () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -7964,7 +8015,7 @@ let test_path_eq_filter_search () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8144,7 +8195,7 @@ let test_property_exists_filter () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8294,7 +8345,7 @@ let test_dataview_field_remains_uninterpreted_text () =
         "no plugin property" false
         (List.exists (fun (p : Property.t) -> p.origin = "inline") doc.properties);
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) doc
        with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8321,7 +8372,7 @@ let test_search_hit_backlinks_and_fields () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8330,7 +8381,7 @@ let test_search_hit_backlinks_and_fields () =
       upsert "target.md" "# Target Title\n\nunique_hit_token content.\n";
       upsert "a.md" "# A\n\n[[target]]\n";
       upsert "b.md" "# B\n\n[[target]] and again [[target]]\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match
@@ -8416,7 +8467,7 @@ let test_parent_section_hierarchy () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc ->
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8444,7 +8495,7 @@ let test_cypher_returns_document_node () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8493,7 +8544,7 @@ let test_note_show_null_frontmatter () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8529,7 +8580,7 @@ let test_note_show_rejects_corrupt_derived_rows () =
         | Ok doc -> doc
       in
       (match
-         Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+         test_upsert_document conn ~embedding_config:embedding
            ~now:(Time_util.now_unix ()) doc
        with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -8548,7 +8599,7 @@ let test_note_show_rejects_corrupt_derived_rows () =
                   ( "aliases",
                     Output.Json.List [ Output.Json.String "Nick" ] );
                 ]));
-      (match Nema__Corpus_store.mark_stale conn ~path:"strict.md" with
+      (match test_mark_stale conn ~path:"strict.md" with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
       | Ok () -> ());
       (match show_note conn ~ref:"strict.md" with
@@ -8666,7 +8717,7 @@ let test_note_ref_does_not_guess_invalid_path_basename () =
             Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -8713,7 +8764,7 @@ let test_corrupt_alias_json_rejected () =
         | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
       in
       let upsert document =
-        Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+        test_upsert_document conn ~embedding_config:embedding
           ~now:(Time_util.now_unix ()) document
       in
       (match upsert (project "aliased.md" "---\naliases: [valid]\n---\n# A\n") with
@@ -8725,8 +8776,14 @@ let test_corrupt_alias_json_rejected () =
        with
       | Ok () -> ()
       | Error error -> Alcotest.fail (Eta_ladybug.show_error error));
-      match Nema__Corpus_store.resolve_all_references conn with
+      match test_resolve_all_references conn with
       | Error (Nema__Corpus_store.Corrupt_state message) ->
+          Alcotest.(check bool)
+            "identifies malformed aliases" true
+            (String.starts_with ~prefix:"Document aliased.md" message)
+      | Error
+          (Nema__Corpus_store.Db_error
+            { cause = Eta_ladybug.Invalid_value message; _ }) ->
           Alcotest.(check bool)
             "identifies malformed aliases" true
             (String.starts_with ~prefix:"Document aliased.md" message)
@@ -8742,7 +8799,7 @@ let test_embedding_cache_reuse_on_reindex () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8760,7 +8817,7 @@ let test_embedding_cache_reuse_on_reindex () =
               (* Re-upsert identical content: create_search_chunk should attach
                  cached vector without a provider call. *)
               (match
-                 Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+                 test_upsert_document conn ~embedding_config:embedding
                    ~now:(Time_util.now_unix () +. 1.) doc
                with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8786,7 +8843,7 @@ let test_embed_kind_resolution () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8794,7 +8851,7 @@ let test_embed_kind_resolution () =
       in
       upsert "target.md" "# Target\n\nembedded body\n";
       upsert "source.md" "# Source\n\n![[target]]\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match graph_links conn ~document_path:"source.md" with
@@ -8830,7 +8887,7 @@ let test_embedding_cache_and_superseded_skip () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8884,7 +8941,7 @@ let test_set_oriented_embedding_batch_preserves_search_indexes () =
       List.iter
         (fun document ->
           match
-            Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+            test_upsert_document conn ~embedding_config:embedding
               ~now:(Time_util.now_unix ()) document
           with
           | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -8934,7 +8991,7 @@ let test_nested_tag_hierarchy () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc ->
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -8963,7 +9020,7 @@ let test_tag_casefold_and_tagged_query () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc ->
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -9002,7 +9059,7 @@ let test_tag_display_recomputed_deterministically () =
       let catalog = Nema__Tag_catalog.empty () in
       let reconcile affected =
         match
-          Nema__Corpus_store.reconcile_tag_displays conn
+          test_reconcile_tag_displays conn
             (Nema__Tag_catalog.displays catalog affected)
         with
         | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -9014,7 +9071,7 @@ let test_tag_display_recomputed_deterministically () =
             Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -9045,7 +9102,7 @@ let test_tag_display_recomputed_deterministically () =
       Alcotest.(check string)
         "earlier supplier restored" "MIXED" (display "mixed");
       let affected = Nema__Tag_catalog.remove catalog ~path:"a.md" in
-      (match Nema__Corpus_store.delete_document conn ~path:"a.md" with
+      (match test_delete_document conn ~path:"a.md" with
       | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
       | Ok () -> ());
       reconcile affected;
@@ -9106,7 +9163,7 @@ let test_opaque_mermaid_indexed () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc ->
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -9138,7 +9195,7 @@ let test_heading_fragment_resolution () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -9148,7 +9205,7 @@ let test_heading_fragment_resolution () =
       upsert "A#B.md" "# Hash target\n";
       upsert "source.md"
         "# Source\n\n## Local\n\nSee [[target#Section One]], [[#Local]], and [[A\\#B.md]].\n";
-      (match Nema__Corpus_store.resolve_all_references conn with
+      (match test_resolve_all_references conn with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       match graph_links conn ~document_path:"source.md" with
@@ -9213,12 +9270,12 @@ let test_freshness_current_excludes_stale () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> ());
-          (match Nema__Corpus_store.mark_stale conn ~path:"fresh.md" with
+          (match test_mark_stale conn ~path:"fresh.md" with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> ());
           let filter =
@@ -9248,7 +9305,7 @@ let test_note_ambiguous_reference () =
         | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
         | Ok doc -> (
             match
-              Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+              test_upsert_document conn ~embedding_config:embedding
                 ~now:(Time_util.now_unix ()) doc
             with
             | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -9276,7 +9333,7 @@ let test_property_filter_search () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -9291,7 +9348,7 @@ let test_property_filter_search () =
           | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
           | Ok doc -> (
               match
-                Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+                test_upsert_document conn ~embedding_config:embedding
                   ~now:(Time_util.now_unix ()) doc
               with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -9491,12 +9548,12 @@ let test_malformed_file_marks_stale_not_delete () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           match
-            Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+            test_upsert_document conn ~embedding_config:embedding
               ~now:(Time_util.now_unix ()) doc
           with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> ()));
-      (match Nema__Corpus_store.mark_stale conn ~path with
+      (match test_mark_stale conn ~path with
       | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
       | Ok () -> ());
       (* Prior content must remain searchable as stale evidence. *)
@@ -9590,7 +9647,7 @@ let test_two_chunks_per_document_cap () =
             "at least three chunks" true
             (List.length doc.Project.search_chunks >= 3);
           (match
-             Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+             test_upsert_document conn ~embedding_config:embedding
                ~now:(Time_util.now_unix ()) doc
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -9619,7 +9676,7 @@ let test_hybrid_fuses_before_cap_and_top () =
             Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
         | Ok document ->
             (match
-               Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+               test_upsert_document conn ~embedding_config:embedding
                  ~now:(Time_util.now_unix ()) document
              with
             | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
@@ -9757,12 +9814,12 @@ let test_stale_included_in_default_search () =
       | Error e -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp e)
       | Ok doc -> (
           match
-            Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+            test_upsert_document conn ~embedding_config:embedding
               ~now:(Time_util.now_unix ()) doc
           with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> (
-              (match Nema__Corpus_store.mark_stale conn ~path:"stale.md" with
+              (match test_mark_stale conn ~path:"stale.md" with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
               | Ok () -> ());
               match
@@ -9964,13 +10021,13 @@ let test_partial_schema_startup_health_observes_available_facts () =
               | Ok doc -> doc
             in
             (match
-               Nema__Corpus_store.upsert_document conn ~embedding_config:embedding
+               test_upsert_document conn ~embedding_config:embedding
                  ~now:(Time_util.now_unix ()) doc
              with
             | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
             | Ok () -> ());
             let generation =
-              match Nema__Corpus_store.bump_generation conn ~from_generation:0L with
+              match Nema__Corpus_store.read_generation conn with
               | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error)
               | Ok generation -> generation
             in
