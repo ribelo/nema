@@ -494,13 +494,14 @@ let test_health_rejects_stale_embedding_generation () =
       | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
       | Ok () -> ());
       match
-        Health.collect conn ~pid:1 ~instance_id:"health-generation" ~ready:true
-          ~watcher_status:Health.Watcher_healthy ~watcher_last_event_at:None
-          ~watcher_last_error:None ~worker_state:Health.Idle
-          ~next_batch_at:None ~embedding_last_error:None
-          ~embedding_compatible:true ~unindexed_documents:0
-          ~reconciliation_errors:[]
-          ~corpus_last_error:None ()
+        run_eta_effect
+          (Health.collect conn ~pid:1 ~instance_id:"health-generation"
+             ~ready:true ~watcher_status:Health.Watcher_healthy
+             ~watcher_last_event_at:None ~watcher_last_error:None
+             ~worker_state:Health.Idle ~next_batch_at:None
+             ~embedding_last_error:None ~embedding_compatible:true
+             ~unindexed_documents:0 ~reconciliation_errors:[]
+             ~corpus_last_error:None ())
       with
       | Error message -> Alcotest.fail message
       | Ok health ->
@@ -510,6 +511,28 @@ let test_health_rejects_stale_embedding_generation () =
           Alcotest.(check string)
             "stale generation is incomplete" "incomplete"
             (Health.embedding_status_to_string health.embedding_status))
+
+let test_health_database_reads_are_lazy_effects () =
+  with_db (fun conn _embedding ->
+      let collect =
+        Health.collect conn ~pid:1 ~instance_id:"health-lazy" ~ready:true
+          ~watcher_status:Health.Watcher_healthy ~watcher_last_event_at:None
+          ~watcher_last_error:None ~worker_state:Health.Idle
+          ~next_batch_at:None ~embedding_last_error:None
+          ~embedding_compatible:true ~unindexed_documents:0
+          ~reconciliation_errors:[] ~corpus_last_error:None ()
+      in
+      let observe = Health.observe conn in
+      (match Db.Connection.exec conn "DROP TABLE Meta" with
+      | Ok () -> ()
+      | Error error -> Alcotest.fail (Eta_ladybug.show_error error));
+      (match run_eta_effect collect with
+      | Error _ -> ()
+      | Ok _ -> Alcotest.fail "health collection read the database eagerly");
+      match run_eta_effect observe with
+      | Error _ -> Alcotest.fail "infallible health observation failed"
+      | Ok (_, []) -> Alcotest.fail "health observation read the database eagerly"
+      | Ok (_, _ :: _) -> ())
 
 let test_meta_rejects_illegal_embedding_state () =
   with_db (fun conn _embedding ->
@@ -10453,6 +10476,8 @@ let () =
             `Quick test_embedding_verify_requires_matching_cache_rows;
           Alcotest.test_case "health stale embedding generation" `Quick
             test_health_rejects_stale_embedding_generation;
+          Alcotest.test_case "health database reads are lazy effects" `Quick
+            test_health_database_reads_are_lazy_effects;
           Alcotest.test_case "Meta rejects illegal embedding state" `Quick
             test_meta_rejects_illegal_embedding_state;
           Alcotest.test_case "vector preconditions" `Quick

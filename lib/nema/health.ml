@@ -103,7 +103,7 @@ let observed_document_count conn state =
            Eta_ladybug.pp_error cause)
   | Ok _ -> Error (Printf.sprintf "observe %s Document count: invalid row" state)
 
-let observe conn =
+let observe_now conn =
   let errors = ref [] in
   let keep operation show = function
     | Ok value -> Some value
@@ -286,7 +286,7 @@ let to_json h =
       ("checks", Output.Json.List h.checks);
     ]
 
-let collect conn ~pid ~instance_id ~ready ~watcher_status
+let collect_now conn ~pid ~instance_id ~ready ~watcher_status
     ~watcher_last_event_at ~watcher_last_error ~worker_state
     ~next_batch_at ~embedding_last_error ~embedding_compatible
     ~unindexed_documents ~reconciliation_errors ~corpus_last_error
@@ -461,3 +461,20 @@ let collect conn ~pid ~instance_id ~ready ~watcher_status
                   checks;
                 }))
       | _ -> Error "health document counts returned invalid row shapes")
+
+let observe conn =
+  Eta.Effect.sync (fun () -> observe_now conn)
+  |> Eta.Effect.named "nema.health.observe"
+
+let collect conn ~pid ~instance_id ~ready ~watcher_status
+    ~watcher_last_event_at ~watcher_last_error ~worker_state ~next_batch_at
+    ~embedding_last_error ~embedding_compatible ~unindexed_documents
+    ~reconciliation_errors ~corpus_last_error ?vault_unavailable ?rebuild_required
+    () =
+  Eta.Effect.sync_result (fun () ->
+      collect_now conn ~pid ~instance_id ~ready ~watcher_status
+        ~watcher_last_event_at ~watcher_last_error ~worker_state ~next_batch_at
+        ~embedding_last_error ~embedding_compatible ~unindexed_documents
+        ~reconciliation_errors ~corpus_last_error ?vault_unavailable
+        ?rebuild_required ())
+  |> Eta.Effect.named "nema.health.collect"

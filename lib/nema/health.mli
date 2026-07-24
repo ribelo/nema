@@ -41,7 +41,8 @@ type t = private {
 
 type observation
 
-val observe : Db.Connection.t -> observation * string list
+val observe :
+  Db.Connection.t -> ((observation * string list), 'error) Eta.Effect.t
 (** Best-effort independent reads of health facts that may remain available in
     a partial schema. Every failed read is returned for mandatory logging. *)
 
@@ -100,4 +101,4 @@ val collect :
   ?vault_unavailable:bool ->
   ?rebuild_required:string ->
   unit ->
-  (t, string) result
+  (t, string) Eta.Effect.t

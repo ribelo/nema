@@ -259,25 +259,31 @@ let health t =
   else
     let reconciliation_errors = Corpus_state.reconciliation_errors t.corpus in
     match
-      Health.collect t.conn ~pid:t.pid ~instance_id:t.instance_id ~ready:(ready t)
-        ~watcher_status:(Watch_intake.status t.intake)
-        ~watcher_last_event_at:(Watch_intake.last_event_at t.intake)
-        ~watcher_last_error:(Watch_intake.last_error t.intake) ~worker_state:(Embedding_worker.state t.worker)
-        ~next_batch_at:(worker_next_batch_at t)
-        ~embedding_last_error:(Embedding_worker.last_error t.worker)
-        ~embedding_compatible:(Embedding_worker.compatible t.worker)
-        ~unindexed_documents:(Corpus_state.unindexed_count t.corpus)
-        ~reconciliation_errors
-        ~corpus_last_error:(Corpus_state.last_error t.corpus)
-        ~vault_unavailable:(vault_is_unavailable t)
-        ?rebuild_required:(rebuild_required_reason t) ()
+      t.runtime.effects.run_io
+        (Health.collect t.conn ~pid:t.pid ~instance_id:t.instance_id
+           ~ready:(ready t) ~watcher_status:(Watch_intake.status t.intake)
+           ~watcher_last_event_at:(Watch_intake.last_event_at t.intake)
+           ~watcher_last_error:(Watch_intake.last_error t.intake)
+           ~worker_state:(Embedding_worker.state t.worker)
+           ~next_batch_at:(worker_next_batch_at t)
+           ~embedding_last_error:(Embedding_worker.last_error t.worker)
+           ~embedding_compatible:(Embedding_worker.compatible t.worker)
+           ~unindexed_documents:(Corpus_state.unindexed_count t.corpus)
+           ~reconciliation_errors
+           ~corpus_last_error:(Corpus_state.last_error t.corpus)
+           ~vault_unavailable:(vault_is_unavailable t)
+           ?rebuild_required:(rebuild_required_reason t) ())
     with
     | Ok snapshot ->
         Corpus_state.set_health_snapshot t.corpus snapshot;
         Ok snapshot
     | Error message ->
       let reason = Option.value (rebuild_required_reason t) ~default:message in
-      let observation, observation_errors = Health.observe t.conn in
+      let observation, observation_errors =
+        match t.runtime.effects.run_io (Health.observe t.conn) with
+        | Ok observation -> observation
+        | Error _ -> failwith "infallible health observation effect failed"
+      in
       List.iter Output.Stderr.error observation_errors;
       Ok
           (unavailable_health t

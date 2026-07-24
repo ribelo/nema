@@ -57,6 +57,7 @@ The service binds loopback as a transport choice, not a security control.
 - A Job store shall load its durable state lazily under its transaction mutex, serve subsequent operations from one owned snapshot, and publish a replacement snapshot only after its atomic service-state save succeeds. ^jobs-snap1
 - CLI lifecycle operations that load or save service-state, prepare daemon state, or acquire or release database ownership shall run as named Eta effects; lock release failures shall be reported rather than discarded. ^svc-leff1
 - The supported library facade shall keep the durable service-state schema internal, expose queryable job identity/state through `Service.Job`, and load the opaque Service startup state lazily as an Eta effect. ^svc-facd1
+- Health collection and partial observation shall construct named lazy Eta effects; no Ladybug health query shall execute before interpretation, and every failed observation query shall remain visible in the returned diagnostics. ^hlth-eff1
 - HTTP request object membership, required strings, positive integers, empty-object bodies, and Cypher parameters shall be decoded by one strict Request contract that rejects duplicate, unknown, missing, and wrongly typed members before endpoint execution. ^http-rqct1
 - The system shall not introduce a second database for durable process or operation state. ^svc-nodb
 - The system shall not create a `.nema/` directory or other Nema-owned control state inside the Vault. ^cfg-2se3
