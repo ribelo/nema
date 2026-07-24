@@ -1947,7 +1947,8 @@ let test_embedding_retry_policy () =
 
 let test_embedding_worker_owns_scheduling_state () =
   let worker =
-    Nema__Embedding_worker.create ~state:Health.Idle ~next_batch_at:None
+    Nema__Embedding_worker.create ~compatible:true ~state:Health.Idle
+      ~next_batch_at:None
       ~last_error:None ~bypass_quiet:false ~attempts:0 ~dirty:true
       ~deadline_mono:None ~random:(Eta.Capabilities.random_default ())
   in
@@ -1962,6 +1963,9 @@ let test_embedding_worker_owns_scheduling_state () =
     (Nema__Embedding_worker.increment_attempts worker);
   Nema__Embedding_worker.set_availability worker ~state:Health.Backoff
     ~last_error:(Some "provider unavailable");
+  Nema__Embedding_worker.set_compatible worker false;
+  Alcotest.(check bool)
+    "compatibility owned" false (Nema__Embedding_worker.compatible worker);
   Alcotest.(check string)
     "backoff state" "backoff"
     (Health.worker_state_to_string (Nema__Embedding_worker.state worker));

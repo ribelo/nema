@@ -55,9 +55,8 @@ type work_observer = {
 
 type t = {
   config : Config.t;
-  mutable conn : Db.Connection.t;
+  conn : Db.Connection.t;
   embedding_config : Embedding_config.t;
-  mutable embedding_compatible : bool;
   instance_id : string;
   base_url : string;
   pid : int;
@@ -121,7 +120,6 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     config;
     conn;
     embedding_config = Embedding_config.of_config config;
-    embedding_compatible;
     instance_id;
     base_url;
     pid = Unix.getpid ();
@@ -134,7 +132,8 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
         ();
     intake = Watch_intake.create ();
     worker =
-      Embedding_worker.create ~state:worker_state ~next_batch_at
+      Embedding_worker.create ~compatible:embedding_compatible ~state:worker_state
+        ~next_batch_at
         ~last_error:worker_error ~bypass_quiet ~attempts ~dirty:true
         ~deadline_mono:
           (Option.map
@@ -266,7 +265,7 @@ let health t =
         ~watcher_last_error:(Watch_intake.last_error t.intake) ~worker_state:(Embedding_worker.state t.worker)
         ~next_batch_at:(worker_next_batch_at t)
         ~embedding_last_error:(Embedding_worker.last_error t.worker)
-        ~embedding_compatible:t.embedding_compatible
+        ~embedding_compatible:(Embedding_worker.compatible t.worker)
         ~unindexed_documents:(Corpus_state.unindexed_count t.corpus)
         ~reconciliation_errors
         ~corpus_last_error:(Corpus_state.last_error t.corpus)
@@ -1091,7 +1090,7 @@ let mark_embedding_idle_or_waiting t ~now =
       Embedding_worker.set_dirty t.worker false;
       let readiness =
         Gate.with_write t.gate (fun () ->
-            if not t.embedding_compatible then Ok ()
+            if not (Embedding_worker.compatible t.worker) then Ok ()
             else
               match
                 Corpus_store.verify_embedding_ready t.conn
@@ -1137,7 +1136,7 @@ let restore_intrinsic_worker_availability t =
 
 let rec process_embeddings_step_raw t ~bypass_quiet =
   Embedding_worker.set_dirty t.worker false;
-  if not t.embedding_compatible then (
+  if not (Embedding_worker.compatible t.worker) then (
     let state, error =
       worker_availability ~embedding_compatible:false
         ~embedding_provider:t.runtime.embedding_provider
@@ -1326,7 +1325,7 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
   (* The embedding proof and durable terminal transition share one exclusive
      gate, so no structural generation can publish between them. *)
   Gate.with_write t.gate (fun () ->
-      if not t.embedding_compatible then
+      if not (Embedding_worker.compatible t.worker) then
         Sync_embedding_incompatible
           "embedding configuration is incompatible; run `nema rebuild`"
       else
@@ -1526,7 +1525,7 @@ let rebuild_schema_in_place t =
   with
   | Error error -> Error (Db.show_error error)
   | Ok () ->
-      t.embedding_compatible <- true;
+      Embedding_worker.set_compatible t.worker true;
       let state, error =
         worker_availability ~embedding_compatible:true
           ~embedding_provider:t.runtime.embedding_provider
@@ -1973,11 +1972,11 @@ let embedding_snapshot t =
         Int64.equal generation meta.corpus_generation
     | Incomplete -> false
   in
-  Ok (covered, total, embedding_ready, t.embedding_compatible)
+  Ok (covered, total, embedding_ready, (Embedding_worker.compatible t.worker))
 
 let search_embedding_snapshot t ~needs_vector =
-  if not needs_vector || not t.embedding_compatible then
-    Ok (0, 0, false, t.embedding_compatible)
+  if not needs_vector || not (Embedding_worker.compatible t.worker) then
+    Ok (0, 0, false, (Embedding_worker.compatible t.worker))
   else
     match embedding_snapshot t with
     | Ok snapshot -> Ok snapshot

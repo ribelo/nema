@@ -97,6 +97,7 @@ successfully indexed representation to be deleted.
 - `Maintenance` shall own the durable `Job_store`, interpretation of its Eta transactions, and the background wake generation; `Service` shall coordinate Sync/Rebuild work only through typed Maintenance results and signals. ^jobs-own1
 - `Watch_intake` shall own the inotify handle, watcher health, debounce and retry clocks, overflow flag, and coalesced path manifest; `Service` shall consume snapshots and invoke named intake transitions rather than mutate watcher state. ^rcn-wown1
 - `Corpus_state` shall own availability, health snapshots, reconciliation and unindexed errors, tag catalog, and resolution index; successful structural publication shall replace the tag catalog and resolution index together. ^corp-own1
+- `Embedding_worker` shall own embedding-index compatibility together with worker availability, retry attempts and randomness, demand, and wall/monotonic deadlines; `Service` shall not duplicate those mutable facts. ^emb-own1
 - When a job terminates, the service shall move it from active to newest-first history and persist both changes in the same atomic service-state replacement. ^jobs-hist
 - A Sync or Rebuild job state shall be exactly `accepted`, `running`, `completed`, or `failed`. ^jobs-sta1
 - If `GET /sync/{id}` or `GET /rebuild/{id}` addresses an unknown or expired id, then the service shall return HTTP `404`. ^jobs-404x
