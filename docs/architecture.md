@@ -74,6 +74,7 @@ LadybugDB (fixed schema)
 
 HTTP Service --> Job_store (serialized durable Sync/Rebuild transitions)
 Watcher/inotify --> Watch_intake (owned debounce, overflow, path manifest, retry)
+Structural publication --> Corpus_state (availability, diagnostics, tag/resolve snapshot)
 ```
 
 The public library facade exposes job observations through `Service.Job`; the

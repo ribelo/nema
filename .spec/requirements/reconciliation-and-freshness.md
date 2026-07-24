@@ -96,6 +96,7 @@ successfully indexed representation to be deleted.
 - Durable service-state and operation slots shall be privately constructible; instance registration, active-job installation, terminal-history publication, and restored history shall pass through validating smart operations before save or in-memory publication. ^jobs-st1
 - `Maintenance` shall own the durable `Job_store`, interpretation of its Eta transactions, and the background wake generation; `Service` shall coordinate Sync/Rebuild work only through typed Maintenance results and signals. ^jobs-own1
 - `Watch_intake` shall own the inotify handle, watcher health, debounce and retry clocks, overflow flag, and coalesced path manifest; `Service` shall consume snapshots and invoke named intake transitions rather than mutate watcher state. ^rcn-wown1
+- `Corpus_state` shall own availability, health snapshots, reconciliation and unindexed errors, tag catalog, and resolution index; successful structural publication shall replace the tag catalog and resolution index together. ^corp-own1
 - When a job terminates, the service shall move it from active to newest-first history and persist both changes in the same atomic service-state replacement. ^jobs-hist
 - A Sync or Rebuild job state shall be exactly `accepted`, `running`, `completed`, or `failed`. ^jobs-sta1
 - If `GET /sync/{id}` or `GET /rebuild/{id}` addresses an unknown or expired id, then the service shall return HTTP `404`. ^jobs-404x

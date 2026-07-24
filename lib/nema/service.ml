@@ -31,9 +31,11 @@ type runtime = {
   embedding_provider : embedding_provider;
 }
 
-type recovery_phase = Recover_starting | Recover_serving
+type recovery_phase = Corpus_state.recovery_phase =
+  | Recover_starting
+  | Recover_serving
 
-type unavailability =
+type unavailability = Corpus_state.unavailability =
   | Vault_unavailable of {
       message : string;
       recover_to : recovery_phase;
@@ -41,7 +43,7 @@ type unavailability =
   | Rebuild_required of string
   | Corpus_unavailable of string
 
-type availability =
+type availability = Corpus_state.availability =
   | Starting
   | Serving
   | Rebuilding
@@ -60,20 +62,13 @@ type t = {
   base_url : string;
   pid : int;
   started_at : float;
-  mutable availability : availability;
-  mutable rebuild_health : Health.t option;
-  mutable health_snapshot : Health.t option;
-  unindexed : (string, string) Hashtbl.t;
-  reconciliation_errors : (string, string) Hashtbl.t;
-  mutable corpus_last_error : string option;
+  corpus : Corpus_state.t;
   intake : Watch_intake.t;
   worker : Embedding_worker.t;
   runtime : runtime;
   work_observer : work_observer;
   gate : Gate.t;
   maintenance : Maintenance.t;
-  mutable tag_catalog : Tag_catalog.t;
-  mutable resolve_index : (Resolve.index, string) result;
 }
 
 let worker_availability ~embedding_compatible ~embedding_provider =
@@ -131,15 +126,12 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     base_url;
     pid = Unix.getpid ();
     started_at = Time_util.now_unix ();
-    availability =
-      (match rebuild_required with
-      | None -> Starting
-      | Some message -> Unavailable (Rebuild_required message));
-    rebuild_health = None;
-    health_snapshot = None;
-    unindexed = Hashtbl.create 16;
-    reconciliation_errors = Hashtbl.create 16;
-    corpus_last_error = None;
+    corpus =
+      Corpus_state.create ?rebuild_required
+        ~resolve_index:
+          (Result.map_error Corpus_store.show_error
+             (Corpus_store.load_resolve_index conn))
+        ();
     intake = Watch_intake.create ();
     worker =
       Embedding_worker.create ~state:worker_state ~next_batch_at
@@ -156,52 +148,23 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     maintenance =
       Maintenance.create
         ~runner:{ Maintenance.run = (fun effect -> runtime.effects.run_io effect) };
-    tag_catalog = Tag_catalog.empty ();
-    resolve_index =
-      Result.map_error Corpus_store.show_error (Corpus_store.load_resolve_index conn);
   }
 
-let ready t = match t.availability with Serving -> true | _ -> false
+let ready t = Corpus_state.ready t.corpus
 
-let rebuilding t =
-  match t.availability with Rebuilding -> true | _ -> false
+let rebuilding t = Corpus_state.rebuilding t.corpus
 
-let rebuild_required_reason t =
-  match t.availability with
-  | Unavailable (Rebuild_required message) -> Some message
-  | Starting | Serving | Rebuilding
-  | Unavailable (Vault_unavailable _ | Corpus_unavailable _) -> None
+let rebuild_required_reason t = Corpus_state.rebuild_required_reason t.corpus
 
-let vault_is_unavailable t =
-  match t.availability with
-  | Unavailable (Vault_unavailable _) -> true
-  | Starting | Serving | Rebuilding
-  | Unavailable (Rebuild_required _ | Corpus_unavailable _) -> false
+let vault_is_unavailable t = Corpus_state.vault_is_unavailable t.corpus
 
 let mark_vault_unavailable t message =
-  let recover_to =
-    match t.availability with
-    | Serving -> Recover_serving
-    | Unavailable (Vault_unavailable { recover_to; _ }) -> recover_to
-    | Starting | Rebuilding
-    | Unavailable (Rebuild_required _ | Corpus_unavailable _) -> Recover_starting
-  in
-  t.availability <- Unavailable (Vault_unavailable { message; recover_to })
+  Corpus_state.mark_vault_unavailable t.corpus message
 
-let clear_vault_unavailable t =
-  match t.availability with
-  | Unavailable (Vault_unavailable { recover_to = Recover_serving; _ }) ->
-      t.availability <- Serving
-  | Unavailable (Vault_unavailable { recover_to = Recover_starting; _ }) ->
-      t.availability <- Starting
-  | Starting | Serving | Rebuilding
-  | Unavailable (Rebuild_required _ | Corpus_unavailable _) -> ()
+let clear_vault_unavailable t = Corpus_state.clear_vault_unavailable t.corpus
 
 let mark_corpus_unavailable t message =
-  match t.availability with
-  | Unavailable (Vault_unavailable _ | Rebuild_required _) -> ()
-  | Starting | Serving | Rebuilding | Unavailable (Corpus_unavailable _) ->
-      t.availability <- Unavailable (Corpus_unavailable message)
+  Corpus_state.mark_corpus_unavailable t.corpus message
 
 let instance_id t = t.instance_id
 let base_url t = t.base_url
@@ -250,12 +213,12 @@ let error_response error =
 
 let note_internal_error_response t error =
   let message = Note.show_error error in
-  t.corpus_last_error <- Some message;
+  Corpus_state.set_last_error t.corpus (Some message);
   Output.Stderr.error message;
   error_response (Error.make ~code:Error.Internal_error ~message ())
 
 let show_note t ~ref =
-  match t.resolve_index with
+  match Corpus_state.resolve_index t.corpus with
   | Error message -> Error (Note.Invalid_data message)
   | Ok index ->
       t.runtime.effects.run_io (Note.show_with_index t.conn ~index ~ref)
@@ -278,7 +241,7 @@ let parse_json_body request =
 
 let unavailable_health t ?previous ?observation ~check_id reason =
   Health.unavailable ?previous ?observation ~pid:t.pid ~instance_id:t.instance_id
-    ~unindexed_documents:(Hashtbl.length t.unindexed)
+    ~unindexed_documents:(Corpus_state.unindexed_count t.corpus)
     ~watcher_status:(Watch_intake.status t.intake)
     ~watcher_last_event_at:(Watch_intake.last_event_at t.intake)
     ~watcher_last_error:(Watch_intake.last_error t.intake) ~worker_state:(Embedding_worker.state t.worker)
@@ -288,15 +251,14 @@ let unavailable_health t ?previous ?observation ~check_id reason =
 let health t =
   if rebuilding t then
     Ok
-      (match t.rebuild_health with
+      (match Corpus_state.rebuild_health t.corpus with
       | Some snapshot -> snapshot
       | None ->
-          unavailable_health t ?previous:t.health_snapshot ~check_id:"rebuild"
+          unavailable_health t
+            ?previous:(Corpus_state.health_snapshot t.corpus) ~check_id:"rebuild"
             "rebuild is in progress")
   else
-    let reconciliation_errors =
-      Hashtbl.to_seq t.reconciliation_errors |> List.of_seq
-    in
+    let reconciliation_errors = Corpus_state.reconciliation_errors t.corpus in
     match
       Health.collect t.conn ~pid:t.pid ~instance_id:t.instance_id ~ready:(ready t)
         ~watcher_status:(Watch_intake.status t.intake)
@@ -305,20 +267,22 @@ let health t =
         ~next_batch_at:(worker_next_batch_at t)
         ~embedding_last_error:(Embedding_worker.last_error t.worker)
         ~embedding_compatible:t.embedding_compatible
-        ~unindexed_documents:(Hashtbl.length t.unindexed) ~reconciliation_errors
-        ~corpus_last_error:t.corpus_last_error
+        ~unindexed_documents:(Corpus_state.unindexed_count t.corpus)
+        ~reconciliation_errors
+        ~corpus_last_error:(Corpus_state.last_error t.corpus)
         ~vault_unavailable:(vault_is_unavailable t)
         ?rebuild_required:(rebuild_required_reason t) ()
     with
     | Ok snapshot ->
-        t.health_snapshot <- Some snapshot;
+        Corpus_state.set_health_snapshot t.corpus snapshot;
         Ok snapshot
     | Error message ->
       let reason = Option.value (rebuild_required_reason t) ~default:message in
       let observation, observation_errors = Health.observe t.conn in
       List.iter Output.Stderr.error observation_errors;
       Ok
-          (unavailable_health t ?previous:t.health_snapshot ~observation
+          (unavailable_health t
+             ?previous:(Corpus_state.health_snapshot t.corpus) ~observation
              ~check_id:"schema" reason)
 
 let log_persistence_error error = Output.Stderr.error error.Error.message
@@ -411,7 +375,7 @@ let stage_tags ?base t changes =
   let catalog =
     match base with
     | Some catalog -> Tag_catalog.copy catalog
-    | None -> Tag_catalog.copy t.tag_catalog
+    | None -> Corpus_state.tag_catalog_copy t.corpus
   in
   let affected =
     List.fold_left
@@ -430,7 +394,7 @@ let plan_structural_changes ?(ignore_existing = false) t ~force_reparse =
   | Error error ->
       let message = Vault.show_error error in
       mark_vault_unavailable t message;
-      t.corpus_last_error <- Some message;
+      Corpus_state.set_last_error t.corpus (Some message);
       Error message
   | Ok (files, diagnostics) ->
       clear_vault_unavailable t;
@@ -569,34 +533,24 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
          publication_error)) ->
       let message = Corpus_store.show_error (Corpus_store.Db_error publication_error) in
       mark_corpus_unavailable t message;
-      t.corpus_last_error <- Some message;
+      Corpus_state.set_last_error t.corpus (Some message);
       Output.Stderr.error message;
       Error (Eta_ladybug.show_error cause)
   | Error (Corpus_store.Db_error { cause; _ }) -> Error (Eta_ladybug.show_error cause)
   | Error error -> Error (Corpus_store.show_error error)
   | Ok (generation, resolve_index) ->
-      t.tag_catalog <- tags.catalog;
-      t.resolve_index <- Ok resolve_index;
-      if plan.authoritative then (
-        Hashtbl.clear t.unindexed;
-        Hashtbl.clear t.reconciliation_errors);
+      Corpus_state.publish_projection t.corpus ~tag_catalog:tags.catalog
+        ~resolve_index;
+      if plan.authoritative then Corpus_state.clear_errors t.corpus;
       List.iter
         (function
           | Unindexed (path, message) ->
-              Hashtbl.replace t.unindexed path message;
-              Hashtbl.replace t.reconciliation_errors path message
+              Corpus_state.record_unindexed t.corpus ~path ~message
           | Mark_stale (path, message) ->
-              Hashtbl.remove t.unindexed path;
-              Hashtbl.replace t.reconciliation_errors path message
-          | Upsert doc ->
-              Hashtbl.remove t.unindexed doc.path;
-              Hashtbl.remove t.reconciliation_errors doc.path
-          | Delete path ->
-              Hashtbl.remove t.unindexed path;
-              Hashtbl.remove t.reconciliation_errors path
-          | Clear_error path ->
-              Hashtbl.remove t.unindexed path;
-              Hashtbl.remove t.reconciliation_errors path)
+              Corpus_state.record_stale t.corpus ~path ~message
+          | Upsert doc -> Corpus_state.clear_path t.corpus doc.path
+          | Delete path | Clear_error path ->
+              Corpus_state.clear_path t.corpus path)
         plan.changes;
       List.iter
         (fun (path, mtime) -> Watch_intake.replace_mtime t.intake ~path ~mtime)
@@ -607,12 +561,7 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
               Watch_intake.remove_mtime t.intake path
           | _ -> ())
         plan.changes;
-      t.corpus_last_error <-
-        (Hashtbl.to_seq t.reconciliation_errors |> List.of_seq
-        |> List.sort (fun (path1, _) (path2, _) -> String.compare path1 path2)
-        |> function
-        | [] -> None
-        | (path, message) :: _ -> Some (path ^ ": " ^ message));
+      Corpus_state.refresh_last_error t.corpus;
       if
         plan.force_generation_bump
         || List.exists
@@ -674,10 +623,8 @@ let plan_paths t (paths : (string * bool) list) =
         existing;
       let removal_change path =
         if Hashtbl.mem existing_tbl path then Some (Delete path)
-        else if
-          Hashtbl.mem t.unindexed path
-          || Hashtbl.mem t.reconciliation_errors path
-        then Some (Clear_error path)
+        else if Corpus_state.has_path_problem t.corpus path then
+          Some (Clear_error path)
         else None
       in
       let now = Time_util.now_unix () in
@@ -967,7 +914,7 @@ let bootstrap_tag_catalog t =
       let catalog = Tag_catalog.empty () in
       let rec add = function
         | [] ->
-            t.tag_catalog <- catalog;
+            Corpus_state.set_tag_catalog t.corpus catalog;
             Ok ()
         | (path, source) :: rest -> (
             match Project.tags_of_source source with
@@ -1008,11 +955,11 @@ let startup_reconcile t =
               | Error _ as error -> error
               | Ok () ->
                   (* Availability advances only after resume_pending_jobs. *)
-                  (match t.availability with
+                  (match Corpus_state.availability t.corpus with
                   | Unavailable (Rebuild_required _) -> ()
                   | Starting | Serving | Rebuilding
                   | Unavailable (Vault_unavailable _ | Corpus_unavailable _) ->
-                      t.availability <- Starting);
+                      Corpus_state.set_availability t.corpus Starting);
                   Ok ()))
 
 
@@ -1644,7 +1591,7 @@ let run_rebuild_job t (job : Service_state.job) =
         in
         let tags = stage_tags ~base:(Tag_catalog.empty ()) t plan.changes in
         let now = Time_util.now_unix () in
-        t.rebuild_health <-
+        Corpus_state.set_rebuild_health t.corpus
           (match health t with
           | Ok snapshot ->
               Some
@@ -1652,9 +1599,10 @@ let run_rebuild_job t (job : Service_state.job) =
                    "rebuild is in progress")
           | Error _ ->
               Some
-                (unavailable_health t ?previous:t.health_snapshot
+                (unavailable_health t
+                   ?previous:(Corpus_state.health_snapshot t.corpus)
                    ~check_id:"rebuild" "rebuild is in progress"));
-        t.availability <- Rebuilding;
+        Corpus_state.set_availability t.corpus Rebuilding;
         (try
            Gate.with_write t.gate (fun () ->
                (* Mutate Meta first, so the durable job phase cannot claim
@@ -1677,13 +1625,13 @@ let run_rebuild_job t (job : Service_state.job) =
     | Error _ as error -> error
     | Ok () -> plan_and_publish ()
   in
-  t.rebuild_health <- None;
+  Corpus_state.set_rebuild_health t.corpus None;
   let invalidate_after_mutation message =
-    t.availability <-
-      Unavailable
-        (Rebuild_required
-        (message
-       ^ "; partial rebuild left the database inaccessible — run `nema rebuild`"));
+    Corpus_state.set_availability t.corpus
+      (Unavailable
+         (Rebuild_required
+            (message
+           ^ "; partial rebuild left the database inaccessible — run `nema rebuild`")));
     match persist_rebuild_required_marker t with
     | Ok () -> true
     | Error marker_error ->
@@ -1714,7 +1662,7 @@ let run_rebuild_job t (job : Service_state.job) =
       | Error error -> log_persistence_error error);
       Rebuild_not_completed)
   | Ok summary ->
-      t.availability <- Serving;
+      Corpus_state.set_availability t.corpus Serving;
       (match
          Corpus_store.pending_embeddings t.conn
            ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
@@ -1723,7 +1671,7 @@ let run_rebuild_job t (job : Service_state.job) =
       | Error error ->
           let message = Corpus_store.show_error error in
           let recovery_marker_persisted = invalidate_after_mutation message in
-          t.corpus_last_error <- Some message;
+          Corpus_state.set_last_error t.corpus (Some message);
           if not recovery_marker_persisted then Rebuild_not_completed
           else (
           (match
@@ -1986,7 +1934,7 @@ let run_background t ~mono_clock ~stop =
 let rebuild_blocks_queries t = rebuilding t
 
 let guard_query t =
-  match t.availability with
+  match Corpus_state.availability t.corpus with
   | Rebuilding ->
       Error
         (Error.make ~code:Error.Rebuild_in_progress
@@ -2277,7 +2225,8 @@ let handler t request =
         | Error message ->
             json_response
               (Health.to_json
-                 (unavailable_health t ?previous:t.health_snapshot
+                 (unavailable_health t
+                    ?previous:(Corpus_state.health_snapshot t.corpus)
                     ~check_id:"schema" message))
         | Ok h -> json_response (Health.to_json h))
   | "POST", "/search" ->
@@ -2460,7 +2409,9 @@ let handler t request =
            (Error.make ~code:Error.Not_found ~message:"route not found" ()))
 
 let mark_serving_after_startup_resume t =
-  match t.availability with Starting -> t.availability <- Serving | _ -> ()
+  match Corpus_state.availability t.corpus with
+  | Starting -> Corpus_state.set_availability t.corpus Serving
+  | _ -> ()
 
 let resume_pending_jobs t =
   match Maintenance.next_job t.maintenance with

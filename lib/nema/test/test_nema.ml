@@ -759,6 +759,37 @@ let test_maintenance_owns_jobs_and_wake_generation () =
       Alcotest.(check string)
         "owned job" "maintenance-owned" (Service_state.id job)
 
+let test_corpus_state_owns_availability_and_diagnostics () =
+  let state =
+    Nema__Corpus_state.create ~rebuild_required:"schema mismatch"
+      ~resolve_index:(Error "not loaded") ()
+  in
+  Alcotest.(check (option string))
+    "rebuild reason" (Some "schema mismatch")
+    (Nema__Corpus_state.rebuild_required_reason state);
+  Nema__Corpus_state.mark_corpus_unavailable state "db unavailable";
+  Alcotest.(check (option string))
+    "rebuild remains authoritative" (Some "schema mismatch")
+    (Nema__Corpus_state.rebuild_required_reason state);
+  Nema__Corpus_state.set_availability state Nema__Corpus_state.Serving;
+  Nema__Corpus_state.mark_vault_unavailable state "vault missing";
+  Nema__Corpus_state.clear_vault_unavailable state;
+  Alcotest.(check bool) "restores serving" true (Nema__Corpus_state.ready state);
+  Nema__Corpus_state.record_unindexed state ~path:"b.md" ~message:"bad b";
+  Nema__Corpus_state.record_stale state ~path:"a.md" ~message:"bad a";
+  Alcotest.(check int) "one unindexed" 1 (Nema__Corpus_state.unindexed_count state);
+  Alcotest.(check (option string))
+    "first diagnostic is deterministic" (Some "a.md: bad a")
+    (Nema__Corpus_state.last_error state);
+  Nema__Corpus_state.clear_path state "a.md";
+  Alcotest.(check (option string))
+    "clearing path refreshes diagnostic" (Some "b.md: bad b")
+    (Nema__Corpus_state.last_error state);
+  Nema__Corpus_state.clear_errors state;
+  Alcotest.(check (option string))
+    "clearing diagnostics clears snapshot" None
+    (Nema__Corpus_state.last_error state)
+
 let test_time_util_strict_rfc3339 () =
   let parse text =
     match Time_util.of_rfc3339 text with
@@ -2352,6 +2383,8 @@ let () =
             test_service_startup_state_is_lazy_and_job_facade_is_public;
           Alcotest.test_case "maintenance owns jobs and wake generation" `Quick
             test_maintenance_owns_jobs_and_wake_generation;
+          Alcotest.test_case "corpus owns availability and diagnostics" `Quick
+            test_corpus_state_owns_availability_and_diagnostics;
           Alcotest.test_case "identity matches" `Quick
             test_service_state_identity_matches;
           Alcotest.test_case "decode health identity" `Quick
