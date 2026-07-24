@@ -66,7 +66,6 @@ type operation_slot = private {
 }
 
 type t = private {
-  schema_version : int;
   instance : instance option;
   sync : operation_slot;
   rebuild : operation_slot;
@@ -95,7 +94,6 @@ val fail_job :
   job ->
   (job, string) result
 
-val schema_version : int
 val history_limit : int
 val empty : t
 val load : unit -> (t, string) result

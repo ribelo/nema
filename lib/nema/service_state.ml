@@ -136,18 +136,15 @@ type operation_slot = {
 }
 
 type t = {
-  schema_version : int;
   instance : instance option;
   sync : operation_slot;
   rebuild : operation_slot;
 }
 
-let schema_version = 2
 let history_limit = 100
 let empty_slot = { active = None; history = [] }
 let empty =
   {
-    schema_version;
     instance = None;
     sync = empty_slot;
     rebuild = empty_slot;
@@ -323,7 +320,6 @@ let slot_to_json (slot : operation_slot) =
 let to_json (state : t) =
   Output.Json.Object
     [
-      ("schema_version", Output.Json.Int state.schema_version);
       ("instance", option_to_json instance_to_json state.instance);
       ("sync", slot_to_json state.sync);
       ("rebuild", slot_to_json state.rebuild);
@@ -956,12 +952,6 @@ let validate_slot kind (slot : operation_slot) =
 let validate_state service_state =
   let ( let* ) = Result.bind in
   let* () =
-    if service_state.schema_version = schema_version then Ok ()
-    else
-      Error
-        (Printf.sprintf "service-state schema_version must be %d" schema_version)
-  in
-  let* () =
     match service_state.instance with
     | None -> Ok ()
     | Some instance ->
@@ -995,32 +985,24 @@ let validate_state service_state =
 let of_json = function
   | Output.Json.Object _ as obj ->
       let ( let* ) = Result.bind in
-      let* version = require_int obj "schema_version" in
-      if version <> schema_version then
-        Error
-          (Printf.sprintf
-             "incompatible service-state schema_version %d (expected %d); delete %s"
-             version schema_version (Paths.service_state_path ()))
-      else
-        let* () =
-          validate_fields ~context:"service-state"
-            ~required:[ "schema_version"; "instance"; "sync"; "rebuild" ]
-            ~optional:[] obj
-        in
-        let* instance = parse_instance (find_field "instance" obj) in
-        let* sync =
-          match find_field "sync" obj with
-          | Some value -> parse_slot value
-          | None -> assert false
-        in
-        let* rebuild =
-          match find_field "rebuild" obj with
-          | Some value -> parse_slot value
-          | None -> assert false
-        in
-        let state = { schema_version = version; instance; sync; rebuild } in
-        let* () = validate_state state in
-        Ok state
+      let* () =
+        validate_fields ~context:"service-state"
+          ~required:[ "instance"; "sync"; "rebuild" ] ~optional:[] obj
+      in
+      let* instance = parse_instance (find_field "instance" obj) in
+      let* sync =
+        match find_field "sync" obj with
+        | Some value -> parse_slot value
+        | None -> assert false
+      in
+      let* rebuild =
+        match find_field "rebuild" obj with
+        | Some value -> parse_slot value
+        | None -> assert false
+      in
+      let state = { instance; sync; rebuild } in
+      let* () = validate_state state in
+      Ok state
   | _ -> Error "service-state must be a JSON object"
 
 let load () =

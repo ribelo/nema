@@ -364,7 +364,7 @@ let test_service_state_save_load_roundtrip () =
       let names = List.map fst fields |> List.sort String.compare in
       Alcotest.(check (list string))
         "root keys"
-        [ "instance"; "rebuild"; "schema_version"; "sync" ]
+        [ "instance"; "rebuild"; "sync" ]
         names
   | _ -> Alcotest.fail "state json"
 
@@ -386,15 +386,15 @@ let test_service_state_rejects_invalid_json_shape () =
     expect_service_state_error label (Service_state.load ())
   in
   reject "missing slot history"
-    {|{"schema_version":1,"instance":null,"sync":{"active":null},"rebuild":{"active":null,"history":[]}}|};
+    {|{"instance":null,"sync":{"active":null},"rebuild":{"active":null,"history":[]}}|};
   reject "unknown root field"
-    {|{"schema_version":1,"instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]},"legacy":true}|};
+    {|{"legacy":true,"instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|};
   reject "duplicate root field"
-    {|{"schema_version":1,"schema_version":1,"instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|};
-  reject "wrong integer type"
-    {|{"schema_version":"1","instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|};
-	  reject "non-loopback service URL"
-	    {|{"schema_version":1,"instance":{"id":"evil","pid":1,"base_url":"http://example.com:80","started_at":"2024-01-01T00:00:00Z"},"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|};
+    {|{"instance":null,"instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|};
+  reject "wrong instance type"
+    {|{"instance":1,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|};
+  reject "non-loopback service URL"
+    {|{"instance":{"id":"evil","pid":1,"base_url":"http://example.com:80","started_at":"2024-01-01T00:00:00Z"},"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|};
   Sys.remove path
 
 let test_service_state_rejects_impossible_jobs () =

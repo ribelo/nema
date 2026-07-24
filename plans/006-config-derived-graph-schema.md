@@ -194,7 +194,8 @@ before the next where noted.
   relation name (`FROM Note TO Note`, properties
   `source/field/path/field_id/ordinal`). Keep all other rel tables.
 - Thread config into the schema-creation path (`db.ml` open/init builds DDL).
-- Bump `schema.ml: schema_version` (currently 8 → 9).
+- Treat the changed physical shape as the only schema and recreate the
+  disposable derived database; do not add a version or migration path.
 - Enforces: inv-g0ac (now dynamic), inv-g0aj (NoteRelation removed,
   per-relation tables added), inv-g6mu, inv-g0ap, inv-g0aq.
 - **Verify**: `nema init` on a config with a `depends_on` relation + a
@@ -255,8 +256,8 @@ before the next where noted.
       exists, declared `status` is not in `NoteField`, and
       `MATCH (t:Note {kind:'task'})-[:depends_on]->(b) WHERE t.status='open'`
       runs.
-- [ ] `schema_version` bumped; opening an old DB fails loudly and asks for
-      `nema rebuild`.
+- [ ] Opening a DB that does not satisfy the one fixed physical shape fails
+      loudly and asks for `nema rebuild`.
 - [ ] `.spec/invariants.md` and ADR 0004 agree with the code.
 
 ## STOP conditions (stop and report; do not improvise)

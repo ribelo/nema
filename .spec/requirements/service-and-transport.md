@@ -48,10 +48,10 @@ The service binds loopback as a transport choice, not a security control.
 - If a client cannot reach the service, then the CLI shall fail with an error naming how to start the service, and shall not start the service implicitly. ^svc-0uh3
 - The service shall store its derived database, PID, instance registry, and daemon log under `$XDG_STATE_HOME/nema/`, falling back to `~/.local/state/nema/` when `XDG_STATE_HOME` is unset; daemon and restart shall fail before forking when that state directory cannot be prepared. ^svc-qk36
 - The service shall persist PID and instance-registry data together with retained Sync and Rebuild records in one atomically replaced service-state file under the Nema XDG state directory. ^svc-stfl
-- The service-state file shall be a versioned JSON object containing exactly `schema_version`, `instance`, `sync`, and `rebuild`. ^svc-sshp
+- The service-state file shall be a strict JSON object containing exactly `instance`, `sync`, and `rebuild`. ^svc-sshp
 - Service-state `instance` shall contain exactly `id`, `pid`, `base_url`, and an RFC 3339 UTC `started_at`; each operation slot shall contain exactly nullable `active` and newest-first `history`. ^svc-ssin
 - A service-state job shall use the settled job-status fields and common error object. ^svc-ssjb
-- If the service-state schema version is incompatible, then the service shall fail loudly rather than migrate, ignore, or guess at its contents. ^svc-ssvr
+- If the service-state file does not satisfy the one current shape, then the service shall fail loudly rather than migrate, ignore unknown fields, or guess at its contents. ^svc-ssvr
 - If service-state cannot be loaded or atomically replaced for an HTTP operation, then the service shall return the common `internal_error` response and shall not accept, start, or expose a job transition that was not durably persisted. ^svc-sserr
 - Durable job lookup and transition operations shall construct lazy typed Eta effects; they shall not load, lock, or replace service-state before those effects are interpreted. ^jobs-eff1
 - A Job store shall load its durable state lazily under its transaction mutex, serve subsequent operations from one owned snapshot, and publish a replacement snapshot only after its atomic service-state save succeeds. ^jobs-snap1

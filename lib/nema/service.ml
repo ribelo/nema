@@ -1544,7 +1544,7 @@ let persist_rebuild_mutation_started t id =
 let persist_rebuild_required_marker t =
   match
     Db.Connection.exec t.conn
-      "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = 0, m.embedding_ready = false, m.embedding_generation = NULL"
+      "MATCH (m:Meta {id: 'meta'}) SET m.rebuild_required = true, m.embedding_ready = false, m.embedding_generation = NULL"
   with
   | Error error ->
       Error
@@ -1606,8 +1606,8 @@ let run_rebuild_job t (job : Service_state.job) =
         Corpus_state.set_availability t.corpus Rebuilding;
         (try
            Gate.with_write t.gate (fun () ->
-               (* Mutate Meta first, so the durable job phase cannot claim
-                  mutation before a database mutation has actually begun. *)
+               (* Publish the semantic recovery marker before destructive
+                  mutation so restart cannot expose a partial corpus. *)
                match persist_rebuild_required_marker t with
                | Error message -> Error message
                | Ok () ->

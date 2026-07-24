@@ -16,7 +16,6 @@ type index_def = {
   create_call : string;
 }
 
-val schema_version : int
 val search_payload_version : string
 val node_tables : embedding_dimensions:int -> node_table list
 val rel_tables : unit -> rel_table list

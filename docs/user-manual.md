@@ -105,7 +105,7 @@ Vector/hybrid search fail closed until coverage is complete and compatible.
 | `embedding_incomplete` | Vector/hybrid before full coverage | Wait for worker or run `nema sync` |
 | `rebuild_required` | Embedding/schema incompatible | `nema rebuild` |
 | `OPENROUTER_API_KEY` missing | Vector path needs provider | Set key or use BM25/graph only |
-| schema mismatch | Stored schema_version differs | `nema rebuild` |
+| derived schema mismatch | Required fixed tables or columns cannot be read | `nema rebuild` |
 | parse errors | Malformed Markdown | Fix source; last good index is retained as stale |
 
 ## Why this way

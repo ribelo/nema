@@ -69,7 +69,7 @@ interpretation (see `profiles-and-views`) and in callers, never in the schema.
 - Each SearchChunk shall retain its exact UTF-8 Markdown source slice in `text`, and its byte range shall identify that slice in its Document source. ^schm-6itj
 - Each SearchChunk id shall be a deterministic opaque string returned by search hits. ^schm-1xxx
 - BM25 and vector retrieval shall use the same SearchChunk identity. ^schm-ntmq
-- `Meta` columns shall be exactly `id STRING PRIMARY KEY`, `schema_version INT64`, `corpus_generation INT64`, `embedding_config_hash STRING`, nullable `embedding_generation INT64`, and `embedding_ready BOOL`. ^schm-mcol
+- `Meta` columns shall be exactly `id STRING PRIMARY KEY`, `corpus_generation INT64`, `embedding_config_hash STRING`, nullable `embedding_generation INT64`, `embedding_ready BOOL`, and `rebuild_required BOOL`. ^schm-mcol
 - `Meta` shall contain exactly one row whose id is `meta`, and `embedding_generation` shall be null when no complete vector set is published. ^schm-meta
-- If the stored schema version is incompatible with the running service, then the service shall fail loudly and require a rebuild rather than migrating in place. ^schm-nu8b
+- If the derived database does not satisfy the one current fixed physical schema, then the service shall fail loudly and require a rebuild rather than migrate, translate, or infer a historical shape. ^schm-nu8b
 - If the physical database contains missing, extra, or wrongly typed schema objects, then rebuild shall fail loudly and instruct the operator to delete and recreate the disposable derived database rather than infer or migrate that state. ^schm-rcrt

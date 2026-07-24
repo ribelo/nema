@@ -1491,7 +1491,7 @@ let test_service_startup_and_sync () =
           Alcotest.(check bool)
             "has documents" true (h.Health.current_documents > 0))
 
-let test_service_state_schema_mismatch () =
+let test_service_state_rejects_unknown_root_field () =
   let state = temp_dir "nema-ss" in
   Unix.putenv "XDG_STATE_HOME" state;
   (match Paths.ensure_state_dir () with
@@ -1500,11 +1500,11 @@ let test_service_state_schema_mismatch () =
   let path = Paths.service_state_path () in
   Out_channel.with_open_bin path (fun oc ->
       output_string oc
-        {|{"schema_version":999,"instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|});
+        {|{"legacy":true,"instance":null,"sync":{"active":null,"history":[]},"rebuild":{"active":null,"history":[]}}|});
   match Service_state.load () with
   | Error message ->
       Alcotest.(check bool)
-        "mentions incompatible" true
+        "mentions unknown field" true
         (let lower = String.lowercase_ascii message in
          let contains needle =
            let n = String.length needle in
@@ -1514,8 +1514,8 @@ let test_service_state_schema_mismatch () =
            in
            loop 0
          in
-         contains "incompatible" || contains "schema_version")
-  | Ok _ -> Alcotest.fail "expected service-state schema mismatch"
+         contains "legacy")
+  | Ok _ -> Alcotest.fail "unknown service-state field was accepted"
 
 let with_unwritable_state_dir f =
   let dir = Filename.dirname (Paths.service_state_path ()) in
@@ -3861,7 +3861,7 @@ let test_rebuild_required_blocks_queries () =
       | Ok conn -> (
           (match
              Db.Connection.exec conn
-               "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = 0, m.embedding_ready = false"
+               "MATCH (m:Meta {id: 'meta'}) SET m.rebuild_required = true, m.embedding_ready = false"
            with
           | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
           | Ok () -> ());
@@ -10041,7 +10041,7 @@ let test_stale_included_in_default_search () =
                   Alcotest.(check string) "path" "stale.md" hit.document_path;
                   Alcotest.(check bool) "stale flag" true hit.stale)))
 
-let test_schema_mismatch_health_check () =
+let test_rebuild_required_health_check () =
   let vault = temp_dir "nema-vault-hc" in
   let state = temp_dir "nema-state-hc" in
   let config_home = temp_dir "nema-config-hc" in
@@ -10061,7 +10061,7 @@ let test_schema_mismatch_health_check () =
       | Ok conn ->
           (match
              Db.Connection.exec conn
-               "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = 0"
+               "MATCH (m:Meta {id: 'meta'}) SET m.rebuild_required = true"
            with
           | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
           | Ok () -> ());
@@ -10345,10 +10345,9 @@ let test_embedding_config_mismatch_health_check () =
                   Alcotest.(check bool)
                     "embedding config check present" true has_embedding_config))
 
-let test_schema_mismatch_rebuild_resets_meta () =
-  (* Simulate a stored schema_version that no longer matches the binary, then
-     prove in-place rebuild rewrites Meta so open_existing no longer demands
-     rebuild. *)
+let test_rebuild_resets_required_marker () =
+  (* Simulate a rebuild that may have left partial derived state, then prove
+     in-place rebuild clears the semantic recovery marker. *)
   let vault = temp_dir "nema-vault-mm" in
   let state = temp_dir "nema-state-mm" in
   let config_home = temp_dir "nema-config-mm" in
@@ -10368,7 +10367,7 @@ let test_schema_mismatch_rebuild_resets_meta () =
       | Ok conn ->
           (match
              Db.Connection.exec conn
-               "MATCH (m:Meta {id: 'meta'}) SET m.schema_version = 0"
+               "MATCH (m:Meta {id: 'meta'}) SET m.rebuild_required = true"
            with
           | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
           | Ok () -> ());
@@ -10418,16 +10417,15 @@ let test_schema_mismatch_rebuild_resets_meta () =
               let q =
                 Db.Query.raw
                   ~cypher:
-                    "MATCH (m:Meta {id: 'meta'}) RETURN m.schema_version AS v"
-                  ~decode:Db.Decode.(int "v")
+                    "MATCH (m:Meta {id: 'meta'}) RETURN m.rebuild_required AS required"
+                  ~decode:Db.Decode.(bool "required")
                   ()
               in
               (match Db.Connection.query conn q with
               | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
-              | Ok [ version ] ->
-                  Alcotest.(check int)
-                    "schema_version restored" Nema__Schema.schema_version
-                    (Int64.to_int version)
+              | Ok [ required ] ->
+                  Alcotest.(check bool)
+                    "rebuild-required marker cleared" false required
               | Ok _ -> Alcotest.fail "expected one Meta row");
               write_file (Filename.concat vault "after-rebuild.md")
                 "# After rebuild\n\npost_rebuild_watch_token\n";
@@ -10794,10 +10792,10 @@ let () =
             test_http_api_decodes_typed_routes;
           Alcotest.test_case "rebuild coalesce and search" `Quick
             test_rebuild_coalesce_and_search;
-          Alcotest.test_case "schema mismatch rebuild" `Quick
-            test_schema_mismatch_rebuild_resets_meta;
-          Alcotest.test_case "schema mismatch health" `Quick
-            test_schema_mismatch_health_check;
+          Alcotest.test_case "rebuild clears recovery marker" `Quick
+            test_rebuild_resets_required_marker;
+          Alcotest.test_case "rebuild-required health" `Quick
+            test_rebuild_required_health_check;
           Alcotest.test_case "embedding config mismatch health" `Quick
             test_embedding_config_mismatch_health_check;
           Alcotest.test_case "sync coalesce" `Quick test_sync_coalesce;
@@ -10806,8 +10804,8 @@ let () =
             test_service_unavailable_when_not_ready;
           Alcotest.test_case "vsearch incomplete details" `Quick
             test_http_vsearch_incomplete_details;
-          Alcotest.test_case "service-state schema mismatch" `Quick
-            test_service_state_schema_mismatch;
+          Alcotest.test_case "service-state rejects unknown root field" `Quick
+            test_service_state_rejects_unknown_root_field;
           Alcotest.test_case "job persistence failure is internal" `Quick
             test_job_persistence_failure_is_internal_error;
           Alcotest.test_case "job start requires durable running state" `Quick

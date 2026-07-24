@@ -16,7 +16,6 @@ type index_def = {
   create_call : string;
 }
 
-let schema_version = 3
 let search_payload_version = "search-payload-v1"
 
 let node_tables ~embedding_dimensions =
@@ -148,11 +147,11 @@ let node_tables ~embedding_dimensions =
       columns =
         [
           ("id", "STRING");
-          ("schema_version", "INT64");
           ("corpus_generation", "INT64");
           ("embedding_config_hash", "STRING");
           ("embedding_generation", "INT64");
           ("embedding_ready", "BOOL");
+          ("rebuild_required", "BOOL");
         ];
     };
   ]
