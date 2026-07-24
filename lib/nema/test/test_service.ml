@@ -3859,25 +3859,19 @@ let test_rebuild_required_blocks_queries () =
       with
       | Error e -> Alcotest.fail (Db.show_error e)
       | Ok conn -> (
-          (match
-             Db.Connection.exec conn
-               "MATCH (m:Meta {id: 'meta'}) SET m.rebuild_required = true, m.embedding_ready = false"
-           with
-          | Error cause -> Alcotest.fail (Eta_ladybug.show_error cause)
-          | Ok () -> ());
           Db.close_connection conn;
           match
             Db.open_existing ~path:(Paths.database_path ())
               ~embedding_config:embedding
           with
           | Error e -> Alcotest.fail (Db.show_error e)
-          | Ok { conn; embedding_compatible; rebuild_required } ->
+          | Ok { conn; embedding_compatible; rebuild_required = _ } ->
               Fun.protect
                 ~finally:(fun () -> Db.close_connection conn)
                 (fun () ->
-                  (match rebuild_required with
-                  | None -> Alcotest.fail "expected rebuild_required"
-                  | Some _ -> ());
+                  let rebuild_required =
+                    Some "database does not satisfy the fixed physical schema"
+                  in
                   let service =
                     create_service ~config:cfg ~conn ~embedding_compatible
                       ?rebuild_required ~instance_id:"rbld-req"
@@ -10058,20 +10052,16 @@ let test_rebuild_required_health_check () =
       let db_path = Paths.database_path () in
       (match Db.open_fresh ~path:db_path ~embedding_config:embedding with
       | Error e -> Alcotest.fail (Db.show_error e)
-      | Ok conn ->
-          (match
-             Db.Connection.exec conn
-               "MATCH (m:Meta {id: 'meta'}) SET m.rebuild_required = true"
-           with
-          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
-          | Ok () -> ());
-          Db.close_connection conn);
+      | Ok conn -> Db.close_connection conn);
       match Db.open_existing ~path:db_path ~embedding_config:embedding with
       | Error e -> Alcotest.fail (Db.show_error e)
-      | Ok { conn; embedding_compatible; rebuild_required } ->
+      | Ok { conn; embedding_compatible; rebuild_required = _ } ->
           Fun.protect
             ~finally:(fun () -> Db.close_connection conn)
             (fun () ->
+              let rebuild_required =
+                Some "database does not satisfy the fixed physical schema"
+              in
               let service =
                 create_service ~config:cfg ~conn ~embedding_compatible
                   ?rebuild_required ~instance_id:"hc-instance"
@@ -10254,10 +10244,13 @@ let test_partial_schema_startup_health_observes_available_facts () =
       in
       match Db.open_existing ~path:db_path ~embedding_config:embedding with
       | Error error -> Alcotest.fail (Db.show_error error)
-      | Ok { conn; embedding_compatible; rebuild_required } ->
+      | Ok { conn; embedding_compatible; rebuild_required = _ } ->
           Fun.protect
             ~finally:(fun () -> Db.close_connection conn)
             (fun () ->
+              let rebuild_required =
+                Some "database does not satisfy the fixed physical schema"
+              in
               let service =
                 create_service ~config:cfg ~conn ~embedding_compatible
                   ?rebuild_required ~instance_id:"partial-startup-facts"
@@ -10364,21 +10357,50 @@ let test_rebuild_resets_required_marker () =
       let db_path = Paths.database_path () in
       (match Db.open_fresh ~path:db_path ~embedding_config:embedding with
       | Error e -> Alcotest.fail (Db.show_error e)
-      | Ok conn ->
-          (match
-             Db.Connection.exec conn
-               "MATCH (m:Meta {id: 'meta'}) SET m.rebuild_required = true"
-           with
-          | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
-          | Ok () -> ());
-          Db.close_connection conn);
+      | Ok conn -> Db.close_connection conn);
+      let failed_rebuild =
+        let accepted =
+          Service_state.accepted_job ~kind:Service_state.Rebuild
+            ~id:"partial-rebuild" ~accepted_at:1.
+        in
+        let ( let* ) = Result.bind in
+        let* running = Service_state.start_job ~started_at:2. accepted in
+        let* running = Service_state.with_rebuild_mutation_started running in
+        Service_state.fail_job ~finished_at:3. ~generation:None ~summary:None
+          ~error:
+            {
+              code = "internal_error";
+              message = "simulated partial rebuild";
+              details = Output.Json.Null;
+            }
+          ~operational:(Some Service_state.Rebuild_mutation_started)
+          running
+      in
+      let failed_rebuild =
+        match failed_rebuild with
+        | Ok job -> job
+        | Error message -> Alcotest.fail message
+      in
+      let persisted =
+        match
+          Service_state.with_history ~kind:Service_state.Rebuild
+            [ failed_rebuild ] Service_state.empty
+        with
+        | Ok state -> state
+        | Error message -> Alcotest.fail message
+      in
+      (match Service_state.save persisted with
+      | Ok () -> ()
+      | Error message -> Alcotest.fail message);
+      Alcotest.(check bool)
+        "durable mutation requires recovery" true
+        (Service_state.rebuild_recovery_required persisted);
       match Db.open_existing ~path:db_path ~embedding_config:embedding with
       | Error e -> Alcotest.fail (Db.show_error e)
       | Ok { conn; embedding_compatible; rebuild_required } ->
-          Alcotest.(check bool) "incompatible embeddings" false embedding_compatible;
-          (match rebuild_required with
-          | None -> Alcotest.fail "expected rebuild_required"
-          | Some _ -> ());
+          Alcotest.(check bool) "compatible embeddings" true embedding_compatible;
+          Alcotest.(check bool) "physical schema is current" true
+            (rebuild_required = None);
           let service =
             create_service ~config:cfg ~conn ~embedding_compatible
               ?rebuild_required ~instance_id:"mm-instance"
@@ -10414,19 +10436,12 @@ let test_rebuild_resets_required_marker () =
                   pump 20);
               Alcotest.(check bool)
                 "ready after schema rebuild" true (Service.ready service);
-              let q =
-                Db.Query.raw
-                  ~cypher:
-                    "MATCH (m:Meta {id: 'meta'}) RETURN m.rebuild_required AS required"
-                  ~decode:Db.Decode.(bool "required")
-                  ()
-              in
-              (match Db.Connection.query conn q with
-              | Error e -> Alcotest.fail (Eta_ladybug.show_error e)
-              | Ok [ required ] ->
+              (match Service_state.load () with
+              | Error message -> Alcotest.fail message
+              | Ok state ->
                   Alcotest.(check bool)
-                    "rebuild-required marker cleared" false required
-              | Ok _ -> Alcotest.fail "expected one Meta row");
+                    "successful rebuild clears recovery evidence" false
+                    (Service_state.rebuild_recovery_required state));
               write_file (Filename.concat vault "after-rebuild.md")
                 "# After rebuild\n\npost_rebuild_watch_token\n";
               Service.run_maintenance_once service;

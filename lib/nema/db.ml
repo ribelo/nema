@@ -168,7 +168,7 @@ let exec_bootstrap conn statement =
 
 let insert_meta conn ~(embedding_config : Embedding_config.t) =
   let statement =
-    "CREATE (:Meta {id: 'meta', corpus_generation: 0, embedding_config_hash: $embedding_config_hash, embedding_generation: NULL, embedding_ready: false, rebuild_required: false})"
+    "CREATE (:Meta {id: 'meta', corpus_generation: 0, embedding_config_hash: $embedding_config_hash, embedding_generation: NULL, embedding_ready: false})"
   in
   match
     Connection.exec
@@ -512,13 +512,12 @@ let read_meta conn =
   let query =
     Query.raw
       ~cypher:
-        "MATCH (m:Meta {id: 'meta'}) RETURN m.corpus_generation, m.embedding_config_hash, m.rebuild_required, m.embedding_generation, m.embedding_ready"
+        "MATCH (m:Meta {id: 'meta'}) RETURN m.corpus_generation, m.embedding_config_hash, m.embedding_generation, m.embedding_ready"
       ~decode:
         Decode.(
           tuple2
-            (tuple3 (int "m.corpus_generation")
-               (string "m.embedding_config_hash")
-               (bool "m.rebuild_required"))
+            (tuple2 (int "m.corpus_generation")
+               (string "m.embedding_config_hash"))
             (tuple2 (value "m.embedding_generation") (bool "m.embedding_ready")))
       ()
   in
@@ -559,23 +558,11 @@ let open_existing ~path ~embedding_config =
                   }
             | Ok
                 [
-                  ( (_generation, stored_hash, rebuild_required),
+                  ( (_generation, stored_hash),
                     (_embedding_generation, _ready) );
                 ] ->
-                if rebuild_required then
-                  Ok
-                    {
-                      conn;
-                      embedding_compatible = false;
-                      rebuild_required =
-                        Some
-                          "the previous rebuild did not publish a complete corpus; run `nema rebuild`";
-                    }
-                else
-                  let compatible =
-                    String.equal stored_hash embedding_config.hash
-                  in
-                  (match
+                let compatible = String.equal stored_hash embedding_config.hash in
+                (match
                      physical_schema_error conn
                        ~embedding_dimensions:embedding_config.dimensions
                    with

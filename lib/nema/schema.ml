@@ -151,7 +151,6 @@ let node_tables ~embedding_dimensions =
           ("embedding_config_hash", "STRING");
           ("embedding_generation", "INT64");
           ("embedding_ready", "BOOL");
-          ("rebuild_required", "BOOL");
         ];
     };
   ]

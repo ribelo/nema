@@ -103,8 +103,12 @@ val job_to_json : job -> Output.Json.t
 val job_of_json : Output.Json.t -> (job, string) result
 val with_rebuild_mutation_started : job -> (job, string) result
 val rebuild_mutation_started : job -> bool
-(** The durable in-place mutation marker carried only by a running Rebuild.
-    Terminal jobs never retain this operational marker. *)
+(** The durable in-place mutation marker carried by a running Rebuild or a
+    failed Rebuild whose mutation may have left partial derived state. *)
+
+val rebuild_recovery_required : t -> bool
+(** True when the newest durable Rebuild evidence says destructive mutation
+    began and no later Rebuild completed successfully. *)
 val find_job : t -> kind:job_kind -> id:string -> job option
 val with_sync_retry : job -> sync_retry -> (job, string) result
 val without_operational : job -> (job, string) result

@@ -92,6 +92,14 @@ let retry_of_state (state : Service_state.t) =
 
 let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_required
     ~instance_id ~base_url ~runtime ~work_observer () =
+  let rebuild_required =
+    if Service_state.rebuild_recovery_required persisted_state then
+      Some
+        (Option.value rebuild_required
+           ~default:
+             "the previous rebuild began mutating the derived database but did not complete; run `nema rebuild`")
+    else rebuild_required
+  in
   let worker_state, worker_error =
     worker_availability ~embedding_compatible
       ~embedding_provider:runtime.embedding_provider
@@ -1541,23 +1549,6 @@ let persist_rebuild_mutation_started t id =
   Maintenance.mark_rebuild_mutation_started t.maintenance ~id
   |> Result.map ignore
 
-let persist_rebuild_required_marker t =
-  match
-    Db.Connection.exec t.conn
-      "MATCH (m:Meta {id: 'meta'}) SET m.rebuild_required = true, m.embedding_ready = false, m.embedding_generation = NULL"
-  with
-  | Error error ->
-      Error
-        ("failed to persist rebuild-required marker: "
-       ^ Eta_ladybug.show_error error)
-  | Ok () -> (
-      match Db.checkpoint t.conn with
-      | Ok () -> Ok ()
-      | Error error ->
-          Error
-            ("failed to checkpoint rebuild-required marker: "
-           ^ Db.show_error error))
-
 let run_rebuild_job t (job : Service_state.job) =
   let resumed_may_have_mutated = Service_state.rebuild_mutation_started job in
   let started =
@@ -1606,18 +1597,15 @@ let run_rebuild_job t (job : Service_state.job) =
         Corpus_state.set_availability t.corpus Rebuilding;
         (try
            Gate.with_write t.gate (fun () ->
-               (* Publish the semantic recovery marker before destructive
-                  mutation so restart cannot expose a partial corpus. *)
-               match persist_rebuild_required_marker t with
-               | Error message -> Error message
+               (* Persist typed mutation evidence before destructive database
+                  work so restart cannot expose a partial corpus. *)
+               match persist_rebuild_mutation_started t (Service_state.id job) with
+               | Error error -> Error error.Error.message
                | Ok () ->
                    mutation_began := true;
-                   (match persist_rebuild_mutation_started t (Service_state.id job) with
-                   | Error error -> Error error.Error.message
-                   | Ok () ->
-                       match rebuild_schema_in_place t with
-                       | Error _ as error -> error
-                       | Ok () -> publish_structural_plan t plan ~tags ~now))
+                   (match rebuild_schema_in_place t with
+                   | Error _ as error -> error
+                   | Ok () -> publish_structural_plan t plan ~tags ~now))
          with exn ->
            Error ("rebuild failed: " ^ Printexc.to_string exn))
   in
@@ -1632,36 +1620,27 @@ let run_rebuild_job t (job : Service_state.job) =
       (Unavailable
          (Rebuild_required
             (message
-           ^ "; partial rebuild left the database inaccessible — run `nema rebuild`")));
-    match persist_rebuild_required_marker t with
-    | Ok () -> true
-    | Error marker_error ->
-        Output.Stderr.error marker_error;
-        false
+           ^ "; partial rebuild left the database inaccessible — run `nema rebuild`")))
   in
   match result with
   | Error message ->
       mark_corpus_unavailable t message;
-      let recovery_marker_persisted =
-        if !mutation_began || resumed_may_have_mutated then
-          (* Only a durable mutation marker proves that an earlier process reached
-             the point where the database may have become partial. *)
-          invalidate_after_mutation message
-        else true
-      in
-      if not recovery_marker_persisted then Rebuild_not_completed
-      else (
+      let may_have_mutated = !mutation_began || resumed_may_have_mutated in
+      if may_have_mutated then invalidate_after_mutation message;
       (match
-         Maintenance.fail t.maintenance ~kind:Service_state.Rebuild ~id:(Service_state.id job)
-           ~finished_at:(Time_util.now_unix ())
+         Maintenance.fail t.maintenance ~kind:Service_state.Rebuild
+           ~id:(Service_state.id job) ~finished_at:(Time_util.now_unix ())
            ~generation:(fun active -> Service_state.generation active)
            ~summary:(fun active -> Service_state.summary active)
            ~error:{ code = "internal_error"; message; details = Output.Json.Null }
-           ~operational:None
+           ~operational:
+             (if may_have_mutated then
+                Some Service_state.Rebuild_mutation_started
+              else None)
        with
       | Ok _ -> ()
       | Error error -> log_persistence_error error);
-      Rebuild_not_completed)
+      Rebuild_not_completed
   | Ok summary ->
       Corpus_state.set_availability t.corpus Serving;
       (match
@@ -1672,22 +1651,20 @@ let run_rebuild_job t (job : Service_state.job) =
        with
       | Error error ->
           let message = Corpus_store.show_error error in
-          let recovery_marker_persisted = invalidate_after_mutation message in
+          invalidate_after_mutation message;
           Corpus_state.set_last_error t.corpus (Some message);
-          if not recovery_marker_persisted then Rebuild_not_completed
-          else (
           (match
-             Maintenance.fail t.maintenance ~kind:Service_state.Rebuild ~id:(Service_state.id job)
-               ~finished_at:(Time_util.now_unix ())
+             Maintenance.fail t.maintenance ~kind:Service_state.Rebuild
+               ~id:(Service_state.id job) ~finished_at:(Time_util.now_unix ())
                ~generation:(fun _ -> Some summary.generation)
                ~summary:(fun active -> Service_state.summary active)
                ~error:
                  { code = "internal_error"; message; details = Output.Json.Null }
-               ~operational:None
+               ~operational:(Some Service_state.Rebuild_mutation_started)
            with
           | Ok _ -> ()
           | Error error -> log_persistence_error error);
-          Rebuild_not_completed)
+          Rebuild_not_completed
       | Ok items ->
           let rebuild_summary =
             Service_state.Rebuild_summary

@@ -726,9 +726,20 @@ let sync_retry (job : job) =
   match operational job with Some (Sync_retry retry) -> Some retry | _ -> None
 
 let rebuild_mutation_started (job : job) =
-  match (job.kind, job.phase) with
-  | Rebuild, Running_phase { operational = Some Rebuild_mutation_started; _ } -> true
-  | _ -> false
+  job.kind = Rebuild && operational job = Some Rebuild_mutation_started
+
+let rebuild_recovery_required service_state =
+  let newest =
+    match service_state.rebuild.active with
+    | Some active when rebuild_mutation_started active -> Some active
+    | _ -> (
+        match service_state.rebuild.history with
+        | newest :: _ -> Some newest
+        | [] -> None)
+  in
+  match newest with
+  | Some job -> rebuild_mutation_started job
+  | None -> false
 
 let validate_failed_sync_provider_error (error : job_error) =
   let ( let* ) = Result.bind in
@@ -783,7 +794,9 @@ let validate_job (job : job) =
           validate_sync_retry retry
       | Sync, None when failed.error.code = "embedding_provider_unavailable" ->
           validate_failed_sync_provider_error failed.error
-      | Sync, Some Rebuild_mutation_started | Rebuild, Some _ ->
+      | Rebuild, Some Rebuild_mutation_started -> Ok ()
+      | Sync, Some Rebuild_mutation_started
+      | Rebuild, Some (Sync_retry _) ->
           Error "failed job contains incompatible operational state"
       | Sync, Some (Sync_retry _) ->
           Error "Sync retry requires an embedding provider failure"

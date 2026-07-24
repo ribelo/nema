@@ -103,7 +103,7 @@ Vector/hybrid search fail closed until coverage is complete and compatible.
 | `service_unavailable` | Service not ready yet | Wait for startup reconciliation |
 | `rebuild_in_progress` | In-place rebuild owns the write gate | Wait; health/job status remain available |
 | `embedding_incomplete` | Vector/hybrid before full coverage | Wait for worker or run `nema sync` |
-| `rebuild_required` | Embedding/schema incompatible | `nema rebuild` |
+| `rebuild_required` | Embedding/physical schema incompatible or a partial rebuild was recorded | `nema rebuild` |
 | `OPENROUTER_API_KEY` missing | Vector path needs provider | Set key or use BM25/graph only |
 | derived schema mismatch | Required fixed tables or columns cannot be read | `nema rebuild` |
 | parse errors | Malformed Markdown | Fix source; last good index is retained as stale |
