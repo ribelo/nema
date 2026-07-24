@@ -73,6 +73,7 @@ LadybugDB (fixed schema)
   +--> Thin CLI HTTP client
 
 HTTP Service --> Job_store (serialized durable Sync/Rebuild transitions)
+Watcher/inotify --> Watch_intake (owned debounce, overflow, path manifest, retry)
 ```
 
 The public library facade exposes job observations through `Service.Job`; the

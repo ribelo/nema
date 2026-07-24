@@ -66,21 +66,12 @@ type t = {
   unindexed : (string, string) Hashtbl.t;
   reconciliation_errors : (string, string) Hashtbl.t;
   mutable corpus_last_error : string option;
-  mutable watcher_status : Health.watcher_status;
-  mutable watcher_last_event_at : string option;
-  mutable watcher_last_error : string option;
+  intake : Watch_intake.t;
   worker : Embedding_worker.t;
   runtime : runtime;
   work_observer : work_observer;
   gate : Gate.t;
   maintenance : Maintenance.t;
-  file_mtimes : (string, int64) Hashtbl.t;
-  mutable watcher : Watcher.t option;
-  pending_watch_paths : (string, bool) Hashtbl.t;
-  mutable pending_watch_overflow : bool;
-  mutable watch_last_event_mono : float option;
-  mutable watch_retry_at_mono : float option;
-  mutable buffering_startup_events : bool;
   mutable tag_catalog : Tag_catalog.t;
   mutable resolve_index : (Resolve.index, string) result;
 }
@@ -149,9 +140,7 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     unindexed = Hashtbl.create 16;
     reconciliation_errors = Hashtbl.create 16;
     corpus_last_error = None;
-    watcher_status = Health.Watcher_healthy;
-    watcher_last_event_at = None;
-    watcher_last_error = None;
+    intake = Watch_intake.create ();
     worker =
       Embedding_worker.create ~state:worker_state ~next_batch_at
         ~last_error:worker_error ~bypass_quiet ~attempts ~dirty:true
@@ -167,13 +156,6 @@ let create ~config ~conn ~embedding_compatible ~persisted_state ?rebuild_require
     maintenance =
       Maintenance.create
         ~runner:{ Maintenance.run = (fun effect -> runtime.effects.run_io effect) };
-    file_mtimes = Hashtbl.create 256;
-    watcher = None;
-    pending_watch_paths = Hashtbl.create 64;
-    pending_watch_overflow = false;
-    watch_last_event_mono = None;
-    watch_retry_at_mono = None;
-    buffering_startup_events = false;
     tag_catalog = Tag_catalog.empty ();
     resolve_index =
       Result.map_error Corpus_store.show_error (Corpus_store.load_resolve_index conn);
@@ -297,9 +279,9 @@ let parse_json_body request =
 let unavailable_health t ?previous ?observation ~check_id reason =
   Health.unavailable ?previous ?observation ~pid:t.pid ~instance_id:t.instance_id
     ~unindexed_documents:(Hashtbl.length t.unindexed)
-    ~watcher_status:t.watcher_status
-    ~watcher_last_event_at:t.watcher_last_event_at
-    ~watcher_last_error:t.watcher_last_error ~worker_state:(Embedding_worker.state t.worker)
+    ~watcher_status:(Watch_intake.status t.intake)
+    ~watcher_last_event_at:(Watch_intake.last_event_at t.intake)
+    ~watcher_last_error:(Watch_intake.last_error t.intake) ~worker_state:(Embedding_worker.state t.worker)
     ~next_batch_at:(worker_next_batch_at t)
     ~embedding_last_error:(Embedding_worker.last_error t.worker) ~check_id ~reason ()
 
@@ -317,9 +299,9 @@ let health t =
     in
     match
       Health.collect t.conn ~pid:t.pid ~instance_id:t.instance_id ~ready:(ready t)
-        ~watcher_status:t.watcher_status
-        ~watcher_last_event_at:t.watcher_last_event_at
-        ~watcher_last_error:t.watcher_last_error ~worker_state:(Embedding_worker.state t.worker)
+        ~watcher_status:(Watch_intake.status t.intake)
+        ~watcher_last_event_at:(Watch_intake.last_event_at t.intake)
+        ~watcher_last_error:(Watch_intake.last_error t.intake) ~worker_state:(Embedding_worker.state t.worker)
         ~next_batch_at:(worker_next_batch_at t)
         ~embedding_last_error:(Embedding_worker.last_error t.worker)
         ~embedding_compatible:t.embedding_compatible
@@ -617,11 +599,12 @@ let publish_structural_plan t (plan : structural_plan) ~(tags : staged_tags) ~no
               Hashtbl.remove t.reconciliation_errors path)
         plan.changes;
       List.iter
-        (fun (path, mtime) -> Hashtbl.replace t.file_mtimes path mtime)
+        (fun (path, mtime) -> Watch_intake.replace_mtime t.intake ~path ~mtime)
         plan.mtimes;
       List.iter
         (function
-          | Delete path | Clear_error path -> Hashtbl.remove t.file_mtimes path
+          | Delete path | Clear_error path ->
+              Watch_intake.remove_mtime t.intake path
           | _ -> ())
         plan.changes;
       t.corpus_last_error <-
@@ -661,94 +644,20 @@ let structural_reconcile t ~force_reparse () =
       let tags = stage_tags t plan.changes in
       Gate.with_write t.gate (fun () -> publish_structural_plan t plan ~tags ~now)
 
-let report_watcher_diagnostics t watcher =
-  match Watcher.take_diagnostics watcher with
-  | [] -> false
-  | diagnostics ->
-      List.iter Output.Stderr.error diagnostics;
-      t.watcher_status <- Health.Watcher_degraded;
-      t.watcher_last_error <- Some (List.hd (List.rev diagnostics));
-      true
-
-let start_watcher t =
-  match t.watcher with
-  | Some _ -> Ok ()
-  | None -> (
-      try
-        let w = Watcher.start ~vault_root:t.config.vault in
-        t.watcher <- Some w;
-        if not (report_watcher_diagnostics t w) then (
-          t.watcher_status <- Health.Watcher_healthy;
-          t.watcher_last_error <- None);
-        Ok ()
-      with Unix.Unix_error (error, operation, argument) ->
-        let message = Os_error.message error ~operation ~argument in
-        t.watcher_status <- Health.Watcher_degraded;
-        t.watcher_last_error <- Some ("inotify unavailable: " ^ message);
-        Error ("inotify unavailable: " ^ message))
-
-let is_obsidian_path path =
-  path |> String.split_on_char '/'
-  |> List.exists (String.equal ".obsidian")
-
-let mark_watch_activity t =
-  t.watcher_last_event_at <-
-    Some (Time_util.to_rfc3339 (Time_util.now_unix ()));
-  t.watch_last_event_mono <- Some (t.runtime.now_mono ())
+let start_watcher t = Watch_intake.start t.intake ~vault_root:t.config.vault
 
 let schedule_watch_retry t =
-  t.watch_retry_at_mono <- Some (t.runtime.now_mono () +. 1.)
+  Watch_intake.schedule_retry t.intake ~now_mono:(t.runtime.now_mono ())
 
-let note_watch_event t (ev : Watcher.event) =
-  match ev.kind with
-  | Watcher.Overflow ->
-      mark_watch_activity t;
-      t.pending_watch_overflow <- true;
-      t.watch_retry_at_mono <- None;
-      t.watcher_status <- Health.Watcher_degraded;
-      t.watcher_last_error <- Some "inotify queue overflow; running authoritative rescan"
-  | _ -> (
-      match ev.vault_path with
-      | None -> ()
-      | Some path ->
-          if
-            not (is_obsidian_path path)
-            && (path = "" || String.ends_with ~suffix:".md" path
-               || not (String.contains path '.'))
-          then
-            let force_delete = ev.kind = Watcher.Deleted in
-            Hashtbl.replace t.pending_watch_paths path force_delete;
-            mark_watch_activity t)
+let note_watch_event t event =
+  Watch_intake.observe t.intake ~now_unix:(Time_util.now_unix ())
+    ~now_mono:(t.runtime.now_mono ()) event
 
 let drain_watcher t =
-  match t.watcher with
-  | None -> []
-  | Some w -> (
-      match Watcher.poll w with
-      | events ->
-          ignore (report_watcher_diagnostics t w);
-          List.iter (note_watch_event t) events;
-          events
-      | exception Unix.Unix_error (error, operation, path) ->
-          let message =
-            Printf.sprintf "watcher read failed: %s (%s %s)"
-              (Unix.error_message error) operation path
-          in
-          Output.Stderr.error message;
-          t.watcher_status <- Health.Watcher_degraded;
-          t.watcher_last_error <- Some message;
-          Watcher.close w;
-          t.watcher <- None;
-          t.pending_watch_overflow <- true;
-          mark_watch_activity t;
-          [])
+  Watch_intake.drain t.intake ~now_unix:(Time_util.now_unix ())
+    ~now_mono:(t.runtime.now_mono ())
 
-let stop_watcher t =
-  match t.watcher with
-  | None -> ()
-  | Some watcher ->
-      Watcher.close watcher;
-      t.watcher <- None
+let stop_watcher t = Watch_intake.close t.intake
 
 let plan_paths t (paths : (string * bool) list) =
   (* Content-hash only the named vault paths; detect deletes when missing. *)
@@ -929,68 +838,57 @@ let merge_running_sync_reconcile t (summary : Corpus_store.structural_summary) =
 
 let flush_watch_manifest t =
   (* rcn-wsta / rcn-wbuf: hold path manifests until startup reconcile commits. *)
-  if t.buffering_startup_events then false
+  if Watch_intake.buffering t.intake then false
   else if rebuilding t then false
-  else if t.pending_watch_overflow then (
-    Hashtbl.clear t.pending_watch_paths;
-    t.watcher_status <- Health.Watcher_degraded;
+  else if Watch_intake.overflow t.intake then (
+    Watch_intake.clear_pending t.intake;
     stop_watcher t;
     match start_watcher t with
     | Error message ->
-        t.watcher_last_error <- Some message;
+        Watch_intake.mark_degraded t.intake message;
         schedule_watch_retry t;
         false
     | Ok () ->
-        t.pending_watch_overflow <- false;
-        t.buffering_startup_events <- true;
+        Watch_intake.set_overflow t.intake false;
+        Watch_intake.set_buffering t.intake true;
         ignore (drain_watcher t);
         (match structural_reconcile t ~force_reparse:false () with
         | Error message ->
             ignore (drain_watcher t);
-            t.buffering_startup_events <- false;
-            t.pending_watch_overflow <- true;
-            Hashtbl.clear t.pending_watch_paths;
-            t.watcher_status <- Health.Watcher_degraded;
-            t.watcher_last_error <- Some message;
+            Watch_intake.set_buffering t.intake false;
+            Watch_intake.set_overflow t.intake true;
+            Watch_intake.clear_pending t.intake;
+            Watch_intake.mark_degraded t.intake message;
             schedule_watch_retry t;
             false
         | Ok summary ->
             merge_running_sync_reconcile t summary;
             ignore (drain_watcher t);
-            t.buffering_startup_events <- false;
-            if t.pending_watch_overflow then (
-              Hashtbl.clear t.pending_watch_paths;
-              t.watcher_status <- Health.Watcher_degraded;
-              t.watcher_last_error <-
-                Some "inotify queue overflowed again during recovery";
+            Watch_intake.set_buffering t.intake false;
+            if Watch_intake.overflow t.intake then (
+              Watch_intake.clear_pending t.intake;
+              Watch_intake.mark_degraded t.intake
+                "inotify queue overflowed again during recovery";
               schedule_watch_retry t;
               false)
             else (
-              t.watcher_status <- Health.Watcher_healthy;
-              t.watcher_last_error <- None;
-              t.watch_retry_at_mono <- None;
-              if Hashtbl.length t.pending_watch_paths = 0 then
-                t.watch_last_event_mono <- None;
-              Hashtbl.length t.pending_watch_paths = 0)))
-  else if Hashtbl.length t.pending_watch_paths = 0 then true
+              Watch_intake.mark_healthy t.intake;
+              Watch_intake.clear_retry t.intake;
+              if Watch_intake.pending_count t.intake = 0 then
+                Watch_intake.clear_last_event_mono t.intake;
+              Watch_intake.pending_count t.intake = 0)))
+  else if Watch_intake.pending_count t.intake = 0 then true
   else
-    let paths =
-      Hashtbl.fold
-        (fun path force_delete acc -> (path, force_delete) :: acc)
-        t.pending_watch_paths []
-    in
-    Hashtbl.clear t.pending_watch_paths;
-    t.watch_last_event_mono <- None;
+    let paths = Watch_intake.take_pending t.intake in
+    Watch_intake.clear_last_event_mono t.intake;
     match plan_paths t paths with
     | Error message ->
-        t.pending_watch_overflow <- true;
-        t.watcher_status <- Health.Watcher_degraded;
-        t.watcher_last_error <- Some message;
+        Watch_intake.set_overflow t.intake true;
+        Watch_intake.mark_degraded t.intake message;
         schedule_watch_retry t;
         false
     | Ok plan when plan.changes = [] && plan.failures = [] ->
-        t.watcher_status <- Health.Watcher_healthy;
-        t.watcher_last_error <- None;
+        Watch_intake.mark_healthy t.intake;
         true
     | Ok plan ->
         let now = Time_util.now_unix () in
@@ -1000,21 +898,19 @@ let flush_watch_manifest t =
                publish_structural_plan t plan ~tags ~now)
          with
         | Error message ->
-            t.pending_watch_overflow <- true;
-            t.watcher_status <- Health.Watcher_degraded;
-            t.watcher_last_error <- Some message;
+            Watch_intake.set_overflow t.intake true;
+            Watch_intake.mark_degraded t.intake message;
             schedule_watch_retry t;
             false
         | Ok summary ->
             merge_running_sync_reconcile t summary;
-            t.watcher_status <- Health.Watcher_healthy;
-            t.watcher_last_error <- None;
-            t.watch_retry_at_mono <- None;
+            Watch_intake.mark_healthy t.intake;
+            Watch_intake.clear_retry t.intake;
             true)
 
 let flush_pending_paths_if_quiet t =
-  match t.watch_last_event_mono with
-  | None when Hashtbl.length t.pending_watch_paths = 0 -> true
+  match Watch_intake.last_event_mono t.intake with
+  | None when Watch_intake.pending_count t.intake = 0 -> true
   | None -> flush_watch_manifest t
   | Some last ->
       let quiet = t.runtime.now_mono () -. last in
@@ -1024,26 +920,24 @@ let maybe_coalesce_watch t =
   (* Overflow loses event completeness and must rescan immediately. During
      startup buffering, keep draining into the pending manifest but do not
      publish. *)
-  if t.buffering_startup_events then (
+  if Watch_intake.buffering t.intake then (
     ignore (drain_watcher t);
     false)
-  else if t.pending_watch_overflow then
-    (match t.watch_retry_at_mono with
+  else if Watch_intake.overflow t.intake then
+    (match Watch_intake.retry_at_mono t.intake with
     | Some retry_at when retry_at > t.runtime.now_mono () -> false
     | None | Some _ -> flush_watch_manifest t)
   else (
-    (match t.watcher with
-    | None -> ()
-    | Some _ -> ignore (drain_watcher t));
+    if Watch_intake.is_started t.intake then ignore (drain_watcher t);
     let reconciled =
-      if Hashtbl.length t.pending_watch_paths > 0 then
+      if Watch_intake.pending_count t.intake > 0 then
         flush_pending_paths_if_quiet t
       else true
     in
     if reconciled then ignore (drain_watcher t);
     reconciled
-    && not t.pending_watch_overflow
-    && Hashtbl.length t.pending_watch_paths = 0)
+    && not (Watch_intake.overflow t.intake)
+    && Watch_intake.pending_count t.intake = 0)
 
 let observe_watch_event t event =
   note_watch_event t event;
@@ -1054,13 +948,15 @@ let close t = stop_watcher t
 let rec flush_startup_watch_manifest t attempts =
   if attempts <= 0 then Error "watch events did not quiesce during startup"
   else if not (flush_watch_manifest t) then
-    match t.watcher_last_error with
-    | Some message when t.watcher_status = Health.Watcher_degraded -> Error message
+    match Watch_intake.last_error t.intake with
+    | Some message
+      when Watch_intake.status t.intake = Health.Watcher_degraded ->
+        Error message
     | _ -> flush_startup_watch_manifest t (attempts - 1)
   else (
     ignore (drain_watcher t);
     if
-      t.pending_watch_overflow || Hashtbl.length t.pending_watch_paths > 0
+      Watch_intake.overflow t.intake || Watch_intake.pending_count t.intake > 0
     then flush_startup_watch_manifest t (attempts - 1)
     else Ok ())
 
@@ -1090,24 +986,24 @@ let startup_reconcile t =
   match start_watcher t with
   | Error _ as error -> error
   | Ok () ->
-      t.buffering_startup_events <- true;
+      Watch_intake.set_buffering t.intake true;
       (* Drain any events that arrive during startup enumeration. *)
       ignore (drain_watcher t);
       match bootstrap_tag_catalog t with
       | Error _ as error ->
-          t.buffering_startup_events <- false;
+          Watch_intake.set_buffering t.intake false;
           error
       | Ok () -> (
           match structural_reconcile t ~force_reparse:false () with
           | Error _ as error ->
-              t.buffering_startup_events <- false;
+              Watch_intake.set_buffering t.intake false;
               error
           | Ok summary ->
           (* If a Sync crashed after entering Running but before recording its
              structural result, startup reconciliation is that resumed work. *)
               merge_running_sync_reconcile t summary;
               ignore (drain_watcher t);
-              t.buffering_startup_events <- false;
+              Watch_intake.set_buffering t.intake false;
               (match flush_startup_watch_manifest t 16 with
               | Error _ as error -> error
               | Ok () ->
@@ -1896,12 +1792,13 @@ let worker_deadline t ~now_mono =
   else (Embedding_worker.deadline_mono t.worker)
 
 let watcher_deadline t ~now_mono =
-  if t.pending_watch_overflow then
-    Some (Option.value t.watch_retry_at_mono ~default:now_mono)
-  else if Hashtbl.length t.pending_watch_paths = 0 then None
+  if Watch_intake.overflow t.intake then
+    Some
+      (Option.value (Watch_intake.retry_at_mono t.intake) ~default:now_mono)
+  else if Watch_intake.pending_count t.intake = 0 then None
   else
     Some
-      (match t.watch_last_event_mono with
+      (match Watch_intake.last_event_mono t.intake with
       | None -> now_mono
       | Some last_event -> last_event +. 0.5)
 
@@ -1953,9 +1850,10 @@ let run_due_background_work t ~initial =
       (observe_work t ~name:"nema.maintenance.watcher"
          [
            ( "pending_paths",
-             string_of_int (Hashtbl.length t.pending_watch_paths) );
-           ("overflow", string_of_bool t.pending_watch_overflow);
-           ("status", Health.watcher_status_to_string t.watcher_status);
+             string_of_int (Watch_intake.pending_count t.intake) );
+           ("overflow", string_of_bool (Watch_intake.overflow t.intake));
+           ( "status",
+             Health.watcher_status_to_string (Watch_intake.status t.intake) );
          ]
          (fun () ->
            maybe_coalesce_watch t)));
@@ -2018,10 +1916,10 @@ let wait_for_background_wake t ~mono_clock ~stop ~observed_generation ~deadline 
     Signal
   in
   let wait_watcher () =
-    match t.watcher with
+    match Watch_intake.fd t.intake with
     | None -> Eio.Fiber.await_cancel ()
-    | Some watcher ->
-        Eio_unix.await_readable (Watcher.fd watcher);
+    | Some fd ->
+        Eio_unix.await_readable fd;
         Watcher
   in
   let wait_deadline () =
@@ -2071,9 +1969,12 @@ let run_background t ~mono_clock ~stop =
               (observe_work t ~name:"nema.maintenance.inotify"
                  [
                    ( "pending_paths_before",
-                     string_of_int (Hashtbl.length t.pending_watch_paths) );
-                   ("overflow_before", string_of_bool t.pending_watch_overflow);
-                   ("status", Health.watcher_status_to_string t.watcher_status);
+                     string_of_int (Watch_intake.pending_count t.intake) );
+                   ( "overflow_before",
+                     string_of_bool (Watch_intake.overflow t.intake) );
+                   ( "status",
+                     Health.watcher_status_to_string
+                       (Watch_intake.status t.intake) );
                  ]
                  (fun () -> drain_watcher t));
             loop ~initial:false

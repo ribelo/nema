@@ -324,6 +324,32 @@ let test_watcher_excludes_runtime_obsidian_and_file_symlink () =
            (fun (event : Nema.Watcher.event) -> event.kind <> Nema.Watcher.Deleted)
            alias_events))
 
+let test_watch_intake_owns_coalescing_and_overflow () =
+  let intake = Nema__Watch_intake.create () in
+  Nema__Watch_intake.observe intake ~now_unix:1. ~now_mono:2.
+    { Nema.Watcher.vault_path = Some ".obsidian/workspace"; kind = Nema.Watcher.Created };
+  Alcotest.(check int)
+    "internal event ignored" 0 (Nema__Watch_intake.pending_count intake);
+  Nema__Watch_intake.observe intake ~now_unix:3. ~now_mono:4.
+    { Nema.Watcher.vault_path = Some "note.md"; kind = Nema.Watcher.Created };
+  Nema__Watch_intake.observe intake ~now_unix:5. ~now_mono:6.
+    { Nema.Watcher.vault_path = Some "note.md"; kind = Nema.Watcher.Deleted };
+  Alcotest.(check (list (pair string bool)))
+    "delete supersedes earlier path event"
+    [ ("note.md", true) ]
+    (Nema__Watch_intake.take_pending intake);
+  Nema__Watch_intake.schedule_retry intake ~now_mono:10.;
+  Alcotest.(check (option (float 0.)))
+    "retry deadline" (Some 11.) (Nema__Watch_intake.retry_at_mono intake);
+  Nema__Watch_intake.observe intake ~now_unix:12. ~now_mono:13.
+    { Nema.Watcher.vault_path = None; kind = Nema.Watcher.Overflow };
+  Alcotest.(check bool) "overflow owned" true (Nema__Watch_intake.overflow intake);
+  Alcotest.(check bool)
+    "overflow degrades watcher" true
+    (Nema__Watch_intake.status intake = Nema.Health.Watcher_degraded);
+  Alcotest.(check (option (float 0.)))
+    "overflow clears retry" None (Nema__Watch_intake.retry_at_mono intake)
+
 let () =
   Alcotest.run "nema-watcher"
     [
@@ -341,5 +367,7 @@ let () =
             test_watcher_directory_symlink_retarget;
           Alcotest.test_case "runtime exclusions" `Quick
             test_watcher_excludes_runtime_obsidian_and_file_symlink;
+          Alcotest.test_case "intake coalescing and overflow" `Quick
+            test_watch_intake_owns_coalescing_and_overflow;
         ] );
     ]
