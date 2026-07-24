@@ -1161,6 +1161,33 @@ let make_config ?(host = "127.0.0.1") ?(port = 6362)
   | Ok config -> config
   | Error error -> Alcotest.fail (Config.show_error error)
 
+let test_lifecycle_database_open_is_lazy () =
+  let state_home = temp_dir "nema-lifecycle-db-state" in
+  Unix.putenv "XDG_STATE_HOME" state_home;
+  (match Paths.ensure_state_dir () with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message);
+  let vault = temp_dir "nema-lifecycle-db-vault" in
+  let config = make_config vault in
+  let database_path = Paths.database_path () in
+  let open_database = Lifecycle.open_database config in
+  Alcotest.(check bool) "database absent before interpretation" false
+    (Sys.file_exists database_path);
+  match run_eta_effect open_database with
+  | Error error -> Alcotest.fail (Db.show_error error)
+  | Ok { conn; _ } ->
+      Alcotest.(check bool) "database created during interpretation" true
+        (Sys.file_exists database_path);
+      (match run_eta_effect (Lifecycle.close_database conn) with
+      | Ok () -> ()
+      | Error message -> Alcotest.fail message);
+      (match
+         Db.open_existing ~path:database_path
+           ~embedding_config:test_embedding_config
+       with
+      | Error error -> Alcotest.fail (Db.show_error error)
+      | Ok reopened -> Db.close_connection reopened.conn)
+
 let run_query_effect effect =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
@@ -10862,6 +10889,8 @@ let () =
             test_structural_publication_owns_generation;
           Alcotest.test_case "Corpus publication is a lazy Eta effect" `Quick
             test_corpus_publication_defers_transaction_until_run;
+          Alcotest.test_case "Lifecycle database open is lazy" `Quick
+            test_lifecycle_database_open_is_lazy;
           Alcotest.test_case "Corpus reconciliation reads are lazy" `Quick
             test_corpus_reconciliation_reads_are_lazy;
           Alcotest.test_case "embedding state publication is lazy" `Quick

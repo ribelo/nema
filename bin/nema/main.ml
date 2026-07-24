@@ -1,6 +1,5 @@
 open Cmdliner
 open Nema
-module Paths = Nema__Paths
 [@@@alert "-unsafe_multidomain"]
 
 let exit_infos =
@@ -43,6 +42,18 @@ let report_release_lock lock =
   | Ok () -> ()
   | Error message ->
       Output.Stderr.error ("database lock release failed: " ^ message)
+
+let close_database conn =
+  match run_io_effect (Lifecycle.close_database conn) with
+  | Ok () -> ()
+  | Error message ->
+      Output.Stderr.error ("database close failed: " ^ message)
+
+let read_local_file path =
+  Eta.Effect.sync_result (fun () ->
+      try Ok (In_channel.with_open_bin path In_channel.input_all)
+      with Sys_error message -> Error message)
+  |> Eta.Effect.named "nema.cli.read_local_file"
 
 let render ~json ~pretty value =
   let mode = Output.Mode.resolve ~json:(Some json) ~pretty:(Some pretty) () in
@@ -215,10 +226,7 @@ let file =
 
 let parse_cmd =
   let run json pretty path =
-    match
-      try Ok (In_channel.with_open_bin path In_channel.input_all)
-      with Sys_error message -> Error message
-    with
+    match run_io_effect (read_local_file path) with
     | Error message ->
         Output.Stderr.error message;
         Output.Exit.code Internal_error
@@ -250,9 +258,7 @@ let run_service () =
           Output.Stderr.error message;
           Output.Exit.code Usage_error
       | Ok lock_fd ->
-          let embedding_config = Embedding_config.of_config config in
-          let db_path = Paths.database_path () in
-          (match Db.open_existing ~path:db_path ~embedding_config with
+          (match run_io_effect (Lifecycle.open_database config) with
           | Error error ->
               report_release_lock lock_fd;
               Output.Stderr.error (Db.show_error error);
@@ -262,7 +268,7 @@ let run_service () =
               let base_url = Config.base_url config in
               (match instance_id with
               | Error message ->
-                  Db.close_connection conn;
+                  close_database conn;
                   report_release_lock lock_fd;
                   Output.Stderr.error ("instance id generation failed: " ^ message);
                   Output.Exit.code Internal_error
@@ -272,7 +278,7 @@ let run_service () =
                        (Lifecycle.register_current_instance ~instance_id ~base_url)
                    with
               | Error message ->
-                  Db.close_connection conn;
+                  close_database conn;
                   report_release_lock lock_fd;
                   Output.Stderr.error ("service-state persistence failed: " ^ message);
                   Output.Exit.code Internal_error
@@ -437,7 +443,7 @@ let run_service () =
                   70
               in
               Option.iter Service.close !service_ref;
-              Db.close_connection conn;
+              close_database conn;
               (match run_io_effect (Lifecycle.release_database_lock lock_fd) with
               | Ok () -> exit_code
               | Error message ->

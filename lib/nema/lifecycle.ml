@@ -72,6 +72,18 @@ let register_current_instance ~instance_id ~base_url =
       register_current_instance_now ~instance_id ~base_url)
   |> Eta.Effect.named "nema.lifecycle.register_instance"
 
+let open_database config =
+  Eta.Effect.sync_result (fun () ->
+      Db.open_existing ~path:(Paths.database_path ())
+        ~embedding_config:(Embedding_config.of_config config))
+  |> Eta.Effect.named "nema.lifecycle.open_database"
+
+let close_database conn =
+  Eta.Effect.sync_result (fun () ->
+      Db.close_connection conn;
+      Ok ())
+  |> Eta.Effect.named "nema.lifecycle.close_database"
+
 let acquire_database_lock () =
   Eta.Effect.sync_result Paths.try_acquire_db_lock
   |> Eta.Effect.named "nema.lifecycle.acquire_database_lock"

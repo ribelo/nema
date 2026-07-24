@@ -31,6 +31,9 @@ val register_current_instance :
 (** Atomically register this process and return the durable startup state plus
     whether a pending Rebuild must resume before ordinary startup reconcile. *)
 
+val open_database : Config.t -> (Db.open_status, Db.error) Eta.Effect.t
+val close_database : Db.Connection.t -> (unit, string) Eta.Effect.t
+
 val acquire_database_lock : unit -> (database_lock, string) Eta.Effect.t
 val release_database_lock : database_lock -> (unit, string) Eta.Effect.t
 val prepare_daemon_log : unit -> (string, string) Eta.Effect.t
