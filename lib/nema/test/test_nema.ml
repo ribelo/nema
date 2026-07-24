@@ -2007,6 +2007,24 @@ let test_embedding_retry_policy () =
   Alcotest.(check (option (float 0.)))
     "structured Retry-After survives provider projection" (Some 45.)
     (Query_embed.retry_after_s provider_error);
+  let transport_message =
+    Eta_http.Error.make ~method_:"POST"
+      ~uri:"https://openrouter.ai/api/v1/embeddings"
+      (Eta_http.Error.Body_too_large { limit = 1_048_576; length = 1_048_577 })
+    |> fun error -> Embedding.error_to_string (Eta_ai.Eta_http_error error)
+  in
+  let contains needle text =
+    let needle_length = String.length needle in
+    let rec loop offset =
+      offset + needle_length <= String.length text
+      &&
+      (String.sub text offset needle_length = needle || loop (offset + 1))
+    in
+    loop 0
+  in
+  Alcotest.(check bool)
+    "HTTP diagnostics retain failure kind" true
+    (contains "Body_too_large" transport_message);
   let d1, a1 =
     Embedding_retry.next_delay ~random ~attempts:1 ~retry_after_s:None
   in

@@ -1,5 +1,6 @@
 let error_to_string = function
-  | Eta_ai.Eta_http_error _ -> "http error"
+  | Eta_ai.Eta_http_error _ as error ->
+      (Eta_ai.project_ai_error error).diagnostic
   | Provider_error { provider; status; code; message; _ } ->
       Printf.sprintf "%s provider error%s%s: %s" provider
         (match status with

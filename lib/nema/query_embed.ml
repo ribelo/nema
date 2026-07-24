@@ -91,8 +91,28 @@ let vector_of_response ~dimensions response =
           Error (make_error "embedding provider returned multiple vectors")
       | Error _ as error -> error)
 
+let max_embedding_response_body_bytes = 8 * 1024 * 1024
+
 let run_request ~http ~api_key ?routing request =
-  Eta_ai_openrouter.embeddings http ~api_key ?routing request
+  Eta.Effect.from_result
+    (Eta_ai_openrouter.embeddings_request ~api_key ?routing request)
+  |> Eta.Effect.bind (fun request ->
+         Eta_http.Client.request http request
+         |> Eta.Effect.map_error (fun error -> Eta_ai.Eta_http_error error)
+         |> Eta.Effect.bind (fun (response : Eta_http.Response.t) ->
+                Eta_http.Body.Stream.read_all
+                  ~max_bytes:max_embedding_response_body_bytes response.body
+                |> Eta.Effect.map_error (fun error -> Eta_ai.Eta_http_error error)
+                |> Eta.Effect.bind (fun body ->
+                       let body = Bytes.unsafe_to_string body in
+                       Eta.Effect.from_result
+                         (if response.status >= 200 && response.status < 300 then
+                            Eta_ai_openrouter.decode_embeddings body
+                          else
+                            Error
+                              (Eta_ai_openrouter.decode_error
+                                 ~status:response.status
+                                 ~headers:response.headers body)))))
   |> Eta.Effect.map_error error_of_ai_error
   |> Eta.Effect.timeout_as (Eta.Duration.seconds 30)
        ~on_timeout:

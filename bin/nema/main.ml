@@ -91,6 +91,7 @@ let friendly_http_error (error : Eta_http.Error.t) =
       "service request failed"
 
 let max_response_body_bytes = 64 * 1024 * 1024
+let max_embedding_response_body_bytes = 8 * 1024 * 1024
 
 let http_request ?body ?(max_time = 30.) ~method_ url =
   try
@@ -292,7 +293,10 @@ let run_service () =
                           let clock = Eio.Stdenv.clock env in
                           let mono_clock = Eio.Stdenv.mono_clock env in
                           let client =
-                            Eta_http_eio.Client.make_h1 ~sw ~net ()
+                            Eta_http_eio.Client.make_h1 ~sw ~net
+                              ~max_response_body_bytes:
+                                max_embedding_response_body_bytes
+                              ()
                           in
                           let domain_mgr = Eio.Stdenv.domain_mgr env in
                           let eta_runtime =
