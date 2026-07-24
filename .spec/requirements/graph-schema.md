@@ -50,7 +50,7 @@ interpretation (see `profiles-and-views`) and in callers, never in the schema.
 - `Reference.origin` shall be exactly `wikilink`, `markdown_link`, `frontmatter`, or `inline`, independently of Reference kind. ^schm-rorg
 - A resolved Reference shall point through a fixed resolution relationship to exactly one Document, Section, or Block, and an unresolved Reference shall retain no fabricated target node. ^schm-rres
 - The system shall not create dedicated attributed or non-binary relationship structures; it shall preserve that information as structured Property values unless the Markdown contains an actual Obsidian link or embed. ^schm-4lth
-- The system shall create a section for every heading-section of a document, including a synthetic top-level section for pre-heading and headingless content. ^schm-5tkz
+- The system shall create a section for every heading-section of a document and a synthetic top-level section for non-whitespace pre-heading or headingless content; when headings exist, the system shall not create a searchable synthetic section solely for leading whitespace. ^schm-5tkz
 - The system shall persist each Document's complete original Markdown bytes and the source positions of opaque content so a future interpreter can derive additional facts without rereading a historical Vault version. ^schm-src2
 - Each OpaqueContent record shall store its Document, source byte range, raw source slice, and a generic syntax hint known by the core parser, and shall store no plugin-owned interpretation. ^schm-opaq
 - `OpaqueContent` columns shall be exactly `id STRING PRIMARY KEY`, `document_path STRING`, `byte_start INT64`, `byte_end INT64`, `syntax_hint STRING`, and `raw_source STRING`. ^schm-opa1

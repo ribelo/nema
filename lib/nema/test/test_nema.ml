@@ -2316,6 +2316,38 @@ let test_project_title_and_chunks () =
       Alcotest.(check bool) "has sections" true (doc.sections <> []);
       Alcotest.(check bool) "has chunks" true (doc.search_chunks <> [])
 
+let test_project_omits_whitespace_only_heading_preamble () =
+  let source = "---\ntitle: OpenAI advances large\n---\n\n# OpenAI\n\nBody text.\n" in
+  let embedding_config =
+    Embedding_config.openrouter ~model:"test" ~dimensions:2
+  in
+  match Project.of_source ~path:"openai.md" ~source ~embedding_config with
+  | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+  | Ok document -> (
+      match document.sections with
+      | [ section ] ->
+          Alcotest.(check string) "first heading" "OpenAI" section.heading;
+          Alcotest.(check (option string)) "top heading has no parent" None
+            section.parent_id;
+          Alcotest.(check bool) "section contains body" true
+            (String.length section.text > String.length "# OpenAI")
+      | sections ->
+          Alcotest.failf "expected one content section, got %d"
+            (List.length sections));
+  let source = "Introduction.\n\n# Details\n\nBody.\n" in
+  match Project.of_source ~path:"intro.md" ~source ~embedding_config with
+  | Error error -> Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+  | Ok document -> (
+      match document.sections with
+      | [ preamble; heading ] ->
+          Alcotest.(check string) "preamble retained" "Introduction.\n\n"
+            preamble.text;
+          Alcotest.(check (option string)) "heading parent" (Some preamble.id)
+            heading.parent_id
+      | sections ->
+          Alcotest.failf "expected preamble and heading, got %d"
+            (List.length sections))
+
 let test_project_title_precedence () =
   let embedding_config =
     Embedding_config.openrouter ~model:"test" ~dimensions:8
@@ -2635,6 +2667,8 @@ let () =
         [
           Alcotest.test_case "title and chunks" `Quick
             test_project_title_and_chunks;
+          Alcotest.test_case "omit whitespace heading preamble" `Quick
+            test_project_omits_whitespace_only_heading_preamble;
           Alcotest.test_case "title precedence" `Quick
             test_project_title_precedence;
           Alcotest.test_case "collect nested tags and block ids" `Quick

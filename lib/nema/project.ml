@@ -299,6 +299,8 @@ let build_sections ~path ~source ~body_start blocks =
       parent_id = None;
     }
   in
+  let include_synthetic = seeds = [] || String.trim synthetic.text <> "" in
+  let root_parent_id = if include_synthetic then Some synthetic_id else None in
   let rec loop index stack breadcrumb_stack acc = function
     | [] -> List.rev acc
     | seed :: rest ->
@@ -316,7 +318,7 @@ let build_sections ~path ~source ~body_start blocks =
         let parent_id =
           match stack with
           | parent :: _ -> Some parent.id
-          | [] -> Some synthetic_id
+          | [] -> root_parent_id
         in
         let heading_breadcrumb =
           let parts =
@@ -342,7 +344,9 @@ let build_sections ~path ~source ~body_start blocks =
           ((seed.level, seed.heading) :: breadcrumb_stack)
           (section :: acc) rest
   in
-  let sections = loop 1 [] [] [ synthetic ] seeds in
+  let sections =
+    loop 1 [] [] (if include_synthetic then [ synthetic ] else []) seeds
+  in
   List.map
     (fun (section : section) ->
       { section with content_hash = Ids.content_hash section.text })
