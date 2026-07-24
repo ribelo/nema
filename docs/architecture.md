@@ -73,6 +73,7 @@ LadybugDB (fixed schema)
   +--> Thin CLI HTTP client
 
 HTTP Service --> Job_store (serialized durable Sync/Rebuild transitions)
+HTTP request --> Http_api (strict decoding to one typed route)
 Watcher/inotify --> Watch_intake (owned debounce, overflow, path manifest, retry)
 Structural publication --> Corpus_state (availability, diagnostics, tag/resolve snapshot)
 ```

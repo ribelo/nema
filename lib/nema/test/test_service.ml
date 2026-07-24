@@ -1097,6 +1097,29 @@ let call_handler service ~method_ ~path ?body () =
       ( Eta_http.Server.Response.status response,
         response_body_string response )
 
+let test_http_api_decodes_typed_routes () =
+  let decode path body =
+    make_request ~method_:"POST" ~path ~body ()
+    |> Nema__Http_api.decode |> run_handler
+  in
+  (match decode "/query" {|{"query":"needle","top":3}|} with
+  | Ok
+      (Ok
+        (Nema__Http_api.Search
+          { mode = Search.Hybrid; query = "needle"; top = 3; filter = None })) ->
+      ()
+  | _ -> Alcotest.fail "hybrid request did not decode to a typed Search route");
+  (match decode "/graph/neighborhood" {|{"ref":"note.md","depth":2}|} with
+  | Ok
+      (Ok
+        (Nema__Http_api.Graph_ref
+          { op = Neighborhood 2; ref_ = "note.md" })) ->
+      ()
+  | _ -> Alcotest.fail "graph request did not decode to a typed route");
+  match decode "/search" {|{"query":"one","query":"two"}|} with
+  | Ok (Error { Error.code = Invalid_request; _ }) -> ()
+  | _ -> Alcotest.fail "typed HTTP decoder accepted duplicate request members"
+
 let parse_json_body body =
   match Output.Json.parse body with
   | Ok json -> json
@@ -10606,6 +10629,8 @@ let () =
             test_partial_rebuild_requires_recreate;
           Alcotest.test_case "http handler surface" `Quick
             test_http_handler_surface;
+          Alcotest.test_case "HTTP API decodes typed routes" `Quick
+            test_http_api_decodes_typed_routes;
           Alcotest.test_case "rebuild coalesce and search" `Quick
             test_rebuild_coalesce_and_search;
           Alcotest.test_case "schema mismatch rebuild" `Quick

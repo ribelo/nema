@@ -59,6 +59,7 @@ The service binds loopback as a transport choice, not a security control.
 - The supported library facade shall keep the durable service-state schema internal, expose queryable job identity/state through `Service.Job`, and load the opaque Service startup state lazily as an Eta effect. ^svc-facd1
 - Health collection and partial observation shall construct named lazy Eta effects; no Ladybug health query shall execute before interpretation, and every failed observation query shall remain visible in the returned diagnostics. ^hlth-eff1
 - HTTP request object membership, required strings, positive integers, empty-object bodies, and Cypher parameters shall be decoded by one strict Request contract that rejects duplicate, unknown, missing, and wrongly typed members before endpoint execution. ^http-rqct1
+- `Http_api` shall map method, path, and the strict request contract to one closed typed route value before Service execution; Service dispatch shall not re-read or reinterpret request JSON. ^http-rout1
 - The system shall not introduce a second database for durable process or operation state. ^svc-nodb
 - The system shall not create a `.nema/` directory or other Nema-owned control state inside the Vault. ^cfg-2se3
 - The system shall read the Vault path, HTTP binding, and embedding settings from `$XDG_CONFIG_HOME/nema/config.toml`, falling back to `~/.config/nema/config.toml` when `XDG_CONFIG_HOME` is unset. ^cfg-tnld

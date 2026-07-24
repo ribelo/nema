@@ -222,22 +222,6 @@ let show_note t ~ref =
   | Ok index ->
       t.runtime.effects.run_io (Note.show_with_index t.conn ~index ~ref)
 
-let parse_json_body request =
-  Eta_http.Server.Body.read_all (Eta_http.Server.Request.body request)
-  |> Eta.Effect.map (fun bytes ->
-         let text = String.trim (Bytes.to_string bytes) in
-         if text = "" then
-           Error
-             (Error.make ~code:Error.Invalid_request
-                ~message:"request body is required" ())
-         else match Output.Json.parse text with
-         | Ok json -> Ok json
-         | Error message ->
-             Error
-               (Error.make ~code:Error.Invalid_request
-                  ~message:("invalid JSON body: " ^ message)
-                  ()))
-
 let unavailable_health t ?previous ?observation ~check_id reason =
   Health.unavailable ?previous ?observation ~pid:t.pid ~instance_id:t.instance_id
     ~unindexed_documents:(Corpus_state.unindexed_count t.corpus)
@@ -1992,37 +1976,8 @@ let search_embedding_snapshot t ~needs_vector =
         Output.Stderr.error message;
         Error (Error.make ~code:Error.Internal_error ~message ())
 
-let search_handler t mode body =
-  match body with
-  | Error error -> error_response error
-  | Ok body -> (
-      match Request_contract.require_string body "query" with
-      | Error error -> error_response error
-      | Ok query -> (
-          match Request_contract.optional_positive_int body "top" ~default:20 with
-          | Error error -> error_response error
-          | Ok top -> (
-              let filter =
-                match Request_contract.field "filter" body with
-                | None -> Ok None
-                | Some value -> Filter.parse (Some value)
-              in
-              let candidate_error =
-                match Search.candidate_depth ~top ~eligible:0 with
-                | Ok _ -> None
-                | Error (Search.Api error) -> Some error
-                | Error error ->
-                    Some
-                      (Error.make ~code:Error.Invalid_request
-                         ~message:(Search.show_error error) ())
-              in
-              match (candidate_error, filter) with
-              | Some error, _ -> error_response error
-              | None, Error message ->
-                  error_response
-                    (Error.make ~code:Error.Invalid_request ~message ())
-              | None, Ok filter -> (
-                  let needs_vector =
+let search_handler t mode ~query ~top ~filter =
+  let needs_vector =
                     match mode with
                     | Search.Bm25 -> false
                     | Search.Vector | Search.Hybrid -> true
@@ -2182,7 +2137,7 @@ let search_handler t mode body =
                                 | Ok hits ->
                                     json_response
                                       (Output.Json.List
-                                         (List.map Search.hit_to_json hits)))))))
+                                         (List.map Search.hit_to_json hits)))
 
 let job_state_string = function
   | Service_state.Accepted -> "accepted"
@@ -2198,11 +2153,6 @@ let accept_job_response ~kind (job : Service_state.job) =
          ("id", Output.Json.String (Service_state.id job));
          ("state", Output.Json.String (job_state_string (Service_state.state job)));
        ])
-
-let with_json_body request ~allowed f =
-  parse_json_body request
-  |> Eta.Effect.map (fun body ->
-         f (Result.bind body (Request_contract.validate_object_members ~allowed)))
 
 let run_cypher t ~cypher ~params =
   with_query_read_response t (fun () ->
@@ -2270,212 +2220,120 @@ let graph_neighbor_to_json (row : Graph_query.neighbor) =
     ]
 
 let handler t request =
-  let method_ = String.uppercase_ascii request.Eta_http.Server.Request.method_ in
-  let path = request.path in
-  let respond x = Eta.Effect.pure x in
-  match (method_, path) with
-  | "GET", "/health" ->
-      respond
-        (match
-           if rebuilding t then health t
-           else Gate.with_read t.gate (fun () -> health t)
-         with
-        | Error message ->
-            json_response
-              (Health.to_json
-                 (unavailable_health t
-                    ?previous:(Corpus_state.health_snapshot t.corpus)
-                    ~check_id:"schema" message))
-        | Ok h -> json_response (Health.to_json h))
-  | "POST", "/search" ->
-      with_json_body request ~allowed:[ "query"; "top"; "filter" ] (fun body ->
-          search_handler t Search.Bm25 body)
-  | "POST", "/vsearch" ->
-      with_json_body request ~allowed:[ "query"; "top"; "filter" ] (fun body ->
-          search_handler t Search.Vector body)
-  | "POST", "/query" ->
-      with_json_body request ~allowed:[ "query"; "top"; "filter" ] (fun body ->
-          search_handler t Search.Hybrid body)
-  | "POST", "/sync" ->
-      with_json_body request ~allowed:[] (function
-        | Error e -> error_response e
-        | Ok body -> (
-            match Request_contract.require_empty_object body with
-            | Error e -> error_response e
-            | Ok () -> (
-                match accept_sync t with
-                | Error e -> error_response e
-                | Ok job -> accept_job_response ~kind:"sync" job)))
-  | "POST", "/rebuild" ->
-      with_json_body request ~allowed:[] (function
-        | Error e -> error_response e
-        | Ok body -> (
-            match Request_contract.require_empty_object body with
-            | Error e -> error_response e
-            | Ok () -> (
-                match accept_rebuild t with
-                | Error e -> error_response e
-                | Ok job -> accept_job_response ~kind:"rebuild" job)))
-  | "GET", path when String.starts_with ~prefix:"/sync/" path ->
-      let id = String.sub path 6 (String.length path - 6) in
-      respond
-        (match job_status t ~kind:Service_state.Sync ~id with
-        | Error e -> error_response e
-        | Ok job -> json_response (Service_state.job_to_json job))
-  | "GET", path when String.starts_with ~prefix:"/rebuild/" path ->
-      let id = String.sub path 9 (String.length path - 9) in
-      respond
-        (match job_status t ~kind:Service_state.Rebuild ~id with
-        | Error e -> error_response e
-        | Ok job -> json_response (Service_state.job_to_json job))
-  | "POST", "/note/show" ->
-      with_json_body request ~allowed:[ "ref" ] (function
-        | Error e -> error_response e
-        | Ok body -> (
-            match Request_contract.require_string body "ref" with
-            | Error e -> error_response e
-            | Ok ref_ -> (
-                match Note.validate_ref ref_ with
-                | Error e -> error_response e
-                | Ok () -> (
-                    match guard_query t with
-                    | Error e -> error_response e
-                    | Ok () ->
-                        with_query_read_response t (fun () ->
-                            match show_note t ~ref:ref_ with
-                            | Error (Note.Api e) -> error_response e
-                            | Error e -> note_internal_error_response t e
-                            | Ok record ->
-                                json_response (Note.show_to_json record))))))
-  | "POST", "/cypher" ->
-      with_json_body request ~allowed:[ "query"; "params" ] (function
-        | Error e -> error_response e
-        | Ok body -> (
-            match Request_contract.require_string body "query" with
-            | Error e -> error_response e
-            | Ok cypher -> (
-                match Request_contract.cypher_params body with
-                | Error e -> error_response e
-                | Ok params -> (
-                    match guard_query t with
-                    | Error e -> error_response e
-                    | Ok () -> run_cypher t ~cypher ~params))))
-  | "POST", "/graph/links"
-  | "POST", "/graph/backlinks"
-  | "POST", "/graph/neighborhood" ->
-      let op = path in
-      with_json_body request
-        ~allowed:
-          (if String.equal op "/graph/neighborhood" then [ "ref"; "depth" ]
-           else [ "ref" ])
-        (function
-        | Error e -> error_response e
-        | Ok body -> (
-            match Request_contract.require_string body "ref" with
-            | Error e -> error_response e
-            | Ok ref_ -> (
-                match Note.validate_ref ref_ with
-                | Error e -> error_response e
-                | Ok () ->
-                    let depth =
-                      if String.equal op "/graph/neighborhood" then
-                        Request_contract.optional_positive_int body "depth" ~default:1
-                      else Ok 1
-                    in
-                    (match depth with
-                    | Error e -> error_response e
-                    | Ok depth -> (
-                        match guard_query t with
-                        | Error e -> error_response e
-                        | Ok () ->
-                            with_query_read_response t (fun () ->
-                                match show_note t ~ref:ref_ with
-                                | Error (Note.Api e) -> error_response e
-                                | Error e -> note_internal_error_response t e
-                                | Ok record -> (
-                                    let result =
-                                      match op with
-                                      | "/graph/links" ->
-                                          t.runtime.effects.run_io
-                                            (Graph_query.links t.conn
-                                               ~document_path:record.path)
-                                          |> Result.map
-                                               (List.map graph_link_to_json)
-                                      | "/graph/backlinks" ->
-                                          t.runtime.effects.run_io
-                                            (Graph_query.backlinks t.conn
-                                               ~document_path:record.path)
-                                          |> Result.map
-                                               (List.map graph_backlink_to_json)
-                                      | _ ->
-                                          t.runtime.effects.run_io
-                                            (Graph_query.neighborhood t.conn
-                                               ~document_path:record.path ~depth)
-                                          |> Result.map
-                                               (List.map graph_neighbor_to_json)
-                                    in
-                                    match result with
-                                    | Error (Graph_query.Api e) -> error_response e
-                                    | Error e ->
-                                        error_response
-                                          (Error.make ~code:Error.Internal_error
-                                             ~message:(Graph_query.show_error e) ())
-                                    | Ok rows ->
-                                        json_response (Output.Json.List rows))))))))
-  | "POST", "/graph/tagged" ->
-      with_json_body request ~allowed:[ "tag" ] (function
-        | Error e -> error_response e
-        | Ok body -> (
-            match Request_contract.require_string body "tag" with
-            | Error e -> error_response e
-            | Ok tag -> (
-                match Graph_query.validate_tag tag with
-                | Error e -> error_response e
-                | Ok () -> (
-                    match guard_query t with
-                    | Error e -> error_response e
-                    | Ok () ->
-                        with_query_read_response t (fun () ->
-                            match
-                              t.runtime.effects.run_io
-                                (Graph_query.tagged t.conn ~tag)
-                            with
-                            | Error (Graph_query.Api e) -> error_response e
-                            | Error e ->
-                                error_response
-                                  (Error.make ~code:Error.Internal_error
-                                     ~message:(Graph_query.show_error e) ())
-                            | Ok rows ->
-                                json_response
-                                  (Output.Json.List
-                                     (List.map graph_tagged_to_json rows)))))))
-  | "POST", "/graph/orphans" ->
-      with_json_body request ~allowed:[] (function
-        | Error e -> error_response e
-        | Ok body -> (
-            match Request_contract.require_empty_object body with
-            | Error e -> error_response e
-            | Ok () -> (
-                match guard_query t with
-                | Error e -> error_response e
-                | Ok () ->
-                    with_query_read_response t (fun () ->
-                        match
-                          t.runtime.effects.run_io (Graph_query.orphans t.conn)
-                        with
-                        | Error (Graph_query.Api e) -> error_response e
-                        | Error e ->
-                            error_response
-                              (Error.make ~code:Error.Internal_error
-                                 ~message:(Graph_query.show_error e) ())
-                        | Ok rows ->
-                            json_response
-                              (Output.Json.List
-                                 (List.map graph_orphan_to_json rows))))))
-  | _ ->
-      respond
-        (error_response
-           (Error.make ~code:Error.Not_found ~message:"route not found" ()))
+  Http_api.decode request
+  |> Eta.Effect.map (function
+       | Error error -> error_response error
+       | Ok Http_api.Health -> (
+           match
+             if rebuilding t then health t
+             else Gate.with_read t.gate (fun () -> health t)
+           with
+           | Error message ->
+               json_response
+                 (Health.to_json
+                    (unavailable_health t
+                       ?previous:(Corpus_state.health_snapshot t.corpus)
+                       ~check_id:"schema" message))
+           | Ok health -> json_response (Health.to_json health))
+       | Ok (Search { mode; query; top; filter }) ->
+           search_handler t mode ~query ~top ~filter
+       | Ok (Accept_job kind) ->
+           let accepted, name =
+             match kind with
+             | Http_api.Sync -> (accept_sync t, "sync")
+             | Rebuild -> (accept_rebuild t, "rebuild")
+           in
+           (match accepted with
+           | Error error -> error_response error
+           | Ok job -> accept_job_response ~kind:name job)
+       | Ok (Job_status { kind; id }) ->
+           let kind =
+             match kind with
+             | Http_api.Sync -> Service_state.Sync
+             | Rebuild -> Service_state.Rebuild
+           in
+           (match job_status t ~kind ~id with
+           | Error error -> error_response error
+           | Ok job -> json_response (Service_state.job_to_json job))
+       | Ok (Note_show ref_) -> (
+           match guard_query t with
+           | Error error -> error_response error
+           | Ok () ->
+               with_query_read_response t (fun () ->
+                   match show_note t ~ref:ref_ with
+                   | Error (Note.Api error) -> error_response error
+                   | Error error -> note_internal_error_response t error
+                   | Ok record -> json_response (Note.show_to_json record)))
+       | Ok (Cypher { query; params }) -> (
+           match guard_query t with
+           | Error error -> error_response error
+           | Ok () -> run_cypher t ~cypher:query ~params)
+       | Ok (Graph_ref { op; ref_ }) -> (
+           match guard_query t with
+           | Error error -> error_response error
+           | Ok () ->
+               with_query_read_response t (fun () ->
+                   match show_note t ~ref:ref_ with
+                   | Error (Note.Api error) -> error_response error
+                   | Error error -> note_internal_error_response t error
+                   | Ok record ->
+                       let result =
+                         match op with
+                         | Http_api.Links ->
+                             t.runtime.effects.run_io
+                               (Graph_query.links t.conn
+                                  ~document_path:record.path)
+                             |> Result.map (List.map graph_link_to_json)
+                         | Backlinks ->
+                             t.runtime.effects.run_io
+                               (Graph_query.backlinks t.conn
+                                  ~document_path:record.path)
+                             |> Result.map (List.map graph_backlink_to_json)
+                         | Neighborhood depth ->
+                             t.runtime.effects.run_io
+                               (Graph_query.neighborhood t.conn
+                                  ~document_path:record.path ~depth)
+                             |> Result.map (List.map graph_neighbor_to_json)
+                       in
+                       match result with
+                       | Error (Graph_query.Api error) -> error_response error
+                       | Error error ->
+                           error_response
+                             (Error.make ~code:Error.Internal_error
+                                ~message:(Graph_query.show_error error) ())
+                       | Ok rows -> json_response (Output.Json.List rows)))
+       | Ok (Graph_tagged tag) -> (
+           match guard_query t with
+           | Error error -> error_response error
+           | Ok () ->
+               with_query_read_response t (fun () ->
+                   match
+                     t.runtime.effects.run_io (Graph_query.tagged t.conn ~tag)
+                   with
+                   | Error (Graph_query.Api error) -> error_response error
+                   | Error error ->
+                       error_response
+                         (Error.make ~code:Error.Internal_error
+                            ~message:(Graph_query.show_error error) ())
+                   | Ok rows ->
+                       json_response
+                         (Output.Json.List
+                            (List.map graph_tagged_to_json rows))))
+       | Ok Graph_orphans -> (
+           match guard_query t with
+           | Error error -> error_response error
+           | Ok () ->
+               with_query_read_response t (fun () ->
+                   match t.runtime.effects.run_io (Graph_query.orphans t.conn) with
+                   | Error (Graph_query.Api error) -> error_response error
+                   | Error error ->
+                       error_response
+                         (Error.make ~code:Error.Internal_error
+                            ~message:(Graph_query.show_error error) ())
+                   | Ok rows ->
+                       json_response
+                         (Output.Json.List
+                            (List.map graph_orphan_to_json rows)))))
 
 let mark_serving_after_startup_resume t =
   match Corpus_state.availability t.corpus with
