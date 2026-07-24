@@ -201,6 +201,19 @@ let test_publish_embedding_state conn state =
 let test_read_document_hashes conn =
   run_eta_effect (Nema__Corpus_store.read_document_hashes conn)
 
+let test_verify_embedding_ready conn ~expected_config_hash =
+  run_eta_effect
+    (Nema__Corpus_store.verify_embedding_ready conn ~expected_config_hash)
+
+let test_pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
+  run_eta_effect
+    (Nema__Corpus_store.pending_embeddings conn ~quiet_period_seconds
+       ~bypass_quiet ~now)
+
+let test_queued_embedding_demand conn ~quiet_period_seconds ~now =
+  run_eta_effect
+    (Nema__Corpus_store.queued_embedding_demand conn ~quiet_period_seconds ~now)
+
 let search conn ~mode ~query ~top ~filter ~query_vec ~embedding_ready
     ~embedding_compatible ~provider_available ~covered ~total ~worker_state
     ~next_batch_at =
@@ -400,7 +413,7 @@ let test_search_rejects_corrupt_hydration_row () =
 let test_verify_config_mismatch () =
   with_db (fun conn _embedding ->
       match
-        Nema__Corpus_store.verify_embedding_ready conn ~expected_config_hash:"not-the-hash"
+        test_verify_embedding_ready conn ~expected_config_hash:"not-the-hash"
       with
       | Ok _ -> Alcotest.fail "expected config mismatch"
       | Error _ -> ())
@@ -420,7 +433,7 @@ let test_embedding_verify_incomplete () =
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> (
               match
-                Nema__Corpus_store.verify_embedding_ready conn
+                test_verify_embedding_ready conn
                   ~expected_config_hash:embedding.hash
               with
               | Ok _ -> Alcotest.fail "expected incomplete embeddings"
@@ -461,7 +474,7 @@ let test_embedding_verify_requires_matching_cache_rows () =
       | Ok () -> ());
       let verify label should_succeed =
         match
-          Nema__Corpus_store.verify_embedding_ready conn
+          test_verify_embedding_ready conn
             ~expected_config_hash:embedding.hash
         with
         | Ok _ when should_succeed -> ()
@@ -1750,7 +1763,7 @@ let test_embedding_quiet_period_eligibility () =
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> ());
           (match
-             Nema__Corpus_store.pending_embeddings conn ~quiet_period_seconds:300
+             test_pending_embeddings conn ~quiet_period_seconds:300
                ~bypass_quiet:false ~now
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -1758,7 +1771,7 @@ let test_embedding_quiet_period_eligibility () =
               Alcotest.(check bool)
                 "quiet blocks fresh demand" true (items = []));
           (match
-             Nema__Corpus_store.pending_embeddings conn ~quiet_period_seconds:300
+             test_pending_embeddings conn ~quiet_period_seconds:300
                ~bypass_quiet:true ~now
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -1766,7 +1779,7 @@ let test_embedding_quiet_period_eligibility () =
               Alcotest.(check bool)
                 "bypass includes demand" true (items <> []));
           match
-            Nema__Corpus_store.pending_embeddings conn ~quiet_period_seconds:300
+            test_pending_embeddings conn ~quiet_period_seconds:300
               ~bypass_quiet:false ~now:(now +. 400.)
           with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -4927,7 +4940,7 @@ let test_pending_applies_embedding_cache_before_dispatch () =
                     (Int64.of_int (List.length chunks)) count
               | Ok _ -> Alcotest.fail "unexpected relationship count");
               match
-                Nema__Corpus_store.pending_embeddings conn ~quiet_period_seconds:0
+                test_pending_embeddings conn ~quiet_period_seconds:0
                   ~bypass_quiet:true ~now:(Time_util.now_unix ())
               with
               | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5065,6 +5078,66 @@ let test_embedding_state_publication_is_lazy () =
           | Ok { embedding = Ready generation; _ } ->
               Alcotest.(check int64) "published readiness" 0L generation
           | Ok _ -> Alcotest.fail "embedding readiness was not published"))
+
+let test_embedding_worker_reads_are_lazy () =
+  with_db (fun conn embedding ->
+      let pending =
+        Nema__Corpus_store.pending_embeddings conn ~quiet_period_seconds:0
+          ~bypass_quiet:false ~now:Float.max_float
+      in
+      let demand =
+        Nema__Corpus_store.queued_embedding_demand conn ~quiet_period_seconds:0
+          ~now:Float.max_float
+      in
+      let verify =
+        Nema__Corpus_store.verify_embedding_ready conn
+          ~expected_config_hash:embedding.hash
+      in
+      let document =
+        match
+          Project.of_source ~path:"lazy-embedding-read.md"
+            ~source:"# Lazy Embedding Read\n\nworker_read_token\n"
+            ~embedding_config:embedding
+        with
+        | Ok document -> document
+        | Error error ->
+            Alcotest.fail (Format.asprintf "%a" Parse_error.pp error)
+      in
+      (match
+         test_upsert_document conn ~embedding_config:embedding
+           ~now:(Time_util.now_unix ()) document
+       with
+      | Ok () -> ()
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error));
+      let chunk =
+        match document.search_chunks with
+        | chunk :: _ -> chunk
+        | [] -> Alcotest.fail "expected one search chunk"
+      in
+      (match run_eta_effect pending with
+      | Ok rows
+        when List.exists (fun (id, _, _) -> String.equal id chunk.id) rows ->
+          ()
+      | Ok _ -> Alcotest.fail "pending embeddings were read during effect assembly"
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error));
+      (match run_eta_effect demand with
+      | Ok (eligible, 0, None) when eligible > 0 -> ()
+      | Ok _ -> Alcotest.fail "queued demand was read during effect assembly"
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error));
+      (match
+         publish_embeddings conn ~embedding_config:embedding
+           ~items:
+             (List.map
+                (fun (chunk : Project.search_chunk) ->
+                  (chunk.id, chunk.embedding_key, List.init 8 float_of_int))
+                document.search_chunks)
+       with
+      | Ok () -> ()
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error));
+      match run_eta_effect verify with
+      | Ok 1L -> ()
+      | Ok generation -> Alcotest.failf "unexpected generation %Ld" generation
+      | Error error -> Alcotest.fail (Nema__Corpus_store.show_error error))
 
 let test_cached_embedding_materialization_is_transactional () =
   with_db (fun conn embedding ->
@@ -5520,7 +5593,7 @@ let test_queued_embedding_demand_waiting_vs_eligible () =
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok () -> ());
           (match
-             Nema__Corpus_store.queued_embedding_demand conn ~quiet_period_seconds:300 ~now
+             test_queued_embedding_demand conn ~quiet_period_seconds:300 ~now
            with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
           | Ok (eligible, waiting, next_eligible_at) ->
@@ -5533,7 +5606,7 @@ let test_queued_embedding_demand_waiting_vs_eligible () =
                     "eligible after configured quiet period" true
                     (next > now +. 298. && next <= now +. 301.)));
           match
-            Nema__Corpus_store.queued_embedding_demand conn ~quiet_period_seconds:300
+            test_queued_embedding_demand conn ~quiet_period_seconds:300
               ~now:(now +. 400.)
           with
           | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5582,7 +5655,7 @@ let test_shared_embedding_cache_keeps_distinct_chunks () =
         (not (String.equal ca.id cb.id));
       let pending =
         match
-          Nema__Corpus_store.pending_embeddings conn ~quiet_period_seconds:300
+          test_pending_embeddings conn ~quiet_period_seconds:300
             ~bypass_quiet:true ~now:(Time_util.now_unix ())
         with
         | Error e -> Alcotest.fail (Nema__Corpus_store.show_error e)
@@ -5854,13 +5927,13 @@ let test_invalid_embedding_changed_at_rejected () =
       | Error error -> Alcotest.fail (Eta_ladybug.show_error error)
       | Ok () -> ());
       (match
-         Nema__Corpus_store.pending_embeddings conn ~quiet_period_seconds:300
+         test_pending_embeddings conn ~quiet_period_seconds:300
            ~bypass_quiet:false ~now:(Time_util.now_unix ())
        with
       | Error _ -> ()
       | Ok _ -> Alcotest.fail "malformed queue timestamp was accepted");
       (match
-         Nema__Corpus_store.queued_embedding_demand conn ~quiet_period_seconds:300
+         test_queued_embedding_demand conn ~quiet_period_seconds:300
            ~now:(Time_util.now_unix ())
        with
       | Error _ -> ()
@@ -10793,6 +10866,8 @@ let () =
             test_corpus_reconciliation_reads_are_lazy;
           Alcotest.test_case "embedding state publication is lazy" `Quick
             test_embedding_state_publication_is_lazy;
+          Alcotest.test_case "embedding worker reads are lazy" `Quick
+            test_embedding_worker_reads_are_lazy;
           Alcotest.test_case "cached embedding materialization transactional"
             `Quick test_cached_embedding_materialization_is_transactional;
           Alcotest.test_case "property wikilink reference resolves" `Quick

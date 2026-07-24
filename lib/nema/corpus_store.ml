@@ -717,7 +717,7 @@ let embedding_coverage conn =
   | Ok [] -> Error (File_error "missing embedding total row")
   | Ok _ -> Error (File_error "invalid total row")
 
-let verify_embedding_ready conn ~expected_config_hash =
+let verify_embedding_ready_now conn ~expected_config_hash =
   let ( let* ) = Result.bind in
   let* meta = read_meta conn in
   if not (String.equal meta.embedding_config_hash expected_config_hash) then
@@ -913,15 +913,30 @@ let materialize_cached_embeddings conn =
   Eta.Effect.sync_result (fun () -> materialize_cached_embeddings_now conn)
   |> Eta.Effect.named "nema.corpus.materialize_cached_embeddings"
 
-let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
+let pending_embeddings_now conn ~quiet_period_seconds ~bypass_quiet ~now =
   let ( let* ) = Result.bind in
   let* rows = missing_embedding_rows conn in
   pending_embeddings_from_rows rows ~quiet_period_seconds ~bypass_quiet ~now
 
-let queued_embedding_demand conn ~quiet_period_seconds ~now =
+let queued_embedding_demand_now conn ~quiet_period_seconds ~now =
   let ( let* ) = Result.bind in
   let* rows = missing_embedding_rows conn in
   queued_demand_from_rows rows ~quiet_period_seconds ~now
+
+let verify_embedding_ready conn ~expected_config_hash =
+  Eta.Effect.sync_result (fun () ->
+      verify_embedding_ready_now conn ~expected_config_hash)
+  |> Eta.Effect.named "nema.corpus.verify_embedding_ready"
+
+let pending_embeddings conn ~quiet_period_seconds ~bypass_quiet ~now =
+  Eta.Effect.sync_result (fun () ->
+      pending_embeddings_now conn ~quiet_period_seconds ~bypass_quiet ~now)
+  |> Eta.Effect.named "nema.corpus.pending_embeddings"
+
+let queued_embedding_demand conn ~quiet_period_seconds ~now =
+  Eta.Effect.sync_result (fun () ->
+      queued_embedding_demand_now conn ~quiet_period_seconds ~now)
+  |> Eta.Effect.named "nema.corpus.queued_embedding_demand"
 
 let publish_embeddings conn ~embedding_config ~items =
   let ( let* ) = Result.bind in

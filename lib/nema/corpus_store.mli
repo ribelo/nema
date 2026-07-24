@@ -79,7 +79,7 @@ val embedding_coverage : Db.Connection.t -> (int * int, error) result
 val verify_embedding_ready :
   Db.Connection.t ->
   expected_config_hash:string ->
-  (int64, error) result
+  (int64, error) Eta.Effect.t
 (** Under caller-held publication gate: if every SearchChunk has a non-null
     embedding exactly matching an EmbeddingCache row for its key and the live
     config hash, returns the corpus generation to publish as
@@ -95,14 +95,14 @@ val pending_embeddings :
   quiet_period_seconds:int ->
   bypass_quiet:bool ->
   now:float ->
-  ((string * string * string) list, error) result
+  ((string * string * string) list, error) Eta.Effect.t
 (** [(search_chunk_id, embedding_key, search_text)] *)
 
 val queued_embedding_demand :
   Db.Connection.t ->
   quiet_period_seconds:int ->
   now:float ->
-  (int * int * float option, error) result
+  (int * int * float option, error) Eta.Effect.t
 (** [(eligible_count, waiting_quiet_count, next_eligible_at)] for chunks missing
     embeddings. [next_eligible_at] is a Unix timestamp for the earliest queued
     chunk still inside its quiet period. *)

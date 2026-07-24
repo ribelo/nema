@@ -1056,8 +1056,9 @@ let fail_active_sync_embedding t ~message =
 
 let mark_embedding_idle_or_waiting t ~now =
   match
-    Corpus_store.queued_embedding_demand t.conn
-      ~quiet_period_seconds:t.config.embedding.quiet_period_seconds ~now
+    t.runtime.effects.run_io
+      (Corpus_store.queued_embedding_demand t.conn
+         ~quiet_period_seconds:t.config.embedding.quiet_period_seconds ~now)
   with
   | Error error ->
       let message = Corpus_store.show_error error in
@@ -1089,8 +1090,9 @@ let mark_embedding_idle_or_waiting t ~now =
             if not (Embedding_worker.compatible t.worker) then Ok ()
             else
               match
-                Corpus_store.verify_embedding_ready t.conn
-                  ~expected_config_hash:t.embedding_config.hash
+                t.runtime.effects.run_io
+                  (Corpus_store.verify_embedding_ready t.conn
+                     ~expected_config_hash:t.embedding_config.hash)
               with
               | Error verification_error -> (
                   match
@@ -1153,9 +1155,10 @@ let rec process_embeddings_step_raw t ~bypass_quiet =
         let explicit_bypass = bypass_quiet || (Embedding_worker.bypass_quiet t.worker) in
         let now = Time_util.now_unix () in
         (match
-           Corpus_store.pending_embeddings t.conn
-             ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
-             ~bypass_quiet:explicit_bypass ~now
+           t.runtime.effects.run_io
+             (Corpus_store.pending_embeddings t.conn
+                ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
+                ~bypass_quiet:explicit_bypass ~now)
          with
         | Error error ->
             let message = Corpus_store.show_error error in
@@ -1163,9 +1166,10 @@ let rec process_embeddings_step_raw t ~bypass_quiet =
             Error message
         | Ok [] -> (
             match
-              Corpus_store.queued_embedding_demand t.conn
-                ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
-                ~now
+              t.runtime.effects.run_io
+                (Corpus_store.queued_embedding_demand t.conn
+                   ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
+                   ~now)
             with
             | Error error ->
                 let message = Corpus_store.show_error error in
@@ -1344,8 +1348,9 @@ let complete_sync_if_embedding_ready t (job : Service_state.job) =
                 Sync_embedding_incomplete (covered, total)
             | Ok (covered, total) -> (
                 match
-                  Corpus_store.verify_embedding_ready t.conn
-                    ~expected_config_hash:t.embedding_config.hash
+                  t.runtime.effects.run_io
+                    (Corpus_store.verify_embedding_ready t.conn
+                       ~expected_config_hash:t.embedding_config.hash)
                 with
                 | Error error ->
                     Sync_publication_failed
@@ -1663,9 +1668,10 @@ let run_rebuild_job t (job : Service_state.job) =
   | Ok summary ->
       Corpus_state.set_availability t.corpus Serving;
       (match
-         Corpus_store.pending_embeddings t.conn
-           ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
-           ~bypass_quiet:true ~now:(Time_util.now_unix ())
+         t.runtime.effects.run_io
+           (Corpus_store.pending_embeddings t.conn
+              ~quiet_period_seconds:t.config.embedding.quiet_period_seconds
+              ~bypass_quiet:true ~now:(Time_util.now_unix ()))
        with
       | Error error ->
           let message = Corpus_store.show_error error in
