@@ -169,9 +169,6 @@ let instance_id t = t.instance_id
 let base_url t = t.base_url
 let pid t = t.pid
 let new_instance_id () = Ids.instance ()
-let load_startup_state () =
-  Eta.Effect.sync_result Service_state.load
-  |> Eta.Effect.named "nema.service.load_startup_state"
 
 let worker_next_batch_at t =
   Option.map Time_util.to_rfc3339 (Embedding_worker.next_batch_at t.worker)

@@ -58,7 +58,6 @@ val instance_id : t -> string
 val base_url : t -> string
 val pid : t -> int
 val new_instance_id : unit -> (string, string) Eta.Effect.t
-val load_startup_state : unit -> (startup_state, string) Eta.Effect.t
 
 val startup_reconcile : t -> (unit, string) result
 val resume_pending_jobs : t -> unit

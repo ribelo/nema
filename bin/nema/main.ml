@@ -1,17 +1,7 @@
 open Cmdliner
 open Nema
 module Paths = Nema__Paths
-module Service_state = Nema__Service_state
-
 [@@@alert "-unsafe_multidomain"]
-
-let unix_error_message error operation argument =
-  let cause = Unix.error_message error in
-  match (operation, argument) with
-  | "", "" -> cause
-  | operation, "" -> operation ^ ": " ^ cause
-  | "", argument -> argument ^ ": " ^ cause
-  | operation, argument -> operation ^ " " ^ argument ^ ": " ^ cause
 
 let exit_infos =
   let open Cmd.Exit in
@@ -48,29 +38,11 @@ let run_io_effect : type value error.
       | Some result -> result
       | None -> failwith "I/O effect failed")
 
-let lifecycle_io name operation =
-  Eta.Effect.sync_result operation |> Eta.Effect.named name |> run_io_effect
-
-let load_service_state () =
-  lifecycle_io "nema.lifecycle.load_state" Service_state.load
-
-let save_service_state state =
-  lifecycle_io "nema.lifecycle.save_state" (fun () -> Service_state.save state)
-
-let prepare_daemon_log_path () =
-  lifecycle_io "nema.lifecycle.prepare_daemon_log" Paths.prepare_daemon_log_path
-
-let acquire_lock () =
-  lifecycle_io "nema.lifecycle.acquire_database_lock" Paths.try_acquire_db_lock
-
-let release_lock fd =
-  lifecycle_io "nema.lifecycle.release_database_lock" (fun () ->
-      Paths.release_db_lock fd)
-
-let report_release_lock fd =
-  match release_lock fd with
+let report_release_lock lock =
+  match run_io_effect (Lifecycle.release_database_lock lock) with
   | Ok () -> ()
-  | Error message -> Output.Stderr.error ("database lock release failed: " ^ message)
+  | Error message ->
+      Output.Stderr.error ("database lock release failed: " ^ message)
 
 let render ~json ~pretty value =
   let mode = Output.Mode.resolve ~json:(Some json) ~pretty:(Some pretty) () in
@@ -83,12 +55,6 @@ let render ~json ~pretty value =
             items
       | other -> print_endline (Output.Json.to_string other))
   | Pretty -> print_endline (Output.Json.to_string ~pretty:true value)
-
-let load_base_url () =
-  match load_service_state () with
-  | Ok { instance = Some instance; _ } -> Ok instance.base_url
-  | Ok { instance = None; _ } -> Error "service is not registered"
-  | Error message -> Error ("invalid service state: " ^ message)
 
 let friendly_http_error (error : Eta_http.Error.t) =
   match error.kind with
@@ -163,177 +129,8 @@ let http_post_allow_error url body =
 let http_get_allow_error ?(max_time = 30.) url =
   http_request ~max_time ~method_:"GET" url
 
-type readiness_wait_error =
-  | Readiness_unavailable of string
-  | Readiness_rebuild_required of string
-  | Invalid_readiness_state of string
-  | Identity_verification_failed of string
-  | Readiness_http_error of Error.t
-
-let readiness_error_message = function
-  | Readiness_unavailable message
-  | Readiness_rebuild_required message
-  | Invalid_readiness_state message
-  | Identity_verification_failed message ->
-      message
-  | Readiness_http_error error -> error.message
-
-let readiness_error_exit = function
-  | Readiness_unavailable _ -> 69
-  | Readiness_rebuild_required _ -> 65
-  | Invalid_readiness_state _ -> 70
-  | Identity_verification_failed _ -> 64
-  | Readiness_http_error error -> Error.cli_exit error.code
-
-let health_rebuild_required = function
-  | Output.Json.Object fields -> (
-      match List.assoc_opt "checks" fields with
-      | Some (Output.Json.List checks) ->
-          List.find_map
-            (function
-              | Output.Json.Object check -> (
-                  match
-                    ( List.assoc_opt "id" check,
-                      List.assoc_opt "status" check,
-                      List.assoc_opt "message" check )
-                  with
-                  | ( Some (Output.Json.String "schema"),
-                      Some (Output.Json.String "unhealthy"),
-                      Some (Output.Json.String message) ) ->
-                      Some message
-                  | _ -> None)
-              | _ -> None)
-            checks
-      | _ -> None)
-  | _ -> None
-
-let process_status_message = function
-  | Unix.WEXITED code -> Printf.sprintf "exited with status %d" code
-  | WSIGNALED signal -> Printf.sprintf "was terminated by signal %d" signal
-  | WSTOPPED signal -> Printf.sprintf "was stopped by signal %d" signal
-
-let wait_for_ready_instance ~base_url ~expected_pid =
-  let rec wait () =
-    match Unix.waitpid [ Unix.WNOHANG ] expected_pid with
-    | pid, status when pid = expected_pid ->
-        Error
-          (Readiness_unavailable
-             ("service process " ^ process_status_message status))
-    | 0, _ -> (
-      match load_service_state () with
-      | Error message ->
-          Error (Invalid_readiness_state ("invalid service state: " ^ message))
-      | Ok ({ instance = Some instance; _ } as state)
-        when instance.pid = expected_pid && instance.base_url = base_url -> (
-          match
-            http_get_allow_error ~max_time:0.25
-              (base_url ^ "/health")
-          with
-          | Ok (status, body) -> (
-              match
-                Response_contract.decode_health_response_body ~status body
-              with
-              | Error (Response_contract.Invalid_response message) ->
-                  Error
-                    (Invalid_readiness_state
-                       ("invalid service health response: " ^ message))
-              | Error (Response_contract.Http_error error) ->
-                  Error (Readiness_http_error error)
-              | Ok health ->
-                      if
-                        health.ready && health.pid = expected_pid
-                        && health.instance_id = instance.id
-                      then Ok ()
-                      else if
-                        health.pid <> expected_pid
-                        || health.instance_id <> instance.id
-                      then
-                        retry ()
-                      else
-                        let active_rebuild =
-                          match state.rebuild.active with
-                          | Some job ->
-                              Service_state.state job = Service_state.Accepted
-                              || Service_state.state job = Service_state.Running
-                          | None -> false
-                        in
-                        (match health_rebuild_required health.body with
-                        | Some message when not active_rebuild ->
-                            Error (Readiness_rebuild_required message)
-                        | None | Some _ -> retry ()))
-          | Error _ -> retry ())
-      | Ok _ -> retry ())
-    | _ -> retry ()
-    | exception Unix.Unix_error (Unix.ECHILD, _, _) ->
-        Error
-          (Readiness_unavailable
-             "directly spawned service process is no longer a child")
-  and retry () =
-    Unix.sleepf 0.1;
-    wait ()
-  in
-  wait ()
-
-let process_is_running pid =
-  try
-    Unix.kill pid 0;
-    true
-  with
-  | Unix.Unix_error (Unix.ESRCH, _, _) -> false
-  | Unix.Unix_error _ -> true
-
-let rec wait_for_process_exit pid attempts =
-  if not (process_is_running pid) then Ok ()
-  else if attempts <= 0 then Error "timed out waiting for service stop"
-  else (
-    Unix.sleepf 0.1;
-    wait_for_process_exit pid (attempts - 1))
-
-let spawn_daemon ~log_path =
-  try
-    (* Reserve the standard descriptor numbers before opening descriptors that
-       must survive redirection. This also handles callers that closed 0/1/2. *)
-    let guards =
-      List.init 3 (fun _ ->
-          Unix.openfile "/dev/null" [ Unix.O_RDWR ] 0)
-    in
-    let null = Unix.openfile "/dev/null" [ Unix.O_RDWR ] 0 in
-    let log =
-      Unix.openfile log_path [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_APPEND ] 0o600
-    in
-    match Unix.fork () with
-    | 0 ->
-        ignore (Unix.setsid ());
-        List.iter Unix.close guards;
-        Unix.dup2 null Unix.stdin;
-        Unix.dup2 log Unix.stdout;
-        Unix.dup2 log Unix.stderr;
-        Unix.close null;
-        Unix.close log;
-        let self = if Array.length Sys.argv > 0 then Sys.argv.(0) else "nema" in
-        Unix.execvp self [| self; "serve" |]
-    | pid ->
-        List.iter Unix.close guards;
-        Unix.close null;
-        Unix.close log;
-        Ok pid
-  with Unix.Unix_error (error, _, _) -> Error (Unix.error_message error)
-
-let terminate_spawned_child pid =
-  let rec wait attempts =
-    match Unix.waitpid [ Unix.WNOHANG ] pid with
-    | waited, _ when waited = pid -> ()
-    | 0, _ when attempts > 0 ->
-        Unix.sleepf 0.1;
-        wait (attempts - 1)
-    | 0, _ ->
-        Unix.kill pid Sys.sigkill;
-        ignore (Unix.waitpid [] pid)
-    | _ -> ()
-    | exception Unix.Unix_error (Unix.ECHILD, _, _) -> ()
-  in
-  (try Unix.kill pid Sys.sigterm with Unix.Unix_error (Unix.ESRCH, _, _) -> ());
-  wait 300
+let get_health ~base_url ~max_time =
+  http_get_allow_error ~max_time (base_url ^ "/health")
 
 let handle_response ~json ~pretty ~path ~status body =
   match Output.Json.parse body with
@@ -368,7 +165,7 @@ let handle_response ~json ~pretty ~path ~status body =
               0))
 
 let with_service f =
-  match load_base_url () with
+  match run_io_effect (Lifecycle.load_base_url ()) with
   | Error message ->
       Output.Stderr.error
         (message ^ "; start the service with `nema serve` or `nema daemon`");
@@ -437,23 +234,6 @@ let parse_cmd =
   let term = Term.(const run $ json $ pretty $ file) in
   Cmd.v (Cmd.info "parse" ~doc:"Parse a markdown file locally." ~exits:exit_infos) term
 
-let persist_instance ~instance_id ~base_url =
-  let ( let* ) = Result.bind in
-  let* state = load_service_state () in
-  let* state =
-    Service_state.with_instance
-      (Some
-         {
-           id = instance_id;
-           pid = Unix.getpid ();
-           base_url;
-           started_at = Time_util.now_unix ();
-         })
-      state
-  in
-  let* () = save_service_state state in
-  Ok state
-
 let resolve_once resolver =
   let resolved = Atomic.make false in
   fun () ->
@@ -465,7 +245,7 @@ let run_service () =
       Output.Stderr.error (Config.show_error error);
       Output.Exit.code Usage_error
   | Ok config -> (
-      match acquire_lock () with
+      match run_io_effect (Lifecycle.acquire_database_lock ()) with
       | Error message ->
           Output.Stderr.error message;
           Output.Exit.code Usage_error
@@ -486,13 +266,17 @@ let run_service () =
                   report_release_lock lock_fd;
                   Output.Stderr.error ("instance id generation failed: " ^ message);
                   Output.Exit.code Internal_error
-              | Ok instance_id -> (match persist_instance ~instance_id ~base_url with
+              | Ok instance_id ->
+                  (match
+                     run_io_effect
+                       (Lifecycle.register_current_instance ~instance_id ~base_url)
+                   with
               | Error message ->
                   Db.close_connection conn;
                   report_release_lock lock_fd;
                   Output.Stderr.error ("service-state persistence failed: " ^ message);
                   Output.Exit.code Internal_error
-              | Ok persisted_state ->
+              | Ok (persisted_state, rebuild_resumes_first) ->
               let service_ref = ref None in
               let exit_code =
                 try
@@ -620,11 +404,6 @@ let run_service () =
                               Eio.Fiber.fork ~sw (fun () ->
                                   Eta_http_eio.Server.run_h1_on_socket ~sw ~clock
                                     ~stop ~socket handler);
-                              let rebuild_resumes_first =
-                                match Service_state.next_job persisted_state with
-                                | Some (Service_state.Rebuild, _) -> true
-                                | None | Some (Sync, _) -> false
-                              in
                               let startup =
                                 if rebuild_resumes_first then Ok ()
                                 else
@@ -659,7 +438,7 @@ let run_service () =
               in
               Option.iter Service.close !service_ref;
               Db.close_connection conn;
-              (match release_lock lock_fd with
+              (match run_io_effect (Lifecycle.release_database_lock lock_fd) with
               | Ok () -> exit_code
               | Error message ->
                   Output.Stderr.error
@@ -679,35 +458,27 @@ let daemon_cmd =
     | Error error ->
         Output.Stderr.error (Config.show_error error);
         Output.Exit.code Usage_error
-    | Ok config -> (
-        match prepare_daemon_log_path () with
-        | Error message ->
-            Output.Stderr.error ("failed to prepare daemon state: " ^ message);
-            70
-        | Ok log_path ->
-        (* Cold Vault reconciliation may legitimately take longer than a few
-           seconds. The PID returned by [spawn_daemon] is the only process this
-           parent may terminate on startup failure. *)
+    | Ok config ->
         let base_url = Config.base_url config in
-        (match spawn_daemon ~log_path with
-        | Error message ->
-            Output.Stderr.error ("failed to start daemon: " ^ message);
-            70
-        | Ok expected_pid -> (
-            match wait_for_ready_instance ~base_url ~expected_pid with
-            | Ok () ->
-                print_endline (string_of_int expected_pid);
-                0
-            | Error (Readiness_rebuild_required message) ->
-                Output.Stderr.error
-                  (message ^ "; the Service remains running for `nema rebuild`");
-                65
-            | Error error ->
-                terminate_spawned_child expected_pid;
-                Output.Stderr.error
-                  (readiness_error_message error
-                 ^ "; inspect `nema doctor` and run `nema rebuild` if required");
-                readiness_error_exit error)))
+        let executable =
+          if Array.length Sys.argv > 0 then Sys.argv.(0) else "nema"
+        in
+        (match
+          run_io_effect
+            (Lifecycle.start_daemon ~get_health ~executable ~base_url)
+        with
+        | Ok pid ->
+            print_endline (string_of_int pid);
+            0
+        | Error (Lifecycle.Readiness_rebuild_required message) ->
+            Output.Stderr.error
+              (message ^ "; the Service remains running for `nema rebuild`");
+            65
+        | Error error ->
+            Output.Stderr.error
+              (Lifecycle.readiness_error_message error
+             ^ "; inspect `nema doctor` and run `nema rebuild` if required");
+            Lifecycle.readiness_error_exit error)
   in
   Cmd.v
     (Cmd.info "daemon" ~doc:"Start the Nema service in the background."
@@ -716,65 +487,27 @@ let daemon_cmd =
 
 let status_cmd =
   let run json pretty =
-    match load_service_state () with
-    | Error message ->
-        Output.Stderr.error message;
-        70
-    | Ok { instance = None; _ } ->
+    match run_io_effect (Lifecycle.inspect_registered ~get_health) with
+    | Error Lifecycle.No_registered_service ->
         Output.Stderr.error "no running service is registered";
         69
-    | Ok { instance = Some instance; _ } -> (
-        let process_alive = process_is_running instance.pid in
-        let report ~http_healthy ~identity_matches health =
-          render ~json ~pretty
-            (Output.Json.Object
-               [
-                 ("process_alive", Output.Json.Bool process_alive);
-                 ("http_healthy", Output.Json.Bool http_healthy);
-                 ("identity_matches", Output.Json.Bool identity_matches);
-                 ("health", health);
-               ])
-        in
-        match http_get_allow_error (instance.base_url ^ "/health") with
-        | Error message ->
-            report ~http_healthy:false ~identity_matches:false Output.Json.Null;
-            Output.Stderr.error
-              (message ^ "; start the service with `nema serve` or `nema daemon`");
-            69
-        | Ok (code, body) -> (
-            match Output.Json.parse body with
-            | Error message ->
-                report ~http_healthy:false ~identity_matches:false Output.Json.Null;
-                Output.Stderr.error message;
-                70
-            | Ok body -> (
-                match Response_contract.decode_health_response ~status:code body with
-                | Error (Response_contract.Http_error error) ->
-                    report ~http_healthy:false ~identity_matches:false
-                      Output.Json.Null;
-                    Output.Stderr.error error.message;
-                    Error.cli_exit error.code
-                | Error (Response_contract.Invalid_response message) ->
-                    report ~http_healthy:false ~identity_matches:false
-                      Output.Json.Null;
-                    Output.Stderr.error
-                      ("invalid service health response: " ^ message);
-                    70
-                | Ok health ->
-                    let identity_matches =
-                      Service_state.identity_matches instance
-                        ~instance_id:health.instance_id ~pid:health.pid
-                    in
-                    report ~http_healthy:true ~identity_matches
-                      (Health.compact_json health.body);
-                    if process_alive && identity_matches then 0
-                    else (
-                      Output.Stderr.error
-                        (if not process_alive then
-                           "registered service process is not live"
-                         else
-                           "running service identity does not match the registry");
-                      69))))
+    | Error problem ->
+        Output.Stderr.error (Lifecycle.readiness_error_message problem);
+        Lifecycle.readiness_error_exit problem
+    | Ok inspection ->
+        render ~json ~pretty
+          (Output.Json.Object
+             [
+               ("process_alive", Output.Json.Bool inspection.process_alive);
+               ("http_healthy", Output.Json.Bool inspection.http_healthy);
+               ("identity_matches", Output.Json.Bool inspection.identity_matches);
+               ("health", inspection.health);
+             ]);
+        (match inspection.problem with
+        | None -> 0
+        | Some problem ->
+            Output.Stderr.error (Lifecycle.readiness_error_message problem);
+            Lifecycle.readiness_error_exit problem)
   in
   Cmd.v
     (Cmd.info "status" ~doc:"Show process, HTTP, and identity status."
@@ -789,138 +522,49 @@ let doctor_cmd =
 
 let stop_cmd =
   let run () =
-    match load_service_state () with
-    | Error message ->
-        Output.Stderr.error message;
-        70
-    | Ok { instance = None; _ } ->
-        Output.Stderr.error "no running service is registered";
-        64
-    | Ok { instance = Some instance; _ } -> (
-        match http_get_allow_error (instance.base_url ^ "/health") with
-        | Ok (status, body) -> (
-            match Output.Json.parse body with
-            | Error message ->
-                Output.Stderr.error
-                  ("invalid health response during stop: " ^ message);
-                70
-            | Ok body -> (
-                match Response_contract.decode_health_response ~status body with
-                | Error (Response_contract.Invalid_response message) ->
-                    Output.Stderr.error
-                      ("invalid health response during stop: " ^ message);
-                    70
-                | Error (Response_contract.Http_error error) ->
-                    Output.Stderr.error error.message;
-                    Error.cli_exit error.code
-                | Ok health
-                  when Service_state.identity_matches instance
-                         ~instance_id:health.instance_id ~pid:health.pid -> (
-                    try
-                      Unix.kill health.pid Sys.sigterm;
-                      0
-                    with Unix.Unix_error (error, operation, argument) ->
-                      Output.Stderr.error
-                        (unix_error_message error operation argument);
-                      70)
-                | Ok _ ->
-                    Output.Stderr.error
-                      "refusing to stop process that failed identity verification";
-                    64))
-        | Error _ ->
-            Output.Stderr.error
-              "service health check failed; refusing to signal stale pid";
-            69)
+    match
+      run_io_effect
+        (Lifecycle.stop_registered ~get_health ~wait_for_exit:false)
+    with
+    | Ok () -> 0
+    | Error error ->
+        Output.Stderr.error (Lifecycle.readiness_error_message error);
+        Lifecycle.readiness_error_exit error
   in
-  Cmd.v (Cmd.info "stop" ~doc:"Stop the identity-verified service." ~exits:exit_infos)
+  Cmd.v
+    (Cmd.info "stop" ~doc:"Stop the identity-verified service."
+       ~exits:exit_infos)
     Term.(const run $ const ())
 
 let restart_cmd =
-  let verified_stop (instance : Service_state.instance) =
-    match http_get_allow_error (instance.Service_state.base_url ^ "/health") with
-    | Error _ ->
-        Error
-          (Readiness_unavailable
-             "service health check failed; refusing to signal stale pid")
-    | Ok (status, body) -> (
-        match Output.Json.parse body with
-        | Error message ->
-            Error
-              (Invalid_readiness_state
-                 ("invalid health response during restart: " ^ message))
-        | Ok body -> (
-            match Response_contract.decode_health_response ~status body with
-            | Error (Response_contract.Invalid_response message) ->
-                Error
-                  (Invalid_readiness_state
-                     ("invalid health response during restart: " ^ message))
-            | Error (Response_contract.Http_error error) ->
-                Error (Readiness_http_error error)
-            | Ok health
-              when Service_state.identity_matches instance
-                     ~instance_id:health.instance_id ~pid:health.pid ->
-              (
-                match
-                  try Ok (Unix.kill health.pid Sys.sigterm) with
-                  | Unix.Unix_error (error, operation, argument) ->
-                      Error (unix_error_message error operation argument)
-                with
-                | Error message -> Error (Readiness_unavailable message)
-                | Ok () -> (
-                    match wait_for_process_exit health.pid 50 with
-                    | Ok () -> Ok ()
-                    | Error message -> Error (Readiness_unavailable message)))
-            | Ok _ ->
-                Error
-                  (Identity_verification_failed
-                     "refusing to restart process that failed identity verification")))
-  in
-  let start_and_wait () =
-    match run_io_effect (Config.load ()) with
-    | Error error ->
-        Error (Invalid_readiness_state (Config.show_error error))
-    | Ok config -> (
-        match prepare_daemon_log_path () with
-        | Error message ->
-            Error
-              (Invalid_readiness_state
-                 ("failed to prepare daemon state: " ^ message))
-        | Ok log_path ->
-        let base_url = Config.base_url config in
-        (match spawn_daemon ~log_path with
-        | Error message ->
-            Error
-              (Invalid_readiness_state
-                 ("failed to restart service: " ^ message))
-        | Ok expected_pid -> (
-            match wait_for_ready_instance ~base_url ~expected_pid with
-            | Ok () -> Ok (string_of_int expected_pid)
-            | Error (Readiness_rebuild_required _ as error) -> Error error
-            | Error error ->
-                terminate_spawned_child expected_pid;
-                Error error)))
-  in
   let run () =
-    match load_service_state () with
-    | Error message ->
-        Output.Stderr.error message;
-        70
-    | Ok { instance = None; _ } ->
-        Output.Stderr.error "no running service is registered";
-        64
-    | Ok { instance = Some instance; _ } -> (
-        match verified_stop instance with
+    match
+      run_io_effect
+        (Lifecycle.stop_registered ~get_health ~wait_for_exit:true)
+    with
+    | Error error ->
+        Output.Stderr.error (Lifecycle.readiness_error_message error);
+        Lifecycle.readiness_error_exit error
+    | Ok () -> (
+        match run_io_effect (Config.load ()) with
         | Error error ->
-            Output.Stderr.error (readiness_error_message error);
-            readiness_error_exit error
-        | Ok () -> (
-            match start_and_wait () with
+            Output.Stderr.error (Config.show_error error);
+            Output.Exit.code Usage_error
+        | Ok config ->
+            let base_url = Config.base_url config in
+            let executable =
+              if Array.length Sys.argv > 0 then Sys.argv.(0) else "nema"
+            in
+            match
+              run_io_effect
+                (Lifecycle.start_daemon ~get_health ~executable ~base_url)
+            with
+            | Ok pid ->
+                print_endline (string_of_int pid);
+                0
             | Error error ->
-                Output.Stderr.error (readiness_error_message error);
-                readiness_error_exit error
-            | Ok pid_text ->
-                print_endline pid_text;
-                0))
+                Output.Stderr.error (Lifecycle.readiness_error_message error);
+                Lifecycle.readiness_error_exit error)
   in
   Cmd.v
     (Cmd.info "restart" ~doc:"Restart the background service." ~exits:exit_infos)

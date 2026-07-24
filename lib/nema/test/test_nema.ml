@@ -706,7 +706,7 @@ let test_job_store_publishes_durable_snapshot () =
       | Ok None -> Alcotest.fail "snapshot job disappeared"
       | Error error -> Alcotest.fail error.Error.message)
 
-let test_service_startup_state_is_lazy_and_job_facade_is_public () =
+let test_lifecycle_owns_lazy_registration_and_inspection () =
   let state_home = Filename.temp_file "nema-startup-state" "" in
   Sys.remove state_home;
   Unix.mkdir state_home 0o755;
@@ -716,13 +716,40 @@ let test_service_startup_state_is_lazy_and_job_facade_is_public () =
   | Error message -> Alcotest.fail message);
   Out_channel.with_open_bin (Paths.service_state_path ()) (fun channel ->
       output_string channel "{not-json");
-  let load = Service.load_startup_state () in
+  let register =
+    Lifecycle.register_current_instance ~instance_id:"public-instance"
+      ~base_url:"http://127.0.0.1:6362"
+  in
   (match Service_state.save Service_state.empty with
   | Ok () -> ()
   | Error message -> Alcotest.fail message);
-  (match run_eta_effect load with
-  | Ok _ -> ()
-  | Error message -> Alcotest.fail ("startup state loaded eagerly: " ^ message));
+  (match run_eta_effect register with
+  | Ok (_, false) -> ()
+  | Ok (_, true) -> Alcotest.fail "empty state unexpectedly resumes Rebuild"
+  | Error message -> Alcotest.fail ("registration loaded state eagerly: " ^ message));
+  let requested = ref false in
+  let get_health ~base_url ~max_time:_ =
+    requested := true;
+    Alcotest.(check string)
+      "registered URL" "http://127.0.0.1:6362" base_url;
+    Ok
+      ( 200,
+        Printf.sprintf
+          {|{"pid":%d,"instance_id":"public-instance","ready":true,"corpus":{"status":"healthy","generation":0,"current_documents":0,"stale_documents":0,"unindexed_documents":0},"watcher":{"status":"healthy"},"embedding":{"status":"ready","covered_chunks":0,"total_chunks":0,"queue_size":0,"worker_state":"idle"},"checks":[]}|}
+          (Unix.getpid ()) )
+  in
+  let inspection = Lifecycle.inspect_registered ~get_health in
+  Alcotest.(check bool) "inspection is lazy" false !requested;
+  (match run_eta_effect inspection with
+  | Error error ->
+      Alcotest.fail (Lifecycle.readiness_error_message error)
+  | Ok inspection ->
+      Alcotest.(check bool) "health requested" true !requested;
+      Alcotest.(check bool) "process alive" true inspection.process_alive;
+      Alcotest.(check bool) "HTTP healthy" true inspection.http_healthy;
+      Alcotest.(check bool) "identity matches" true inspection.identity_matches;
+      Alcotest.(check bool) "no status problem" true
+        (inspection.problem = None));
   let job =
     Service_state.accepted_job ~kind:Service_state.Sync ~id:"public-job"
       ~accepted_at:1.
@@ -734,6 +761,66 @@ let test_service_startup_state_is_lazy_and_job_facade_is_public () =
   match Service.Job.to_json job with
   | Output.Json.Object _ -> ()
   | _ -> Alcotest.fail "public job JSON must be an object"
+
+let test_lifecycle_refuses_identity_mismatched_stop () =
+  let state_home = Filename.temp_file "nema-lifecycle-stop" "" in
+  Sys.remove state_home;
+  Unix.mkdir state_home 0o755;
+  Unix.putenv "XDG_STATE_HOME" state_home;
+  (match Paths.ensure_state_dir () with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message);
+  (match Service_state.save Service_state.empty with
+  | Ok () -> ()
+  | Error message -> Alcotest.fail message);
+  (match
+     run_eta_effect
+       (Lifecycle.register_current_instance ~instance_id:"expected-instance"
+          ~base_url:"http://127.0.0.1:6362")
+   with
+  | Ok _ -> ()
+  | Error message -> Alcotest.fail message);
+  let requested = ref false in
+  let get_health ~base_url:_ ~max_time:_ =
+    requested := true;
+    Ok
+      ( 200,
+        Printf.sprintf
+          {|{"pid":%d,"instance_id":"different-instance","ready":true,"corpus":{"status":"healthy","generation":0,"current_documents":0,"stale_documents":0,"unindexed_documents":0},"watcher":{"status":"healthy"},"embedding":{"status":"ready","covered_chunks":0,"total_chunks":0,"queue_size":0,"worker_state":"idle"},"checks":[]}|}
+          (Unix.getpid ()) )
+  in
+  let stop =
+    Lifecycle.stop_registered ~get_health ~wait_for_exit:false
+  in
+  Alcotest.(check bool) "stop is lazy" false !requested;
+  match run_eta_effect stop with
+  | Error (Lifecycle.Identity_verification_failed _) ->
+      Alcotest.(check bool) "health requested" true !requested
+  | Error error ->
+      Alcotest.fail (Lifecycle.readiness_error_message error)
+  | Ok () -> Alcotest.fail "identity-mismatched process was accepted for stop"
+
+let test_lifecycle_spawn_is_lazy_and_exec_failure_exits_child () =
+  let log_path = Filename.temp_file "nema-lifecycle-spawn" ".log" in
+  Sys.remove log_path;
+  let spawn =
+    Lifecycle.spawn_daemon ~executable:"/nema/does/not/exist" ~log_path
+  in
+  Alcotest.(check bool) "log absent before interpretation" false
+    (Sys.file_exists log_path);
+  match run_eta_effect spawn with
+  | Error message -> Alcotest.fail message
+  | Ok pid ->
+      let waited, status = Unix.waitpid [] pid in
+      Alcotest.(check int) "direct child" pid waited;
+      (match status with
+      | Unix.WEXITED 127 -> ()
+      | Unix.WEXITED code ->
+          Alcotest.failf "failed exec child exited with status %d" code
+      | Unix.WSIGNALED signal | Unix.WSTOPPED signal ->
+          Alcotest.failf "failed exec child ended with signal %d" signal);
+      Alcotest.(check bool) "log created during interpretation" true
+        (Sys.file_exists log_path)
 
 let test_maintenance_owns_jobs_and_wake_generation () =
   (match Service_state.save Service_state.empty with
@@ -2383,8 +2470,12 @@ let () =
             test_job_store_transaction_validation;
           Alcotest.test_case "durable snapshot publication" `Quick
             test_job_store_publishes_durable_snapshot;
-          Alcotest.test_case "lazy startup state and public job facade" `Quick
-            test_service_startup_state_is_lazy_and_job_facade_is_public;
+          Alcotest.test_case "Lifecycle owns registration and inspection" `Quick
+            test_lifecycle_owns_lazy_registration_and_inspection;
+          Alcotest.test_case "Lifecycle refuses mismatched stop" `Quick
+            test_lifecycle_refuses_identity_mismatched_stop;
+          Alcotest.test_case "Lifecycle spawn is lazy and exec-safe" `Quick
+            test_lifecycle_spawn_is_lazy_and_exec_failure_exits_child;
           Alcotest.test_case "maintenance owns jobs and wake generation" `Quick
             test_maintenance_owns_jobs_and_wake_generation;
           Alcotest.test_case "corpus owns availability and diagnostics" `Quick

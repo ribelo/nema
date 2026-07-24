@@ -25,6 +25,7 @@ module Health = Health
 module Cypher = Cypher
 module Watcher = Watcher
 module Service = Service
+module Lifecycle = Lifecycle
 module Filter = Filter
 module Search_payload = Search_payload
 module Time_util = Time_util
