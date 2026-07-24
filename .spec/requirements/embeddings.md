@@ -33,6 +33,7 @@ environment, and its absence never prevents structural service startup.
 - The system shall reject an embedding-provider batch response whose item count is wrong, whose requested item is missing, whose vector contains a non-finite number, or whose vector dimension differs from configured dimensions. ^embd-rsp1
 - If an embedding-provider batch response is invalid, then the system shall publish none of that batch, record an actionable provider error, and apply the bounded retry policy. ^embd-rsp2
 - The OpenRouter HTTP client shall accept valid embedding batch responses up to 8 MiB while rejecting larger response bodies. ^embd-http1
+- When OpenRouter transiently rejects a query embedding request, the system shall retry it with a bounded exponential schedule and shall not retry non-retryable provider failures. ^embd-qrty
 - The system shall not truncate, pad, reorder, or partially accept embedding-provider vectors. ^embd-rsp3
 - The system shall make an embedding set queryable only when every current SearchChunk has a compatible embedding and the active vector index corresponds to the same committed Corpus generation. ^embd-z8qa
 - If the Corpus generation changes while an embedding set is being prepared, then the system shall not publish that set for the superseded generation. ^embd-l7v4

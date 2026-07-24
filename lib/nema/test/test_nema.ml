@@ -2050,6 +2050,39 @@ let test_embedding_retry_policy () =
   in
   Alcotest.(check int) "saturate retry-after attempts" 3 a_ra4
 
+let test_query_embedding_retries_transient_provider_error () =
+  let calls = ref 0 in
+  let response ~status body =
+    Eta_http.Response.make ~status
+      ~body:(Eta_http.Body.Stream.of_bytes [ Bytes.of_string body ]) ()
+  in
+  let request _request =
+    incr calls;
+    Eta.Effect.pure
+      (if !calls = 1 then
+         response ~status:429
+           {|{"error":{"message":"Model busy, retry later","code":"engine_overloaded"}}|}
+       else
+         response ~status:200
+           {|{"data":[{"object":"embedding","embedding":[0.25,0.75],"index":0}],"model":"test","object":"list","usage":{"prompt_tokens":1,"total_tokens":1}}|})
+  in
+  let client =
+    Eta_http.Client.make_custom ~protocol:Eta_http.Client.H1 ~request
+      ~stats:(fun () -> Eta.Effect.pure None)
+      ~shutdown:(fun () -> Eta.Effect.pure ())
+  in
+  let config = Embedding_config.openrouter ~model:"test" ~dimensions:2 in
+  match
+    run_eta_effect
+      (Query_embed.embed ~http:client ~api_key:(Eta_ai.api_key "test") config
+         "query")
+  with
+  | Error error -> Alcotest.fail (Query_embed.message error)
+  | Ok vector ->
+      Alcotest.(check int) "transient failure retried once" 2 !calls;
+      Alcotest.(check (float 0.)) "first coordinate" 0.25 vector.(0);
+      Alcotest.(check (float 0.)) "second coordinate" 0.75 vector.(1)
+
 let test_embedding_worker_owns_scheduling_state () =
   let worker =
     Nema__Embedding_worker.create ~compatible:true ~state:Health.Idle
@@ -2584,6 +2617,8 @@ let () =
           Alcotest.test_case "batch validation" `Quick
             test_embedding_batch_validation;
           Alcotest.test_case "retry policy" `Quick test_embedding_retry_policy;
+          Alcotest.test_case "query retries transient provider error" `Quick
+            test_query_embedding_retries_transient_provider_error;
           Alcotest.test_case "worker owns scheduling state" `Quick
             test_embedding_worker_owns_scheduling_state;
         ] );

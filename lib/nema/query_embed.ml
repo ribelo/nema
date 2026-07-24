@@ -93,6 +93,10 @@ let vector_of_response ~dimensions response =
 
 let max_embedding_response_body_bytes = 8 * 1024 * 1024
 
+let query_retry_schedule () =
+  Eta.Schedule.both (Eta.Schedule.recurs 3)
+    (Eta.Schedule.exponential ~factor:2. (Eta.Duration.ms 500))
+
 let run_request ~http ~api_key ?routing request =
   Eta.Effect.from_result
     (Eta_ai_openrouter.embeddings_request ~api_key ?routing request)
@@ -113,6 +117,8 @@ let run_request ~http ~api_key ?routing request =
                               (Eta_ai_openrouter.decode_error
                                  ~status:response.status
                                  ~headers:response.headers body)))))
+  |> Eta.Effect.retry ~schedule:(query_retry_schedule ())
+       ~while_:(fun error -> (Eta_ai.project_ai_error error).retryable)
   |> Eta.Effect.map_error error_of_ai_error
   |> Eta.Effect.timeout_as (Eta.Duration.seconds 30)
        ~on_timeout:
